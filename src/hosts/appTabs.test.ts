@@ -60,6 +60,13 @@ describe("restorableTabs", () => {
     expect(a.map(t => t.id)).toEqual(["terminal-s1-a", "remote-r1"]);
   });
 
+  it("xshell#123: a Terminal whose Tab was closed is not restored, Remote or Local; in-process Tabs are not asked", () => {
+    const asked: string[] = [];
+    const tabs = restorableTabs({ saved: [inproc], hosts: [H], localDaemon: true, cached: get, closing: u => { asked.push(u); return u === "r1" || u === "l1"; } });
+    expect(tabs.map(t => t.id)).toEqual(["terminal-s1-a", "remote-l2"]);
+    expect(asked.sort()).toEqual(["l1", "l2", "r1"]);
+  });
+
   it("restores retained Ring cache with no saved SSH or Local Daemon", () => {
     const r = `r_${"b".repeat(64)}`;
     expect(restorableTabs({ saved: [], hosts: [r], localDaemon: false, cached: () => [info("offline", 1)] })[0])
