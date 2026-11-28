@@ -298,10 +298,12 @@ fn shell_word(p: &Path) -> String {
     }
 }
 
-/// The hook command reporting `status`. `-` reads the Terminal from [`TERMINAL_ID_ENV`], so
-/// the command expands no variables and reads the same in every shell.
+/// The Claude Code hook command reporting `status`. `-` reads the Terminal from
+/// [`TERMINAL_ID_ENV`], so the command expands no variables and reads the same in every
+/// shell. `--stdin`: Claude Code writes the hook's JSON input there, which names the session
+/// the agent is in now (it changes with `/new`, `/clear` and `/resume`).
 pub fn hook_command(exe: &Path, status: AgentStatus) -> String {
-    format!("{} event - {}", shell_word(exe), status.as_str())
+    format!("{} event - {} --stdin", shell_word(exe), status.as_str())
 }
 
 /// Claude Code `Notification` types that block the turn on the user. `idle_prompt` (waiting
@@ -446,6 +448,8 @@ impl AgentHooks {
 struct EventArgs {
     socket: Option<PathBuf>,
     verbose: bool,
+    /// Read the hook's JSON input from stdin (Claude Code).
+    stdin: bool,
     terminal: String,
     status: String,
     payload: Option<String>,
@@ -454,6 +458,7 @@ struct EventArgs {
 fn parse_event_args(args: &[OsString]) -> Result<EventArgs, String> {
     let mut socket = None;
     let mut verbose = false;
+    let mut stdin = false;
     let mut pos: Vec<String> = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -466,6 +471,8 @@ fn parse_event_args(args: &[OsString]) -> Result<EventArgs, String> {
             socket = Some(PathBuf::from(v));
         } else if s == "--strict" {
             // Exit handling is opt-in; not a positional argument.
+        } else if s == "--stdin" {
+            stdin = true;
         } else if s == "-v" || s == "--verbose" {
             verbose = true;
         } else {
@@ -479,6 +486,7 @@ fn parse_event_args(args: &[OsString]) -> Result<EventArgs, String> {
     Ok(EventArgs {
         socket,
         verbose,
+        stdin,
         terminal,
         status,
         payload: pos.next(),
@@ -523,6 +531,54 @@ fn payload_thread(v: &serde_json::Value) -> Option<String> {
         .and_then(|t| t.as_str())
         .filter(|s| s.len() <= SESSION_ID_MAX && valid_session_id(s))
         .map(str::to_owned)
+}
+
+/// The session a Claude Code hook input names: its `session_id`, when that is a valid
+/// session id of at most [`SESSION_ID_MAX`] characters. Anything else (no JSON, no id) is no
+/// session: the status is still reported.
+fn hook_input_session(input: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(input)
+        .ok()?
+        .get("session_id")
+        .and_then(|t| t.as_str())
+        .filter(|s| s.len() <= SESSION_ID_MAX && valid_session_id(s))
+        .map(str::to_owned)
+}
+
+/// Whether a Claude Code hook input is a `SessionEnd` after which the same process goes on
+/// in another session (`/new`, `/clear`, `/resume`): the agent has not ended, and ended is
+/// final for a run. Any other end is reported; the process's exit says ended as well.
+fn hook_input_continues(input: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(input) else {
+        return false;
+    };
+    v.get("hook_event_name").and_then(|t| t.as_str()) == Some("SessionEnd")
+        && matches!(
+            v.get("reason").and_then(|t| t.as_str()),
+            Some("clear" | "resume")
+        )
+}
+
+/// The most of a hook input that is read, and how long the read may take. Claude Code
+/// writes the input and closes the pipe at once; a stdin that stays open (a terminal, when
+/// the command is run by hand) must not hold the report up.
+const HOOK_INPUT_MAX: u64 = 1 << 20;
+const HOOK_INPUT_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The hook input on stdin, or `None` when it did not end in time or cannot be read.
+fn read_hook_input() -> Option<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    // Detached: a read that never ends goes with the process.
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let r = std::io::stdin()
+            .lock()
+            .take(HOOK_INPUT_MAX)
+            .read_to_end(&mut buf);
+        let _ = tx.send(r.ok().map(|_| buf));
+    });
+    let bytes = rx.recv_timeout(HOOK_INPUT_WAIT).ok()??;
+    String::from_utf8(bytes).ok()
 }
 
 /// One `term.event` to send.
@@ -924,7 +980,18 @@ pub fn event_main(
 ) -> i32 {
     let verbose = args.iter().any(|a| a == "-v" || a == "--verbose");
     let r = parse_event_args(args).and_then(|a| match plan_event(&a, env, default_socket)? {
-        Some(e) => send_event(&e.socket, e.terminal, e.run, e.status, e.session),
+        Some(e) => {
+            // Read only once there is something to send it with.
+            let input = a.stdin.then(read_hook_input).flatten();
+            if e.status == AgentStatus::Ended && input.as_deref().is_some_and(hook_input_continues)
+            {
+                return Ok(());
+            }
+            let session = e
+                .session
+                .or_else(|| input.as_deref().and_then(hook_input_session));
+            send_event(&e.socket, e.terminal, e.run, e.status, session)
+        }
         None => Ok(()),
     });
     if let Err(e) = r {
@@ -1342,7 +1409,7 @@ mod tests {
     fn claude_settings_json_golden() {
         let v: serde_json::Value =
             serde_json::from_str(&claude_settings_json(Path::new("/opt/xshell/xshelld"))).unwrap();
-        let cmd = |s: &str| serde_json::json!([{"type":"command","command":format!("'/opt/xshell/xshelld' event - {s}"),"timeout":5}]);
+        let cmd = |s: &str| serde_json::json!([{"type":"command","command":format!("'/opt/xshell/xshelld' event - {s} --stdin"),"timeout":5}]);
         assert_eq!(
             v,
             serde_json::json!({"hooks":{
@@ -1363,7 +1430,7 @@ mod tests {
     fn hook_command_quotes_path_with_spaces() {
         assert_eq!(
             hook_command(Path::new("/Apps/My xshell/it's"), NeedsYou),
-            "'/Apps/My xshell/it'\\''s' event - needs-you"
+            "'/Apps/My xshell/it'\\''s' event - needs-you --stdin"
         );
         let out = std::process::Command::new("/bin/sh")
             .arg("-c")
@@ -1434,6 +1501,48 @@ mod tests {
 
     fn args(v: &[&str]) -> Vec<OsString> {
         v.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn hook_input_names_the_session() {
+        let sid = "0f1e2d3c-0000-4000-8000-00000000abcd";
+        assert_eq!(
+            hook_input_session(&format!(
+                r#"{{"session_id":"{sid}","hook_event_name":"Stop","cwd":"/p"}}"#
+            )),
+            Some(sid.to_string())
+        );
+        for bad in [
+            "",
+            "not json",
+            "{}",
+            r#"{"session_id":7}"#,
+            r#"{"session_id":"--resume"}"#,
+            r#"{"session_id":"../x"}"#,
+        ] {
+            assert_eq!(hook_input_session(bad), None, "{bad}");
+        }
+        let long = format!(r#"{{"session_id":"{}"}}"#, "a".repeat(SESSION_ID_MAX + 1));
+        assert_eq!(hook_input_session(&long), None);
+        // A session that ends because the same process starts another one is not an end.
+        let end = |reason: &str| {
+            format!(
+                r#"{{"session_id":"{sid}","hook_event_name":"SessionEnd","reason":"{reason}"}}"#
+            )
+        };
+        assert!(hook_input_continues(&end("clear")));
+        assert!(hook_input_continues(&end("resume")));
+        for reason in ["logout", "prompt_input_exit", "other", ""] {
+            assert!(!hook_input_continues(&end(reason)), "{reason}");
+        }
+        assert!(!hook_input_continues(
+            r#"{"hook_event_name":"Stop","reason":"clear"}"#
+        ));
+        assert!(!hook_input_continues("not json"));
+        // The flag is an option anywhere, never a positional.
+        let a = parse_event_args(&args(&["-", "working", "--stdin"])).unwrap();
+        assert!(a.stdin && a.terminal == "-" && a.status == "working" && a.payload.is_none());
+        assert!(!parse_event_args(&args(&["-", "working"])).unwrap().stdin);
     }
 
     #[test]
@@ -1676,6 +1785,7 @@ mod tests {
         let want = EventArgs {
             socket: Some("/s.sock".into()),
             verbose: true,
+            stdin: false,
             terminal: "-".into(),
             status: "finished".into(),
             payload: None,

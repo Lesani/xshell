@@ -1,13 +1,23 @@
-//! The Daemon's own link of a Codex Terminal to its session. Codex starts without a session
-//! id; its `notify` hook names the session (`thread-id`) at the end of every turn, and
-//! `term.event` carries it here. The last-line worker checks it off the connection threads
-//! and links the Terminal through the same path as a `term.update`.
+//! The Daemon's own link of an agent Terminal to the session its agent is in. The agent's
+//! hook names the session, `term.event` carries it here, and the last-line worker checks it
+//! off the connection threads and links the Terminal through the same path as a
+//! `term.update`.
 //!
-//! The check: a valid id of at most 200 characters, a Codex Terminal, a rollout for the id
-//! that is a regular file inside `~/.codex/sessions`, whose first line is the `session_meta`
-//! of that id, in the Terminal's working directory and not a subagent's thread. Any process
-//! of the user may send a `term.event`: the check makes sure the session is one Codex keeps,
-//! in this Terminal's directory, never that this Terminal's Codex reported it.
+//! Codex starts without a session id; its `notify` hook names the session (`thread-id`) at
+//! the end of every turn. Claude Code starts on the Terminal's session, and `/new`, `/clear`
+//! and `/resume` move it to another one; every hook's input names the session it is in
+//! (`session_id`). Without the link, a Relaunch or a restore would resume the session the
+//! Terminal was started with.
+//!
+//! The check, Codex: a valid id of at most 200 characters, a Codex Terminal, a rollout for
+//! the id that is a regular file inside `~/.codex/sessions`, whose first line is the
+//! `session_meta` of that id, in the Terminal's working directory and not a subagent's
+//! thread. Claude: a valid id, a Claude Terminal, and a session file for the id that is a
+//! regular file in the Claude Project directory of the Terminal's working directory (Claude
+//! Code writes it with the session's first message; until then the report waits or is
+//! dropped, and a later hook reports it again). Any process of the user may send a
+//! `term.event`: the check makes sure the session is one the agent keeps, in this
+//! Terminal's directory, never that this Terminal's agent reported it.
 //!
 //! The agent's own report wins: once linked, a `term.update` naming another session is
 //! refused (`conn.rs`).
@@ -38,8 +48,8 @@ enum Refused {
 /// Check `t`'s waiting session report and link it, or keep it for the retry, or drop it.
 /// Called by the last-line worker before it reads the line, with no lock held.
 pub(crate) fn resolve(d: &Daemon, t: &Arc<Terminal>) {
-    // (a) The report to check, for the listed Terminal of a Codex agent.
-    let (p, spec) = {
+    // (a) The report to check, for the listed Terminal of an agent that reports sessions.
+    let (p, spec, agent) = {
         let reg = d.reg.lock().unwrap();
         if !d.is_current(&reg, t) {
             return;
@@ -48,17 +58,33 @@ pub(crate) fn resolve(d: &Daemon, t: &Arc<Terminal>) {
             return;
         };
         let spec = t.spec();
-        if hook_agent(&spec) != Some(HookAgent::Codex) {
+        let Some(agent) = linking_agent(&spec) else {
             t.drop_link(p.gen);
             return;
-        }
-        (p, spec)
+        };
+        (p, spec, agent)
     };
     // (b) The check, without a lock: it reads the session storage.
-    let checked = check(d, &p.sid, &spec);
+    let checked = match agent {
+        HookAgent::Claude => check_claude(d, &p.sid, &spec),
+        _ => check(d, &p.sid, &spec),
+    };
     d.test_point(t.id, TestPoint::LinkChecked);
-    decide(d, t, &p, &spec, checked);
+    decide(d, t, &p, &spec, agent, checked);
     d.test_point(t.id, TestPoint::LinkDone);
+}
+
+/// The agent of `spec`, when its hooks name the session it is in.
+fn linking_agent(spec: &LaunchSpec) -> Option<HookAgent> {
+    hook_agent(spec).filter(|a| matches!(a, HookAgent::Claude | HookAgent::Codex))
+}
+
+fn agent_name(agent: HookAgent) -> &'static str {
+    match agent {
+        HookAgent::Claude => "Claude",
+        HookAgent::Codex => "Codex",
+        HookAgent::Pi => "Pi",
+    }
 }
 
 /// (c) Link report `p`, keep it for the retry or drop it, under the registry lock: only for
@@ -68,14 +94,16 @@ fn decide(
     t: &Arc<Terminal>,
     p: &PendingLink,
     spec: &LaunchSpec,
+    agent: HookAgent,
     checked: Result<(), Refused>,
 ) {
+    let name = agent_name(agent);
     let reg = d.reg.lock().unwrap();
     if !d.is_current(&reg, t) || t.pending_link().as_ref() != Some(p) {
         return;
     }
     let current = t.spec();
-    if hook_agent(&current) != Some(HookAgent::Codex) || current.cwd != spec.cwd {
+    if linking_agent(&current) != Some(agent) || current.cwd != spec.cwd {
         t.drop_link(p.gen);
         return;
     }
@@ -92,7 +120,7 @@ fn decide(
                     t.commit_link(p.gen);
                     crate::log!(
                         "INFO",
-                        "terminal {} linked to Codex session {}",
+                        "terminal {} linked to {name} session {}",
                         t.id,
                         p.sid
                     );
@@ -101,7 +129,7 @@ fn decide(
                     t.drop_link(p.gen);
                     crate::log!(
                         "WARN",
-                        "terminal {}: not linking Codex session {}: {e}",
+                        "terminal {}: not linking {name} session {}: {e}",
                         t.id,
                         p.sid
                     );
@@ -112,12 +140,12 @@ fn decide(
         Err(e) => {
             t.drop_link(p.gen);
             let why = match e {
-                Refused::Missing => "no rollout for it".to_string(),
+                Refused::Missing => "no session file for it".to_string(),
                 Refused::Invalid(why) => why,
             };
             crate::log!(
                 "WARN",
-                "terminal {}: not linking Codex session {:?}: {why}",
+                "terminal {}: not linking {name} session {:?}: {why}",
                 t.id,
                 shown(&p.sid)
             );
@@ -151,6 +179,27 @@ fn check(d: &Daemon, sid: &str, spec: &LaunchSpec) -> Result<(), Refused> {
         return Err(Refused::Invalid("it is a subagent's thread".into()));
     }
     Ok(())
+}
+
+/// Whether `sid` may be the Claude Terminal `spec`'s session: see the module documentation.
+/// The session the Terminal is on already needs no file (a new chat has none before its
+/// first message).
+fn check_claude(d: &Daemon, sid: &str, spec: &LaunchSpec) -> Result<(), Refused> {
+    if sid.len() > SESSION_ID_MAX || !valid_session_id(sid) {
+        return Err(Refused::Invalid("not a valid session id".into()));
+    }
+    if spec.session_id.as_deref() == Some(sid) {
+        return Ok(());
+    }
+    let path = xshell_core::launch::claude_session_file(&d.ctx, &spec.cwd, sid)
+        .ok_or(Refused::Invalid("no home directory".into()))?;
+    match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.is_file() => Ok(()),
+        Ok(_) => Err(Refused::Invalid(
+            "its session file is not a regular file".into(),
+        )),
+        Err(_) => Err(Refused::Missing),
+    }
 }
 
 /// `sid` for the log: a report may carry anything, the log gets at most a session id's

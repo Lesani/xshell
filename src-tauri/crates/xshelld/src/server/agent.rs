@@ -39,7 +39,7 @@ pub(crate) fn hooks(cfg: &Config) -> Option<AgentHooks> {
 
 /// `term.event`: a hook reports `status` for `terminal`'s process `run`. Refused for an
 /// unknown Terminal, an older run and a Terminal whose agent reports none. A `session` it
-/// names is checked and linked later, by the last-line worker (`codex_link`): no file is
+/// names is checked and linked later, by the last-line worker (`session_link`): no file is
 /// read here, the hook client is waiting.
 pub(crate) fn on_event(
     d: &Arc<Daemon>,

@@ -22,9 +22,9 @@
 pub mod adoption;
 mod agent;
 mod calls;
-mod codex_link;
 #[cfg(any(unix, windows))]
 pub(crate) mod companion;
+mod session_link;
 #[cfg(unix)]
 pub use companion::registration_child;
 #[cfg(any(unix, windows))]

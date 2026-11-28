@@ -164,15 +164,17 @@ pub fn resume_args(
     })
 }
 
+/// Where Claude Code keeps session `sid` of the Project `cwd`; `None` without a home.
+pub fn claude_session_file(ctx: &HostCtx, cwd: &str, sid: &str) -> Option<PathBuf> {
+    ctx.claude_projects_dir().map(|d| {
+        d.join(encode_project_name(cwd))
+            .join(format!("{sid}.jsonl"))
+    })
+}
+
 /// Whether Claude Code has a session file for `sid` in the Project `cwd`.
 fn claude_jsonl_exists(ctx: &HostCtx, cwd: &str, sid: &str) -> bool {
-    ctx.claude_projects_dir()
-        .map(|d| {
-            d.join(encode_project_name(cwd))
-                .join(format!("{}.jsonl", sid))
-                .exists()
-        })
-        .unwrap_or(false)
+    claude_session_file(ctx, cwd, sid).is_some_and(|p| p.exists())
 }
 
 /// [`resume_args`], asking `jsonl_exists(cwd, sid)` whether a Claude session file exists.

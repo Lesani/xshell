@@ -390,7 +390,7 @@ fn hook_executable(bytes: &[u8]) -> Result<PathBuf> {
         .and_then(|v| v.as_str())
         .ok_or("unrecognized hook settings")?;
     let word = command
-        .strip_suffix(" event - finished")
+        .strip_suffix(" event - finished --stdin")
         .ok_or("unrecognized hook command")?;
     let quoted = word
         .strip_prefix('\'')

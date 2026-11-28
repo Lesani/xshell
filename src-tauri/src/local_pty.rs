@@ -1467,7 +1467,7 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
         assert_eq!(
             v["hooks"]["Stop"][0]["hooks"][0]["command"],
-            "'/opt/xshell/xshell' event - finished"
+            "'/opt/xshell/xshell' event - finished --stdin"
         );
 
         assert_eq!(send(&sock.path, token, run, AgentStatus::NeedsYou), Ok(()));
