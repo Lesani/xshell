@@ -2151,18 +2151,24 @@ fn claude_hook_session_moves_the_terminal() {
     assert_eq!(argv[i + 1], CLAUDE_NEW, "{argv:?}");
 }
 
-/// A report of a session Claude Code keeps no file for in this Project changes nothing.
+/// A report of a session Claude Code keeps no file for in this Project changes nothing:
+/// it is checked, checked once more at the retry, then dropped for good. A later report of
+/// the same session, once its file exists, links.
 #[test]
 fn claude_hook_session_without_a_file_is_not_linked() {
-    let mut e = env();
+    let (mut e, links) = env_links();
     make_jsonl(&e.h, &e.cwd, SID);
     let t = e.open("claude", Some(SID));
     e.claude_hook_in("Stop", CLAUDE_NEW);
     e.wait(t, Some(Finished));
-    // Past the retry: the report is dropped.
-    std::thread::sleep(Duration::from_millis(1500));
+    links.wait_done(t, 2);
     assert_eq!(e.session(t).as_deref(), Some(SID));
-    // A hook input that names no usable session still reports the status.
+    // The dropped report does not link by itself when the file appears.
+    make_jsonl(&e.h, &e.cwd, CLAUDE_NEW);
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(links.count(t), 2);
+    assert_eq!(e.session(t).as_deref(), Some(SID));
+    // A hook input that names no usable session still reports the status, and no session.
     e.run(&format!(
         "printf '%s' '{{\"session_id\":\"../x\"}}' | {}",
         e.claude_settings()["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
@@ -2170,5 +2176,27 @@ fn claude_hook_session_without_a_file_is_not_linked() {
             .unwrap()
     ));
     e.wait(t, Some(Working));
+    assert_eq!(links.count(t), 2);
     assert_eq!(e.session(t).as_deref(), Some(SID));
+    // The next report of the session links it.
+    e.claude_hook_in("Stop", CLAUDE_NEW);
+    Env::wait_session(&mut e.c, t, CLAUDE_NEW);
+}
+
+/// The first prompt of a new session: its hook can come before Claude Code has written the
+/// session file. The retry finds it; no second hook is needed.
+#[test]
+fn claude_hook_session_written_after_the_hook_links_on_retry() {
+    let (mut e, links) = env_links();
+    make_jsonl(&e.h, &e.cwd, SID);
+    let t = e.open("claude", Some(SID));
+    let (held, release) = links.arm();
+    e.claude_hook_in("UserPromptSubmit", CLAUDE_NEW);
+    // The first check found no file and is held before it decides.
+    held.recv_timeout(T).expect("the check is held");
+    make_jsonl(&e.h, &e.cwd, CLAUDE_NEW);
+    release.send(()).unwrap();
+    let i = Env::wait_session(&mut e.c, t, CLAUDE_NEW);
+    assert_eq!(i.agent_status, Some(Working));
+    assert_eq!(links.count(t), 2, "the first check, then the retry");
 }
