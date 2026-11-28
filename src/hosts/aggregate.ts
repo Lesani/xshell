@@ -1,6 +1,7 @@
 import type { ClaudeCostSummary, CodexUsage, GlobalRateLimits, SessionInfo } from "../types";
 import { hostInvokeLive } from "./hostInvoke";
 import type { HostMethod } from "./methods";
+import { pollDue } from "./poll";
 import { registry } from "./registry";
 import { usableHosts } from "./useHosts";
 import type { HostId } from "./types";
@@ -19,6 +20,13 @@ export async function fanOutSourced<T>(method: HostMethod): Promise<Sourced<T>[]
     try { return { host, value: await hostInvokeLive<T>(host, method) }; } catch (_) { return null; }
   }));
   return results.filter((r): r is Sourced<T> => r !== null);
+}
+
+// A poll of the fan-out asks all its Hosts or none (only live results are combined, amendment
+// 24): tick `n` is skipped, and the shown value stands, unless every usable Host is due.
+export function fanOutDue(n: number): boolean {
+  const snap = registry.getSnapshot();
+  return usableHosts(snap).every(h => pollDue(h, n, snap));
 }
 
 export async function fanOut<T>(method: HostMethod): Promise<T[]> {

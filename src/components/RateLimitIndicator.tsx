@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { fanOutSourced, freshestRateLimits, mergeCodexUsage, type Sourced } from "../hosts/aggregate";
+import { fanOutDue, fanOutSourced, freshestRateLimits, mergeCodexUsage, type Sourced } from "../hosts/aggregate";
 import { registry } from "../hosts/registry";
+import { startPoll } from "../hosts/poll";
 import { useHostsSnapshot, usableHosts } from "../hosts/useHosts";
 import { fmt } from "../hosts/strings";
 import { Activity } from "lucide-react";
@@ -145,10 +146,10 @@ export function RateLimitIndicator({ showClaude, showCodex }: { showClaude: bool
       setClaude(r.find(x => x.value === best) ?? null);
     }).catch(() => {});
     fetch();
-    const id = setInterval(fetch, 8000);
+    const stop = startPoll(n => { if (fanOutDue(n)) fetch(); }, 8000);
     const onFocus = () => fetch();
     window.addEventListener("focus", onFocus);
-    return () => { cancelled = true; clearInterval(id); window.removeEventListener("focus", onFocus); };
+    return () => { cancelled = true; stop(); window.removeEventListener("focus", onFocus); };
   }, [showClaude, usableKey]);
 
   useEffect(() => {
@@ -162,10 +163,10 @@ export function RateLimitIndicator({ showClaude, showCodex }: { showClaude: bool
       setCodex({ host: src.host, value: merged });
     }).catch(() => {});
     fetch();
-    const id = setInterval(fetch, 30000);
+    const stop = startPoll(n => { if (fanOutDue(n)) fetch(); }, 30000);
     const onFocus = () => fetch();
     window.addEventListener("focus", onFocus);
-    return () => { cancelled = true; clearInterval(id); window.removeEventListener("focus", onFocus); };
+    return () => { cancelled = true; stop(); window.removeEventListener("focus", onFocus); };
   }, [showCodex, usableKey]);
 
   // Assemble the visible sources. An agent contributes only when enabled AND it actually

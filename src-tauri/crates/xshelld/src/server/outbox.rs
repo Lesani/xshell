@@ -6,7 +6,9 @@
 //! Control frames are never dropped; if they alone exceed the total cap, the peer is
 //! disconnected. A peer that makes no write progress for `write_stall_timeout` is dropped.
 //!
-//! Pacing (a Mobile's connection, [`PaceCfg`]): Terminal output is held and written at most
+//! Pacing (a connection that arrived over the Relay, [`PaceCfg`]; a Mobile's is slower than a
+//! Desktop's): every message a client sends to the Relay is counted and, on Cloudflare,
+//! billed, and unpaced output is one message per PTY read. Terminal output is held and written at most
 //! once per interval, one frame per Terminal; everything else goes at once. Output held still
 //! counts against the caps. A message about a Terminal (`term.exit`, an attach's `res`) and
 //! an attach's replay are barriers: the output of that Terminal queued before them goes with
@@ -236,21 +238,24 @@ pub(crate) struct Outbox {
     /// A handle on the connection's socket, to cut a writer stuck on a dead peer.
     sock: Option<Stream>,
     paced: bool,
+    mobile: bool,
 }
 
 impl Outbox {
     /// An unpaced outbox (tests; connections are made by [`Outbox::with_pace`]).
     #[cfg(test)]
     pub fn new(output_cap: usize, total_cap: usize, sock: Option<Stream>) -> Arc<Self> {
-        Self::with_pace(output_cap, total_cap, sock, None)
+        Self::with_pace(output_cap, total_cap, sock, None, false)
     }
 
-    /// An outbox whose Terminal output is paced by `pace` (a Mobile's connection).
+    /// An outbox whose Terminal output is paced by `pace` (a connection over the Relay);
+    /// `mobile`: the peer is a Mobile ([`Outbox::is_mobile`]).
     pub fn with_pace(
         output_cap: usize,
         total_cap: usize,
         sock: Option<Stream>,
         pace: Option<PaceCfg>,
+        mobile: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(Inner {
@@ -266,13 +271,14 @@ impl Outbox {
             total_cap,
             sock,
             paced: pace.is_some(),
+            mobile,
         })
     }
 
-    /// Whether this is a Mobile's connection (exactly the paced ones): it gets `term.size`,
-    /// a shorter replay, and its attach nudges only when nobody else is attached.
+    /// Whether this is a Mobile's connection: it gets `term.size`, a shorter replay, and its
+    /// attach nudges only when nobody else is attached.
     pub fn is_mobile(&self) -> bool {
-        self.paced
+        self.mobile
     }
 
     /// The peer typed: a paced connection gets output faster for a while.
@@ -578,6 +584,27 @@ fn write_output<W: Write>(w: &mut W, terminal: &Uuid, chunks: &[Arc<[u8]>]) -> s
     Ok(())
 }
 
+/// [`write_output`] in frames of at most `MERGE_MAX` (a larger single chunk is its own frame),
+/// so the peer's decoder never waits for megabytes before it shows anything.
+fn write_output_bounded<W: Write>(
+    w: &mut W,
+    terminal: &Uuid,
+    chunks: &[Arc<[u8]>],
+) -> std::io::Result<()> {
+    let (mut from, mut size) = (0, 0);
+    for (i, c) in chunks.iter().enumerate() {
+        if i > from && size + c.len() > MERGE_MAX {
+            write_output(w, terminal, &chunks[from..i])?;
+            (from, size) = (i, 0);
+        }
+        size += c.len();
+    }
+    if from < chunks.len() {
+        write_output(w, terminal, &chunks[from..])?;
+    }
+    Ok(())
+}
+
 /// Output chunks of one Terminal waiting to be merged into one frame: id, chunks, total.
 type Run = (Uuid, Vec<Arc<[u8]>>, usize);
 
@@ -613,7 +640,7 @@ fn write_batch<W: Write>(w: &mut W, batch: Vec<Out>) -> std::io::Result<()> {
     w.flush()
 }
 
-/// A paced flush: one output frame per Terminal, in the order the Terminals first appear,
+/// A paced flush: one output frame per Terminal (more past `MERGE_MAX`), in the order the Terminals first appear,
 /// cut only by a barrier or size of that Terminal (its output so far is written first).
 /// Other control frames go first.
 fn write_paced<W: Write>(w: &mut W, batch: Vec<Out>) -> std::io::Result<()> {
@@ -629,7 +656,7 @@ fn write_paced<W: Write>(w: &mut W, batch: Vec<Out>) -> std::io::Result<()> {
             Out::About { terminal, frame } | Out::Size { terminal, frame } => {
                 if let Some(i) = runs.iter().position(|(t, _)| *t == terminal) {
                     let (t, chunks) = runs.remove(i);
-                    write_output(w, &t, &chunks)?;
+                    write_output_bounded(w, &t, &chunks)?;
                 }
                 w.write_all(&frame)?;
             }
@@ -637,7 +664,7 @@ fn write_paced<W: Write>(w: &mut W, batch: Vec<Out>) -> std::io::Result<()> {
         }
     }
     for (t, chunks) in runs {
-        write_output(w, &t, &chunks)?;
+        write_output_bounded(w, &t, &chunks)?;
     }
     w.flush()
 }
@@ -700,7 +727,7 @@ mod tests {
     };
 
     fn paced() -> Arc<Outbox> {
-        Outbox::with_pace(1 << 20, 1 << 21, None, Some(PACE))
+        Outbox::with_pace(1 << 20, 1 << 21, None, Some(PACE), true)
     }
 
     fn ms(n: u64) -> Duration {
@@ -778,6 +805,56 @@ mod tests {
         p.flushed(t0 + ms(4000));
         assert!(!p.due(t0 + ms(4100)));
         assert!(p.due(t0 + ms(5000)));
+    }
+
+    /// A Desktop over the Relay: paced like a Mobile (its own intervals), but not a Mobile.
+    #[test]
+    fn relay_desktop_is_paced_and_not_mobile() {
+        let cfg = PaceCfg {
+            idle: ms(500),
+            burst: ms(50),
+            window: Duration::from_secs(5),
+        };
+        let ob = Outbox::with_pace(1 << 20, 1 << 21, None, Some(cfg), false);
+        assert!(!ob.is_mobile());
+        let t0 = Instant::now();
+        let mut flushes = Vec::new();
+        for step in 0..200u64 {
+            let now = t0 + ms(step * 10);
+            if step == 100 {
+                ob.note_input_at(now);
+            }
+            ob.push_output(tid(1), bytes(b"x"), false);
+            if !flush(&ob, now).is_empty() {
+                flushes.push(step * 10);
+            }
+        }
+        let idle: Vec<u64> = flushes.iter().copied().filter(|&t| t < 1000).collect();
+        assert_eq!(idle, vec![0, 500]);
+        // Typing: the echo leaves at once, then at most every 50 ms.
+        let burst: Vec<u64> = flushes.iter().copied().filter(|&t| t >= 1000).collect();
+        assert_eq!(burst, (20..40).map(|i| i * 50).collect::<Vec<_>>());
+        assert!(!Outbox::with_pace(1 << 20, 1 << 21, None, None, false).is_mobile());
+    }
+
+    /// A paced flush of several megabytes: frames of at most `MERGE_MAX`, bytes in order.
+    #[test]
+    fn paced_flush_bounds_its_frames() {
+        let ob = Outbox::with_pace(16 << 20, 32 << 20, None, Some(PACE), false);
+        let t0 = Instant::now();
+        let mut want = Vec::new();
+        for i in 0..40u8 {
+            let chunk = vec![i; 100 * 1024];
+            want.extend_from_slice(&chunk);
+            ob.push_output(tid(1), bytes(&chunk), false);
+        }
+        let frames = flush(&ob, t0);
+        assert!(frames.len() >= 4, "{} frames", frames.len());
+        assert!(frames
+            .iter()
+            .all(|(k, b)| k.starts_with("o:") && b.len() <= MERGE_MAX));
+        let got: Vec<u8> = frames.into_iter().flat_map(|(_, b)| b).collect();
+        assert_eq!(got, want);
     }
 
     /// With an injected clock: a Terminal printing every 20 ms gets one frame per second
@@ -1024,7 +1101,7 @@ mod tests {
 
     #[test]
     fn paced_overflow_still_drops_with_notice() {
-        let ob = Outbox::with_pace(100, 10_000, None, Some(PACE));
+        let ob = Outbox::with_pace(100, 10_000, None, Some(PACE), true);
         let t0 = Instant::now();
         ob.push_output(tid(1), bytes(b"first"), false);
         flush(&ob, t0);
