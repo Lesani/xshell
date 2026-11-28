@@ -477,6 +477,7 @@ export class RemoteTerminals {
         try { await e.opening; } catch (_) { pendingOpens.delete(uuid); return; }
       }
       e.epoch++;
+      if (e.gone) return; // nothing runs under this uuid (adopted, or no longer listed)
       void cache.addPendingClose(host, uuid);
       for (let attempt = 0; ; attempt++) {
         if (e.gone || abort.signal.aborted) return;
@@ -528,6 +529,28 @@ export class RemoteTerminals {
     if (e) { e.gone = true; e.sinks = null; e.resyncAbort?.abort(); e.closeAbort?.abort(); }
     this.entries.delete(uuid);
     void cache.removePendingClose(uuid);
+  }
+
+  // A Tab that reconcile reports as removed. A Terminal being closed is left alone: reconcile
+  // hides closing Terminals from the list it compares, so its Tab (still animating out) looks
+  // removed although the Host may still list it. `forgetUnlisted`, which sees the Host's real
+  // list, retires that one.
+  forgetRemoved(uuid: string) {
+    if (!this.isClosing(uuid)) this.forget(uuid);
+  }
+
+  // A saved SSH Host became a Ring machine (`from` is gone): closes still waiting for it go
+  // to the Ring id instead, in memory and in the cache file.
+  rehostCloses(from: HostId, to: HostId) {
+    void cache.movePendingCloses(from, to);
+    for (const [uuid, e] of [...this.entries]) {
+      if (e.host !== from || !e.closeIntent) continue;
+      e.closeAbort?.abort(); // the loop bound to the old id stops
+      e.host = to;
+      e.closing = null;
+      e.closeAbort = null;
+      void this.close(to, uuid);
+    }
   }
 
   // A Host's list arrived: Terminals it no longer lists whose Tab was closed here are gone,

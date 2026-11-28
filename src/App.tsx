@@ -1176,6 +1176,7 @@ export default function App() {
       delete appliedLiveRef.current[id];
       const adopted = adoptedPanelsRef.current.get(id);
       if (adopted) { adoptedPanelsRef.current.delete(id); adoptedPanelsRef.current.set(identity, adopted); }
+      remoteTerminals.rehostCloses(id, identity); // closes still waiting for the SSH Host
       cache.dropHost(id); // what was cached before it had a Daemon identity
       const selected = personalRef.current.selectedProject;
       if (selected?.host === id) setSelectedProject({ ...selected, host: identity });
@@ -1673,7 +1674,8 @@ export default function App() {
     if (r.deltas.length === 0) return;
     for (const id of r.removed) {
       const t = tabsRef.current.find(x => x.id === id);
-      if (t?.terminal) remoteTerminals.forget(t.terminal);
+      // Not a Terminal being closed: its pending close stays until the Host's list drops it.
+      if (t?.terminal) remoteTerminals.forgetRemoved(t.terminal);
       metaSync.forget(id);
     }
     setTabs(prev => applyTabDeltas(prev, r.deltas));

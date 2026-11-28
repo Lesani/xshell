@@ -2,11 +2,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 // xshell#123: a closed Tab stays closed across a Desktop restart. The close intent is kept in
 // the cache file until the Host confirms it; a machine that left the Ring is only forgotten.
-const disk = vi.hoisted(() => ({ value: undefined as unknown, gate: null as null | Promise<void>, saves: 0 }));
+const disk = vi.hoisted(() => ({ value: undefined as unknown, gate: null as null | Promise<void>, saves: 0, set: null as null | ((v: unknown) => Promise<void>) }));
 vi.mock("@tauri-apps/plugin-store", () => ({
   load: vi.fn(async () => ({
     get: async () => { if (disk.gate) await disk.gate; return disk.value; },
-    set: async (_k: string, v: unknown) => { disk.value = JSON.parse(JSON.stringify(v)); },
+    set: async (_k: string, v: unknown) => { const copy = JSON.parse(JSON.stringify(v)); if (disk.set) await disk.set(copy); disk.value = copy; },
     save: async () => { disk.saves++; },
   })),
 }));
@@ -16,6 +16,7 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: (...a: unknown[]) => invoke(...
 import { cache, emptyCache, parseCache, putTerminals, type CacheState } from "./cache";
 import { RemoteTerminals, markClosing, pendingOpens, remoteTerminals, settlePendingCloses, type PendingCloseDeps, type StartOptions } from "./terminalTransport";
 import { restorableTabs } from "./appTabs";
+import { reconcileHosts } from "./reconcile";
 import { registry } from "./registry";
 import type { Tab } from "../types";
 import type { TerminalInfo } from "./types";
@@ -36,6 +37,7 @@ beforeEach(() => {
   disk.value = undefined;
   disk.gate = null;
   disk.saves = 0;
+  disk.set = null;
 });
 
 describe("pending closes in the cache file", () => {
@@ -299,5 +301,127 @@ describe("settlePendingCloses", () => {
       expect(remoteTerminals.isClosing("s3")).toBe(false);
       expect(restore()).toEqual(["s2"]);
     } finally { registry.setRingHosts(null); remoteTerminals.forget("s1"); }
+  });
+});
+
+describe("review findings (xshell#123)", () => {
+  const GONE = `r_${"d".repeat(64)}`;
+
+  it("a forgotten Terminal of a machine that left is written at once, not after the debounce", async () => {
+    disk.value = putTerminals(emptyCache(), GONE, [term("q1"), term("q2")], 1);
+    await cache.load();
+    vi.useFakeTimers();
+    try {
+      await cache.forgetTerminal(GONE, "q1"); // no timer advanced
+      expect((disk.value as CacheState).hosts[GONE].terminals.map(t => t.terminal)).toEqual(["q2"]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("a debounced write already under way cannot land after a later immediate write", async () => {
+    await cache.load();
+    // Each store.set stays open until the test completes it.
+    const sets: { v: CacheState; done: () => void }[] = [];
+    disk.set = v => new Promise<void>(done => { sets.push({ v: v as CacheState, done }); });
+    vi.useFakeTimers();
+    try {
+      cache.putTerminals(H, [term("w1")]);
+      await vi.advanceTimersByTimeAsync(1000);      // the debounce fires: write A is in store.set
+      expect(sets).toHaveLength(1);
+      expect(sets[0].v.pendingCloses).toBeUndefined();
+      const closeWritten = cache.addPendingClose(H, "w1"); // immediate write B
+      const retired = cache.addPendingClose(H, "w2").then(() => cache.removePendingClose("w2"));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sets).toHaveLength(1);                 // B waits for A instead of overtaking it
+      // Complete each write as it opens: only one is ever open.
+      for (let i = 0; i < sets.length; i++) { sets[i].done(); await vi.advanceTimersByTimeAsync(0); }
+      await closeWritten;
+      await retired;
+      expect(Object.keys(onDisk())).toEqual(["w1"]); // kept, and the retired one not resurrected
+      expect(sets[sets.length - 1].v.pendingCloses).toEqual({ w1: { host: H, at: expect.any(Number) } });
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("closed while offline, the Host returns still listing the Terminal while the Tab animates out: record and close survive", async () => {
+    await cache.load();
+    let usable = false;
+    let becomeUsable!: () => void;
+    const waiting = new Promise<void>(r => { becomeUsable = r; });
+    const rt = new RemoteTerminals({ isUsable: () => usable, waitUsable: () => waiting });
+    invoke.mockImplementation((cmd: string) => cmd === "host_term_close" && !usable ? Promise.reject(offline) : Promise.resolve({ exitCode: null }));
+    const tab: Tab = { id: "remote-a1", type: "terminal", title: "A", host: H, terminal: "a1" };
+    const closing = rt.close(H, "a1");
+    await flush();
+    expect(calls("host_term_close")).toHaveLength(1);
+    // The Tab is still in the list (180 ms close animation) when the Host's list arrives.
+    const r = reconcileHosts([tab], [[H, [term("a1")]]], { pending: new Set(), isClosing: u => rt.isClosing(u) });
+    expect(r.removed).toEqual(["remote-a1"]);
+    rt.forgetUnlisted(H, ["a1"]);
+    for (const id of r.removed) rt.forgetRemoved([tab].find(t => t.id === id)!.terminal!);
+    await flush();
+    expect(rt.isClosing("a1")).toBe(true);
+    expect(Object.keys(onDisk())).toEqual(["a1"]);
+    usable = true;
+    becomeUsable();
+    await closing;
+    expect(calls("host_term_close")).toHaveLength(2);
+    // The list drops it: now it is retired.
+    rt.forgetUnlisted(H, []);
+    await flush();
+    expect(onDisk()).toEqual({});
+    // A removed Tab that is not being closed is forgotten as before.
+    const gen = rt.mount(H, "a2", sinks());
+    rt.forgetRemoved("a2");
+    expect(await rt.start(H, "a2", gen, opts)).toBeNull();
+  });
+
+  it("a Terminal that gave way to another (adoption) records no pending close", async () => {
+    await cache.load();
+    const rt = new RemoteTerminals({ isUsable: () => true, waitUsable: () => Promise.resolve() });
+    pendingOpens.set("n1", { host: H, spec: { cwd: "/p" }, meta: {}, state: "opening" });
+    invoke.mockImplementation((cmd: string) => cmd === "host_term_open" ? Promise.resolve({ existed: true, terminal: "owner", pid: 1 }) : Promise.resolve(null));
+    const gen = rt.mount(H, "n1", sinks());
+    await rt.start(H, "n1", gen, opts);
+    await rt.close(H, "n1");
+    await flush();
+    expect(calls("host_term_close")).toEqual([]);
+    expect(cache.pendingCloses()).toEqual({});
+  });
+
+  it("a saved SSH Host becomes a Ring machine: its pending closes move to the Ring id and are delivered there", async () => {
+    const RING = `r_${"f".repeat(64)}`;
+    await cache.load();
+    const usable = new Set<string>();
+    const rt = new RemoteTerminals({
+      isUsable: h => usable.has(h),
+      waitUsable: (h, signal) => usable.has(h) ? Promise.resolve() : new Promise<void>((_r, rej) => signal?.addEventListener("abort", () => rej(new Error("aborted")))),
+    });
+    invoke.mockImplementation((cmd: string, a: { host: string }) => cmd === "host_term_close" && !usable.has(a.host) ? Promise.reject(offline) : Promise.resolve(null));
+    void rt.close(H, "r1");
+    void rt.close("local", "r2");
+    await flush();
+    const at = cache.pendingCloses().r1.at;
+    usable.add(RING);
+    rt.rehostCloses(H, RING);
+    await flush();
+    expect(calls("host_term_close").map(c => c[1])).toEqual([{ host: H, terminal: "r1" }, { host: "local", terminal: "r2" }, { host: RING, terminal: "r1" }]);
+    expect(rt.isClosing("r1")).toBe(true);
+    expect(onDisk()).toEqual({ r1: { host: RING, at }, r2: { host: "local", at: expect.any(Number) } });
+    // Removing the old id afterwards (as the settings path does) leaves the moved record.
+    await cache.dropPendingCloses(H);
+    expect(Object.keys(onDisk()).sort()).toEqual(["r1", "r2"]);
+    // The Ring Host's list drops it: retired. A list under the Ring id finds the entry.
+    rt.forgetUnlisted(RING, []);
+    await flush();
+    expect(Object.keys(onDisk())).toEqual(["r2"]);
+  });
+
+  it("after a restart, a record moved to the Ring id is re-armed for that Host", async () => {
+    const RING = `r_${"9".repeat(64)}`;
+    await cache.load();
+    await cache.addPendingClose(H, "m1");
+    await cache.movePendingCloses(H, RING);
+    const closed: string[] = [];
+    settlePendingCloses({ pending: () => cache.pendingCloses(), isDeparted: () => false, isAvailable: () => true, isClosing: () => false, close: (h, u) => { closed.push(`${h} ${u}`); }, forget: () => {}, forgetTerminal: () => {} });
+    expect(closed).toEqual([`${RING} m1`]);
   });
 });
