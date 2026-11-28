@@ -2072,3 +2072,103 @@ fn completion_attention_cold_restore_never_restores_predecessor_record() {
     .unwrap();
     assert_eq!(e.attention_info(t).completion_attention, Some(g));
 }
+
+// ── A Claude Terminal follows the session its agent is in (xshell#122) ────────
+
+const CLAUDE_NEW: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+
+impl Env {
+    /// Fire the Claude Code hook for `event` with the hook input Claude Code writes to its
+    /// stdin while the agent is in session `sid`.
+    fn claude_hook_in(&self, event: &str, sid: &str) {
+        self.claude_hook_with(event, sid, None)
+    }
+
+    fn claude_hook_with(&self, event: &str, sid: &str, reason: Option<&str>) {
+        let v = self.claude_settings();
+        let cmd = v["hooks"][event][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no {event} hook in {v}"));
+        let mut input = serde_json::json!({"session_id": sid, "hook_event_name": event,
+            "cwd": self.cwd, "transcript_path": "/ignored"});
+        if let Some(reason) = reason {
+            input["reason"] = reason.into();
+        }
+        self.run(&format!(
+            "printf '%s' {} | {cmd}",
+            posix_quote(&input.to_string())
+        ));
+    }
+}
+
+/// `/new` inside a Claude Terminal: the next hook names the new session, and the Terminal's
+/// record, a Relaunch and a restore follow it.
+#[test]
+fn claude_hook_session_moves_the_terminal() {
+    let mut e = env();
+    make_jsonl(&e.h, &e.cwd, SID);
+    let t = e.open("claude", Some(SID));
+    // The session it was started with: nothing changes.
+    e.claude_hook_in("UserPromptSubmit", SID);
+    e.wait(t, Some(Working));
+    assert_eq!(e.session(t).as_deref(), Some(SID));
+    // `/new`: the old session ends, the agent does not. Its status stays alive.
+    e.claude_hook_in("Stop", SID);
+    e.wait(t, Some(Finished));
+    e.claude_hook_with("SessionEnd", SID, Some("clear"));
+    e.claude_hook_in("UserPromptSubmit", CLAUDE_NEW);
+    e.wait(t, Some(Working));
+    // The new session's file exists once its first message is written.
+    make_jsonl(&e.h, &e.cwd, CLAUDE_NEW);
+    e.claude_hook_in("Stop", CLAUDE_NEW);
+    Env::wait_session(&mut e.c, t, CLAUDE_NEW);
+    assert_eq!(e.info(t).agent_status, Some(Finished));
+    // An end of the agent itself is still an end.
+    assert!(fs::read_to_string(e.h.paths().state)
+        .unwrap()
+        .contains(CLAUDE_NEW));
+    // A Desktop that still believes in the old session cannot move it back.
+    assert!(e.update(t, Some(SID), None).is_err());
+    // A Relaunch resumes the new session.
+    let n = e.fake.pids().len();
+    e.c.request(&ClientMsg::TermRelaunch {
+        terminal: t,
+        skip_permissions: true,
+    })
+    .unwrap();
+    e.fake.wait_pids(n + 1);
+    let argv = e.argv();
+    let i = argv.iter().position(|a| a == "--resume").expect("--resume");
+    assert_eq!(argv[i + 1], CLAUDE_NEW, "{argv:?}");
+    // And so does a restore.
+    let n = e.fake.pids().len();
+    e.srv.stopper().shutdown();
+    assert!(e.srv.wait_timeout(T).is_some());
+    e.srv = start(&e.h, |_| {});
+    e.fake.wait_pids(n + 1);
+    let argv = e.argv();
+    let i = argv.iter().position(|a| a == "--resume").expect("--resume");
+    assert_eq!(argv[i + 1], CLAUDE_NEW, "{argv:?}");
+}
+
+/// A report of a session Claude Code keeps no file for in this Project changes nothing.
+#[test]
+fn claude_hook_session_without_a_file_is_not_linked() {
+    let mut e = env();
+    make_jsonl(&e.h, &e.cwd, SID);
+    let t = e.open("claude", Some(SID));
+    e.claude_hook_in("Stop", CLAUDE_NEW);
+    e.wait(t, Some(Finished));
+    // Past the retry: the report is dropped.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(e.session(t).as_deref(), Some(SID));
+    // A hook input that names no usable session still reports the status.
+    e.run(&format!(
+        "printf '%s' '{{\"session_id\":\"../x\"}}' | {}",
+        e.claude_settings()["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+    ));
+    e.wait(t, Some(Working));
+    assert_eq!(e.session(t).as_deref(), Some(SID));
+}

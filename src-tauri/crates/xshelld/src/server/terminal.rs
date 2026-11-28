@@ -925,7 +925,7 @@ pub(crate) struct Terminal {
 }
 
 /// The session an agent reported for its Terminal, and a report the last-line worker has
-/// still to check (see `codex_link`).
+/// still to check (see `session_link`).
 #[derive(Default)]
 struct LinkCell {
     /// The session the agent reported and the Daemon checked and linked: a `term.update`
