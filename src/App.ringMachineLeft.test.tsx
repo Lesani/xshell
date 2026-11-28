@@ -305,3 +305,109 @@ it("removed → restart → rejoin without that Terminal: the tab keeps the remo
   expect(container.innerHTML).not.toContain("r_d5");
   expect(container.innerHTML).not.toContain("r_e5");
 });
+
+// xshell#123: the Tab was closed while its Host could not be reached, then the Desktop was
+// restarted. What is on disk: the Host's last list (with the Terminal) and the pending close.
+async function restartWithPendingClose(OLD: string, roster: ReturnType<typeof member>, closeOn: { ready: boolean }) {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, json: async () => [] })));
+  const other: TerminalInfo = { ...info, terminal: "other-uuid", meta: { title: "Other work", projectName: "h" } };
+  const stores = new Map<string, Map<string, unknown>>([
+    ["settings.json", new Map<string, unknown>([["rate_limit_in_sidebar", false], ["rate_limit_in_sidebar_codex", false], ["context_tree_enabled", false]])],
+    ["hosts-cache.json", new Map<string, unknown>([["cache", { version: 1, hosts: { [OLD]: { provenance: { host: OLD, daemonKey: OLD }, terminals: [info, other], terminalsAt: 1, calls: {} } }, names: { [OLD]: "hotel" }, pendingCloses: { "hotel-uuid": { host: OLD, at: 1 } } }]])],
+  ]);
+  vi.mocked(load).mockImplementation(async (file: string) => {
+    const data = stores.get(file) ?? new Map<string, unknown>(); stores.set(file, data);
+    return { get: async (k: string) => data.get(k) ?? null, set: async (k: string, v: unknown) => { data.set(k, JSON.parse(JSON.stringify(v))); }, save: async () => {} } as unknown as Awaited<ReturnType<typeof load>>;
+  });
+  vi.mocked(invoke).mockImplementation(async (command) => {
+    switch (command) {
+      case "local_host_info": return { mode: "in-process", reason: null };
+      case "ring_status": return roster;
+      case "ring_join_overview": return { owner: true, joins: [] };
+      case "hosts_available": return { sequence: 0, hosts: [] };
+      case "hosts_status": return [];
+      case "get_global_rate_limits": return { five_hour_pct: null, seven_day_pct: null, five_hour_resets_at: null, seven_day_resets_at: null };
+      case "get_codex_usage": return { present: false, primary: null, secondary: null, plan_type: null, rate_limits_updated_iso: null, daily_sessions: [] };
+      case "detect_agent_binary": return { installed: false };
+      case "probe_statusline_setup": return { stats_dir_present: false, stats_session_count: 0 };
+      case "host_call": return null;
+      case "host_term_attach": return new Promise(() => {});
+      // Like the backend: no Link for that Host yet.
+      case "host_term_close": if (!closeOn.ready) { throw { code: "unknown-host", message: `unknown host ${OLD}` }; } return null;
+      default: return String(command).startsWith("local_") || String(command).startsWith("host_term") ? null : [];
+    }
+  });
+  vi.resetModules();
+  const { default: App } = await import("./App");
+  ({ registry } = await import("./hosts/registry"));
+  ({ cache } = await import("./hosts/cache"));
+  ({ hostUpdates } = await import("./hosts/hostUpdate"));
+  container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
+  await act(async () => { root!.render(<App />); });
+  for (let i = 0; i < 3; i++) await act(async () => { await new Promise(r => setTimeout(r, 0)); });
+  return { stored: () => stores.get("hosts-cache.json")!.get("cache") as { pendingCloses?: Record<string, unknown>; hosts: Record<string, { terminals: TerminalInfo[] }> }, other };
+}
+const closes = () => vi.mocked(invoke).mock.calls.filter(([c]) => c === "host_term_close").map(([, a]) => a);
+const otherTabs = () => container.querySelectorAll('[data-drag-id="remote-other-uuid"]');
+
+it("closed while unreachable → restart: the tab is not restored, and the close is delivered once the Host is usable", async () => {
+  const OLD = idOf(0xd6);
+  const closeOn = { ready: false };
+  const { stored, other } = await restartWithPendingClose(OLD, member({ members: [me, hotel(0xd6)] }), closeOn);
+  // The other Terminal of that Host is restored from disk; the closed one is not.
+  expect(otherTabs()).toHaveLength(1);
+  expect(tabs()).toHaveLength(0);
+  expect(stored().pendingCloses).toEqual({ "hotel-uuid": { host: OLD, at: 1 } });
+
+  // The Host comes back and still lists the Terminal: no Tab, and the close goes out.
+  closeOn.ready = true;
+  vi.mocked(invoke).mockClear();
+  await available([row(OLD)]);
+  await emit("hosts:status", status(OLD));
+  await emit("hosts:terminals", { host: OLD, list: [info, other] });
+  for (let i = 0; i < 3; i++) await act(async () => { await new Promise(r => setTimeout(r, 0)); });
+  expect(tabs()).toHaveLength(0);
+  expect(otherTabs()).toHaveLength(1);
+  expect(closes()).toEqual([{ host: OLD, terminal: "hotel-uuid" }]);
+  // Delivered, but kept until the Host's list confirms it.
+  expect(stored().pendingCloses).toEqual({ "hotel-uuid": { host: OLD, at: 1 } });
+
+  await emit("hosts:terminals", { host: OLD, list: [other] });
+  for (let i = 0; i < 3; i++) await act(async () => { await new Promise(r => setTimeout(r, 0)); });
+  expect(tabs()).toHaveLength(0);
+  expect(closes()).toHaveLength(1);
+  expect(stored().pendingCloses).toBeUndefined();
+});
+
+it("closed while unreachable → restart → the machine has left the Ring: the pending close becomes a forgotten Terminal", async () => {
+  const OLD = idOf(0xd7);
+  const { stored } = await restartWithPendingClose(OLD, member({ members: [me] }), { ready: false });
+  expect(tabs()).toHaveLength(0);
+  expect(otherTabs()).toHaveLength(1);
+  expect(otherTabs()[0].textContent).toContain("Other work");
+  expect(stored().pendingCloses).toBeUndefined();
+  expect(stored().hosts[OLD].terminals.map(t => t.terminal)).toEqual(["other-uuid"]);
+  expect(cache.pendingCloses()).toEqual({});
+});
+
+it("the Tab bar close on a tab whose machine left the Ring: gone for good, nothing closed on that machine", async () => {
+  const OLD = idOf(0xd8);
+  await mountWithHotel(0xd8);
+  await emit("ring:status", member({ members: [me] }));
+  await available([]);
+  expect(container.querySelector("[data-tab-removed]")).not.toBeNull();
+  vi.mocked(invoke).mockClear();
+  await act(async () => { (container.querySelector('[data-drag-id="remote-hotel-uuid"] .tab-item-close') as HTMLElement).click(); });
+  await act(async () => { await new Promise(r => setTimeout(r, 250)); }); // the close animation
+  expect(tabs()).toHaveLength(0);
+  // The Hosts change again: the retained list does not bring the tab back.
+  await available([]);
+  await emit("ring:status", member({ members: [me] }));
+  expect(tabs()).toHaveLength(0);
+  expect(closes()).toEqual([]);
+  expect(cache.terminals(OLD)?.some(t => t.terminal === "hotel-uuid") ?? false).toBe(false);
+  expect(cache.pendingCloses()).toEqual({});
+});

@@ -2,6 +2,7 @@ import { invoke, Channel } from "@tauri-apps/api/core";
 import type { Tab } from "../types";
 import { getShellById } from "../shells";
 import { registry } from "./registry";
+import { cache } from "./cache";
 import { daemonHost } from "./localHost";
 import { backoffDelay, sleep } from "./backoff";
 import { isHostError, type HostErrorCode, type HostId, type HostSnapshot, type LaunchSpec, type OpenResult, type RemoteExit, type TerminalMeta } from "./types";
@@ -60,6 +61,12 @@ export function isRetryableStartError(err: unknown, kind: "open" | "attach"): bo
 
 const toBytes = (buf: ArrayBuffer | number[] | Uint8Array): Uint8Array =>
   buf instanceof Uint8Array ? buf : buf instanceof ArrayBuffer ? new Uint8Array(buf) : Uint8Array.from(buf);
+
+// The Daemon's answer for a Terminal it does not have (any more): "unknown terminal[ <uuid>]"
+// as a remote error.
+function isUnknownTerminal(e: unknown): boolean {
+  return isHostError(e) && e.code === "remote" && e.message.startsWith("unknown terminal");
+}
 
 function errorText(e: unknown): string {
   if (typeof e === "string") return e;
@@ -451,6 +458,9 @@ export class RemoteTerminals {
   // the Terminal: a close that fails for a connection reason is retried once the Host is
   // usable (with backoff while it stays busy). A close the Host rejects for good restores the
   // Tab (attachable again) and reports the error through onCloseFailed.
+  // The intent is also recorded in the cache file (a pending close) before the first attempt,
+  // so a Desktop restart delivers it instead of restoring the Tab. The record goes when the
+  // Terminal is forgotten, the Host rejects the close for good, or the Host is dropped.
   close(host: HostId, uuid: string): Promise<void> {
     host = this.identityHost(uuid, host);
     const e = this.entry(host, uuid);
@@ -467,6 +477,8 @@ export class RemoteTerminals {
         try { await e.opening; } catch (_) { pendingOpens.delete(uuid); return; }
       }
       e.epoch++;
+      if (e.gone) return; // nothing runs under this uuid (adopted, or no longer listed)
+      void cache.addPendingClose(host, uuid);
       for (let attempt = 0; ; attempt++) {
         if (e.gone || abort.signal.aborted) return;
         try {
@@ -475,15 +487,29 @@ export class RemoteTerminals {
           return; // the intent stays until the list drops the Terminal (forget)
         } catch (err) {
           if (e.gone || abort.signal.aborted) return;
+          if (isUnknownTerminal(err)) {
+            // Already gone on the Host: the close is done. The retained list must not bring
+            // the Tab back; the in-memory intent stays until a list confirms (forget).
+            pendingOpens.delete(uuid);
+            cache.forgetTerminal(host, uuid);
+            void cache.removePendingClose(uuid);
+            return;
+          }
           if (isHostError(err) && CLOSE_RETRY.has(err.code)) {
             try {
               // Wait for the Host; if it is usable but busy, back off before trying again.
               if (this.deps.isUsable(host)) await sleep(backoffDelay(attempt), abort.signal);
               else await this.deps.waitUsable(host, abort.signal);
-            } catch (_) { return; }
+            } catch (_) {
+              // The Host is not known (any more, or not yet after a start): the intent and
+              // its record stay, and a later close() tries again (settlePendingCloses).
+              if (!e.gone && !abort.signal.aborted && e.closeAbort === abort) { e.closing = null; e.closeAbort = null; }
+              return;
+            }
             continue;
           }
           // Rejected for good: the Terminal keeps running, so its Tab comes back.
+          void cache.removePendingClose(uuid);
           e.closeIntent = false;
           e.closing = null;
           e.closeAbort = null;
@@ -502,6 +528,29 @@ export class RemoteTerminals {
     const e = this.entries.get(uuid);
     if (e) { e.gone = true; e.sinks = null; e.resyncAbort?.abort(); e.closeAbort?.abort(); }
     this.entries.delete(uuid);
+    void cache.removePendingClose(uuid);
+  }
+
+  // A Tab that reconcile reports as removed. A Terminal being closed is left alone: reconcile
+  // hides closing Terminals from the list it compares, so its Tab (still animating out) looks
+  // removed although the Host may still list it. `forgetUnlisted`, which sees the Host's real
+  // list, retires that one.
+  forgetRemoved(uuid: string) {
+    if (!this.isClosing(uuid)) this.forget(uuid);
+  }
+
+  // A saved SSH Host became a Ring machine (`from` is gone): closes still waiting for it go
+  // to the Ring id instead, in memory and in the cache file.
+  rehostCloses(from: HostId, to: HostId) {
+    void cache.movePendingCloses(from, to);
+    for (const [uuid, e] of [...this.entries]) {
+      if (e.host !== from || !e.closeIntent) continue;
+      e.closeAbort?.abort(); // the loop bound to the old id stops
+      e.host = to;
+      e.closing = null;
+      e.closeAbort = null;
+      void this.close(to, uuid);
+    }
   }
 
   // A Host's list arrived: Terminals it no longer lists whose Tab was closed here are gone,
@@ -513,7 +562,7 @@ export class RemoteTerminals {
 
   // Host removed from settings: drop every attachment without ending anything.
   dropHost(host: HostId) {
-    for (const [uuid, e] of this.entries) if (e.host === host) { e.gone = true; e.sinks = null; e.resyncAbort?.abort(); e.closeAbort?.abort(); this.entries.delete(uuid); }
+    for (const [uuid, e] of this.entries) if (e.host === host) { e.gone = true; e.sinks = null; e.resyncAbort?.abort(); e.closeAbort?.abort(); this.entries.delete(uuid); void cache.removePendingClose(uuid); }
   }
 }
 
@@ -570,8 +619,46 @@ export function mountTerminal(tab: Tab, sinks: TerminalSinks, currentTab: () => 
 // Close intent for tabs the user closed. Remote Terminals are closed right away (not on
 // unmount), so the close survives whatever happens to the component; the later unmount sees
 // the intent and does not detach. Local tabs keep closing their PTY on unmount, as before.
+// A Tab of a machine that left the Ring is only forgotten: its close can never be delivered and
+// nothing is ended on that machine, but the retained list must not restore the Tab again.
 export function markClosing(tabs: Tab[]) {
-  for (const t of tabs) { const h = daemonHost(t); if (h && t.terminal) remoteTerminals.close(h, t.terminal); }
+  for (const t of tabs) {
+    const h = daemonHost(t);
+    if (!h || !t.terminal) continue;
+    if (registry.isDeparted(h)) cache.forgetTerminal(h, t.terminal);
+    else remoteTerminals.close(h, t.terminal);
+  }
+}
+
+// Pending closes from the cache file, at startup and whenever the Hosts change. One whose
+// machine left the Ring is converted (the Terminal is forgotten, nothing is closed); the others
+// get their close intent back, so their Tabs stay away and the close is delivered once the
+// Host is usable. A close that gave up because its Host was not known is tried again only once
+// the Host is available.
+export interface PendingCloseDeps {
+  pending(): Readonly<Record<string, { host: HostId }>>;
+  isDeparted(host: HostId): boolean;
+  isAvailable(host: HostId): boolean;
+  isClosing(uuid: string): boolean;
+  close(host: HostId, uuid: string): unknown;
+  // Drops the in-memory entry and the durable record.
+  forget(uuid: string): void;
+  forgetTerminal(host: HostId, uuid: string): void;
+}
+const pendingCloseDeps: PendingCloseDeps = {
+  pending: () => cache.pendingCloses(),
+  isDeparted: h => registry.isDeparted(h),
+  isAvailable: h => registry.isAvailable(h),
+  isClosing: u => remoteTerminals.isClosing(u),
+  close: (h, u) => remoteTerminals.close(h, u),
+  forget: u => remoteTerminals.forget(u),
+  forgetTerminal: (h, u) => cache.forgetTerminal(h, u),
+};
+export function settlePendingCloses(deps: PendingCloseDeps = pendingCloseDeps) {
+  for (const [uuid, { host }] of Object.entries(deps.pending())) {
+    if (deps.isDeparted(host)) { deps.forgetTerminal(host, uuid); deps.forget(uuid); }
+    else if (!deps.isClosing(uuid) || deps.isAvailable(host)) deps.close(host, uuid);
+  }
 }
 
 // Capture the complete input identity before any clipboard/upload work. Dispatch never
