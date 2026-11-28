@@ -1,4 +1,5 @@
 import { useOpenTabsPersistence } from "./tabs/openTabsPersistence";
+import { decodeTabOrder, placeTabs, rememberTabOrder, TAB_ORDER_SETTING } from "./tabs/tabOrder";
 import { attentionKey, decodeCompletionSeen, markCompletionSeen, persistedCompletionSeen, pruneCompletionSeen, removeCompletionSeenHost, visibleTerminalIds, COMPLETION_SEEN_SETTING, type CompletionSeen } from "./tabs/attention";
 import { useDesktopForeground } from "./tabs/useDesktopForeground";
 import { agentStatusOf } from "./tabs/agentStatus";
@@ -130,7 +131,7 @@ const RING_SETUP_TAB = "ring-setup";
 // the result (H: the whole startup is single-flight and its state application fenced).
 async function loadStartup() {
   const store = await load("settings.json", { defaults: {}, autoSave: true });
-  const [paths, icons, savedTabs, savedGroups, gitLazy, bgColor, aot, shell, ctxEnabled, defFont, gitTree, fileExpOnStart, storedLayout, rlSidebar, rowMetrics, storedTheme, fsRender, termHeaderStats, projectStatsChart, statsView, syncOut, eagerInit, webgl, fontWeight, defAgent, rowMetricsCodex, rlSidebarCodex, rowMetricsOpencode, storedHosts, storedRightPanels, storedGroupTabs, storedCompletionSeen] = await Promise.all([
+  const [paths, icons, savedTabs, savedGroups, gitLazy, bgColor, aot, shell, ctxEnabled, defFont, gitTree, fileExpOnStart, storedLayout, rlSidebar, rowMetrics, storedTheme, fsRender, termHeaderStats, projectStatsChart, statsView, syncOut, eagerInit, webgl, fontWeight, defAgent, rowMetricsCodex, rlSidebarCodex, rowMetricsOpencode, storedHosts, storedRightPanels, storedGroupTabs, storedCompletionSeen, storedTabOrder] = await Promise.all([
     store.get<string[]>("project_paths"),
     store.get<Record<string, ProjectSettings>>("project_icons"),
     store.get<Tab[]>("open_tabs"),
@@ -163,6 +164,7 @@ async function loadStartup() {
     store.get<unknown>(RIGHT_PANELS_SETTING),
     store.get<unknown>("group_tabs_by_project"),
     store.get<unknown>(COMPLETION_SEEN_SETTING),
+    store.get<unknown>(TAB_ORDER_SETTING),
   ]);
   const v = { paths, icons, savedTabs, savedGroups, gitLazy, bgColor, aot, shell, ctxEnabled, defFont, gitTree, fileExpOnStart, storedLayout, rlSidebar, rowMetrics, storedTheme, fsRender, termHeaderStats, projectStatsChart, statsView, syncOut, eagerInit, webgl, fontWeight, defAgent, rowMetricsCodex, rlSidebarCodex, rowMetricsOpencode, storedHosts, storedRightPanels, storedGroupTabs, storedCompletionSeen };
   // Start discovery even with no SSH configs or Local Daemon. Load retained offline data
@@ -211,13 +213,15 @@ async function loadStartup() {
   // Tabs keep their leaves in the saved layouts; only the shown ones are pruned.
   const durableGroups = migration.groups ?? savedGroups ?? [];
   const restorable = restorableTabs({ saved: localDaemon ? migration.inProcess : savedTabs, hosts: [...remoteHosts(registry.getSnapshot()).map(h => h.id), ...cache.retainedHosts()], localDaemon, cached: h => cache.terminals(h), migrated: migration.migrated, closing: uuid => remoteTerminals.isClosing(uuid) });
-  const restored = restoreGroups(restorable, renderedGroups(durableGroups, migration.heldBack));
+  // The Tab bar's order as the user left it (xshell#124): the lists above are in creation order.
+  const tabOrder = decodeTabOrder(storedTabOrder);
+  const restored = restoreGroups(placeTabs(restorable, tabOrder, new Set()), renderedGroups(durableGroups, migration.heldBack));
   // The local Projects and sessions, fetched once with the rest of the startup.
   const data = Promise.all([
     loadHostProjects().then(r => r?.projects ?? []),
     hostInvoke<SessionInfo[]>(undefined, "get_all_recent_sessions", { limit: 100 }).catch(() => [] as SessionInfo[]),
   ]);
-  return { v, hostConfigs, localDaemon, migration, durableGroups, restored, data };
+  return { v, hostConfigs, localDaemon, migration, durableGroups, restored, tabOrder, data };
 }
 const startupOnce = singleFlight(loadStartup);
 // The startup returned early (or local Terminals failed later in a Daemon-mode window): the
@@ -487,6 +491,13 @@ export default function App() {
   const activeTabIdRef = useRef<string>("home");
 
   useEffect(() => { tabsRef.current = tabs; }, [tabs]);
+  // The remembered Tab order (xshell#124) and the Tabs shown at the last pass: a Tab that
+  // arrives later (its Host connected after the start) takes its remembered place.
+  const tabOrderRef = useRef<readonly string[]>([]);
+  const shownTabIdsRef = useRef<ReadonlySet<string>>(new Set());
+  const tabOrderSavesRef = useRef<Promise<void>>(Promise.resolve());
+  // Set once the saved order was read and applied: a failed start never rewrites it.
+  const tabOrderLoadedRef = useRef(false);
   useEffect(() => { activeTabIdRef.current = activeTabId; }, [activeTabId]);
 
   // Suppress the WebView's native right-click menu (Back / Reload / Save / Print) app-wide —
@@ -510,7 +521,10 @@ export default function App() {
   const [tabsRestored, setTabsRestored] = useState(false);
   useEffect(() => applyFenced(startupOnce().catch(() => null), async (r, alive) => {
     if (r) {
-      const { v, hostConfigs, localDaemon, migration, durableGroups, restored } = r;
+      const { v, hostConfigs, localDaemon, migration, durableGroups, restored, tabOrder } = r;
+      tabOrderRef.current = tabOrder;
+      tabOrderLoadedRef.current = true;
+      shownTabIdsRef.current = new Set(restored.tabs.map(t => t.id));
       localDaemonRef.current = localDaemon;
       configuredHostsRef.current = hostConfigs;
       migrationRef.current = migration;
@@ -1556,6 +1570,26 @@ export default function App() {
     }
   });
 
+  // Arriving Tabs take their remembered place before paint; then the order shown is the one
+  // remembered and saved. Runs before the Project normalization below, which it records.
+  useLayoutEffect(() => {
+    if (!tabsRestored || !tabOrderLoadedRef.current) return;
+    const wasShown = shownTabIdsRef.current;
+    shownTabIdsRef.current = new Set(tabs.map(t => t.id));
+    if (placeTabs(tabs, tabOrderRef.current, wasShown) !== tabs) {
+      setTabs(prev => placeTabs(prev, tabOrderRef.current, wasShown));
+      return;
+    }
+    const next = rememberTabOrder(tabs, tabOrderRef.current);
+    if (next === tabOrderRef.current) return;
+    tabOrderRef.current = next;
+    // Serialized, so an older save cannot land after a newer one.
+    tabOrderSavesRef.current = tabOrderSavesRef.current.then(async () => {
+      const store = await load("settings.json", { defaults: {}, autoSave: true });
+      await store.set(TAB_ORDER_SETTING, next);
+    }).catch(() => {});
+  }, [tabs, tabsRestored]);
+
   // One canonical atomic entry sequence serves rendering and drag hit-testing.
   // Normalize the actual Tabs before paint, preserving each Terminal's keyed portal.
   const entries = useMemo(() => tabBarEntries(tabs, groups), [tabs, groups]);
@@ -1720,7 +1754,8 @@ export default function App() {
   useEffect(() => {
     const d = dissolveSmallGroups(tabs, groups, activeTabIdRef.current);
     if (!d) return;
-    setTabs(d.tabs);
+    // On the latest Tabs: an order set in this same pass (xshell#124) is not undone.
+    setTabs(prev => prev.map(t => t.groupId && d.dissolved.includes(t.groupId) ? { ...t, groupId: undefined } : t));
     setGroups(prev => prev.filter(g => !d.dissolved.includes(g.id)));
     // If the active entry was a dissolved group, switch to the remaining leaf (or home).
     if (d.activeTabId !== activeTabIdRef.current) setActiveTabId(d.activeTabId);
