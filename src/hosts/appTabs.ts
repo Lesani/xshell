@@ -29,6 +29,8 @@ export interface RestoreInput {
   // Local Daemon mode: Terminals the migration of saved in-process Tabs confirmed (from the
   // live list, so they restore with their groups even before the cache has them).
   migrated?: TerminalInfo[];
+  // Terminals whose Tab the user closed (the close may still be on its way): not restored.
+  closing?: (terminal: string) => boolean;
 }
 
 // The Tabs a start restores: saved in-process Tabs that have a session, then every cached
@@ -63,7 +65,8 @@ export function restorableTabs(r: RestoreInput): Tab[] {
     for (const i of r.migrated ?? []) merged.set(i.terminal, i); // the live entry is newer
     local = [...merged.values()].sort(byDaemonOrder).map(info => tabFromTerminal(undefined, info));
   }
-  return [...saved, ...remote, ...local];
+  const open = (t: Tab) => !(t.terminal && r.closing?.(t.terminal));
+  return [...saved, ...remote.filter(open), ...local.filter(open)];
 }
 
 // The saved groups whose leaves are all restored (and at least two), and the restored Tabs with

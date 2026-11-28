@@ -19,12 +19,17 @@ export interface HostCacheEntry {
   terminalsAt: number;
   calls: Record<string, CachedCall>;
 }
+// A Tab the user closed whose Terminal may still exist on its Host: the close is delivered
+// (again) after a restart, and the Tab is not restored meanwhile.
+export interface PendingClose { host: HostId; at: number }
 export interface CacheState {
   version: 1;
   hosts: Record<HostId, HostCacheEntry>;
   // The last name seen for each Host id (and its aliases): a Host that left the Ring is still
   // named by it, also after a restart. Never shown as a raw id.
   names?: Record<HostId, string>;
+  // Closes not yet confirmed by the Host, per Terminal uuid. They never expire.
+  pendingCloses?: Record<string, PendingClose>;
 }
 
 export function emptyCache(): CacheState {
@@ -37,7 +42,13 @@ export function parseCache(raw: unknown): CacheState {
   const r = raw as Partial<CacheState>;
   if (r.version !== CACHE_VERSION || !r.hosts || typeof r.hosts !== "object") return emptyCache();
   const names = r.names && typeof r.names === "object" ? Object.fromEntries(Object.entries(r.names).filter(([, v]) => typeof v === "string" && v)) : undefined;
-  return { version: CACHE_VERSION, hosts: r.hosts, ...(names ? { names } : {}) };
+  const closes = r.pendingCloses && typeof r.pendingCloses === "object" && !Array.isArray(r.pendingCloses)
+    ? Object.entries(r.pendingCloses as Record<string, unknown>).flatMap(([uuid, c]): [string, PendingClose][] => {
+        const x = c as Partial<PendingClose> | null;
+        return uuid && x && typeof x === "object" && typeof x.host === "string" && x.host && typeof x.at === "number" && Number.isFinite(x.at) ? [[uuid, { host: x.host, at: x.at }]] : [];
+      })
+    : [];
+  return { version: CACHE_VERSION, hosts: r.hosts, ...(names ? { names } : {}), ...(closes.length ? { pendingCloses: Object.fromEntries(closes) } : {}) };
 }
 
 // Stable JSON: object keys sorted at every level, so `{a,b}` and `{b,a}` share a key.
@@ -144,6 +155,33 @@ function scheduleWrite() {
   }, WRITE_DEBOUNCE_MS);
 }
 
+// Pending closes are written at once, not after the debounce: a quit right after closing a
+// Tab must not lose the close. Writes run one after the other, each with the newest state.
+let writing: Promise<void> = Promise.resolve();
+// Pending closes changed before the cache file loaded: `load` keeps them and writes them.
+let closesDirty = false;
+const closesRemovedEarly = new Set<string>();
+function writeNow(): Promise<void> {
+  if (!loaded) { closesDirty = true; return writing; }
+  if (writeTimer) { clearTimeout(writeTimer); writeTimer = null; }
+  writing = writing.then(async () => {
+    try {
+      const store = await storeHandle();
+      await store.set(CACHE_KEY, state);
+      await store.save();
+    } catch (_) {}
+  });
+  return writing;
+}
+function withoutClose(closes: Record<string, PendingClose> | undefined, drop: (uuid: string, c: PendingClose) => boolean): Record<string, PendingClose> | undefined {
+  const kept = Object.entries(closes ?? {}).filter(([uuid, c]) => !drop(uuid, c));
+  return kept.length ? Object.fromEntries(kept) : undefined;
+}
+function setCloses(closes: Record<string, PendingClose> | undefined) {
+  const { pendingCloses: _old, ...rest } = state;
+  state = closes ? { ...rest, pendingCloses: closes } : rest;
+}
+
 export const cache = {
   bindHosts(hosts: AvailableHost[], configs: HostConfig[], status: Record<string, HostStatus>) {
     const next: Record<string, Binding> = {};
@@ -178,8 +216,11 @@ export const cache = {
           fromDisk = parseCache(await store.get(CACHE_KEY));
         } catch (_) {}
         // Writes made before the load landed win over the disk copy.
-        state = { version: CACHE_VERSION, hosts: { ...fromDisk.hosts, ...state.hosts }, names: { ...fromDisk.names, ...state.names } };
+        const closes = withoutClose({ ...fromDisk.pendingCloses, ...state.pendingCloses }, uuid => closesRemovedEarly.has(uuid));
+        state = { version: CACHE_VERSION, hosts: { ...fromDisk.hosts, ...state.hosts }, names: { ...fromDisk.names, ...state.names }, ...(closes ? { pendingCloses: closes } : {}) };
         loaded = true;
+        closesRemovedEarly.clear();
+        if (closesDirty) { closesDirty = false; void writeNow(); }
         return state;
       })();
     }
@@ -228,6 +269,28 @@ export const cache = {
     }
     scheduleWrite();
   },
+  // The user closed this Terminal's Tab and the Host has not confirmed the close yet.
+  addPendingClose(host: HostId, uuid: string): Promise<void> {
+    if (state.pendingCloses?.[uuid]?.host === host) return writing;
+    closesRemovedEarly.delete(uuid);
+    setCloses({ ...state.pendingCloses, [uuid]: { host, at: Date.now() } });
+    return writeNow();
+  },
+  removePendingClose(uuid: string): Promise<void> {
+    if (!loaded) closesRemovedEarly.add(uuid); // the disk copy may still hold it
+    if (!state.pendingCloses?.[uuid]) { if (!loaded) closesDirty = true; return writing; }
+    setCloses(withoutClose(state.pendingCloses, id => id === uuid));
+    return writeNow();
+  },
+  // A Host removed from the settings: its closes can never be delivered.
+  dropPendingCloses(host: HostId): Promise<void> {
+    if (!Object.values(state.pendingCloses ?? {}).some(c => c.host === host)) return writing;
+    setCloses(withoutClose(state.pendingCloses, (_uuid, c) => c.host === host));
+    return writeNow();
+  },
+  pendingCloses(): Readonly<Record<string, PendingClose>> {
+    return state.pendingCloses ?? {};
+  },
   terminals(host: HostId): TerminalInfo[] | null {
     return cachedEntry(host, "terminals")?.terminals ?? null;
   },
@@ -244,6 +307,9 @@ export const cache = {
     bindings = {};
     retiredTargets.clear();
     loadPromise = null;
+    closesDirty = false;
+    closesRemovedEarly.clear();
+    writing = Promise.resolve();
     if (writeTimer) clearTimeout(writeTimer);
     writeTimer = null;
   },

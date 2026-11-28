@@ -45,7 +45,7 @@ import { cache } from "./hosts/cache";
 import { adoptTab, applyFocusRemovals, dissolveSmallGroups, keepsFocusWhenListed, applyGroupRemovals, applyTabDeltas, focusOf, reconcileHosts, remoteTabId, type Focus } from "./hosts/reconcile";
 import { localEdits, metaSync } from "./hosts/metaSync";
 import { refusal, planNewChat, planNewShell, planOpenSession, type OpenContext, type Plan } from "./hosts/sessionOps";
-import { markClosing, pendingOpens, pendingUuids, remoteTerminals } from "./hosts/terminalTransport";
+import { markClosing, pendingOpens, pendingUuids, remoteTerminals, settlePendingCloses } from "./hosts/terminalTransport";
 import { hasLaunchPrefix, moveProjectSettings, moveSidebarLayout, moveTerminalKeys, ringMoveTarget, waitRingMoveTarget, type RingStayReason } from "./hosts/sshRing";
 import { skippedVersions, SKIPPED_VERSIONS_SETTING } from "./hosts/skippedVersions";
 import type { RingArrival } from "./components/RingMembers";
@@ -181,6 +181,9 @@ async function loadStartup() {
   await cache.load();
   await registry.init(hostConfigs).catch(() => {});
   if (localDaemon) await registry.setLocal(true).catch(() => {});
+  // Tabs closed before the last quit whose close did not reach the Host: the intent is set
+  // again before anything is restored, so those Tabs stay away and the close is delivered.
+  settlePendingCloses();
   // Local Daemon mode: saved in-process Tabs move into the Daemon before anything mounts.
   // Restore and persistence wait for it. The migration's own "not ready" path keeps Tabs
   // in-process, which a Desktop must never run: that outcome is treated as not ready.
@@ -207,7 +210,7 @@ async function loadStartup() {
   // Daemon mode only, merged with the Terminals the migration just confirmed). Held-back
   // Tabs keep their leaves in the saved layouts; only the shown ones are pruned.
   const durableGroups = migration.groups ?? savedGroups ?? [];
-  const restorable = restorableTabs({ saved: localDaemon ? migration.inProcess : savedTabs, hosts: [...remoteHosts(registry.getSnapshot()).map(h => h.id), ...cache.retainedHosts()], localDaemon, cached: h => cache.terminals(h), migrated: migration.migrated });
+  const restorable = restorableTabs({ saved: localDaemon ? migration.inProcess : savedTabs, hosts: [...remoteHosts(registry.getSnapshot()).map(h => h.id), ...cache.retainedHosts()], localDaemon, cached: h => cache.terminals(h), migrated: migration.migrated, closing: uuid => remoteTerminals.isClosing(uuid) });
   const restored = restoreGroups(restorable, renderedGroups(durableGroups, migration.heldBack));
   // The local Projects and sessions, fetched once with the rest of the startup.
   const data = Promise.all([
@@ -1107,6 +1110,7 @@ export default function App() {
     delete appliedLiveRef.current[id];
     adoptedPanelsRef.current.delete(id);
     cache.dropHost(id);
+    void cache.dropPendingCloses(id);
   }, [sidebarLayout, persistSidebarLayout, selectedProject, persistHosts, rightPanelsLoaded, updateRightPanels, updateCompletionSeen]);
 
   // Add to Ring succeeded on a saved SSH Host (#119): the Host leaves the SSH list and
@@ -1610,11 +1614,13 @@ export default function App() {
   }, [tabs, applyFocus]);
   // The user went elsewhere meanwhile: never pull them back.
   useEffect(() => { if (!keepsFocusWhenListed(activeTabId)) focusWhenListedRef.current = null; }, [activeTabId]);
+  // Pending closes follow the Hosts: a machine that left the Ring gets none (its Terminal is
+  // forgotten), a Host that became available gets its close.
+  useEffect(() => { if (tabsRestored) settlePendingCloses(); }, [tabsRestored, hostsSnap]);
   useEffect(() => {
     if (!tabsRestored) return;
     const hosts = remoteHosts(hostsSnap).filter(h => hostsSnap.live[h.id] == null).map(h => h.id);
-    const cached = restorableTabs({ saved: [], hosts, localDaemon: false, cached: h => cache.terminals(h) })
-      .filter(t => !remoteTerminals.isClosing(t.terminal!));
+    const cached = restorableTabs({ saved: [], hosts, localDaemon: false, cached: h => cache.terminals(h), closing: uuid => remoteTerminals.isClosing(uuid) });
     const ids = new Set(tabsRef.current.map(t => t.id));
     const added = cached.filter(t => !ids.has(t.id));
     if (!added.length) return;
