@@ -142,28 +142,11 @@ async function storeHandle() {
   return load(CACHE_FILE, { defaults: {}, autoSave: false });
 }
 
-function scheduleWrite() {
-  if (!loaded) return;
-  if (writeTimer) clearTimeout(writeTimer);
-  writeTimer = setTimeout(async () => {
-    writeTimer = null;
-    try {
-      const store = await storeHandle();
-      await store.set(CACHE_KEY, state);
-      await store.save();
-    } catch (_) {}
-  }, WRITE_DEBOUNCE_MS);
-}
-
-// Pending closes are written at once, not after the debounce: a quit right after closing a
-// Tab must not lose the close. Writes run one after the other, each with the newest state.
+// Every write of the cache file, debounced or immediate, goes through this one queue: writes
+// run one after the other and each reads the newest state when its turn comes, so an older
+// snapshot can never land after a newer one.
 let writing: Promise<void> = Promise.resolve();
-// Pending closes changed before the cache file loaded: `load` keeps them and writes them.
-let closesDirty = false;
-const closesRemovedEarly = new Set<string>();
-function writeNow(): Promise<void> {
-  if (!loaded) { closesDirty = true; return writing; }
-  if (writeTimer) { clearTimeout(writeTimer); writeTimer = null; }
+function enqueueWrite(): Promise<void> {
   writing = writing.then(async () => {
     try {
       const store = await storeHandle();
@@ -172,6 +155,26 @@ function writeNow(): Promise<void> {
     } catch (_) {}
   });
   return writing;
+}
+
+function scheduleWrite() {
+  if (!loaded) return;
+  if (writeTimer) clearTimeout(writeTimer);
+  writeTimer = setTimeout(() => {
+    writeTimer = null;
+    void enqueueWrite();
+  }, WRITE_DEBOUNCE_MS);
+}
+
+// Pending closes and forgotten Terminals are written at once, not after the debounce: a quit
+// right after closing a Tab must not lose the close.
+// Pending closes changed before the cache file loaded: `load` keeps them and writes them.
+let closesDirty = false;
+const closesRemovedEarly = new Set<string>();
+function writeNow(): Promise<void> {
+  if (!loaded) { closesDirty = true; return writing; }
+  if (writeTimer) { clearTimeout(writeTimer); writeTimer = null; }
+  return enqueueWrite();
 }
 function withoutClose(closes: Record<string, PendingClose> | undefined, drop: (uuid: string, c: PendingClose) => boolean): Record<string, PendingClose> | undefined {
   const kept = Object.entries(closes ?? {}).filter(([uuid, c]) => !drop(uuid, c));
@@ -260,14 +263,15 @@ export const cache = {
   lastName(host: HostId): string | null {
     return state.names?.[host] ?? null;
   },
-  // A Terminal's Tab closed for a Host that left the Ring: it is not restored again.
-  forgetTerminal(host: HostId, terminal: string) {
+  // A Terminal's Tab closed for a Host that left the Ring: it is not restored again. Written
+  // at once, like a pending close.
+  forgetTerminal(host: HostId, terminal: string): Promise<void> {
     for (const [key, entry] of Object.entries(state.hosts)) {
       if ((key === host || entry.provenance?.host === host || binding(host).key === key) && entry.terminals.some(t => t.terminal === terminal)) {
         state = { ...state, hosts: { ...state.hosts, [key]: { ...entry, terminals: entry.terminals.filter(t => t.terminal !== terminal) } } };
       }
     }
-    scheduleWrite();
+    return writeNow();
   },
   // The user closed this Terminal's Tab and the Host has not confirmed the close yet.
   addPendingClose(host: HostId, uuid: string): Promise<void> {
@@ -286,6 +290,13 @@ export const cache = {
   dropPendingCloses(host: HostId): Promise<void> {
     if (!Object.values(state.pendingCloses ?? {}).some(c => c.host === host)) return writing;
     setCloses(withoutClose(state.pendingCloses, (_uuid, c) => c.host === host));
+    return writeNow();
+  },
+  // A saved SSH Host became a Ring machine: its pending closes follow to the Ring id.
+  movePendingCloses(from: HostId, to: HostId): Promise<void> {
+    const closes = state.pendingCloses ?? {};
+    if (from === to || !Object.values(closes).some(c => c.host === from)) return writing;
+    setCloses(Object.fromEntries(Object.entries(closes).map(([uuid, c]) => [uuid, c.host === from ? { ...c, host: to } : c])));
     return writeNow();
   },
   pendingCloses(): Readonly<Record<string, PendingClose>> {
