@@ -22,6 +22,7 @@ pub mod companion;
 pub mod device_code;
 pub mod entitlement;
 mod error;
+pub mod gateway;
 mod json;
 pub mod keys;
 pub mod membership;

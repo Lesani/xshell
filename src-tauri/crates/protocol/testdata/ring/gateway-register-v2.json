@@ -1,0 +1,42 @@
+{
+  "description": "POST /v2/register of the Push Gateway (xshell ADR-0020): the bytes a phone signs. message = ASCII(context) || ASCII(request), where request is the base64url string exactly as sent (requestJson, UTF-8, unpadded). sig = Ed25519(seed, message). seed is hex; signKey, request, message and sig are unpadded base64url. Ed25519 is deterministic, so sig is exact.",
+  "context": "xshell-gateway-register-v2\n",
+  "cases": [
+    {
+      "name": "grant, no device token",
+      "seed": "0707070707070707070707070707070707070707070707070707070707070707",
+      "signKey": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw",
+      "requestJson": "{\"v\":2,\"ringId\":\"paWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaU\",\"platform\":\"ios\",\"at\":1796000000,\"proof\":{\"type\":\"grant\"}}",
+      "request": "eyJ2IjoyLCJyaW5nSWQiOiJwYVdscGFXbHBhV2xwYVdscGFXbHBhV2xwYVdscGFXbHBhV2xwYVdscGFVIiwicGxhdGZvcm0iOiJpb3MiLCJhdCI6MTc5NjAwMDAwMCwicHJvb2YiOnsidHlwZSI6ImdyYW50In19",
+      "message": "eHNoZWxsLWdhdGV3YXktcmVnaXN0ZXItdjIKZXlKMklqb3lMQ0p5YVc1blNXUWlPaUp3WVZkc2NHRlhiSEJoVjJ4d1lWZHNjR0ZYYkhCaFYyeHdZVmRzY0dGWGJIQmhWMnh3WVZkc2NHRlZJaXdpY0d4aGRHWnZjbTBpT2lKcGIzTWlMQ0poZENJNk1UYzVOakF3TURBd01Dd2ljSEp2YjJZaU9uc2lkSGx3WlNJNkltZHlZVzUwSW4xOQ",
+      "sig": "hrUxmXAQl1plwWTU2T0zf2Bi-WIr08IY_t6GLE6aasdbTFU5aZ-ezWPq7-DFq4RjZj7Uj3-en9wBgaUlfnHUDw"
+    },
+    {
+      "name": "App Store proof with an APNs destination",
+      "seed": "0707070707070707070707070707070707070707070707070707070707070707",
+      "signKey": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw",
+      "requestJson": "{\"v\":2,\"ringId\":\"paWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaU\",\"platform\":\"ios\",\"deviceToken\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"apnsEnv\":\"development\",\"at\":1796000123,\"proof\":{\"type\":\"appstore\",\"signedTransaction\":\"eyJhbGciOiJFUzI1NiJ9.e30.c2ln\"}}",
+      "request": "eyJ2IjoyLCJyaW5nSWQiOiJwYVdscGFXbHBhV2xwYVdscGFXbHBhV2xwYVdscGFXbHBhV2xwYVdscGFVIiwicGxhdGZvcm0iOiJpb3MiLCJkZXZpY2VUb2tlbiI6IjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYiLCJhcG5zRW52IjoiZGV2ZWxvcG1lbnQiLCJhdCI6MTc5NjAwMDEyMywicHJvb2YiOnsidHlwZSI6ImFwcHN0b3JlIiwic2lnbmVkVHJhbnNhY3Rpb24iOiJleUpoYkdjaU9pSkZVekkxTmlKOS5lMzAuYzJsbiJ9fQ",
+      "message": "eHNoZWxsLWdhdGV3YXktcmVnaXN0ZXItdjIKZXlKMklqb3lMQ0p5YVc1blNXUWlPaUp3WVZkc2NHRlhiSEJoVjJ4d1lWZHNjR0ZYYkhCaFYyeHdZVmRzY0dGWGJIQmhWMnh3WVZkc2NHRlZJaXdpY0d4aGRHWnZjbTBpT2lKcGIzTWlMQ0prWlhacFkyVlViMnRsYmlJNklqQXhNak0wTlRZM09EbGhZbU5rWldZd01USXpORFUyTnpnNVlXSmpaR1ZtTURFeU16UTFOamM0T1dGaVkyUmxaakF4TWpNME5UWTNPRGxoWW1Oa1pXWWlMQ0poY0c1elJXNTJJam9pWkdWMlpXeHZjRzFsYm5RaUxDSmhkQ0k2TVRjNU5qQXdNREV5TXl3aWNISnZiMllpT25zaWRIbHdaU0k2SW1Gd2NITjBiM0psSWl3aWMybG5ibVZrVkhKaGJuTmhZM1JwYjI0aU9pSmxlVXBvWWtkamFVOXBTa1pWZWtreFRtbEtPUzVsTXpBdVl6SnNiaUo5ZlE",
+      "sig": "Mk_mRf7jjsasLHarnvspN05EggOvqI1bw1a-819dPwWQFns4qv-zdmStr8l7aIxvM9idA1IirqeT1QOdmrE0CA"
+    },
+    {
+      "name": "Play proof with an FCM destination",
+      "seed": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "signKey": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
+      "requestJson": "{\"v\":2,\"ringId\":\"paWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaU\",\"platform\":\"android\",\"deviceToken\":\"fcm:token_-1\",\"at\":1796000456,\"proof\":{\"type\":\"play\",\"purchaseToken\":\"play.token.1\"}}",
+      "request": "eyJ2IjoyLCJyaW5nSWQiOiJwYVdscGFXbHBhV2xwYVdscGFXbHBhV2xwYVdscGFXbHBhV2xwYVdscGFVIiwicGxhdGZvcm0iOiJhbmRyb2lkIiwiZGV2aWNlVG9rZW4iOiJmY206dG9rZW5fLTEiLCJhdCI6MTc5NjAwMDQ1NiwicHJvb2YiOnsidHlwZSI6InBsYXkiLCJwdXJjaGFzZVRva2VuIjoicGxheS50b2tlbi4xIn19",
+      "message": "eHNoZWxsLWdhdGV3YXktcmVnaXN0ZXItdjIKZXlKMklqb3lMQ0p5YVc1blNXUWlPaUp3WVZkc2NHRlhiSEJoVjJ4d1lWZHNjR0ZYYkhCaFYyeHdZVmRzY0dGWGJIQmhWMnh3WVZkc2NHRlZJaXdpY0d4aGRHWnZjbTBpT2lKaGJtUnliMmxrSWl3aVpHVjJhV05sVkc5clpXNGlPaUptWTIwNmRHOXJaVzVmTFRFaUxDSmhkQ0k2TVRjNU5qQXdNRFExTml3aWNISnZiMllpT25zaWRIbHdaU0k2SW5Cc1lYa2lMQ0p3ZFhKamFHRnpaVlJ2YTJWdUlqb2ljR3hoZVM1MGIydGxiaTR4SW4xOQ",
+      "sig": "5mYr6N_7upZq8HNGPJag4G4M5ciyYlfVhYsWeBVDHk5z6QSLyQkq80wwEW_J7gVuL-4AoHghUgqCGw3DrmKGAA"
+    },
+    {
+      "name": "routing pass renewal; non-ASCII survives because the signed bytes are the encoded string",
+      "seed": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "signKey": "dqFZIESm5PURJlvKc6YE2QsFKdHfYCvjChmpJXZg0fU",
+      "requestJson": "{\"v\":2,\"ringId\":\"paWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaU\",\"platform\":\"android\",\"at\":1,\"proof\":{\"type\":\"hosted\",\"token\":\"xet1.päss.sig\"}}",
+      "request": "eyJ2IjoyLCJyaW5nSWQiOiJwYVdscGFXbHBhV2xwYVdscGFXbHBhV2xwYVdscGFXbHBhV2xwYVdscGFVIiwicGxhdGZvcm0iOiJhbmRyb2lkIiwiYXQiOjEsInByb29mIjp7InR5cGUiOiJob3N0ZWQiLCJ0b2tlbiI6InhldDEucMOkc3Muc2lnIn19",
+      "message": "eHNoZWxsLWdhdGV3YXktcmVnaXN0ZXItdjIKZXlKMklqb3lMQ0p5YVc1blNXUWlPaUp3WVZkc2NHRlhiSEJoVjJ4d1lWZHNjR0ZYYkhCaFYyeHdZVmRzY0dGWGJIQmhWMnh3WVZkc2NHRlZJaXdpY0d4aGRHWnZjbTBpT2lKaGJtUnliMmxrSWl3aVlYUWlPakVzSW5CeWIyOW1JanA3SW5SNWNHVWlPaUpvYjNOMFpXUWlMQ0owYjJ0bGJpSTZJbmhsZERFdWNNT2tjM011YzJsbkluMTk",
+      "sig": "padbwGA8Ol748w4Q0ISYFTDbgwjOC9tBSUtKsGmSZnyjxEbe_RGzmw_EsjOn66cADHFmBe4WV7oHV-Q-W9noCA"
+    }
+  ]
+}
