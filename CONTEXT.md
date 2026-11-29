@@ -118,8 +118,12 @@ A **Relay** run by the xshell project for subscribers who do not self-host.
 The newest **Roster** owed to an old **Relay** by the existing relay-move implementation; automatic **Ring** moves are being replaced by explicit per-device leave and re-pairing, superseded by removing each device and pairing it again.
 
 **Subscription**:
-A store purchase (Push or Hosted tier) made on one **Mobile** that covers its whole **Ring**.
+A store purchase (Push or Hosted tier) made on a **Mobile**. Push belongs to the purchase: it covers the buyer's own phones on that store, in whichever **Ring** each one is, and a phone on the other store needs its own Subscription. Hosted adds routing on the **Hosted Relay**: each paid period is credited once, to the **Ring** the phone is in when the period starts, and stays with that Ring.
 _Avoid_: account, license, plan
+
+**Grant**:
+An entitlement the project gives without a store purchase, with a tier and an end date. A **phone grant** covers one **Mobile**, named by its support ID; a **Ring grant** covers every Mobile of one **Ring**. A Mobile proves either with its own key and the Ring's **Roster**.
+_Avoid_: voucher, promo code, free tier, wildcard
 
 ### Projects
 
