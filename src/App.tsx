@@ -2,6 +2,7 @@ import { useOpenTabsPersistence } from "./tabs/openTabsPersistence";
 import { decodeTabOrder, placeTabs, rememberTabOrder, TAB_ORDER_SETTING } from "./tabs/tabOrder";
 import { attentionKey, decodeCompletionSeen, markCompletionSeen, persistedCompletionSeen, pruneCompletionSeen, removeCompletionSeenHost, visibleTerminalIds, COMPLETION_SEEN_SETTING, type CompletionSeen } from "./tabs/attention";
 import { useDesktopForeground } from "./tabs/useDesktopForeground";
+import { useAttendedTerminals } from "./tabs/useAttendedTerminals";
 import { agentStatusOf } from "./tabs/agentStatus";
 import { localAgentStatus, useLocalAgentStatuses } from "./tabs/localAgentStatus";
 import { groupTabsSetting, normalizeProjectTabs, tabBarEntries } from "./tabs/projectOrder";
@@ -1465,6 +1466,8 @@ export default function App() {
       if (status && !status.stale && status.status === "finished" && info?.exitCode == null) viewingIds.add(tab.id);
     }
   }
+  // Each Daemon learns which of its Terminals a person is at here, and sends no push for them (#125).
+  useAttendedTerminals({ focused: desktopForeground, showing: !showSettings && !showHome && !showRingSetup, tabs, groups, activeTabId, closing: closingTabIds, status: hostsSnap.status, resolveAlias: registry.resolveAlias.bind(registry) });
   useEffect(() => {
     if (!isForeground() || hostUpdates.getSnapshot().confirmation) return;
     let next = completionSeenRef.current;

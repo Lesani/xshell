@@ -7,17 +7,28 @@
 //! - **Decide.** The trigger is on, the registration is neither dormant nor paused, the Relay
 //!   connection is up and lists `push`, and no Mobile of the Ring is in the foreground (its
 //!   lease running, `MemberPresence::is_foreground`). The Relay checks foreground again.
+//!   And nobody is **attending** the Terminal on a Desktop (#125): a Desktop reports the
+//!   Terminals a person is at (its window has focus, the Tab is visible, there was input in
+//!   the window lately) with `term.attended`, as a lease per connection ([`Attendance`]) that
+//!   the Desktop renews, ends at once when it no longer holds, and that runs out by itself
+//!   here (at most [`ATTENDED_MAX_TTL_MS`]; a closed connection ends it at once), so a
+//!   crashed or sleeping Desktop never silences the phone. Only that Terminal is held back;
+//!   the others of this Host still push. An event dropped for attendance is gone: the end
+//!   of the lease sends nothing, and the next status change pushes as usual.
 //! - **Debounce** per (Host, Mobile), leading plus trailing over [`Config::push_window`]
 //!   ([`Debounce`]): the first change in a quiet window goes out at once, later ones wait
 //!   for the window's end and only the newest still-current one goes out.
+//!   The window counts from a frame that was queued for the Relay: an attempt dropped before
+//!   that (at the submission boundary, or because its `seq` could not be saved) leaves it
+//!   as it was.
 //! - **An attempt** is reserved on the worker (the slot is then owned by that attempt's id,
 //!   and only its own completion frees it), then runs on a sender thread: it writes its `seq`
 //!   to disk (a failed write drops it), seals, and at the **submission boundary** checks
 //!   everything again in one ordered step, holding the registry lock and then this module's
 //!   lock while it queues the frame without blocking: the Terminal still has that run and
 //!   status, the registration has that generation and its trigger on, the trusted head is the
-//!   one adopted at the reservation (its adoption epoch), no Mobile is in the foreground, and
-//!   the Daemon is not stopping. Anything else drops it, never sent late. The answer is
+//!   one adopted at the reservation (its adoption epoch), no Mobile is in the foreground,
+//!   no Desktop is attending the Terminal, and the Daemon is not stopping. Anything else drops it, never sent late. The answer is
 //!   awaited outside every lock.
 //! - **Sends never block** the pipeline: at most one per Mobile and [`MAX_OUTSTANDING`] in
 //!   all; events meanwhile coalesce in the Mobile's pending slot. Answers are fenced by the
@@ -42,10 +53,10 @@
 
 use super::registry::{now_ms, Daemon, Registry};
 use super::ring::{read_private, write_private};
-use super::{PushHooks, PushPoint};
+use super::{ConnId, PushHooks, PushPoint};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
@@ -53,7 +64,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 use xshell_core::agent_status::{hook_agent, HookAgent};
-use xshell_protocol::msg::{AgentStatus, PushTriggers};
+use xshell_protocol::msg::{
+    AgentStatus, PushTriggers, ATTENDED_MAX_TERMINALS, ATTENDED_MAX_TTL_MS,
+};
 use xshell_protocol::ring::push::{
     blob_well_formed, collapse_id, seal, PushAgent, PushPayload, PushStatus,
 };
@@ -202,6 +215,75 @@ impl<E> Debounce<E> {
     pub fn clear(&mut self) {
         self.pending.clear();
     }
+
+    /// Forgets the kept events `gone` names.
+    pub fn forget(&mut self, gone: impl Fn(&E) -> bool) {
+        self.pending.retain(|p| !gone(p));
+    }
+}
+
+// ---- Attendance ---------------------------------------------------------------------------
+
+/// The attendants one connection may name (a Ring link shared by a few Desktop processes).
+const ATTENDANTS_PER_CONN: usize = 8;
+
+/// Which Terminals a person is attending on a Desktop (`term.attended`), pure: the caller
+/// passes the monotonic clock. One lease per connection and attendant, replaced as a whole
+/// by each report; it ends by itself.
+#[derive(Debug, Default)]
+pub(crate) struct Attendance {
+    leases: HashMap<(ConnId, Uuid), (Instant, HashSet<Uuid>)>,
+}
+
+impl Attendance {
+    /// `attendant` on `conn` attends exactly `terminals` for `ttl_ms` from `now` (cut to
+    /// [`ATTENDED_MAX_TTL_MS`]); an empty set or no time ends its lease.
+    pub fn set(
+        &mut self,
+        now: Instant,
+        conn: ConnId,
+        attendant: Uuid,
+        terminals: &[Uuid],
+        ttl_ms: u64,
+    ) {
+        self.leases.retain(|_, (until, _)| *until > now);
+        self.leases.remove(&(conn, attendant));
+        let ttl = Duration::from_millis(ttl_ms.min(ATTENDED_MAX_TTL_MS));
+        if terminals.is_empty() || ttl.is_zero() {
+            return;
+        }
+        // A connection that keeps inventing attendants replaces its own oldest lease.
+        while self.leases.keys().filter(|k| k.0 == conn).count() >= ATTENDANTS_PER_CONN {
+            let oldest = self
+                .leases
+                .iter()
+                .filter(|(k, _)| k.0 == conn)
+                .min_by_key(|(_, (until, _))| *until)
+                .map(|(k, _)| *k);
+            match oldest {
+                Some(k) => self.leases.remove(&k),
+                None => break,
+            };
+        }
+        let set = terminals
+            .iter()
+            .take(ATTENDED_MAX_TERMINALS)
+            .copied()
+            .collect();
+        self.leases.insert((conn, attendant), (now + ttl, set));
+    }
+
+    /// `conn` closed: its leases end at once.
+    pub fn drop_conn(&mut self, conn: ConnId) {
+        self.leases.retain(|k, _| k.0 != conn);
+    }
+
+    /// Whether a lease naming `terminal` is running at `now`.
+    pub fn is_attended(&self, now: Instant, terminal: &Uuid) -> bool {
+        self.leases
+            .values()
+            .any(|(until, set)| *until > now && set.contains(terminal))
+    }
 }
 
 // ---- The store ----------------------------------------------------------------------------
@@ -282,6 +364,8 @@ struct St {
     chain: Option<RosterChain>,
     epoch: u64,
     slots: HashMap<SignKey, Slot>,
+    /// The Terminals attended on a Desktop; never written to disk.
+    attended: Attendance,
     queue: VecDeque<AgentEvent>,
     outstanding: usize,
     /// Every Mobile is paused until then (unix ms): the gateway's daily caps.
@@ -324,6 +408,22 @@ impl St {
                     && listed_mobile(chain, key, &r.noise_key)
             })
             .cloned()
+    }
+
+    /// A person is at `terminal` on a Desktop: what is kept for it, and a retry waiting for
+    /// it, is consumed. It would otherwise go out after the lease, about something seen.
+    fn consume(&mut self, terminal: &Uuid) {
+        for s in self.slots.values_mut() {
+            s.deb.forget(|c| &c.ev.terminal == terminal);
+            if s.retry
+                .as_ref()
+                .is_some_and(|r| &r.1.ev.terminal == terminal)
+            {
+                if let Some((_, _, owner)) = s.retry.take() {
+                    s.deb.done(owner);
+                }
+            }
+        }
     }
 
     /// Drops the slots of `key`s no longer registered, except one an attempt still owns.
@@ -458,6 +558,7 @@ impl Push {
                     chain: None,
                     epoch: 0,
                     slots: HashMap::new(),
+                    attended: Attendance::default(),
                     queue: VecDeque::new(),
                     outstanding: 0,
                     paused_until: None,
@@ -551,6 +652,46 @@ impl Push {
         });
         drop(st);
         self.inner.cv.notify_all();
+    }
+
+    /// `term.attended` from connection `conn`: the Terminals `attendant` attends there, for
+    /// `ttl_ms`. Only a Desktop is an attendant; a Mobile has its foreground lease.
+    pub fn attend(
+        &self,
+        conn: ConnId,
+        role: super::Role,
+        attendant: Uuid,
+        terminals: &[Uuid],
+        ttl_ms: u64,
+    ) {
+        if role != super::Role::Desktop {
+            return;
+        }
+        let mut st = lock(&self.inner);
+        if st.stop {
+            return;
+        }
+        let now = Instant::now();
+        st.attended.set(now, conn, attendant, terminals, ttl_ms);
+        // The lease was accepted: the person saw what was waiting for these Terminals, so
+        // it is consumed now, also when the lease ends before the next event.
+        let seen: Vec<Uuid> = terminals
+            .iter()
+            .filter(|t| st.attended.is_attended(now, t))
+            .copied()
+            .collect();
+        for t in &seen {
+            st.consume(t);
+        }
+        drop(st);
+        if !seen.is_empty() {
+            self.inner.cv.notify_all();
+        }
+    }
+
+    /// Connection `conn` closed: what it attended is attended no longer.
+    pub fn drop_conn(&self, conn: ConnId) {
+        lock(&self.inner).attended.drop_conn(conn);
     }
 
     /// The trusted chain the Ring adopted at `epoch`: entries the head no longer lists as
@@ -846,10 +987,29 @@ impl Inner {
         Some(link)
     }
 
+    /// Whether a Desktop attends `terminal` now. Then nothing about it goes out, and what
+    /// was kept for it is forgotten too (a kept event or a waiting retry for the same
+    /// Terminal would otherwise go out after the lease, about something its person saw).
+    fn attended(&self, terminal: &Uuid) -> bool {
+        {
+            let mut st = lock(self);
+            if !st.attended.is_attended(Instant::now(), terminal) {
+                return false;
+            }
+            st.consume(terminal);
+        }
+        crate::log!(
+            "INFO",
+            "push: not sent: the Terminal is attended on a Desktop"
+        );
+        self.cv.notify_all();
+        true
+    }
+
     /// A new event: offered to every Mobile whose trigger is on; the ones whose window is
     /// quiet attempt it at once.
     fn offer(self: &Arc<Self>, ev: AgentEvent) {
-        if self.decide().is_none() {
+        if self.decide().is_none() || self.attended(&ev.terminal) {
             return;
         }
         let now = Instant::now();
@@ -952,13 +1112,14 @@ impl Inner {
         let Some(link) = self.decide() else {
             return self.release(&key, id);
         };
-        let Some((cand, snap)) = cands
-            .into_iter()
-            .find_map(|c| self.current(&c.ev).map(|s| (c, s)))
-        else {
+        let Some((cand, snap)) = cands.into_iter().find_map(|c| {
+            if self.attended(&c.ev.terminal) {
+                return None;
+            }
+            self.current(&c.ev).map(|s| (c, s))
+        }) else {
             return self.release(&key, id);
         };
-        let now = Instant::now();
         let seq_floor = self.clock();
         let r = {
             let mut st = lock(self);
@@ -974,9 +1135,8 @@ impl Inner {
             }
             match (valid, ring) {
                 (Some(reg), Some(ring)) if !at_capacity => {
-                    if !retry {
-                        slot.deb.sent(now);
-                    }
+                    // The window is stamped when the frame is queued (`send`), not here:
+                    // an attempt dropped before that sent nothing.
                     st.outstanding += 1;
                     let seq = (reg.seq + 1).max(seq_floor);
                     if let Some(r) = st.file.mobiles.get_mut(&key) {
@@ -1092,7 +1252,7 @@ impl Inner {
                 drop(reg);
                 return self.dropped(&r.key, r.id);
             }
-            let st = lock(&self);
+            let mut st = lock(&self);
             let owned = st.slots.get(&r.key).is_some_and(|s| s.deb.owned_by(r.id));
             if !owned
                 || st.epoch != r.epoch
@@ -1103,7 +1263,24 @@ impl Inner {
                 drop(reg);
                 return self.dropped(&r.key, r.id);
             }
-            link.connector.push_start(&req)
+            if st.attended.is_attended(Instant::now(), &r.cand.ev.terminal) {
+                drop(st);
+                drop(reg);
+                crate::log!(
+                    "INFO",
+                    "push: not sent: the Terminal is attended on a Desktop"
+                );
+                return self.dropped(&r.key, r.id);
+            }
+            let ticket = link.connector.push_start(&req);
+            // Only a frame that was queued starts the window; a retry keeps the window of
+            // the send it repeats.
+            if ticket.is_ok() && !r.retry {
+                if let Some(s) = st.slots.get_mut(&r.key) {
+                    s.deb.sent(Instant::now());
+                }
+            }
+            ticket
         };
         let result = ticket.and_then(|t| t.wait(self.cfg.timeout));
         self.complete(r.key, r.id, r.cand, r.retry, result);
@@ -1281,6 +1458,102 @@ mod tests {
         let kept = d.take(t0 + W, 2);
         assert_eq!(kept.len(), PENDING_CAP);
         assert_eq!(kept[0], (40, 0));
+    }
+
+    #[test]
+    fn attendance_lease_runs_out_by_itself() {
+        let t0 = Instant::now();
+        let (a, b, who) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let mut at = Attendance::default();
+        assert!(!at.is_attended(t0, &a));
+        at.set(t0, 1, who, &[a], 90_000);
+        assert!(at.is_attended(t0, &a));
+        // Only that Terminal.
+        assert!(!at.is_attended(t0, &b));
+        assert!(at.is_attended(t0 + Duration::from_millis(89_999), &a));
+        assert!(!at.is_attended(t0 + Duration::from_millis(90_000), &a));
+        // A renewal counts from its own arrival; the report is the whole set.
+        at.set(t0 + Duration::from_secs(30), 1, who, &[b], 90_000);
+        assert!(!at.is_attended(t0 + Duration::from_secs(31), &a));
+        assert!(at.is_attended(t0 + Duration::from_secs(119), &b));
+        assert!(!at.is_attended(t0 + Duration::from_secs(120), &b));
+        // An empty set, or no time, ends it at once.
+        at.set(t0, 1, who, &[a], 90_000);
+        at.set(t0, 1, who, &[], 90_000);
+        assert!(!at.is_attended(t0, &a));
+        at.set(t0, 1, who, &[a], 90_000);
+        at.set(t0, 1, who, &[a], 0);
+        assert!(!at.is_attended(t0, &a));
+        assert!(at.leases.is_empty());
+    }
+
+    #[test]
+    fn attendance_ttl_is_cut_to_the_maximum() {
+        let t0 = Instant::now();
+        let a = Uuid::new_v4();
+        let mut at = Attendance::default();
+        at.set(t0, 1, Uuid::nil(), &[a], u64::MAX);
+        let max = Duration::from_millis(ATTENDED_MAX_TTL_MS);
+        assert_eq!(max, Duration::from_secs(120));
+        assert!(at.is_attended(t0 + max - Duration::from_millis(1), &a));
+        assert!(!at.is_attended(t0 + max, &a));
+    }
+
+    #[test]
+    fn attendance_ends_with_its_connection_and_is_per_attendant() {
+        let t0 = Instant::now();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let (w1, w2) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut at = Attendance::default();
+        // Two Desktop processes behind one connection, and another connection.
+        at.set(t0, 1, w1, &[a], 90_000);
+        at.set(t0, 1, w2, &[b], 90_000);
+        at.set(t0, 2, w1, &[b], 90_000);
+        // One attendant's report leaves the other's alone.
+        at.set(t0, 1, w1, &[], 0);
+        assert!(!at.is_attended(t0, &a));
+        assert!(at.is_attended(t0, &b));
+        at.drop_conn(1);
+        assert!(at.is_attended(t0, &b));
+        at.drop_conn(2);
+        assert!(!at.is_attended(t0, &b));
+        // Expired leases are swept by the next report, and a connection cannot pile up
+        // attendants.
+        at.set(t0, 3, w1, &[a], 1);
+        for _ in 0..40 {
+            at.set(t0 + Duration::from_secs(1), 4, Uuid::new_v4(), &[b], 90_000);
+        }
+        assert_eq!(at.leases.len(), ATTENDANTS_PER_CONN);
+        // And a set is cut to the cap.
+        let many: Vec<Uuid> = (0..200).map(|_| Uuid::new_v4()).collect();
+        at.set(t0, 5, w1, &many, 90_000);
+        assert_eq!(at.leases[&(5, w1)].1.len(), ATTENDED_MAX_TERMINALS);
+    }
+
+    #[test]
+    fn a_mobile_is_never_an_attendant() {
+        let t = tempfile::tempdir().unwrap();
+        let p = Push::new(t.path().join("ring"), cfg());
+        let a = Uuid::new_v4();
+        p.attend(7, crate::server::Role::Mobile, Uuid::nil(), &[a], 90_000);
+        assert!(!lock(&p.inner).attended.is_attended(Instant::now(), &a));
+        p.attend(7, crate::server::Role::Desktop, Uuid::nil(), &[a], 90_000);
+        assert!(lock(&p.inner).attended.is_attended(Instant::now(), &a));
+        p.drop_conn(7);
+        assert!(!lock(&p.inner).attended.is_attended(Instant::now(), &a));
+    }
+
+    #[test]
+    fn debounce_forgets_what_it_is_told_to() {
+        let t0 = Instant::now();
+        let mut d = Debounce::new(W);
+        assert!(d.offer(t0, (1, 1), same, 1).is_some());
+        d.sent(t0);
+        d.done(1);
+        d.offer(t0, (1, 2), same, 2);
+        d.offer(t0, (2, 2), same, 3);
+        d.forget(|e| e.0 == 1);
+        assert_eq!(d.take(t0 + W, 4), vec![(2, 2)]);
     }
 
     fn mobile(n: u8) -> (SignKey, NoiseKey) {

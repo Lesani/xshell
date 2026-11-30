@@ -36,6 +36,19 @@ Over its session (`SESSIONS.md` section 5), a Mobile sends this to every Daemon 
   again), at most one push per Mobile per 10 s window (the first change at once, then the
   newest change still current at the window's end), and nothing late: a change that is no
   longer the Terminal's status when its turn comes is dropped.
+- It sends nothing for a Terminal a person is **attending** on a Desktop (capability
+  `term.attended`). A Desktop reports the Terminals it shows in the visible Tab while its
+  window has focus and there was keyboard or pointer activity in it during the last 5
+  minutes: `{"t":"term.attended","terminals":[uuid…],"ttlMs":90000,"attendant":uuid}`,
+  without an `id`. The list is the whole current set of that `attendant` (the Desktop
+  process: several can share one link) on that connection and replaces its previous one. It
+  is a lease: the Desktop renews it every 30 s and sends an empty list at once when it no
+  longer holds; the Daemon cuts `ttlMs` to 120 s, lets the lease run out by itself and ends
+  it when the connection closes, so a crashed or sleeping Desktop does not silence the
+  phone. Only the named Terminals are held back. A change dropped for attendance is never
+  sent later; the next change after the lease pushes as usual. A Mobile that sends the
+  message is refused. Without the capability on either side nothing is sent and nothing
+  changes.
 
 ## 2. Sealed payload
 

@@ -127,6 +127,7 @@ fn what(msg: &ClientMsg) -> &'static str {
         ClientMsg::TermDetach { .. } => "term.detach",
         ClientMsg::TermInput { .. } => "term.input",
         ClientMsg::TermInputHandled { .. } => "term.input-handled",
+        ClientMsg::TermAttended { .. } => "term.attended",
         ClientMsg::TermResize { .. } => "term.resize",
         ClientMsg::TermClose { .. } => "term.close",
         ClientMsg::TermUpdate { .. } => "term.update",

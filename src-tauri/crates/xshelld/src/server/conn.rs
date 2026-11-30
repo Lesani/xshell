@@ -271,6 +271,8 @@ pub(crate) fn handle(
     d.session_streams.drop_conn(id);
     // A build it was sending is removed with its part file.
     d.staging.drop_conn(id);
+    // What a person attended on it is attended no longer: pushes for it go out again.
+    d.push.drop_conn(id);
     if clean {
         ob.close();
     } else {
@@ -574,6 +576,21 @@ impl Conn {
                         }
                         Value::Null
                     })
+                };
+                reply(&self.ob, id, r);
+            }
+            ClientMsg::TermAttended {
+                terminals,
+                ttl_ms,
+                attendant,
+            } => {
+                let r = if !offered(&d.cfg, xshell_protocol::cap::TERM_ATTENDED) {
+                    Err("term.attended unsupported".into())
+                } else {
+                    // Never blocks: one short lock of the push state, no I/O under it.
+                    d.push
+                        .attend(self.id, self.role, attendant, &terminals, ttl_ms);
+                    Ok(Value::Null)
                 };
                 reply(&self.ob, id, r);
             }

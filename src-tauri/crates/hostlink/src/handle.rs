@@ -317,11 +317,23 @@ impl State {
     }
 }
 
+/// The refusal of `term_attended` for a Daemon without the capability.
+pub const ATTENDED_UNSUPPORTED: &str = "this Daemon does not take term.attended";
+
+/// This Desktop process as an attendant (`term.attended`): one id for its lifetime, so the
+/// Desktops that share one link to a Host keep separate sets there.
+pub fn attendant() -> Uuid {
+    static ID: std::sync::OnceLock<Uuid> = std::sync::OnceLock::new();
+    *ID.get_or_init(Uuid::new_v4)
+}
+
 /// What the sync paths need: the link to enqueue on, or why there is none.
 struct Endpoint {
     input_target: InputTarget,
     identity: Option<xshell_protocol::ring::SignKey>,
     completion_attention: bool,
+    /// The Daemon of this link takes `term.attended`.
+    attended: bool,
     link: Option<Arc<Link>>,
     down: HostError,
 }
@@ -476,6 +488,7 @@ impl Shared {
                 link: None,
                 down,
                 completion_attention: false,
+                attended: false,
                 input_target: InputTarget {
                     config_generation,
                     link_generation: 0,
@@ -504,6 +517,11 @@ impl Shared {
             .daemon_capabilities
             .iter()
             .any(|c| c == xshell_protocol::cap::TERM_COMPLETION_ATTENTION);
+        ep.attended = st
+            .status
+            .daemon_capabilities
+            .iter()
+            .any(|c| c == xshell_protocol::cap::TERM_ATTENDED);
         ep.down = unusable(st);
     }
 
@@ -1969,6 +1987,29 @@ impl HostHandle {
             terminal: t,
             cols,
             rows,
+        })
+    }
+
+    /// `term.attended`: the Terminals a person attends on Desktop process `attendant`, as
+    /// a lease of `ttl_ms` on the current link (an empty set ends it). A notice: the Daemon
+    /// does not answer. Refused without sending anything when the Daemon of the current link
+    /// does not advertise the capability; a new link starts without a lease, so the caller
+    /// reports again after a reconnect.
+    pub fn term_attended(
+        &self,
+        attendant: Uuid,
+        terminals: Vec<Uuid>,
+        ttl_ms: u64,
+    ) -> Result<(), HostError> {
+        let ep = quick(&self.sh.ep)?;
+        let link = self.usable_endpoint(&ep)?;
+        if !ep.attended {
+            return Err(HostError::invalid(ATTENDED_UNSUPPORTED));
+        }
+        link.notify(ClientMsg::TermAttended {
+            terminals,
+            ttl_ms,
+            attendant,
         })
     }
 
@@ -3807,6 +3848,35 @@ pub(crate) mod tests {
         h.term_input(t, "next action".into(), Some(f), None)
             .unwrap();
         assert_eq!(back.expect("term.input")["data"], "next action");
+    }
+
+    #[test]
+    fn attended_is_a_notice_gated_on_the_capability_of_the_current_link() {
+        let sh = shared();
+        let (t, who) = (Uuid::new_v4(), Uuid::new_v4());
+        // A Daemon from before the capability: nothing is sent.
+        let mut old = connect_capable(&sh, vec![info(t)], &[]);
+        let h = handle(&sh);
+        let refused = h.term_attended(who, vec![t], 90_000).unwrap_err();
+        assert_eq!(refused.code, HostErrorCode::Invalid);
+        h.term_resize(t, 80, 24).unwrap();
+        assert_eq!(old.expect("term.resize")["terminal"], t.to_string());
+        // A capable one: a notice with the whole set, the time and the attendant.
+        let mut p = connect_capable(&sh, vec![info(t)], &[xshell_protocol::cap::TERM_ATTENDED]);
+        h.term_attended(who, vec![t], 90_000).unwrap();
+        let raw = p.expect("term.attended");
+        assert!(raw.get("id").is_none());
+        assert_eq!(raw["terminals"], json!([t]));
+        assert_eq!(raw["ttlMs"], 90_000);
+        assert_eq!(raw["attendant"], who.to_string());
+        h.term_attended(who, vec![], 0).unwrap();
+        assert_eq!(p.expect("term.attended")["terminals"], json!([]));
+        // No link: an error, and nothing replayed on the next one.
+        sh.set_link(&mut sh.lock(), None);
+        assert!(h.term_attended(who, vec![t], 90_000).is_err());
+        // One id for the life of the process.
+        assert_eq!(attendant(), attendant());
+        assert!(!attendant().is_nil());
     }
 
     #[test]

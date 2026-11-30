@@ -49,6 +49,10 @@ _Avoid_: session (reserved for an agent's conversation history), PTY, shell
 What an agent **Terminal** is doing as its agent's hooks report it: working, needs you (a permission prompt or question), finished (the turn ended), or ended.
 _Avoid_: activity, state
 
+**Attended**:
+A **Terminal** is attended while a person is at it on a **Desktop**: the window has focus, its **Tab** is visible and there was keyboard or pointer activity in the window in the last 5 minutes. The **Desktop** tells the **Terminal**'s **Daemon** so, as a lease that ends by itself.
+_Avoid_: viewed, active, focused (a visible **Tab** in an idle or unfocused window is not attended)
+
 **Permission Prompt**:
 An agent's question that blocks its turn until answered, with the options its TUI offers; a **Mobile** shows it as buttons, and whoever answers first, at any **Desktop**, wins. Each shown prompt has an id; an answer to a prompt that is no longer current, because someone answered or typed at it first, is "already answered". A prompt whose options cannot be read safely is shown as text only.
 _Avoid_: approval dialog, confirmation
@@ -145,6 +149,7 @@ A **Desktop**'s personal arrangement of pinned **Projects** into folders, with t
 - A **Daemon** streams raw **Terminal** output to a **Mobile** only while that **Terminal**'s **Terminal View** is on screen; the **Chat View** receives session updates, never screen redraws. That stream is at most 1 frame per second, rising to 10 per second for 3 seconds after the **Mobile** sends input
 - A **Relay** asks the **Push Gateway** to wake a **Mobile** only when no **Mobile** of its **Ring** is in the foreground; the **Push Gateway** never sees **Terminal** content
 - A **Daemon** seals each push to a seal key the **Mobile** registers over its session for that purpose alone, never its session key; a **Mobile** counts as in the foreground only while it tells the **Relay** so and its connection stays live, and the **Daemon** and the **Relay** both check it
+- A **Daemon** sends no push for a **Terminal** that is **Attended** on a **Desktop**; its other **Terminals** still push, and a push held back this way is never sent later
 - "Desktop" as a **Roster** role means a computer **Desktop**; a **Mobile** has its own role, never the desktop role
 - Computer **Desktops** may change the **Roster**; a **Mobile** may approve **Pairing**, including full computer **Desktop** membership, or remove devices, only after fresh biometric confirmation
 - Any authorized full client, including a **Daemon** or computer **Desktop**, may carry out removal of expired devices

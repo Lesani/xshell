@@ -498,6 +498,7 @@ const HOST_LINK_COMMANDS: &[&str] = &[
     "host_term_detach",
     "host_term_input",
     "host_term_resize",
+    "host_term_attended",
     "host_term_close",
     "host_term_update",
     "host_term_relaunch",
@@ -946,6 +947,7 @@ pub fn run() {
             hosts::commands::host_term_detach,
             hosts::commands::host_term_input,
             hosts::commands::host_term_resize,
+            hosts::commands::host_term_attended,
             hosts::commands::host_term_close,
             hosts::commands::host_term_update,
             hosts::commands::host_term_relaunch,
@@ -1099,7 +1101,7 @@ mod tests {
     #[test]
     fn host_link_and_desktop_lists_registered() {
         let registered = registered_commands();
-        assert_eq!(registered.len(), 114);
+        assert_eq!(registered.len(), 115);
         for c in DESKTOP_ONLY_COMMANDS
             .iter()
             .chain(TERMINAL_COMMANDS)

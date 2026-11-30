@@ -100,6 +100,13 @@ impl HostAccess {
             Self::Broker(h) => h.term_resize(terminal, cols, rows),
         }
     }
+    /// The Terminals a person attends in this process, of this Host (`term.attended`).
+    pub fn term_attended(&self, terminals: Vec<Uuid>, ttl_ms: u64) -> Result<(), HostError> {
+        match self {
+            Self::Direct(h) => h.term_attended(crate::handle::attendant(), terminals, ttl_ms),
+            Self::Broker(h) => h.term_attended(terminals, ttl_ms),
+        }
+    }
     pub fn term_close(&self, terminal: Uuid, w: Waiter) {
         delegate!(self, term_close, terminal, w)
     }

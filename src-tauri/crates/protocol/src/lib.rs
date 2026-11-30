@@ -39,6 +39,7 @@ pub const CAPABILITIES: &[&str] = &[
     cap::TERM_CUSTOM_TITLE,
     cap::TERM_CUSTOM_TITLE_MOBILE,
     cap::TERM_COMPLETION_ATTENTION,
+    cap::TERM_ATTENDED,
     cap::DAEMON_UPGRADE,
     cap::DAEMON_UPGRADE_SELECTED,
     cap::DAEMON_DESKTOP_OWNED,
@@ -72,6 +73,11 @@ pub mod cap {
     pub const TERM: &str = "term";
     /// Exact transient completion tokens, optional input metadata and `term.input-handled`.
     pub const TERM_COMPLETION_ATTENTION: &str = "term.completion-attention";
+    /// `term.attended`: a Desktop reports the Terminals a person is attending on it, as a
+    /// lease ([`crate::msg::ClientMsg::TermAttended`]). The Daemon sends no push for a
+    /// Terminal while such a lease runs. Without the capability nothing is sent and every
+    /// Agent Status change pushes as before.
+    pub const TERM_ATTENDED: &str = "term.attended";
     /// Durable custom-name updates and clears through `term.update` (computer Desktop only).
     /// See [`crate::terminal_meta`] for validation. Success confirms the native atomic-state
     /// save: synced file and atomic replacement, plus parent-directory sync on Unix.

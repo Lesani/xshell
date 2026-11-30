@@ -16,6 +16,8 @@ use xshell_protocol::msg::{OpenReply, OpenSpec};
 use xshell_protocol::ring::SignKey;
 
 const VERSION: u32 = 1;
+/// A welcome feature: the owner forwards [`BrokerOperation::Attended`].
+const FEATURE_ATTENDED: &str = "attended";
 const MAX_PENDING: usize = 256;
 const MAX_ATTACHMENTS: usize = 64;
 const REPLAY: usize = 2 * 1024 * 1024;
@@ -93,10 +95,21 @@ pub(crate) enum BrokerOperation {
         skip: bool,
     },
     Kick,
+    /// `term.attended` of the follower process `attendant`. Sent only to an owner whose
+    /// welcome lists [`FEATURE_ATTENDED`]: an older owner does not know the operation.
+    Attended {
+        terminals: Vec<Uuid>,
+        ttl_ms: u64,
+        attendant: Uuid,
+    },
 }
 impl BrokerOperation {
     fn mutation(&self) -> bool {
-        !matches!(self, Self::Attach { .. } | Self::Detach { .. } | Self::Kick)
+        // A lost attendance report changes nothing a later one does not repair.
+        !matches!(
+            self,
+            Self::Attach { .. } | Self::Detach { .. } | Self::Kick | Self::Attended { .. }
+        )
     }
     fn timeout(&self) -> Duration {
         Duration::from_secs(match self {
@@ -115,6 +128,9 @@ pub(crate) enum Event {
         profile_id: String,
         owner_epoch: Uuid,
         client_id: Uuid,
+        /// What this owner takes beyond version 1; none from an owner before the field.
+        #[serde(default)]
+        features: Vec<String>,
     },
     Snapshot {
         sequence: u64,
@@ -739,6 +755,7 @@ impl Session {
                         profile_id,
                         owner_epoch: broker.epoch,
                         client_id: self.id,
+                        features: vec![FEATURE_ATTENDED.into()],
                     },
                     false,
                 );
@@ -1080,6 +1097,14 @@ impl Session {
                     done(h.term_resize(terminal, cols, rows).map(|_| Value::Null));
                 }
             }
+            BrokerOperation::Attended {
+                terminals,
+                ttl_ms,
+                attendant,
+            } => done(
+                h.term_attended(attendant, terminals, ttl_ms)
+                    .map(|_| Value::Null),
+            ),
             BrokerOperation::Close { terminal } => h.term_close(terminal, done),
             BrokerOperation::Update {
                 terminal,
@@ -1266,6 +1291,8 @@ struct Desired {
 }
 struct ClientState {
     epoch: Option<Uuid>,
+    /// The current owner forwards `term.attended`.
+    attended: bool,
     client: Option<Uuid>,
     hosts: Vec<AvailableHost>,
     snapshots: Vec<HostSnapshot>,
@@ -1298,6 +1325,7 @@ impl BrokerClient {
             profile,
             state: Mutex::new(ClientState {
                 epoch: None,
+                attended: false,
                 client: None,
                 hosts: Vec::new(),
                 snapshots: Vec::new(),
@@ -1605,6 +1633,7 @@ impl BrokerClient {
                 self.generation.fetch_add(1, Ordering::AcqRel);
             }
             st.client = None;
+            st.attended = false;
             for desired in st.desired.values_mut() {
                 desired.epoch = 0;
                 desired.needs_reset = true;
@@ -1638,6 +1667,7 @@ impl BrokerClient {
                 profile_id,
                 owner_epoch,
                 client_id,
+                features,
             } => {
                 if version != VERSION || profile_id != self.profile {
                     return Err(HostError::invalid("broker profile/version mismatch"));
@@ -1647,6 +1677,7 @@ impl BrokerClient {
                     return Err(HostError::invalid("duplicate broker welcome"));
                 }
                 st.epoch = Some(owner_epoch);
+                st.attended = features.iter().any(|f| f == FEATURE_ATTENDED);
                 st.client = Some(client_id);
                 st.sequence = 0;
             }
@@ -2061,6 +2092,20 @@ impl BrokerHostProxy {
         );
         let reply = result.lock().unwrap().clone();
         reply
+    }
+    /// `term.attended` for this process, through the owner's link. Reports admission only.
+    pub fn term_attended(&self, terminals: Vec<Uuid>, ttl_ms: u64) -> Result<(), HostError> {
+        if !self.client.state.lock().unwrap().attended {
+            return Err(HostError::invalid(crate::handle::ATTENDED_UNSUPPORTED));
+        }
+        self.enqueue(
+            BrokerOperation::Attended {
+                terminals,
+                ttl_ms,
+                attendant: crate::handle::attendant(),
+            },
+            None,
+        )
     }
     pub fn term_close(&self, terminal: Uuid, w: Waiter) {
         self.client
@@ -2570,6 +2615,7 @@ mod native_transport {
                     profile_id: "profile".into(),
                     owner_epoch: Uuid::new_v4(),
                     client_id: Uuid::new_v4(),
+                    features: vec![],
                 },
                 Event::Snapshot {
                     sequence: 1,
@@ -2684,6 +2730,44 @@ mod tests {
     use super::*;
     use crate::config::test_host;
     use crate::manager::tests::{test_config, NullObserver};
+    #[test]
+    fn attended_is_sent_only_to_an_owner_that_lists_the_feature() {
+        // An owner from before the feature: its welcome has no `features`.
+        let old: Event = serde_json::from_value(serde_json::json!({
+            "type": "welcome", "version": VERSION, "profile_id": "p",
+            "owner_epoch": Uuid::new_v4(), "client_id": Uuid::new_v4(),
+        }))
+        .unwrap();
+        assert!(matches!(old, Event::Welcome { features, .. } if features.is_empty()));
+        // And an old follower reads a new welcome (unknown fields are ignored), while an
+        // old owner could not read the operation: hence the gate.
+        let manager = Arc::new(Manager::new(test_config(Arc::new(NullObserver))));
+        let client = BrokerClient::new("p".into(), &manager);
+        let welcome = |features: Vec<String>| Event::Welcome {
+            version: VERSION,
+            profile_id: "p".into(),
+            owner_epoch: Uuid::new_v4(),
+            client_id: Uuid::new_v4(),
+            features,
+        };
+        client.receive(welcome(vec![])).unwrap();
+        assert!(!client.state.lock().unwrap().attended);
+        client.disconnected();
+        client
+            .receive(welcome(vec![FEATURE_ATTENDED.into()]))
+            .unwrap();
+        assert!(client.state.lock().unwrap().attended);
+        let op = BrokerOperation::Attended {
+            terminals: vec![Uuid::new_v4()],
+            ttl_ms: 90_000,
+            attendant: Uuid::new_v4(),
+        };
+        assert!(!op.mutation());
+        let wire = serde_json::to_value(&op).unwrap();
+        assert_eq!(wire["operation"], "attended");
+        assert!(serde_json::from_value::<BrokerOperation>(wire).is_ok());
+    }
+
     #[test]
     fn paused_old_request_cannot_resolve_new_projection_target_or_kick_host() {
         use std::sync::mpsc;

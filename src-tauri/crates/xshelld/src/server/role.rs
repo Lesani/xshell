@@ -227,6 +227,8 @@ pub(crate) fn check(role: Role, ctx: &HostCtx, msg: &ClientMsg) -> Result<(), St
             Ok(())
         }
         ClientMsg::TermUpdate { .. } => Err(forbidden("term.update")),
+        // Attending a Terminal is a Desktop's report; a Mobile has its foreground lease.
+        ClientMsg::TermAttended { .. } => Err(forbidden("term.attended")),
         ClientMsg::DaemonUpgrade => Err(forbidden("daemon.upgrade")),
         ClientMsg::DaemonUpgradeSelected { .. } => Err(forbidden("daemon.upgrade-selected")),
         // Updates over the Ring are a Desktop's (C8); refused before any disk access.

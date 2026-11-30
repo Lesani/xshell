@@ -1195,3 +1195,220 @@ fn daemon_lease_runs_out_without_presence_updates() {
     assert_eq!(p.s.r.push_frames(), 1);
     drop(raw);
 }
+
+// ---- Attendance on a Desktop (#125) ---------------------------------------------------------
+
+/// A second Desktop connection, the one a person sits at.
+fn desktop(p: &P) -> Client {
+    Client::in_process(&p.s.srv, Role::Desktop)
+}
+
+fn attend(c: &mut Client, terminals: &[Uuid], ttl_ms: u64) {
+    c.request(&ClientMsg::TermAttended {
+        terminals: terminals.to_vec(),
+        ttl_ms,
+        attendant: Uuid::nil(),
+    })
+    .expect("term.attended");
+}
+
+#[test]
+fn no_push_for_a_terminal_attended_on_a_desktop() {
+    let mut p = harness();
+    let t = p.open("app", "claude");
+    let u = p.open("other", "claude");
+    let mut viewer = desktop(&p);
+    attend(&mut viewer, &[t.0], 60_000);
+    // The owner's case: the agent answers while its Tab is in use. Neither kind pushes.
+    p.event(t, Finished);
+    std::thread::sleep(QUIET);
+    p.event(t, Working);
+    p.event(t, NeedsYou);
+    std::thread::sleep(QUIET);
+    assert!(p.requests().is_empty());
+    // The Daemon held them back itself.
+    assert_eq!(p.s.r.push_frames(), 0);
+    // Another Terminal of the same Daemon still pushes.
+    p.event(u, NeedsYou);
+    p.exactly(1);
+    let got = p.opened(&p.phone);
+    assert_eq!(got[0].terminal, u.0);
+    assert_eq!(got[0].status, PushStatus::NeedsYou);
+    // The Desktop reports the Tab no longer attended (blur, another Tab): the next change
+    // of that Terminal pushes.
+    attend(&mut viewer, &[], 0);
+    std::thread::sleep(W);
+    p.event(t, Working);
+    p.event(t, Finished);
+    p.exactly(2);
+    assert_eq!(p.opened(&p.phone)[1].terminal, t.0);
+}
+
+#[test]
+fn attendance_runs_out_and_a_dropped_event_is_never_sent_late() {
+    let mut p = harness();
+    let t = p.open("app", "claude");
+    let mut viewer = desktop(&p);
+    // A Desktop that then goes silent (asleep, hung): the lease ends by itself.
+    attend(&mut viewer, &[t.0], 700);
+    p.event(t, Finished);
+    // Well past the lease and the push window: the dropped event stays dropped although
+    // the Terminal still shows it.
+    std::thread::sleep(Duration::from_millis(700) + QUIET);
+    assert!(p.requests().is_empty());
+    assert_eq!(p.s.r.push_frames(), 0);
+    // A new change after the lease pushes as usual.
+    p.event(t, Working);
+    p.event(t, Finished);
+    let got = p.exactly(1);
+    assert_eq!(
+        open(&p.phone, &p.ring_id(), &got[0]).1.status,
+        PushStatus::Finished
+    );
+}
+
+#[test]
+fn a_kept_event_is_forgotten_when_its_terminal_becomes_attended() {
+    let mut p = harness();
+    let t = p.open("app", "claude");
+    let u = p.open("other", "claude");
+    let mut viewer = desktop(&p);
+    // The leading push opens the window; the next event waits for its end.
+    p.event(u, NeedsYou);
+    p.gw.wait_requests(1, T);
+    p.event(t, NeedsYou);
+    // The person turns to that Tab, sees a new change there (dropped), and leaves again,
+    // all before the window ends: nothing about it goes out afterwards.
+    attend(&mut viewer, &[t.0], 60_000);
+    p.event(t, Working);
+    p.event(t, NeedsYou);
+    std::thread::sleep(Duration::from_millis(200));
+    attend(&mut viewer, &[], 0);
+    p.exactly(1);
+}
+
+#[test]
+fn attendance_consumes_what_was_already_kept_for_its_terminal() {
+    let mut p = harness();
+    let t = p.open("app", "claude");
+    let u = p.open("other", "claude");
+    let mut viewer = desktop(&p);
+    // Another Terminal's push opens the window; this one's change waits for its end.
+    p.event(u, NeedsYou);
+    p.gw.wait_requests(1, T);
+    p.event(t, NeedsYou);
+    // The person opens that Tab and leaves again before the window ends. No status
+    // changes meanwhile: the kept event is the one they saw, and it never goes out.
+    attend(&mut viewer, &[t.0], 60_000);
+    std::thread::sleep(Duration::from_millis(100));
+    attend(&mut viewer, &[], 0);
+    p.exactly(1);
+    assert_eq!(p.opened(&p.phone)[0].terminal, u.0);
+}
+
+#[test]
+fn an_attempt_dropped_at_submission_does_not_start_the_window() {
+    let (mut p, gate) = gated(PushPoint::Submit);
+    let t = p.open("app", "claude");
+    let mut viewer = desktop(&p);
+    // Reserved, then attended before the frame is queued: dropped, nothing sent.
+    gate.arm();
+    p.event(t, NeedsYou);
+    gate.wait_hit();
+    attend(&mut viewer, &[t.0], 60_000);
+    gate.release();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(p.s.r.push_frames(), 0);
+    // The lease ends; the next change pushes at once, not at the end of a window that
+    // never had a send.
+    attend(&mut viewer, &[], 0);
+    let before = Instant::now();
+    p.event(t, Working);
+    p.event(t, Finished);
+    let got = p.gw.wait_requests(1, T);
+    assert_eq!(got.len(), 1);
+    assert!(
+        before.elapsed() < W / 2,
+        "waited {:?} for a window without a send",
+        before.elapsed()
+    );
+    p.exactly(1);
+}
+
+#[test]
+fn a_closed_desktop_connection_ends_its_attendance() {
+    let mut p = harness();
+    let t = p.open("app", "claude");
+    let mut viewer = desktop(&p);
+    attend(&mut viewer, &[t.0], 120_000);
+    p.event(t, NeedsYou);
+    std::thread::sleep(QUIET);
+    assert!(p.requests().is_empty());
+    // The Desktop is killed: its lease does not wait for the two minutes.
+    viewer.shutdown();
+    drop(viewer);
+    std::thread::sleep(Duration::from_millis(500));
+    p.event(t, Working);
+    p.event(t, Finished);
+    let got = p.exactly(1);
+    assert_eq!(
+        open(&p.phone, &p.ring_id(), &got[0]).1.status,
+        PushStatus::Finished
+    );
+}
+
+#[test]
+fn submission_checks_attendance_again() {
+    dropped_at_submission(|p, t| {
+        let mut viewer = desktop(p);
+        attend(&mut viewer, &[t.0], 60_000);
+        // The connection stays open past the submission.
+        std::mem::forget(viewer);
+    });
+}
+
+#[test]
+fn a_mobile_is_not_an_attendant() {
+    let mut p = harness();
+    let t = p.open("app", "claude");
+    let mut c = p.phone.peer.client(&p.s.daemon);
+    let err = c
+        .request(&ClientMsg::TermAttended {
+            terminals: vec![t.0],
+            ttl_ms: 60_000,
+            attendant: Uuid::nil(),
+        })
+        .unwrap_err();
+    assert!(err.starts_with("forbidden for mobile"), "{err}");
+    c.shutdown();
+    p.event(t, NeedsYou);
+    p.exactly(1);
+}
+
+#[test]
+fn attendance_is_a_capability_a_daemon_may_not_offer() {
+    let mut p = harness_with(
+        TestRelayOptions::default(),
+        |c| {
+            tweak(c);
+            c.hide_capabilities.push("term.attended".into());
+        },
+        true,
+    );
+    let t = p.open("app", "claude");
+    let s = p.s.srv.connect_in_process(Role::Desktop).unwrap();
+    let mut viewer = Client::from_io(s.try_clone().unwrap(), s);
+    let hello = viewer.hello(range(1, 1)).0;
+    assert!(!hello.capabilities.iter().any(|c| c == "term.attended"));
+    let err = viewer
+        .request(&ClientMsg::TermAttended {
+            terminals: vec![t.0],
+            ttl_ms: 60_000,
+            attendant: Uuid::nil(),
+        })
+        .unwrap_err();
+    assert!(err.contains("unsupported"), "{err}");
+    // Today's behaviour: the push goes out.
+    p.event(t, NeedsYou);
+    p.exactly(1);
+}

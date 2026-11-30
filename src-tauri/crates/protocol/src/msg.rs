@@ -42,6 +42,11 @@ pub struct Inbound {
     pub msg: ClientMsg,
 }
 
+/// The longest `term.attended` lease a Daemon accepts; a longer `ttlMs` is cut to it.
+pub const ATTENDED_MAX_TTL_MS: u64 = 120_000;
+/// The most Terminals one `term.attended` set names; the rest are ignored.
+pub const ATTENDED_MAX_TERMINALS: usize = 64;
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(tag = "t")]
 pub enum ClientMsg {
@@ -76,6 +81,20 @@ pub enum ClientMsg {
     /// Best-effort shared handling of the exact observed completion, without input or resize.
     #[serde(rename = "term.input-handled", rename_all = "camelCase")]
     TermInputHandled { terminal: Uuid, completion_id: Uuid },
+    /// The Terminals a person is attending on the sending Desktop (capability
+    /// `term.attended`): a lease on this connection. `terminals` is the full current set and
+    /// replaces the one sent before by the same `attendant`; the lease ends `ttlMs` from its
+    /// arrival (the Daemon accepts at most [`ATTENDED_MAX_TTL_MS`]), with an empty set, with
+    /// `ttlMs` 0, and when the connection closes. `attendant` names the Desktop process, so
+    /// that Desktops sharing one connection (one Ring link serves every window's process)
+    /// keep separate sets. Sent without an `id`. A Mobile never sends it and is refused.
+    #[serde(rename = "term.attended", rename_all = "camelCase")]
+    TermAttended {
+        terminals: Vec<Uuid>,
+        ttl_ms: u64,
+        #[serde(default)]
+        attendant: Uuid,
+    },
     #[serde(rename = "term.resize")]
     TermResize {
         terminal: Uuid,
@@ -820,6 +839,7 @@ const CLIENT_TYPES: &[&str] = &[
     "term.detach",
     "term.input",
     "term.input-handled",
+    "term.attended",
     "term.resize",
     "term.close",
     "term.update",
@@ -2636,5 +2656,77 @@ mod completion_attention_tests {
             decode_inbound(request.to_string().as_bytes()),
             Err(DecodeError::Invalid { id: Some(9), .. })
         ));
+    }
+}
+
+#[cfg(test)]
+mod attended_tests {
+    use super::*;
+
+    #[test]
+    fn attended_wire_round_trip() {
+        let (a, b, who) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let msg = ClientMsg::TermAttended {
+            terminals: vec![a, b],
+            ttl_ms: 90_000,
+            attendant: who,
+        };
+        let value = serde_json::to_value(&msg).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"t":"term.attended","terminals":[a,b],"ttlMs":90_000,"attendant":who})
+        );
+        // Sent as a notice: no `id`, no `res`.
+        assert_eq!(
+            decode_inbound(value.to_string().as_bytes()).unwrap(),
+            Inbound { id: None, msg }
+        );
+        // The end of a lease, and a sender that names no attendant.
+        let end = serde_json::json!({"t":"term.attended","terminals":[],"ttlMs":0});
+        assert_eq!(
+            decode_inbound(end.to_string().as_bytes()).unwrap().msg,
+            ClientMsg::TermAttended {
+                terminals: vec![],
+                ttl_ms: 0,
+                attendant: Uuid::nil(),
+            }
+        );
+        assert!(crate::CAPABILITIES.contains(&crate::cap::TERM_ATTENDED));
+    }
+
+    /// A Daemon from before the capability does not know the message: it must not be sent
+    /// there, and a peer that sends it anyway gets an ordinary "unknown" back, not a broken
+    /// connection.
+    #[test]
+    fn attended_is_unknown_to_an_old_peer() {
+        #[derive(Deserialize)]
+        #[serde(tag = "t")]
+        enum Old {
+            #[serde(rename = "term.detach")]
+            #[allow(dead_code)]
+            TermDetach { terminal: Uuid },
+        }
+        let wire = serde_json::to_string(&ClientMsg::TermAttended {
+            terminals: vec![Uuid::new_v4()],
+            ttl_ms: 1,
+            attendant: Uuid::nil(),
+        })
+        .unwrap();
+        assert!(serde_json::from_str::<Old>(&wire).is_err());
+        // What this side answers to a type it does not know: a per-message error.
+        let unknown = br#"{"t":"term.from-the-future","id":4,"terminals":[]}"#;
+        assert!(matches!(
+            decode_inbound(unknown),
+            Err(DecodeError::UnknownType { id: Some(4), .. })
+        ));
+        // An old Daemon's hello lacks the capability, which is what the Desktop gates on.
+        let old: Hello = serde_json::from_str(
+            r#"{"protocol":{"min":1,"max":1},"version":"1.5.0","capabilities":["term","push"]}"#,
+        )
+        .unwrap();
+        assert!(!old
+            .capabilities
+            .iter()
+            .any(|c| c == crate::cap::TERM_ATTENDED));
     }
 }

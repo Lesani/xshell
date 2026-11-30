@@ -320,6 +320,23 @@ pub fn host_term_resize(
     handle(&state, &host)?.term_resize(uuid(&terminal)?, cols, rows)
 }
 
+/// The Terminals of `host` a person attends in this Desktop (`term.attended`): a lease of
+/// `ttl_ms` on the Host's current link, an empty list ends it. Fails when the Host is not
+/// usable or its Daemon does not take the message; the caller reports again later.
+#[tauri::command]
+pub fn host_term_attended(
+    state: State<'_, Hosts>,
+    host: String,
+    terminals: Vec<String>,
+    ttl_ms: u64,
+) -> Result<(), HostError> {
+    let terminals = terminals
+        .iter()
+        .map(|t| uuid(t))
+        .collect::<Result<Vec<_>, _>>()?;
+    handle(&state, &host)?.term_attended(terminals, ttl_ms)
+}
+
 #[tauri::command]
 pub async fn host_term_close(
     state: State<'_, Hosts>,
