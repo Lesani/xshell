@@ -1,6 +1,6 @@
 [package]
 name = "xshelld"
-version = "1.6.0-rjw.11"
+version = "1.6.0-rjw.12"
 edition = "2021"
 license = "MIT"
 publish = false
