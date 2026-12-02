@@ -185,6 +185,18 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
     },
+    /// A program in Terminal `terminal` (process `run`) asks to open `url` (capability
+    /// `term.open-url`, #129). Sent by the Daemon's `BROWSER` helper (`xshelld open-url`)
+    /// over the local socket, never by a Desktop's UI, a Relay peer or a Mobile. The Daemon
+    /// answers once it has queued [`ServerMsg::TermOpenUrl`] for the Desktop connection
+    /// attending that Terminal, and refuses an older run, a URL that
+    /// [`crate::link::checked_url`] refuses and a Terminal nobody attends.
+    #[serde(rename = "term.open-url")]
+    TermOpenUrl {
+        terminal: Uuid,
+        run: u64,
+        url: String,
+    },
     /// This Host's Ring identity: its public keys and name, and its membership if it has
     /// one. Creates the keys on first use; the private keys never leave the Host. Desktop
     /// only; gated on the `ring` capability.
@@ -853,6 +865,7 @@ const CLIENT_TYPES: &[&str] = &[
     "daemon.stage-abort",
     "daemon.update-latest",
     "term.event",
+    "term.open-url",
     "ring.identity",
     "ring.companion-pending",
     "ring.join",
@@ -982,6 +995,12 @@ pub enum ServerMsg {
     /// generation `gen`. With `reset` the subscription moved to a new generation (another
     /// session was linked, the session file was replaced or truncated, or it appeared):
     /// `items` is its newest page and replaces everything shown, and `before` continues it.
+    /// Open `url`, which a program in `terminal` asked for, with this Desktop's own opener
+    /// (capability `term.open-url`, #129). Sent only to the Desktop connection attending
+    /// that Terminal whose hello lists the capability, never to a Mobile. The Desktop checks
+    /// the URL again ([`crate::link::checked_url`]) before it opens it.
+    #[serde(rename = "term.open-url")]
+    TermOpenUrl { terminal: Uuid, url: String },
     #[serde(rename = "session.append")]
     SessionAppend {
         terminal: Uuid,
@@ -1005,6 +1024,7 @@ const SERVER_TYPES: &[&str] = &[
     "error",
     "session.append",
     "term.size",
+    "term.open-url",
 ];
 
 /// `{"t":"res","id":7,"ok":<any>}` or `{"t":"res","id":7,"err":"…"}`.
@@ -2728,5 +2748,69 @@ mod attended_tests {
             .capabilities
             .iter()
             .any(|c| c == crate::cap::TERM_ATTENDED));
+    }
+}
+
+#[cfg(test)]
+mod open_url_tests {
+    use super::*;
+    use crate::frame::Frame;
+
+    #[test]
+    fn open_url_request_golden() {
+        let t = Uuid::parse_str("6f1c2c4e-1b7a-4c1e-9a52-0d8f0e3b7a11").unwrap();
+        let msg = ClientMsg::TermOpenUrl {
+            terminal: t,
+            run: 1764680000123,
+            url: "https://example.com/y?a=1&b=2".into(),
+        };
+        let wire = encode_msg(&msg, Some(1)).unwrap();
+        let Some(Frame::Json(b)) =
+            crate::frame::read_frame(&mut std::io::Cursor::new(wire), crate::frame::MAX_FRAME_LEN)
+                .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            String::from_utf8(b.clone()).unwrap(),
+            r#"{"id":1,"t":"term.open-url","terminal":"6f1c2c4e-1b7a-4c1e-9a52-0d8f0e3b7a11","run":1764680000123,"url":"https://example.com/y?a=1&b=2"}"#
+        );
+        assert_eq!(decode_inbound(&b).unwrap(), Inbound { id: Some(1), msg });
+    }
+
+    #[test]
+    fn open_url_notice_golden() {
+        let t = Uuid::parse_str("6f1c2c4e-1b7a-4c1e-9a52-0d8f0e3b7a11").unwrap();
+        let msg = ServerMsg::TermOpenUrl {
+            terminal: t,
+            url: "https://example.com/x".into(),
+        };
+        let json = serde_json::to_string(&msg).unwrap();
+        assert_eq!(
+            json,
+            r#"{"t":"term.open-url","terminal":"6f1c2c4e-1b7a-4c1e-9a52-0d8f0e3b7a11","url":"https://example.com/x"}"#
+        );
+        assert_eq!(decode_server(json.as_bytes()).unwrap(), msg);
+    }
+
+    /// A Desktop from before the capability reads the notice as an unknown type, which its
+    /// reader skips: the link is not broken (and the Daemon does not send it there anyway).
+    #[test]
+    fn open_url_is_unknown_to_an_old_desktop() {
+        const OLD_SERVER_TYPES: &[&str] = &[
+            "hello",
+            "res",
+            "terminals",
+            "term.exit",
+            "error",
+            "session.append",
+            "term.size",
+        ];
+        let json = r#"{"t":"term.open-url","terminal":"6f1c2c4e-1b7a-4c1e-9a52-0d8f0e3b7a11","url":"https://example.com/x"}"#;
+        let (v, t, id) = split(json.as_bytes()).unwrap();
+        assert!(matches!(
+            typed::<ServerMsg>(v, t, id, OLD_SERVER_TYPES),
+            Err(DecodeError::UnknownType { .. })
+        ));
     }
 }

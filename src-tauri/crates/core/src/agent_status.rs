@@ -635,7 +635,6 @@ const CLIENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Send one `term.event` and wait for its `res`, all within [`CLIENT_TIMEOUT`]. `session`
 /// is the agent's own session id, when its hook reported one.
-#[cfg(unix)]
 pub fn send_event(
     socket: &Path,
     terminal: Uuid,
@@ -643,10 +642,27 @@ pub fn send_event(
     status: AgentStatus,
     session: Option<String>,
 ) -> Result<(), String> {
-    let deadline = std::time::Instant::now() + CLIENT_TIMEOUT;
+    let ev = ClientMsg::TermEvent {
+        terminal,
+        run,
+        status,
+        session_id: session,
+    };
+    send_request(socket, ev, CLIENT_TIMEOUT).map(drop)
+}
+
+/// Send one request over the Daemon's local socket and wait for its `res`, all within
+/// `timeout`, connecting included.
+#[cfg(unix)]
+pub fn send_request(
+    socket: &Path,
+    msg: ClientMsg,
+    timeout: std::time::Duration,
+) -> Result<serde_json::Value, String> {
+    let deadline = std::time::Instant::now() + timeout;
     let mut s = deadline_io::connect(socket, deadline)
         .map_err(|e| format!("cannot connect to {}: {e}", socket.display()))?;
-    exchange(&mut s, terminal, run, status, session, Some(deadline))
+    exchange(&mut s, msg, Some(deadline))
 }
 
 /// A unix stream bound by an absolute deadline: a non-blocking connect, then reads and
@@ -846,24 +862,15 @@ mod deadline_io {
 /// Send one `term.event` and wait for its `res`, all within [`CLIENT_TIMEOUT`]: over the
 /// Daemon's named pipe, every read and write waiting only for the time left.
 #[cfg(windows)]
-pub fn send_event(
+pub fn send_request(
     socket: &Path,
-    terminal: Uuid,
-    run: u64,
-    status: AgentStatus,
-    session: Option<String>,
-) -> Result<(), String> {
-    let deadline = std::time::Instant::now() + CLIENT_TIMEOUT;
+    msg: ClientMsg,
+    timeout: std::time::Duration,
+) -> Result<serde_json::Value, String> {
+    let deadline = std::time::Instant::now() + timeout;
     let s = crate::pipe::connect(socket, deadline, &|| false)
         .map_err(|e| format!("cannot connect to {}: {e}", socket.display()))?;
-    exchange(
-        &mut PipeDeadline { s, deadline },
-        terminal,
-        run,
-        status,
-        session,
-        Some(deadline),
-    )
+    exchange(&mut PipeDeadline { s, deadline }, msg, Some(deadline))
 }
 
 /// A pipe bound by an absolute deadline: each operation waits only for the time left.
@@ -907,30 +914,25 @@ impl Write for PipeDeadline {
 }
 
 #[cfg(not(any(unix, windows)))]
-pub fn send_event(
+pub fn send_request(
     socket: &Path,
-    _: Uuid,
-    _: u64,
-    _: AgentStatus,
-    _: Option<String>,
-) -> Result<(), String> {
+    _: ClientMsg,
+    _: std::time::Duration,
+) -> Result<serde_json::Value, String> {
     Err(format!(
         "no event socket on this platform ({})",
         socket.display()
     ))
 }
 
-/// The client side of one event connection: hello, `term.event` with id 1, then frames
+/// The client side of one local-socket connection: hello, `ev` with id 1, then frames
 /// until its `res`.
 #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 fn exchange(
     s: &mut (impl Read + Write),
-    terminal: Uuid,
-    run: u64,
-    status: AgentStatus,
-    session_id: Option<String>,
+    ev: ClientMsg,
     deadline: Option<std::time::Instant>,
-) -> Result<(), String> {
+) -> Result<serde_json::Value, String> {
     use xshell_protocol::msg::{decode_server, ServerMsg};
     let hello = ClientMsg::Hello(Hello {
         protocol: PROTOCOL,
@@ -938,12 +940,6 @@ fn exchange(
         capabilities: vec![],
         build: None,
     });
-    let ev = ClientMsg::TermEvent {
-        terminal,
-        run,
-        status,
-        session_id,
-    };
     let mut out = encode_msg(&hello, None).map_err(|e| e.to_string())?;
     out.extend(encode_msg(&ev, Some(1)).map_err(|e| e.to_string())?);
     s.write_all(&out)
@@ -957,7 +953,7 @@ fn exchange(
         match read_frame(s, MAX_FRAME_LEN).map_err(|e| e.to_string())? {
             None => return Err("connection closed before the answer".into()),
             Some(Frame::Json(j)) => match decode_server(&j) {
-                Ok(ServerMsg::Res(r)) if r.id == 1 => return r.outcome.into_result().map(drop),
+                Ok(ServerMsg::Res(r)) if r.id == 1 => return r.outcome.into_result(),
                 Ok(ServerMsg::Error { message, .. }) => return Err(message),
                 _ => {}
             },
@@ -1808,8 +1804,19 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn ev(terminal: Uuid, run: u64, status: AgentStatus) -> ClientMsg {
+        ClientMsg::TermEvent {
+            terminal,
+            run,
+            status,
+            session_id: None,
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn event_roundtrip_over_unix_pair() {
+        use serde_json::Value;
         use std::os::unix::net::UnixStream;
         use std::sync::{Arc, Mutex};
         let (mut a, b) = UnixStream::pair().unwrap();
@@ -1826,7 +1833,10 @@ mod tests {
                 }
             })
         });
-        assert_eq!(exchange(&mut a, known, 4, NeedsYou, None, None), Ok(()));
+        assert_eq!(
+            exchange(&mut a, ev(known, 4, NeedsYou), None),
+            Ok(Value::Null)
+        );
         drop(a);
         server.join().unwrap();
         // A second connection, for an unknown Terminal.
@@ -1840,7 +1850,7 @@ mod tests {
         });
         let other = Uuid::new_v4();
         assert_eq!(
-            exchange(&mut a, other, 1, Working, None, None),
+            exchange(&mut a, ev(other, 1, Working), None),
             Err("unknown terminal".into())
         );
         drop(a);

@@ -32,6 +32,14 @@ import type { Tab, GitStatus, GitFile, GitCommit, BranchInfo, SessionInfo, GitBr
 import { AGENTS } from "../agents";
 import type { ThemeMode } from "./SettingsView";
 import { handlePiShiftEnter } from "./piInput";
+import { activateLink, oscLinkHandler } from "../lib/terminalLinks";
+
+// window.open() is blocked/no-ops in the Tauri WebView2 host — every other external link in
+// the app (SettingsView, UpdateDialog) goes through this Rust-side command instead, which
+// opens the OS's default browser.
+const openLink = (url: string) => {
+  invoke("open_url", { url }).catch(() => {});
+};
 
 const DEFAULT_FONT_SIZE = 14;
 const MIN_FONT_SIZE = 8;
@@ -382,6 +390,8 @@ export function TerminalTab({ tab, observedCompletionId, isActive, gitLazyPollin
       scrollback: 10000,
       allowProposedApi: true,
       minimumContrastRatio: 1,
+      // OSC 8 hyperlinks (Claude Code prints them): the same Ctrl/Cmd+click rule as below.
+      linkHandler: oscLinkHandler(openLink),
     });
 
     const fitAddon = new FitAddon();
@@ -390,12 +400,7 @@ export function TerminalTab({ tab, observedCompletionId, isActive, gitLazyPollin
     // The addon's default handler opens on any click, which fights click-drag selection over
     // a URL (e.g. selecting one to copy it would launch a browser instead).
     term.loadAddon(new WebLinksAddon((ev, uri) => {
-      if (!ev.ctrlKey && !ev.metaKey) return;
-      ev.preventDefault();
-      // window.open() is blocked/no-ops in the Tauri WebView2 host — every other external
-      // link in the app (SettingsView, UpdateDialog) goes through this Rust-side command
-      // instead, which shells out to the OS's default browser.
-      invoke("open_url", { url: uri }).catch(() => {});
+      activateLink(ev, uri, openLink);
     }));
 
     // Unicode 11 width tables. xterm defaults to Unicode v6, which gets the cell width of

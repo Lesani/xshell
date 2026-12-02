@@ -1100,7 +1100,12 @@ pub(crate) fn spawn_with(
         terminal: id,
         run,
     });
-    let plan = xshell_core::plan_command_first(&d.ctx, &spec, hooks, first)?;
+    let mut plan = xshell_core::plan_command_first(&d.ctx, &spec, hooks, first)?;
+    // Links its programs open go to the Desktop attending it (#129).
+    if let Some(script) = &d.browser {
+        plan.env
+            .extend(xshell_core::open_url::terminal_env(script, id, run));
+    }
     let tracker = Tracker::new(&spec);
     // Only an agent run directly draws its own dialogs on the whole screen; a wrapping shell
     // or launch prefix may print anything around it (and a Mobile never sees those).
@@ -2173,6 +2178,16 @@ impl Terminal {
     /// When this Terminal was first opened (kept across Relaunches and restarts).
     pub fn created_at_ms(&self) -> u64 {
         self.record.lock().unwrap().created_at_ms
+    }
+
+    /// Whether this run is live: it has not exited (nor was restored without a process),
+    /// is not closing and is not being relaunched. With the reason it is not.
+    pub fn check_live(&self) -> Result<(), String> {
+        self.life
+            .lock()
+            .unwrap()
+            .check_relaunch()
+            .map_err(|e| e.replace("terminal is already relaunching", "terminal is relaunching"))
     }
 
     /// Whether a Relaunch may start now.

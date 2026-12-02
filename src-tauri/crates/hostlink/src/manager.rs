@@ -28,6 +28,11 @@ pub trait Observer: Send + Sync {
     fn renamed(&self, _host: &str) {}
     /// Effective availability changed. Called outside Host/Connector locks.
     fn available(&self, _hosts: &[AvailableHost]) {}
+    /// The current link of `host` asks this Desktop to open `url` for a program in
+    /// `terminal` (`term.open-url`, #129): the Daemon sends it only to the Desktop attending
+    /// that Terminal. Unchecked: the implementation checks it before it opens anything.
+    /// Called on the link's reader thread, outside every Host lock; must not block.
+    fn open_url(&self, _host: &str, _terminal: uuid::Uuid, _url: &str) {}
 }
 
 #[derive(Clone)]
@@ -116,11 +121,16 @@ struct HostAlias {
 }
 
 // Relay status/output is exposed through the broker facade even in the owner process.
-// Raw owner generations must not race facade generations on the UI Observer.
-struct OwnerRelayObserver;
+// Raw owner generations must not race facade generations on the UI Observer. A link to open
+// (`term.open-url`) is no status: the owner opens it, on this computer, for every window of
+// the profile (the Daemon chose this connection because one of them attends the Terminal).
+struct OwnerRelayObserver(Arc<dyn Observer>);
 impl Observer for OwnerRelayObserver {
     fn status(&self, _: &HostStatus) {}
     fn terminals(&self, _: &str, _: &[TerminalInfo]) {}
+    fn open_url(&self, host: &str, terminal: uuid::Uuid, url: &str) {
+        self.0.open_url(host, terminal, url);
+    }
 }
 
 /// [`Manager::ssh_route`].
@@ -886,7 +896,7 @@ impl Manager {
                 retained.push((dialer.host.sign_key, h.clone()));
             } else {
                 let mut mc = (*self.mc).clone();
-                mc.observer = Arc::new(OwnerRelayObserver);
+                mc.observer = Arc::new(OwnerRelayObserver(self.mc.observer.clone()));
                 next.push(Arc::new(HostHandle::new_relay(
                     dialer,
                     Arc::new(mc),
@@ -1089,10 +1099,27 @@ pub(crate) mod tests {
         fn terminals(&self, _: &str, _: &[TerminalInfo]) {}
     }
 
+    #[test]
+    fn owner_relay_and_public_observers_pass_links_on() {
+        let rec = Recorder::new();
+        let t = uuid::Uuid::new_v4();
+        let public = crate::action_targets::PublicObserver {
+            targets: Default::default(),
+            inner: rec.clone(),
+        };
+        let owner = super::OwnerRelayObserver(Arc::new(public));
+        owner.open_url("r_x", t, "https://example.com/x");
+        assert_eq!(
+            *rec.urls.lock().unwrap(),
+            vec![("r_x".to_string(), t, "https://example.com/x".to_string())]
+        );
+    }
+
     #[derive(Default)]
     pub struct Recorder {
         pub st: Mutex<Vec<HostStatus>>,
         pub lists: Mutex<Vec<(String, Vec<TerminalInfo>)>>,
+        pub urls: Mutex<Vec<(String, uuid::Uuid, String)>>,
         cv: Condvar,
     }
 
@@ -1118,6 +1145,13 @@ pub(crate) mod tests {
     }
 
     impl Observer for Recorder {
+        fn open_url(&self, host: &str, terminal: uuid::Uuid, url: &str) {
+            self.urls
+                .lock()
+                .unwrap()
+                .push((host.into(), terminal, url.into()));
+            self.cv.notify_all();
+        }
         fn status(&self, s: &HostStatus) {
             self.st.lock().unwrap().push(s.clone());
             self.cv.notify_all();

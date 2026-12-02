@@ -984,6 +984,14 @@ impl LinkEvents for LinkObs {
         sh.cv.notify_all();
     }
 
+    fn open_url(&self, t: Uuid, url: String) {
+        let Some(sh) = self.sh.upgrade() else { return };
+        if sh.lock().gen != self.gen {
+            return;
+        }
+        sh.mc.observer.open_url(&sh.id, t, &url);
+    }
+
     fn term_exit(&self, t: Uuid, code: i32) {
         let Some(sh) = self.sh.upgrade() else { return };
         let st = sh.lock();
@@ -3848,6 +3856,28 @@ pub(crate) mod tests {
         h.term_input(t, "next action".into(), Some(f), None)
             .unwrap();
         assert_eq!(back.expect("term.input")["data"], "next action");
+    }
+
+    #[test]
+    fn open_url_from_the_current_link_reaches_the_observer() {
+        let rec = crate::manager::tests::Recorder::new();
+        let obs = rec.clone();
+        let sh = shared_with(move |mc| mc.observer = obs);
+        let t = Uuid::new_v4();
+        let mut p = connect_capable(&sh, vec![info(t)], &[xshell_protocol::cap::TERM_OPEN_URL]);
+        p.write(&msg_frame(&ServerMsg::TermOpenUrl {
+            terminal: t,
+            url: "https://example.com/x".into(),
+        }));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while rec.urls.lock().unwrap().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "no open_url");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            *rec.urls.lock().unwrap(),
+            vec![(sh.id.clone(), t, "https://example.com/x".to_string())]
+        );
     }
 
     #[test]

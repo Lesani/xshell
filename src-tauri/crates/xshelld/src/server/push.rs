@@ -227,12 +227,20 @@ impl<E> Debounce<E> {
 /// The attendants one connection may name (a Ring link shared by a few Desktop processes).
 const ATTENDANTS_PER_CONN: usize = 8;
 
+/// One attendant's report: when it came, when it runs out, and what it names.
+#[derive(Debug)]
+struct Lease {
+    renewed: Instant,
+    until: Instant,
+    set: HashSet<Uuid>,
+}
+
 /// Which Terminals a person is attending on a Desktop (`term.attended`), pure: the caller
 /// passes the monotonic clock. One lease per connection and attendant, replaced as a whole
 /// by each report; it ends by itself.
 #[derive(Debug, Default)]
 pub(crate) struct Attendance {
-    leases: HashMap<(ConnId, Uuid), (Instant, HashSet<Uuid>)>,
+    leases: HashMap<(ConnId, Uuid), Lease>,
 }
 
 impl Attendance {
@@ -246,7 +254,7 @@ impl Attendance {
         terminals: &[Uuid],
         ttl_ms: u64,
     ) {
-        self.leases.retain(|_, (until, _)| *until > now);
+        self.leases.retain(|_, l| l.until > now);
         self.leases.remove(&(conn, attendant));
         let ttl = Duration::from_millis(ttl_ms.min(ATTENDED_MAX_TTL_MS));
         if terminals.is_empty() || ttl.is_zero() {
@@ -258,7 +266,7 @@ impl Attendance {
                 .leases
                 .iter()
                 .filter(|(k, _)| k.0 == conn)
-                .min_by_key(|(_, (until, _))| *until)
+                .min_by_key(|(_, l)| l.until)
                 .map(|(k, _)| *k);
             match oldest {
                 Some(k) => self.leases.remove(&k),
@@ -270,7 +278,14 @@ impl Attendance {
             .take(ATTENDED_MAX_TERMINALS)
             .copied()
             .collect();
-        self.leases.insert((conn, attendant), (now + ttl, set));
+        self.leases.insert(
+            (conn, attendant),
+            Lease {
+                renewed: now,
+                until: now + ttl,
+                set,
+            },
+        );
     }
 
     /// `conn` closed: its leases end at once.
@@ -278,11 +293,31 @@ impl Attendance {
         self.leases.retain(|k, _| k.0 != conn);
     }
 
+    /// The connections with a lease naming `terminal` running at `now`, the one renewed
+    /// last first (each once): ranked by the report, not by when it runs out, which also
+    /// depends on the `ttlMs` each Desktop asked for.
+    pub fn attendants(&self, now: Instant, terminal: &Uuid) -> Vec<ConnId> {
+        let mut v: Vec<(Instant, ConnId)> = self
+            .leases
+            .iter()
+            .filter(|(_, l)| l.until > now && l.set.contains(terminal))
+            .map(|(k, l)| (l.renewed, k.0))
+            .collect();
+        v.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut out: Vec<ConnId> = Vec::with_capacity(v.len());
+        for (_, c) in v {
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        }
+        out
+    }
+
     /// Whether a lease naming `terminal` is running at `now`.
     pub fn is_attended(&self, now: Instant, terminal: &Uuid) -> bool {
         self.leases
             .values()
-            .any(|(until, set)| *until > now && set.contains(terminal))
+            .any(|l| l.until > now && l.set.contains(terminal))
     }
 }
 
@@ -687,6 +722,14 @@ impl Push {
         if !seen.is_empty() {
             self.inner.cv.notify_all();
         }
+    }
+
+    /// The Desktop connections attending `terminal` now, the one that reported last first
+    /// (`term.open-url`, #129).
+    pub fn attending_conns(&self, terminal: &Uuid) -> Vec<ConnId> {
+        lock(&self.inner)
+            .attended
+            .attendants(Instant::now(), terminal)
     }
 
     /// Connection `conn` closed: what it attended is attended no longer.
@@ -1527,7 +1570,53 @@ mod tests {
         // And a set is cut to the cap.
         let many: Vec<Uuid> = (0..200).map(|_| Uuid::new_v4()).collect();
         at.set(t0, 5, w1, &many, 90_000);
-        assert_eq!(at.leases[&(5, w1)].1.len(), ATTENDED_MAX_TERMINALS);
+        assert_eq!(at.leases[&(5, w1)].set.len(), ATTENDED_MAX_TERMINALS);
+    }
+
+    #[test]
+    fn attendants_are_listed_newest_lease_first() {
+        let t0 = Instant::now();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let (w1, w2) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut at = Attendance::default();
+        assert!(at.attendants(t0, &a).is_empty());
+        at.set(t0, 1, w1, &[a], 90_000);
+        at.set(t0 + Duration::from_secs(5), 2, w1, &[a, b], 90_000);
+        // Two attendants behind connection 3: it is listed once.
+        at.set(t0 + Duration::from_secs(1), 3, w1, &[a], 90_000);
+        at.set(t0 + Duration::from_secs(2), 3, w2, &[a], 90_000);
+        assert_eq!(
+            at.attendants(t0 + Duration::from_secs(6), &a),
+            vec![2, 3, 1]
+        );
+        assert_eq!(at.attendants(t0 + Duration::from_secs(6), &b), vec![2]);
+        // A renewal moves a connection to the front; an expired lease is gone.
+        at.set(t0 + Duration::from_secs(10), 1, w1, &[a], 90_000);
+        assert_eq!(
+            at.attendants(t0 + Duration::from_secs(10), &a),
+            vec![1, 2, 3]
+        );
+        assert_eq!(at.attendants(t0 + Duration::from_secs(93), &a), vec![1, 2]);
+        at.drop_conn(1);
+        at.set(t0 + Duration::from_secs(10), 2, w1, &[], 0);
+        assert!(at.attendants(t0 + Duration::from_secs(10), &b).is_empty());
+    }
+
+    #[test]
+    fn attendants_rank_by_the_last_report_not_by_its_ttl() {
+        let t0 = Instant::now();
+        let (a, w) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut at = Attendance::default();
+        // A reports a long lease, B a shorter one just after: B reported last and wins,
+        // although A's lease runs out later.
+        at.set(t0, 1, w, &[a], 90_000);
+        at.set(t0 + Duration::from_millis(100), 2, w, &[a], 60_000);
+        assert_eq!(at.attendants(t0 + Duration::from_secs(1), &a), vec![2, 1]);
+        // B's shorter lease runs out first: A is left.
+        assert_eq!(
+            at.attendants(t0 + Duration::from_millis(60_100), &a),
+            vec![1]
+        );
     }
 
     #[test]

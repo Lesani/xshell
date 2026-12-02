@@ -89,6 +89,16 @@ pub fn main_entry() -> i32 {
             let default = home.map(|h| paths::resolve(&h, xdg.as_deref(), sock.as_deref()).socket);
             return xshell_core::agent_status::event_main(&args, &|k| std::env::var_os(k), default);
         }
+        Command::OpenUrl(args) => {
+            // The BROWSER helper: like the hook client, no login environment, no logging.
+            let home = std::env::var_os("XSHELLD_HOME")
+                .map(PathBuf::from)
+                .or_else(dirs::home_dir);
+            let xdg = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+            let sock = std::env::var_os("XSHELLD_SOCKET").map(PathBuf::from);
+            let default = home.map(|h| paths::resolve(&h, xdg.as_deref(), sock.as_deref()).socket);
+            return xshell_core::open_url::open_url_cli(&args, &|k| std::env::var_os(k), default);
+        }
         Command::JobExec { job, program, args } => return job_exec::run(&job, &program, &args),
         Command::ConsoleMode { pid } => return console_mode::run(pid),
         Command::CompanionRegistration(o) => {

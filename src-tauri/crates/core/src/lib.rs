@@ -21,6 +21,7 @@ pub mod last_line;
 pub mod launch;
 pub mod local_ipc;
 pub mod memories;
+pub mod open_url;
 pub mod opencode;
 #[cfg(windows)]
 pub mod parent_console;

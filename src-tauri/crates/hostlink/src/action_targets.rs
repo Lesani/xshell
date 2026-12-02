@@ -257,6 +257,9 @@ impl crate::Observer for PublicObserver {
     fn available(&self, hosts: &[AvailableHost]) {
         self.inner.available(hosts);
     }
+    fn open_url(&self, host: &str, terminal: uuid::Uuid, url: &str) {
+        self.inner.open_url(host, terminal, url);
+    }
 }
 
 #[cfg(test)]

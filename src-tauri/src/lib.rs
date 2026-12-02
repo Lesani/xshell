@@ -3,6 +3,7 @@ mod agent_events;
 mod build_id;
 mod drag_out;
 mod hosts;
+mod links;
 mod local_migration;
 mod local_pty;
 mod open_copies;
@@ -275,36 +276,10 @@ fn app_updates_enabled() -> bool {
     updates_enabled()
 }
 
+/// Open a link a person clicked (http/https only, see `links`).
 #[tauri::command]
 fn open_url(url: String) -> Result<(), String> {
-    use std::process::Command;
-    // Only http(s) — open_url is invoked from the frontend, and refusing other schemes
-    // prevents an attacker-controlled URL from launching an arbitrary local handler.
-    if !url.starts_with("http://") && !url.starts_with("https://") {
-        return Err("only http(s) urls are allowed".into());
-    }
-    let mut cmd;
-    #[cfg(target_os = "windows")]
-    {
-        cmd = Command::new("cmd");
-        // Empty "" arg is the window title slot — without it, `start` treats the URL as the title.
-        cmd.args(["/c", "start", "", &url]);
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    }
-    #[cfg(target_os = "macos")]
-    {
-        cmd = Command::new("open");
-        cmd.arg(&url);
-    }
-    #[cfg(target_os = "linux")]
-    {
-        cmd = Command::new("xdg-open");
-        cmd.arg(&url);
-    }
-    cmd.spawn()
-        .map_err(|e| format!("Failed to open url: {}", e))?;
-    Ok(())
+    links::open_external(&url)
 }
 
 /// A Tab's output and exit channels.

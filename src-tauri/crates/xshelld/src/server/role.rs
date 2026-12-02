@@ -240,6 +240,8 @@ pub(crate) fn check(role: Role, ctx: &HostCtx, msg: &ClientMsg) -> Result<(), St
         ClientMsg::DaemonUpdateLatest => Err(forbidden("daemon.update-latest")),
         // Agent hooks report from the Host itself, over the local socket, never from a phone.
         ClientMsg::TermEvent { .. } => Err(forbidden("term.event")),
+        // So does a program's link, through the Host's own `BROWSER` helper (#129).
+        ClientMsg::TermOpenUrl { .. } => Err(forbidden("term.open-url")),
         // Ring membership is the Desktop's to manage.
         ClientMsg::RingIdentity => Err(forbidden("ring.identity")),
         ClientMsg::RingCompanion { .. } => Err(forbidden("ring.companion-pending")),
@@ -1042,6 +1044,7 @@ pub(crate) mod tests {
             companion: Mutex::new(None),
             next_conn: AtomicU64::new(1),
             hooks: None,
+            browser: None,
             next_run: AtomicU64::new(1),
             escalations: Default::default(),
             ring: crate::server::ring::Ring::new(

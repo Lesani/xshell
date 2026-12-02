@@ -8,6 +8,7 @@ pub mod build;
 pub mod correlate;
 pub mod frame;
 pub mod launch;
+pub mod link;
 pub mod msg;
 pub mod negotiate;
 #[cfg(feature = "ring")]
@@ -40,6 +41,7 @@ pub const CAPABILITIES: &[&str] = &[
     cap::TERM_CUSTOM_TITLE_MOBILE,
     cap::TERM_COMPLETION_ATTENTION,
     cap::TERM_ATTENDED,
+    cap::TERM_OPEN_URL,
     cap::DAEMON_UPGRADE,
     cap::DAEMON_UPGRADE_SELECTED,
     cap::DAEMON_DESKTOP_OWNED,
@@ -78,6 +80,14 @@ pub mod cap {
     /// Terminal while such a lease runs. Without the capability nothing is sent and every
     /// Agent Status change pushes as before.
     pub const TERM_ATTENDED: &str = "term.attended";
+    /// `term.open-url` both ways (#129): a program in a Terminal asks, through the Daemon's
+    /// `BROWSER` helper on the local socket ([`crate::msg::ClientMsg::TermOpenUrl`]), to open
+    /// a link, and the Daemon sends it ([`crate::msg::ServerMsg::TermOpenUrl`]) to the one
+    /// Desktop connection attending that Terminal ([`TERM_ATTENDED`]) whose hello lists this
+    /// capability. That Desktop opens it with its own opener. Only links that pass
+    /// [`crate::link::checked_url`] travel, and the Desktop checks again. Never sent to a
+    /// Mobile; without the capability on either side nothing is sent.
+    pub const TERM_OPEN_URL: &str = "term.open-url";
     /// Durable custom-name updates and clears through `term.update` (computer Desktop only).
     /// See [`crate::terminal_meta`] for validation. Success confirms the native atomic-state
     /// save: synced file and atomic replacement, plus parent-directory sync on Unix.
@@ -194,6 +204,12 @@ pub const DESKTOP_OWNED_UPGRADE_REFUSED: &str =
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capabilities_include_term_open_url() {
+        assert!(CAPABILITIES.contains(&cap::TERM_OPEN_URL));
+        assert_eq!(cap::TERM_OPEN_URL, "term.open-url");
+    }
 
     #[test]
     fn capabilities_include_term_custom_title() {

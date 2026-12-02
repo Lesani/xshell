@@ -150,6 +150,7 @@ A **Desktop**'s personal arrangement of pinned **Projects** into folders, with t
 - A **Relay** asks the **Push Gateway** to wake a **Mobile** only when no **Mobile** of its **Ring** is in the foreground; the **Push Gateway** never sees **Terminal** content
 - A **Daemon** seals each push to a seal key the **Mobile** registers over its session for that purpose alone, never its session key; a **Mobile** counts as in the foreground only while it tells the **Relay** so and its connection stays live, and the **Daemon** and the **Relay** both check it
 - A **Daemon** sends no push for a **Terminal** that is **Attended** on a **Desktop**; its other **Terminals** still push, and a push held back this way is never sent later
+- A link a program in a **Terminal** opens through `$BROWSER` opens on the **Desktop** where that **Terminal** is **Attended**, never on the **Daemon**'s machine and never on a **Mobile**; only http and https links open, and with no such **Desktop** nothing opens
 - "Desktop" as a **Roster** role means a computer **Desktop**; a **Mobile** has its own role, never the desktop role
 - Computer **Desktops** may change the **Roster**; a **Mobile** may approve **Pairing**, including full computer **Desktop** membership, or remove devices, only after fresh biometric confirmation
 - Any authorized full client, including a **Daemon** or computer **Desktop**, may carry out removal of expired devices

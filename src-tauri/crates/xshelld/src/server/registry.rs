@@ -39,6 +39,8 @@ pub(crate) struct Daemon {
     pub next_conn: AtomicU64,
     /// How agents report their Agent Status; `None` when they launch without hooks.
     pub hooks: Option<xshell_core::agent_status::AgentHooks>,
+    /// The `BROWSER` helper script every Terminal gets (#129); `None`: none is set.
+    pub browser: Option<std::path::PathBuf>,
     /// The next Terminal process's run number (see `Terminal::run`).
     pub next_run: AtomicU64,
     /// Hung-up process groups whose SIGKILL is still due, Terminal listed or not.
@@ -79,6 +81,8 @@ pub(crate) struct SaveStatus {
 pub(crate) struct Peer {
     pub ob: Arc<Outbox>,
     pub role: Role,
+    /// Its hello lists `term.open-url`: it opens the links its Terminals' programs open.
+    pub open_url: bool,
 }
 
 #[derive(Default)]

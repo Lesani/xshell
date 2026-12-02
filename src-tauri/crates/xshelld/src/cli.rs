@@ -19,6 +19,9 @@ pub enum Command {
     /// `event <terminal|-> <status> [payload] [--socket PATH] [-v]`: report an agent hook
     /// (see `xshell_core::agent_status::event_main`), parsed there.
     Event(Vec<OsString>),
+    /// `open-url [--socket PATH] [--] <url>`: the `BROWSER` helper of a Terminal (#129, see
+    /// `xshell_core::open_url::open_url_main`), parsed there.
+    OpenUrl(Vec<OsString>),
     /// `job-exec <job> -- <program> [args…]`: join the Job Object `job`, then run `program`
     /// and exit with its code (Windows; how the Daemon starts each Terminal).
     JobExec {
@@ -157,6 +160,8 @@ commands:
               [--delete --confirm-quiescent]
               Linux only, dry-run by default; see docs/host-daemon-updates.md
   event       report an agent's status (run by agent hooks inside Terminals)
+  open-url    open a link on the xshell Desktop attending this Terminal (BROWSER inside
+              Terminals); exits non-zero when nothing opened
   --version   print name, version and protocol range as one line of JSON
 
 options:
@@ -251,6 +256,7 @@ pub fn parse(
         "upgrade-watch" => return Ok(Command::UpgradeWatch(args.collect())),
         "self-install" => return Ok(Command::SelfInstall(args.collect())),
         "event" => return Ok(Command::Event(args.collect())),
+        "open-url" => return Ok(Command::OpenUrl(args.collect())),
         "job-exec" => return parse_job_exec(args),
         "console-mode" => return parse_console_mode(args),
         "service" => return parse_service(args, env),
@@ -798,6 +804,20 @@ mod tests {
         );
         assert_eq!(run(&["event"], &[]), Ok(Command::Event(vec![])));
         assert!(USAGE.contains("event"));
+    }
+
+    #[test]
+    fn parses_open_url_command() {
+        assert_eq!(
+            run(&["open-url", "--socket", "/s", "--", "https://e.x/"], &[]),
+            Ok(Command::OpenUrl(
+                ["--socket", "/s", "--", "https://e.x/"]
+                    .iter()
+                    .map(OsString::from)
+                    .collect()
+            ))
+        );
+        assert!(USAGE.contains("open-url"));
     }
 
     #[test]

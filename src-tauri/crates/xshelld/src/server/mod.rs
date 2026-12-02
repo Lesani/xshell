@@ -839,6 +839,7 @@ impl Server {
         let ctx = HostCtx::with_home(cfg.home.clone(), paths.tmp.clone());
         xshell_core::files::sweep_dropped_files(&ctx, cfg.drop_max_age, SystemTime::now());
         let hooks = agent::hooks(&cfg);
+        let browser = agent::browser(&cfg);
         let ring = ring::Ring::new(
             paths.ring_dir.clone(),
             cfg.ring_backoff_unit,
@@ -890,6 +891,7 @@ impl Server {
             companion: Mutex::new(None),
             next_conn: AtomicU64::new(1),
             hooks,
+            browser,
             // Runs are told apart across restarts too: a hook of the previous Daemon's
             // process never matches a restored Terminal's run.
             next_run: AtomicU64::new(registry::now_ms()),

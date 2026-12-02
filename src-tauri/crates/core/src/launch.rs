@@ -45,6 +45,7 @@ pub fn clear_inherited_hooks(cmd: &mut CommandBuilder) {
     cmd.env_remove(TERMINAL_ID_ENV);
     cmd.env_remove(EVENT_SOCKET_ENV);
     cmd.env_remove(EVENT_EXE_ENV);
+    cmd.env_remove(crate::open_url::BROWSER_ID_ENV);
 }
 
 // The Git Bash preset sends bare `bash.exe`, which on Windows resolves via PATH and gets

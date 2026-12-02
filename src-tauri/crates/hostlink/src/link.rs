@@ -34,6 +34,9 @@ pub trait LinkEvents: Send + Sync {
     fn output(&self, terminal: Uuid, data: &[u8]);
     fn terminals(&self, list: Vec<TerminalInfo>);
     fn term_exit(&self, terminal: Uuid, code: i32);
+    /// `term.open-url`: a program in `terminal` asks this Desktop to open `url` (#129).
+    /// Not yet checked: the receiver checks it before it opens anything.
+    fn open_url(&self, _terminal: Uuid, _url: String) {}
     /// Exactly once, when the stream ends or breaks.
     fn closed(&self, why: String);
 }
@@ -141,6 +144,7 @@ fn what(msg: &ClientMsg) -> &'static str {
         ClientMsg::DaemonStageAbort { .. } => "daemon.stage-abort",
         ClientMsg::DaemonUpdateLatest => "daemon.update-latest",
         ClientMsg::TermEvent { .. } => "term.event",
+        ClientMsg::TermOpenUrl { .. } => "term.open-url",
         ClientMsg::RingIdentity => "ring.identity",
         ClientMsg::RingCompanion { .. } => "ring.companion-pending",
         ClientMsg::RingJoin { .. } => "ring.join",
@@ -554,6 +558,7 @@ impl Link {
                 Ok(ServerMsg::Res(r)) => self.complete(r.id, r.outcome.into_result()),
                 Ok(ServerMsg::Terminals { list }) => ev.terminals(list),
                 Ok(ServerMsg::TermExit { terminal, code }) => ev.term_exit(terminal, code),
+                Ok(ServerMsg::TermOpenUrl { terminal, url }) => ev.open_url(terminal, url),
                 Ok(ServerMsg::Error { message, .. }) => {
                     *self.remote_error.lock().unwrap() = Some(message);
                 }
@@ -689,6 +694,7 @@ pub(crate) mod testpeer {
         Out(Uuid, Vec<u8>),
         List(Vec<TerminalInfo>),
         Exit(Uuid, i32),
+        OpenUrl(Uuid, String),
         Closed(String),
     }
 
@@ -731,6 +737,9 @@ pub(crate) mod testpeer {
         }
         fn term_exit(&self, t: Uuid, code: i32) {
             self.push(Ev::Exit(t, code));
+        }
+        fn open_url(&self, t: Uuid, url: String) {
+            self.push(Ev::OpenUrl(t, url));
         }
         fn closed(&self, why: String) {
             self.push(Ev::Closed(why));
@@ -972,6 +981,10 @@ mod tests {
             code: 3,
         }));
         b.extend(terminals_frame(vec![info(t)]));
+        b.extend(msg_frame(&ServerMsg::TermOpenUrl {
+            terminal: t,
+            url: "https://example.com/x".into(),
+        }));
         peer.write(&b);
         drop(peer);
         let evs = rec.wait_for(|e| e.iter().any(|e| matches!(e, Ev::Closed(_))));
@@ -982,6 +995,7 @@ mod tests {
                 Ev::Out(t, b"bye".to_vec()),
                 Ev::Exit(t, 3),
                 Ev::List(vec![info(t)]),
+                Ev::OpenUrl(t, "https://example.com/x".into()),
                 Ev::Closed("connection lost".into()),
             ]
         );

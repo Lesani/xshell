@@ -200,6 +200,10 @@ pub(crate) fn handle(
             super::registry::Peer {
                 ob: ob.clone(),
                 role,
+                open_url: theirs
+                    .capabilities
+                    .iter()
+                    .any(|c| c == xshell_protocol::cap::TERM_OPEN_URL),
             },
         );
         d.touch_idle(&mut reg);
@@ -751,6 +755,18 @@ impl Conn {
                 status,
                 session_id,
             } => agent::on_event(&d, &self.ob, id, terminal, run, status, session_id),
+            // From the `BROWSER` helper of a Terminal on this Host (#129): never over the
+            // Relay (role::check refuses it for a Mobile).
+            ClientMsg::TermOpenUrl { terminal, run, url } => {
+                let r = if !offered(&d.cfg, xshell_protocol::cap::TERM_OPEN_URL) {
+                    Err("term.open-url unsupported".into())
+                } else if self.ingress == Ingress::Relay {
+                    Err("term.open-url comes from this Host only".into())
+                } else {
+                    agent::open_url(&d, terminal, run, &url).map(|()| Value::Null)
+                };
+                reply(&self.ob, id, r);
+            }
             // xshell on this machine brings its own Daemon; one replaced from elsewhere
             // would only be started again in the old version.
             ClientMsg::DaemonUpgradeSelected { version, build } => {

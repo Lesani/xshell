@@ -631,6 +631,7 @@ fn product_reference(exe: &Path, argv: &[u8], env: &[u8], target: &Path) -> bool
             v.starts_with(b"XSHELL_EVENT_EXE=")
                 || v.starts_with(b"XSHELL_TERMINAL_ID=")
                 || v.starts_with(b"XSHELL_EVENT_SOCKET=")
+                || v.starts_with(b"XSHELL_BROWSER_ID=")
         })
 }
 fn processes(
@@ -1347,6 +1348,13 @@ mod tests {
             Path::new("/bin/sh"),
             hooks.ended_command_posix().as_bytes(),
             b"",
+            target
+        ));
+        // Any shell of a Terminal: its BROWSER helper runs the Daemon's executable (#129).
+        assert!(product_reference(
+            Path::new("/bin/sh"),
+            b"sh\0",
+            b"XSHELL_BROWSER_ID=6f1c2c4e-1b7a-4c1e-9a52-0d8f0e3b7a11.1\0",
             target
         ));
         assert!(!product_reference(

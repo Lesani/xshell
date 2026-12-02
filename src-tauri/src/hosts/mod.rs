@@ -686,6 +686,10 @@ impl Observer for TauriObserver {
         // The Host's Ring member takes the new name.
         crate::ring::HOST_SYNC.renamed(host);
     }
+    fn open_url(&self, host: &str, _terminal: uuid::Uuid, url: &str) {
+        // The Daemon sent it here because a person attends that Terminal in this Desktop.
+        crate::links::open_from_host(host, url);
+    }
 }
 
 /// The exit channel's payload: the code plus how many bytes `on_data` carried before it, so

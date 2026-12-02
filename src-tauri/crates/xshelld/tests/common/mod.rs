@@ -695,6 +695,15 @@ impl Client {
         c
     }
 
+    /// A connection served in the test process with `role`, after a hello listing `caps`.
+    pub fn in_process_caps(srv: &ServerHandle, role: Role, caps: &[&str]) -> Client {
+        let s = srv.connect_in_process(role).unwrap();
+        let mut c = Client::from_io(s.try_clone().unwrap(), s.try_clone().unwrap());
+        c._keep = Some(s);
+        c.hello_with(range(1, 1), caps);
+        c
+    }
+
     pub fn from_io(r: impl Read + Send + 'static, w: impl Write + Send + 'static) -> Client {
         let (tx, rx) = channel();
         std::thread::spawn(move || {
@@ -835,11 +844,16 @@ impl Client {
     }
 
     pub fn hello(&mut self, r: ProtocolRange) -> (Hello, Vec<TerminalInfo>) {
+        self.hello_with(r, &["call", "term"])
+    }
+
+    /// [`Client::hello`], listing `caps` as this client's capabilities.
+    pub fn hello_with(&mut self, r: ProtocolRange, caps: &[&str]) -> (Hello, Vec<TerminalInfo>) {
         self.send(
             &ClientMsg::Hello(Hello {
                 protocol: r,
                 version: "test".into(),
-                capabilities: vec!["call".into(), "term".into()],
+                capabilities: caps.iter().map(|c| c.to_string()).collect(),
                 build: None,
             }),
             None,
