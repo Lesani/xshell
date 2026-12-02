@@ -187,6 +187,16 @@ pub(crate) fn handle(
         return;
     }
     let _ = sock.set_read_timeout(None);
+    // A Desktop that asks for `term.size` notices gets them, while this Daemon offers them.
+    if role == Role::Desktop
+        && offered(&d.cfg, xshell_protocol::cap::TERM_SIZE_DESKTOP)
+        && theirs
+            .capabilities
+            .iter()
+            .any(|c| c == xshell_protocol::cap::TERM_SIZE_DESKTOP)
+    {
+        ob.want_sizes();
+    }
     {
         let mut reg = d.reg.lock().unwrap();
         if reg.closed {
@@ -559,6 +569,25 @@ impl Conn {
                     }
                     Ok(Value::Null)
                 });
+                reply(&self.ob, id, r);
+            }
+            // Exactly `term.input` (the same prompt classification and spending, in the same
+            // order), except that it never takes the size: no byte check is needed for that, as
+            // a sender that may type may take the size by typing anyway.
+            ClientMsg::TermReply { terminal, data } => {
+                let r = if !offered(&d.cfg, xshell_protocol::cap::TERM_REPLY) {
+                    Err("term.reply unsupported".into())
+                } else {
+                    self.touched.insert(terminal);
+                    let may_answer = self
+                        .carry
+                        .entry(terminal)
+                        .or_default()
+                        .may_answer(data.as_bytes());
+                    self.terminal(&terminal)
+                        .and_then(|t| t.write_reply(&d, data, may_answer))
+                        .map(|_| Value::Null)
+                };
                 reply(&self.ob, id, r);
             }
             ClientMsg::TermInputHandled {

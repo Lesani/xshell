@@ -1161,3 +1161,110 @@ fn custom_title_supersedes_older_prompt_snapshot_only_confirms_when_durable() {
         assert!(t.keys().is_empty());
     }
 }
+
+// ---- `term.reply` (review of #127) ----------------------------------------------------------
+
+/// `term.reply` takes the same prompt handling as `term.input`: a digit answers the prompt,
+/// and a later answer to that prompt is refused as already answered.
+#[test]
+fn reply_that_may_answer_spends_the_prompt() {
+    let mut e = env();
+    let mut m = e.mobile();
+    let t = e.open("claude");
+    let p = e.published(&t, "claude", "claude-bash-100x30");
+    wait_prompt(&mut m, &t, |q| q == Some(&p));
+    m.request(&ClientMsg::TermReply {
+        terminal: t.id,
+        data: "1".into(),
+    })
+    .unwrap();
+    t.expect_keys(&["31"]);
+    assert_eq!(
+        answer(&mut e.desk, &t, p.id, 1),
+        Err(PROMPT_ANSWERED.into())
+    );
+}
+
+/// Framing does not hide an answer: `ESC ] 1 BEL` (which a line reader may read as `1`) spends
+/// the prompt as the same bytes typed would.
+#[test]
+fn wrapped_reply_spends_the_prompt() {
+    let mut e = env();
+    let mut m = e.mobile();
+    let t = e.open("claude");
+    let p = e.published(&t, "claude", "claude-bash-100x30");
+    wait_prompt(&mut m, &t, |q| q == Some(&p));
+    m.request(&ClientMsg::TermReply {
+        terminal: t.id,
+        data: "\x1b]1\x07".into(),
+    })
+    .unwrap();
+    t.expect_keys(&["1b", "5d", "31", "07"]);
+    assert_eq!(
+        answer(&mut e.desk, &t, p.id, 1),
+        Err(PROMPT_ANSWERED.into())
+    );
+}
+
+/// A cursor-position report answers nothing (as for `term.input`): the prompt can still be
+/// answered.
+#[test]
+fn emulator_answer_leaves_the_prompt_unanswered() {
+    let mut e = env();
+    let mut m = e.mobile();
+    let t = e.open("claude");
+    let p = e.published(&t, "claude", "claude-bash-100x30");
+    wait_prompt(&mut m, &t, |q| q == Some(&p));
+    m.request(&ClientMsg::TermReply {
+        terminal: t.id,
+        data: "\x1b[1;1R".into(),
+    })
+    .unwrap();
+    t.expect_keys(&["1b", "5b", "31", "3b", "31", "52"]);
+    assert_eq!(
+        answer(&mut e.desk, &t, p.id, 1),
+        Ok(serde_json::Value::Null)
+    );
+}
+
+#[test]
+fn mobile_reply_still_refuses_shell_terminals() {
+    let mut e = env();
+    let dir = e.h.project("raw");
+    let t = Uuid::new_v4();
+    e.desk.open(t, sh_spec(&dir));
+    let mut m = e.mobile();
+    let result = m.request(&ClientMsg::TermReply {
+        terminal: t,
+        data: "echo bad\r".into(),
+    });
+    assert!(result.unwrap_err().starts_with("forbidden for mobile"));
+}
+
+#[test]
+fn reply_and_typed_input_keep_their_order() {
+    let mut e = env();
+    let mut m = e.mobile();
+    let t = e.open("claude");
+    m.input(t.id, "x");
+    m.send(
+        &ClientMsg::TermReply {
+            terminal: t.id,
+            data: "\x1b[1;1R".into(),
+        },
+        None,
+    );
+    m.input(t.id, "y");
+    m.send(
+        &ClientMsg::TermReply {
+            terminal: t.id,
+            data: "\x1b[?1;2c".into(),
+        },
+        None,
+    );
+    m.input(t.id, "z");
+    t.expect_keys(&[
+        "78", "1b", "5b", "31", "3b", "31", "52", "79", "1b", "5b", "3f", "31", "3b", "32", "63",
+        "7a",
+    ]);
+}

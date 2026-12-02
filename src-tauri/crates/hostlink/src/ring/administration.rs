@@ -357,6 +357,7 @@ impl AdministrationClient {
             &ClientMessage::Hello {
                 version: 1,
                 profile_id: profile.clone(),
+                features: vec![],
             },
         )
         .map_err(|e| e.to_string())?;

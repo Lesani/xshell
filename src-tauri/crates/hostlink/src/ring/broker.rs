@@ -18,6 +18,11 @@ use xshell_protocol::ring::SignKey;
 const VERSION: u32 = 1;
 /// A welcome feature: the owner forwards [`BrokerOperation::Attended`].
 const FEATURE_ATTENDED: &str = "attended";
+/// A client hello feature (Lesani/xshell#128): the client takes [`Event::Size`]. An older
+/// client never lists it and is never sent one (it could not decode it).
+const FEATURE_SIZE: &str = "size";
+/// A welcome feature (Lesani/xshell#127): the owner takes [`BrokerOperation::Reply`].
+const FEATURE_REPLY: &str = "reply";
 const MAX_PENDING: usize = 256;
 const MAX_ATTACHMENTS: usize = 64;
 const REPLAY: usize = 2 * 1024 * 1024;
@@ -28,6 +33,9 @@ pub(crate) enum ClientMessage {
     Hello {
         version: u32,
         profile_id: String,
+        /// What this client takes beyond version 1; none from a client before the field.
+        #[serde(default)]
+        features: Vec<String>,
     },
     Request(Box<BrokerRequest>),
     Administration {
@@ -76,6 +84,11 @@ pub(crate) enum BrokerOperation {
         terminal: Uuid,
         data: String,
         handled_completion_id: Option<Uuid>,
+    },
+    /// An emulator's own answer: typed without an interaction or a size.
+    Reply {
+        terminal: Uuid,
+        data: String,
     },
     Resize {
         terminal: Uuid,
@@ -163,6 +176,14 @@ pub(crate) enum Event {
     Resync {
         subscription: Uuid,
     },
+    /// The Terminal's PTY size (`term.size.desktop`), in order with the output; only to a
+    /// client whose hello listed [`FEATURE_SIZE`].
+    Size {
+        subscription: Uuid,
+        stream_epoch: u64,
+        cols: u16,
+        rows: u16,
+    },
 }
 struct ViewerSize {
     size: (u16, u16),
@@ -180,6 +201,8 @@ struct StreamState {
     epoch: u64,
     subscribers: HashMap<Subscription, Subscriber>,
     exited: Option<i32>,
+    /// The PTY size the attachment was last told, for a subscriber that joins later.
+    size: Option<(u16, u16)>,
     admission: Option<Result<Option<i32>, HostError>>,
     waiters: Vec<(Weak<Session>, u64)>,
 }
@@ -199,6 +222,7 @@ impl BrokerTerminalSink {
                 epoch: 1,
                 subscribers: HashMap::new(),
                 exited: None,
+                size: None,
                 admission: None,
                 waiters: Vec::new(),
             }),
@@ -231,6 +255,19 @@ impl BrokerTerminalSink {
         }
         true
     }
+    fn size_to(session: &Session, subscription: Uuid, epoch: u64, (cols, rows): (u16, u16)) {
+        if session.sizes.load(Ordering::Acquire) {
+            session.emit(
+                &Event::Size {
+                    subscription,
+                    stream_epoch: epoch,
+                    cols,
+                    rows,
+                },
+                false,
+            );
+        }
+    }
     /// Replay cut, barrier and live admission share the sink lock.
     fn subscribe(&self, session: &Arc<Session>, subscription: Uuid) -> Result<(), HostError> {
         let mut st = self.state.lock().unwrap();
@@ -262,6 +299,9 @@ impl BrokerTerminalSink {
                 interaction: 0,
             },
         );
+        if let Some(size) = st.size {
+            Self::size_to(session, subscription, epoch, size);
+        }
         if !Self::data_to(&mut st, key, &replay) {
             st.subscribers.remove(&key);
             return Err(HostError::busy());
@@ -395,6 +435,15 @@ impl TermSink for BrokerTerminalSink {
             }
         }
     }
+    fn size(&self, cols: u16, rows: u16) {
+        let mut st = self.state.lock().unwrap();
+        st.size = Some((cols, rows));
+        for viewer in st.subscribers.values() {
+            if let Some(session) = viewer.session.upgrade() {
+                Self::size_to(&session, viewer.subscription, st.epoch, (cols, rows));
+            }
+        }
+    }
     fn replay_snapshot(&self) -> Option<Vec<u8>> {
         Some(self.state.lock().unwrap().replay.snapshot())
     }
@@ -403,6 +452,7 @@ impl TermSink for BrokerTerminalSink {
         st.replay = ReplayBuffer::new(REPLAY);
         st.epoch += 1;
         st.exited = None;
+        st.size = None;
         for viewer in st.subscribers.values() {
             if let Some(session) = viewer.session.upgrade() {
                 session.emit(
@@ -562,6 +612,7 @@ impl Broker {
             last_snapshot: AtomicU64::new(0),
             greeted: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
+            sizes: AtomicBool::new(false),
         });
         self.sessions.lock().unwrap().push(Arc::downgrade(&session));
         session
@@ -704,6 +755,8 @@ struct Session {
     last_snapshot: AtomicU64,
     greeted: AtomicBool,
     stopped: AtomicBool,
+    /// The client takes [`Event::Size`].
+    sizes: AtomicBool,
 }
 impl Session {
     fn emit(&self, event: &Event, output: bool) -> bool {
@@ -742,7 +795,12 @@ impl Session {
             ClientMessage::Hello {
                 version,
                 profile_id,
+                features,
             } => {
+                self.sizes.store(
+                    features.iter().any(|f| f == FEATURE_SIZE),
+                    Ordering::Release,
+                );
                 if version != VERSION
                     || profile_id != broker.profile
                     || self.greeted.load(Ordering::Acquire)
@@ -755,7 +813,7 @@ impl Session {
                         profile_id,
                         owner_epoch: broker.epoch,
                         client_id: self.id,
-                        features: vec![FEATURE_ATTENDED.into()],
+                        features: vec![FEATURE_ATTENDED.into(), FEATURE_REPLY.into()],
                     },
                     false,
                 );
@@ -1072,6 +1130,23 @@ impl Session {
                     );
                 }
             }
+            BrokerOperation::Reply { terminal, data } => {
+                let sink = broker
+                    .terminals
+                    .lock()
+                    .unwrap()
+                    .get(&AttachmentSlot {
+                        canonical: request.canonical,
+                        config_generation: request.expected.config_generation,
+                        terminal,
+                    })
+                    .map(|t| t.sink.clone());
+                let key = sink.map_or(h.direct_viewer(), |s| s.hub_viewer);
+                done(
+                    h.access_term_reply(key, terminal, data, Some(request.expected))
+                        .map(|_| Value::Null),
+                );
+            }
             BrokerOperation::Resize {
                 terminal,
                 cols,
@@ -1137,6 +1212,7 @@ enum Delivery {
     Data(Vec<u8>),
     Reset,
     Exit(i32, u64),
+    Size(u16, u16),
     Resync,
 }
 struct DeliveryState {
@@ -1196,6 +1272,7 @@ impl ProxySink {
                 }
                 Delivery::Reset => sink.generation_reset(),
                 Delivery::Exit(code, bytes) => sink.exit(code, bytes),
+                Delivery::Size(cols, rows) => sink.size(cols, rows),
                 Delivery::Resync => {
                     sink.resync_required();
                     return;
@@ -1247,6 +1324,9 @@ impl TermSink for ProxySink {
     fn exit(&self, code: i32, bytes: u64) {
         self.control(Delivery::Exit(code, bytes));
     }
+    fn size(&self, cols: u16, rows: u16) {
+        self.control(Delivery::Size(cols, rows));
+    }
     fn generation_reset(&self) {
         self.control(Delivery::Reset);
     }
@@ -1293,6 +1373,8 @@ struct ClientState {
     epoch: Option<Uuid>,
     /// The current owner forwards `term.attended`.
     attended: bool,
+    /// The current owner takes [`BrokerOperation::Reply`].
+    reply: bool,
     client: Option<Uuid>,
     hosts: Vec<AvailableHost>,
     snapshots: Vec<HostSnapshot>,
@@ -1326,6 +1408,7 @@ impl BrokerClient {
             state: Mutex::new(ClientState {
                 epoch: None,
                 attended: false,
+                reply: false,
                 client: None,
                 hosts: Vec::new(),
                 snapshots: Vec::new(),
@@ -1634,6 +1717,7 @@ impl BrokerClient {
             }
             st.client = None;
             st.attended = false;
+            st.reply = false;
             for desired in st.desired.values_mut() {
                 desired.epoch = 0;
                 desired.needs_reset = true;
@@ -1678,6 +1762,7 @@ impl BrokerClient {
                 }
                 st.epoch = Some(owner_epoch);
                 st.attended = features.iter().any(|f| f == FEATURE_ATTENDED);
+                st.reply = features.iter().any(|f| f == FEATURE_REPLY);
                 st.client = Some(client_id);
                 st.sequence = 0;
             }
@@ -1800,6 +1885,27 @@ impl BrokerClient {
                 };
                 if let Some((sink, bytes)) = sink {
                     sink.exit(code, bytes);
+                }
+            }
+            Event::Size {
+                subscription,
+                stream_epoch,
+                cols,
+                rows,
+            } => {
+                let sink = {
+                    let st = self.state.lock().unwrap();
+                    st.desired
+                        .get(&subscription)
+                        .filter(|d| {
+                            d.epoch == stream_epoch
+                                && st.epoch.is_some()
+                                && d.owner_epoch == st.epoch
+                        })
+                        .map(|d| d.sink.clone())
+                };
+                if let Some(sink) = sink {
+                    sink.size(cols, rows);
                 }
             }
             Event::Resync { subscription } => {
@@ -2063,6 +2169,19 @@ impl BrokerHostProxy {
             },
             target,
         )
+    }
+    /// An emulator's own answer, through the owner; an owner without the feature takes it as
+    /// input, as before.
+    pub fn term_reply(
+        &self,
+        terminal: Uuid,
+        data: String,
+        target: Option<InputTarget>,
+    ) -> Result<(), HostError> {
+        if !self.client.state.lock().unwrap().reply {
+            return self.term_input(terminal, data, None, target);
+        }
+        self.enqueue(BrokerOperation::Reply { terminal, data }, target)
     }
     pub fn term_resize(&self, terminal: Uuid, cols: u16, rows: u16) -> Result<(), HostError> {
         self.enqueue(
@@ -2490,6 +2609,7 @@ mod native_transport {
                 &ClientMessage::Hello {
                     version: VERSION,
                     profile_id: self.profile.clone(),
+                    features: vec![FEATURE_SIZE.into()],
                 },
                 false,
             )?;
@@ -2785,6 +2905,7 @@ mod tests {
             .receive(ClientMessage::Hello {
                 version: VERSION,
                 profile_id: "old-projection".into(),
+                features: vec![],
             })
             .unwrap();
         for _ in 0..2 {
@@ -2844,6 +2965,7 @@ mod tests {
             .receive(ClientMessage::Hello {
                 version: VERSION,
                 profile_id: "new-projection".into(),
+                features: vec![],
             })
             .unwrap();
         current.receive(request(successor.epoch)).unwrap();
@@ -2863,6 +2985,7 @@ mod tests {
             .receive(ClientMessage::Hello {
                 version: VERSION,
                 profile_id: "test-profile".into(),
+                features: vec![],
             })
             .unwrap();
         broker.retire_host_generation();
@@ -2956,6 +3079,76 @@ mod tests {
         assert!(!replay.windows(3).any(|w| w == b"old"));
         assert!(replay.ends_with(b"\xe2\x82\xac\x1b["));
         assert!(matches!(events[9],Event::Exit{bytes,code:7,..}if bytes==replay.len()as u64));
+    }
+    /// Lesani/xshell#128: the PTY size reaches a client that listed the feature, in order
+    /// with the output and before a later subscriber's replay; an older client gets none.
+    #[test]
+    fn size_goes_only_to_clients_that_take_it_in_order() {
+        let manager = Arc::new(Manager::new(test_config(Arc::new(NullObserver))));
+        let broker = Broker::new("test-profile".into(), &manager);
+        let read_all = |out: Arc<Outbox>, n: usize| {
+            let (mut reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+            reader
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let queue = out.clone();
+            let thread = std::thread::spawn(move || queue.write_to(&mut writer));
+            let assembly = Arc::new(Assembly::default());
+            let events: Vec<Event> = (0..n)
+                .map(|_| broker_ipc::read(&mut reader, &assembly).unwrap())
+                .collect();
+            out.stop();
+            thread.join().unwrap().unwrap();
+            events
+        };
+        let hello = |features: Vec<String>| ClientMessage::Hello {
+            version: VERSION,
+            profile_id: "test-profile".into(),
+            features,
+        };
+        let new_out = Outbox::new(broker.assembly.clone());
+        let new = broker.session(new_out.clone());
+        new.receive(hello(vec![FEATURE_SIZE.into()])).unwrap();
+        let old_out = Outbox::new(broker.assembly.clone());
+        let old = broker.session(old_out.clone());
+        old.receive(hello(vec![])).unwrap();
+        let sink = BrokerTerminalSink::new(&crate::attachments::ReplayBudget::default()).unwrap();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        sink.subscribe(&new, a).unwrap();
+        sink.subscribe(&old, b).unwrap();
+        sink.size(120, 40);
+        sink.data(b"abc");
+        sink.size(80, 20);
+        let late = Uuid::new_v4();
+        sink.subscribe(&new, late).unwrap();
+        let is_size = |e: &Event, s: Uuid, c: u16, r: u16| {
+            matches!(e, Event::Size { subscription, cols, rows, .. }
+                if *subscription == s && *cols == c && *rows == r)
+        };
+        // Welcome and snapshot, then the stream.
+        let events = read_all(new_out, 10);
+        let stream: Vec<&Event> = events
+            .iter()
+            .filter(|e| !matches!(e, Event::Welcome { .. } | Event::Snapshot { .. }))
+            .collect();
+        // The replay opens with a reset; the size goes before it for a later subscriber.
+        assert!(matches!(stream[0], Event::AttachReady { subscription, .. } if *subscription == a));
+        assert!(matches!(stream[1], Event::Data { subscription, .. } if *subscription == a));
+        assert!(is_size(stream[2], a, 120, 40));
+        assert!(matches!(stream[3], Event::Data { subscription, .. } if *subscription == a));
+        assert!(is_size(stream[4], a, 80, 20));
+        assert!(
+            matches!(stream[5], Event::AttachReady { subscription, .. } if *subscription == late)
+        );
+        assert!(is_size(stream[6], late, 80, 20));
+        assert!(matches!(stream[7], Event::Data { subscription, .. } if *subscription == late));
+        let events = read_all(old_out, 4);
+        assert!(!events.iter().any(|e| matches!(e, Event::Size { .. })));
+        // An older owner reads a hello with the feature (unknown fields are ignored), and an
+        // older client's hello (no field) reads as no features.
+        let wire = serde_json::json!({"type": "hello", "version": 1, "profile_id": "p"});
+        let parsed: ClientMessage = serde_json::from_value(wire).unwrap();
+        assert!(matches!(parsed, ClientMessage::Hello { features, .. } if features.is_empty()));
     }
     #[test]
     fn replay_profile_admission_is_bounded_and_detach_frees_only_its_viewer() {

@@ -259,6 +259,24 @@ mod tests {
         assert_eq!(s.tracked(), 1);
     }
 
+    /// Lesani/xshell#127: a Desktop claims the size with a resize to the size it already has
+    /// (a click into its Tab): the size it recorded applies, and it owns it, so an owning
+    /// Mobile that leaves hands it back to that Desktop.
+    #[test]
+    fn unchanged_desktop_resize_claims() {
+        let mut s = SizeArbiter::new(80, 24);
+        s.on_resize(1, 100, 30, DESK);
+        assert_eq!(s.on_resize(2, 80, 20, DESK), Some((80, 20)));
+        assert_eq!(s.on_resize(1, 100, 30, DESK), Some((100, 30)));
+        assert_eq!(s.on_resize(1, 100, 30, DESK), None);
+        assert_eq!(s.on_resize(2, 80, 20, DESK), Some((80, 20)));
+        s.on_resize(9, 40, 20, MOB);
+        assert_eq!(s.on_input(9, MOB), Some((40, 20)));
+        assert_eq!(s.on_resize(1, 100, 30, DESK), Some((100, 30)));
+        s.on_input(9, MOB);
+        assert_eq!(s.forget(9), Some((100, 30)));
+    }
+
     /// A Desktop that only typed has no size recorded: it is never restored to.
     #[test]
     fn desktop_without_recorded_size_is_skipped() {

@@ -653,6 +653,15 @@ input, textarea, [contenteditable="true"], .xterm, .xterm *, .selectable { user-
 .terminal-container { flex: 1; padding: 4px; background: var(--bg-surface); overflow: hidden; min-width: 0; position: relative; }
 .terminal-container .xterm { height: 100%; }
 .terminal-container .xterm-viewport { overflow-y: auto !important; }
+/* #128: another device holds this Terminal's size. The grid is drawn at that size, smaller,
+   centred; the bands around it are hatched so they do not read as empty terminal. */
+.terminal-container.terminal-size-follow { background-image: repeating-linear-gradient(135deg, rgba(128, 128, 128, 0.10) 0 6px, transparent 6px 12px) !important; } /* over the inline background */
+.terminal-container.terminal-size-follow .xterm { outline: 1px solid rgba(128, 128, 128, 0.35); }
+/* This Tab's claim of the size is on its way: no bands that would only flash. */
+.terminal-container.terminal-size-follow.terminal-size-claiming { background-image: none !important; }
+/* Too large to fit even at the smallest font: the pane scrolls over the whole grid. */
+.terminal-container.terminal-size-scroll-x { overflow-x: auto; }
+.terminal-container.terminal-size-scroll-y { overflow-y: auto; }
 
 /* Loading overlay shown over the terminal until the PTY's first byte arrives — masks
    the blank xterm during Node.js boot + claude TUI first paint. The background inherits

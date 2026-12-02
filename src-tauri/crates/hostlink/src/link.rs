@@ -37,6 +37,8 @@ pub trait LinkEvents: Send + Sync {
     /// `term.open-url`: a program in `terminal` asks this Desktop to open `url` (#129).
     /// Not yet checked: the receiver checks it before it opens anything.
     fn open_url(&self, _terminal: Uuid, _url: String) {}
+    /// A `term.size` (only from a Daemon with `term.size.desktop`, to a Desktop that asked).
+    fn term_size(&self, _terminal: Uuid, _cols: u16, _rows: u16) {}
     /// Exactly once, when the stream ends or breaks.
     fn closed(&self, why: String);
 }
@@ -130,6 +132,7 @@ fn what(msg: &ClientMsg) -> &'static str {
         ClientMsg::TermDetach { .. } => "term.detach",
         ClientMsg::TermInput { .. } => "term.input",
         ClientMsg::TermInputHandled { .. } => "term.input-handled",
+        ClientMsg::TermReply { .. } => "term.reply",
         ClientMsg::TermAttended { .. } => "term.attended",
         ClientMsg::TermResize { .. } => "term.resize",
         ClientMsg::TermClose { .. } => "term.close",
@@ -562,8 +565,12 @@ impl Link {
                 Ok(ServerMsg::Error { message, .. }) => {
                     *self.remote_error.lock().unwrap() = Some(message);
                 }
-                // For Mobiles only; a Desktop is never sent one.
-                Ok(ServerMsg::Hello(_) | ServerMsg::TermSize { .. }) => {}
+                Ok(ServerMsg::TermSize {
+                    terminal,
+                    cols,
+                    rows,
+                }) => ev.term_size(terminal, cols, rows),
+                Ok(ServerMsg::Hello(_)) => {}
                 // The Desktop subscribes to no conversation yet.
                 Ok(ServerMsg::SessionAppend { .. }) => {}
                 // A newer Daemon's message type: additive, skip it.

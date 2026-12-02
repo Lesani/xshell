@@ -5,7 +5,7 @@ import { registry } from "./registry";
 import { cache } from "./cache";
 import { daemonHost } from "./localHost";
 import { backoffDelay, sleep } from "./backoff";
-import { isHostError, type HostErrorCode, type HostId, type HostSnapshot, type LaunchSpec, type OpenResult, type RemoteExit, type TerminalMeta } from "./types";
+import { isHostError, type HostErrorCode, type HostId, type HostSnapshot, type LaunchSpec, type OpenResult, type RemoteExit, type RemoteSize, type TerminalMeta } from "./types";
 
 // The one place TerminalTab talks to a PTY. In-process Local tabs use today's
 // spawn/write/resize/close commands unchanged; Daemon Tabs (Remote, and Local ones under the
@@ -16,6 +16,9 @@ export interface TerminalSinks {
   data(bytes: Uint8Array): void;
   exit(code: number): void;
   reset?(): void;
+  /** The Terminal's PTY size, at attach and on every change (Daemon Tabs on a Daemon with
+   *  `term.size.desktop` only, #128), at its place in the output. */
+  size?(cols: number, rows: number): void;
 }
 
 export interface StartOptions {
@@ -295,11 +298,17 @@ export class RemoteTerminals {
     let pendingExit: RemoteExit | null = null;
     const current = () => !e.gone && !e.signal?.aborted && e.epoch === epoch;
     const fireExit = (code: number) => { if (current()) e.sinks?.exit(code); };
+    // #128: a size carries the bytes delivered before it; apply it only at that point.
+    const pendingSizes: RemoteSize[] = [];
+    const fireSize = (x: RemoteSize) => { if (current()) e.sinks?.size?.(x.cols, x.rows); };
+    const flushSizes = () => { while (pendingSizes.length && received >= pendingSizes[0].bytes) fireSize(pendingSizes.shift()!); };
     const onData = new Channel<ArrayBuffer>();
     onData.onmessage = (buf) => {
       const bytes = toBytes(buf);
+      if (pendingSizes.length) flushSizes();
       received += bytes.length;
       if (current()) e.sinks?.data(bytes);
+      if (pendingSizes.length) flushSizes();
       if (pendingExit && received >= pendingExit.bytes) { const c = pendingExit.code; pendingExit = null; fireExit(c); }
     };
     // Amendment 8: exit carries the number of bytes delivered before it; apply it only once
@@ -321,7 +330,10 @@ export class RemoteTerminals {
       e.inputGeneration++;
       void this.recover(e).catch(() => {});
     };
-    return { onData, onExit, onResync };
+    // Created last: the order of the channels is the order tests see them in.
+    const onSize = new Channel<RemoteSize>();
+    onSize.onmessage = (x) => { pendingSizes.push(x); flushSizes(); };
+    return { onData, onExit, onResync, onSize };
   }
 
   private recover(e: Entry): Promise<RemoteStartResult | null> {
@@ -386,13 +398,13 @@ export class RemoteTerminals {
   private async doStart(e: Entry, o: StartOptions): Promise<RemoteStartResult> {
     const pending = this.identityRebinds.has(e.uuid) ? undefined : pendingOpens.get(e.uuid);
     const channels = this.channels(e);
-    const { onData, onExit, onResync } = channels;
+    const { onData, onExit, onResync, onSize } = channels;
     if (pending && pending.state === "opening") {
       pending.state = "sent";
       // `adopt`: a Daemon that already runs this agent session answers with its Terminal
       // instead of starting a second agent on it.
       const call = invoke<OpenResult>("host_term_open", {
-        host: e.host, terminal: e.uuid, spec: pending.spec, meta: pending.meta, cols: o.cols, rows: o.rows, onData, onExit, onResync, adopt: true,
+        host: e.host, terminal: e.uuid, spec: pending.spec, meta: pending.meta, cols: o.cols, rows: o.rows, onData, onExit, onResync, adopt: true, onSize,
       });
       e.opening = call;
       try {
@@ -684,11 +696,17 @@ export function captureTerminalInput(tab: Tab, handledCompletionId?: string | nu
   return Object.freeze({ tabId: tab.id, host: identity ?? tab.host, terminal: tab.terminal, ...(tab.terminal ? { inputGeneration: remoteTerminals.inputGeneration(tab.terminal) } : {}), handledCompletionId, inputTarget });
 }
 
-export function writeTerminalInput(action: TerminalInputAction, data: string) {
+// `reply`: the terminal emulator answered the program by itself (a cursor-position report,
+// device attributes): no interaction, so it takes no size (`term.reply`, #127 review).
+export function writeTerminalInput(action: TerminalInputAction, data: string, reply = false) {
   const host = daemonHost(action);
   const { handledCompletionId, inputTarget } = action;
   if (host) {
     if (action.terminal && (remoteTerminals.inputBlocked(action.terminal, host) || (action.inputGeneration !== undefined && action.inputGeneration !== remoteTerminals.inputGeneration(action.terminal)))) return;
+    if (reply) {
+      invoke("host_term_input", { host, terminal: action.terminal, data, reply: true, ...(inputTarget ? { inputTarget } : {}) }).catch(() => {});
+      return;
+    }
     invoke("host_term_input", { host, terminal: action.terminal, data, ...(handledCompletionId ? { handledCompletionId } : {}), ...(inputTarget ? { inputTarget } : {}) }).catch(() => {});
   } else invoke("write_terminal", { id: action.tabId, data }).catch(() => {});
 }

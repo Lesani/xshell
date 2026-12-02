@@ -2370,10 +2370,11 @@ impl Terminal {
         }
     }
 
-    /// Tell the attached Mobiles the size now applied.
+    /// Tell the attached connections that want it (Mobiles, and Desktops with
+    /// `term.size.desktop`) the size now applied.
     fn notify_size(&self, o: &TermOutput, (cols, rows): (u16, u16)) {
-        let mut mobiles = o.subs.values().filter(|ob| ob.is_mobile()).peekable();
-        if mobiles.peek().is_none() {
+        let mut told = o.subs.values().filter(|ob| ob.wants_sizes()).peekable();
+        if told.peek().is_none() {
             return;
         }
         if let Some(f) = frame(&ServerMsg::TermSize {
@@ -2381,7 +2382,7 @@ impl Terminal {
             cols,
             rows,
         }) {
-            for ob in mobiles {
+            for ob in told {
                 ob.push_size(self.id, f.clone());
             }
         }
@@ -2466,16 +2467,43 @@ impl Terminal {
         may_answer: bool,
         handled_completion_id: Option<Uuid>,
     ) -> Result<bool, String> {
+        self.write(
+            d,
+            Some((conn, mobile)),
+            data,
+            may_answer,
+            handled_completion_id,
+        )
+    }
+
+    /// `term.reply`: written like input (`may_answer` spends a prompt as typing would), but
+    /// it never takes the size.
+    pub fn write_reply(&self, d: &Daemon, data: String, may_answer: bool) -> Result<(), String> {
+        self.write(d, None, data, may_answer, None).map(|_| ())
+    }
+
+    /// `claim`: the connection (a Mobile when set) whose input this is takes the size.
+    fn write(
+        &self,
+        d: &Daemon,
+        claim: Option<(ConnId, bool)>,
+        data: String,
+        may_answer: bool,
+        handled_completion_id: Option<Uuid>,
+    ) -> Result<bool, String> {
         self.reply_life()?;
         let bytes = data.as_bytes().to_vec();
-        let changed = {
-            let mut io = self.io.lock().unwrap();
-            match io.arb.on_input(conn, mobile) {
-                Some(sz) if self.apply_size(&io, sz).is_ok() => {
-                    self.notify_size(&self.out.lock().unwrap(), sz);
-                    true
+        let changed = match claim {
+            None => false,
+            Some((conn, mobile)) => {
+                let mut io = self.io.lock().unwrap();
+                match io.arb.on_input(conn, mobile) {
+                    Some(sz) if self.apply_size(&io, sz).is_ok() => {
+                        self.notify_size(&self.out.lock().unwrap(), sz);
+                        true
+                    }
+                    _ => false,
                 }
-                _ => false,
             }
         };
         let spent = {

@@ -20,6 +20,7 @@ use super::transport::Stream;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufWriter, Write};
 use std::net::Shutdown;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -239,6 +240,8 @@ pub(crate) struct Outbox {
     sock: Option<Stream>,
     paced: bool,
     mobile: bool,
+    /// A Desktop that asked for `term.size` notices (`term.size.desktop` in its hello).
+    sizes: AtomicBool,
 }
 
 impl Outbox {
@@ -272,13 +275,25 @@ impl Outbox {
             sock,
             paced: pace.is_some(),
             mobile,
+            sizes: AtomicBool::new(false),
         })
     }
 
-    /// Whether this is a Mobile's connection: it gets `term.size`, a shorter replay, and its
+    /// Whether this is a Mobile's connection: it gets `term.size` ([`Outbox::wants_sizes`]),
+    /// a shorter replay, and its
     /// attach nudges only when nobody else is attached.
     pub fn is_mobile(&self) -> bool {
         self.mobile
+    }
+
+    /// The peer asked for `term.size` notices (a Desktop with `term.size.desktop`).
+    pub fn want_sizes(&self) {
+        self.sizes.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether this connection gets `term.size`: a Mobile, or a Desktop that asked.
+    pub fn wants_sizes(&self) -> bool {
+        self.mobile || self.sizes.load(Ordering::Relaxed)
     }
 
     /// The peer typed: a paced connection gets output faster for a while.
@@ -340,15 +355,29 @@ impl Outbox {
         self.push_locked(&mut g, Out::About { terminal, frame })
     }
 
-    /// Queue a `term.size`, replacing one for the same Terminal still waiting in the queue.
+    /// Queue a `term.size`, replacing one for the same Terminal still waiting in the queue. A
+    /// Desktop's is replaced only when no output of that Terminal follows it: a Desktop draws
+    /// that output at the size before it (Lesani/xshell#128), so that size stays. A Mobile
+    /// keeps only the newest.
     pub fn push_size(&self, terminal: Uuid, frame: Arc<[u8]>) {
         let mut g = self.inner.lock().unwrap();
         if g.state != State::Open {
             return;
         }
-        let old =
+        let last =
             g.q.iter()
-                .position(|o| matches!(o, Out::Size { terminal: t, .. } if *t == terminal));
+                .rposition(|o| matches!(o, Out::Size { terminal: t, .. } if *t == terminal));
+        let sizes_output = |i: usize| {
+            g.q.iter()
+                .skip(i + 1)
+                .any(|o| matches!(o, Out::Output { terminal: t, .. } if *t == terminal))
+        };
+        let old = if self.mobile {
+            g.q.iter()
+                .position(|o| matches!(o, Out::Size { terminal: t, .. } if *t == terminal))
+        } else {
+            last.filter(|i| !sizes_output(*i))
+        };
         if let Some(i) = old {
             let old = g.q.remove(i).unwrap();
             g.total_bytes -= old.len();
@@ -1026,6 +1055,36 @@ mod tests {
         assert_eq!(queued(&ob).iter().filter(|(k, _)| *k == 's').count(), 2);
         assert_eq!(flush(&ob, t0 + ms(2)), vec![c("other")]);
         assert_eq!(flush(&ob, t0 + ms(1000)), vec![out(1, "b"), c("s3")]);
+    }
+
+    /// Lesani/xshell#128: a Desktop keeps every size that sizes output queued after it; only a
+    /// size with no output after it is replaced.
+    #[test]
+    fn desktop_size_keeps_the_boundaries_of_its_output() {
+        let ob = Outbox::with_pace(1 << 20, 1 << 21, None, Some(PACE), false);
+        ob.want_sizes();
+        let t0 = Instant::now();
+        ob.push_output(tid(1), bytes(b"a"), false);
+        flush(&ob, t0);
+        ob.push_output(tid(1), bytes(b"at80"), false);
+        ob.push_size(tid(1), ctl("s160"));
+        ob.push_output(tid(1), bytes(b"at160"), false);
+        ob.push_size(tid(1), ctl("s120"));
+        ob.push_size(tid(1), ctl("s100"));
+        let kinds = queued(&ob);
+        assert_eq!(
+            kinds.iter().filter(|(k, _)| *k == 's').count(),
+            2,
+            "{kinds:?}"
+        );
+        let mut all = Vec::new();
+        for n in 1..=4 {
+            all.extend(flush(&ob, t0 + ms(1000 * n)));
+        }
+        assert_eq!(
+            all,
+            vec![out(1, "at80"), c("s160"), out(1, "at160"), c("s100")]
+        );
     }
 
     /// A size notice never splits a paced flush: output queued after it waits for the next

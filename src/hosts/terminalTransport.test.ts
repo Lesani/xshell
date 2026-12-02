@@ -141,7 +141,7 @@ describe("remote terminal lifecycle (amendment 16)", () => {
     expect(calls("host_term_attach")).toHaveLength(2);
     // output on the replaced (old) channel is ignored
     ch<ArrayBuffer>(0).emit(new Uint8Array([9]).buffer);
-    ch<ArrayBuffer>(3).emit(new Uint8Array([7]).buffer);
+    ch<ArrayBuffer>(4).emit(new Uint8Array([7]).buffer); // four channels per attach
     expect(s.data.map(b => [...b])).toEqual([[7]]);
   });
 });
@@ -172,6 +172,42 @@ describe("exit ordered after output (amendment 8)", () => {
     data.emit(new Uint8Array([1]).buffer);
     exit.emit({ code: 3, bytes: 1 });
     expect(s.exits).toEqual([3]);
+  });
+});
+
+describe("PTY size ordered with output (#128)", () => {
+  it("a size applies at its place in the output, and the attach passes the size channel", async () => {
+    const rt = new RemoteTerminals();
+    invoke.mockResolvedValue({ exitCode: null });
+    const sizes: [number, number][] = [];
+    const order: string[] = [];
+    const g = rt.mount(H, "x3", {
+      data: (b: Uint8Array) => order.push(`data:${b.length}`),
+      exit: () => {},
+      size: (c: number, r: number) => { sizes.push([c, r]); order.push(`size:${c}x${r}`); },
+    });
+    await rt.start(H, "x3", g, opts);
+    const args = calls("host_term_attach")[0][1] as Record<string, unknown>;
+    expect(args.onSize).toBe(FakeChannel.all[3]);
+    const data = ch<ArrayBuffer>(0), size = ch<unknown>(3);
+    size.emit({ cols: 120, rows: 40, bytes: 0 });
+    data.emit(new Uint8Array([1, 2]).buffer);
+    size.emit({ cols: 80, rows: 20, bytes: 5 }); // arrived ahead of the output before it
+    data.emit(new Uint8Array([3, 4, 5]).buffer);
+    data.emit(new Uint8Array([6]).buffer);
+    expect(order).toEqual(["size:120x40", "data:2", "data:3", "size:80x20", "data:1"]);
+    expect(sizes).toEqual([[120, 40], [80, 20]]);
+  });
+
+  it("a Tab without a size sink ignores sizes", async () => {
+    const rt = new RemoteTerminals();
+    invoke.mockResolvedValue({ exitCode: null });
+    const s = sinks();
+    const g = rt.mount(H, "x4", s.s);
+    await rt.start(H, "x4", g, opts);
+    ch<unknown>(3).emit({ cols: 1, rows: 1, bytes: 0 });
+    ch<ArrayBuffer>(0).emit(new Uint8Array([1]).buffer);
+    expect(s.data.map(b => b.length)).toEqual([1]);
   });
 });
 
@@ -546,6 +582,22 @@ it("captured input action owns immutable Tab/Host/Terminal and connection identi
   } finally { status.mockRestore(); }
 });
 
+it("an emulator's own answer goes as a reply: no completion, still its connection identity", () => {
+  const status = vi.spyOn(registry, "getStatus").mockReturnValue({ configGeneration: 1, linkGeneration: 2 } as HostStatus);
+  try {
+    const tab: Tab = { id: "t", type: "terminal", title: "T", host: H, terminal: "term" };
+    invoke.mockResolvedValue(undefined);
+    writeTerminalInput(captureTerminalInput(tab, "observed"), "\x1b[1;1R", true);
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("host_term_input", {
+      host: H, terminal: "term", data: "\x1b[1;1R", reply: true, inputTarget: { configGeneration: 1, linkGeneration: 2 },
+    });
+    // A local PTY has nothing to claim: written as before.
+    invoke.mockClear();
+    writeTerminalInput(captureTerminalInput({ id: "l", type: "terminal", title: "L" }, null), "\x1b[1;1R", true);
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("write_terminal", { id: "l", data: "\x1b[1;1R" });
+  } finally { status.mockRestore(); }
+});
+
 it("a Ring Close with indeterminate dispatch is never automatically replayed", async () => {
   const rt = new RemoteTerminals();
   const r = `r_${"b".repeat(64)}`;
@@ -580,7 +632,7 @@ it("identity rebind fences late live output, waits for Attach then Detach, and c
   const next = sinks(), nextGen = rt.mount(r, uuid, next.s);
   await rt.start(r, uuid, nextGen, opts);
   ch<number[]>(0).emit([88]); // old generation cannot reach either sink
-  ch<number[]>(3).emit([75]);
+  ch<number[]>(4).emit([75]); // four channels per attach
   expect(old.data).toEqual([]);
   expect(next.data.map(bytes => [...bytes])).toEqual([[75]]);
   expect(calls("host_term_attach").map(([, args]) => (args as { host: string }).host)).toEqual([H, r]);

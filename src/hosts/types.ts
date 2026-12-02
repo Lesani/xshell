@@ -188,6 +188,14 @@ export interface RemoteExit {
   bytes: number;
 }
 
+// The size channel's payload (#128): the Terminal's PTY size plus the bytes delivered on the
+// data channel before it.
+export interface RemoteSize {
+  cols: number;
+  rows: number;
+  bytes: number;
+}
+
 // Meta keys the Desktop writes on a Terminal (opaque to the Daemon).
 export interface TerminalMeta {
   title?: string;

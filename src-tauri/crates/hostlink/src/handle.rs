@@ -34,6 +34,10 @@ pub trait TermSink: Send + Sync {
     /// The Terminal ended. `bytes` is everything this sink received through `data`, so the
     /// receiver can apply the exit only after that much output (the exit watermark).
     fn exit(&self, code: i32, bytes: u64);
+    /// The Terminal's PTY size, `cols`×`rows`: at attach and on every change after it, in
+    /// wire order with the output. Only from a Daemon with `term.size.desktop`; a sink never
+    /// told one treats the size as unknown.
+    fn size(&self, _cols: u16, _rows: u16) {}
     /// Before replay from a replacement Link; byte watermarks remain cumulative.
     fn generation_reset(&self) {}
     /// This viewer exceeded its output budget and must explicitly reattach.
@@ -334,6 +338,8 @@ struct Endpoint {
     completion_attention: bool,
     /// The Daemon of this link takes `term.attended`.
     attended: bool,
+    /// The Daemon of this link takes `term.reply`.
+    reply: bool,
     link: Option<Arc<Link>>,
     down: HostError,
 }
@@ -489,6 +495,7 @@ impl Shared {
                 down,
                 completion_attention: false,
                 attended: false,
+                reply: false,
                 input_target: InputTarget {
                     config_generation,
                     link_generation: 0,
@@ -522,6 +529,11 @@ impl Shared {
             .daemon_capabilities
             .iter()
             .any(|c| c == xshell_protocol::cap::TERM_ATTENDED);
+        ep.reply = st
+            .status
+            .daemon_capabilities
+            .iter()
+            .any(|c| c == xshell_protocol::cap::TERM_REPLY);
         ep.down = unusable(st);
     }
 
@@ -748,7 +760,7 @@ impl Shared {
             let sh = Arc::downgrade(self);
             let w: Waiter = Box::new(move |r| {
                 if let Some(sh) = sh.upgrade() {
-                    sh.attach_done(t, epoch, gen, done_of(&r));
+                    sh.attach_done(t, epoch, gen, done_of(&r), attach_size(&r));
                 }
             });
             match link.request(
@@ -789,7 +801,9 @@ impl Shared {
     /// it was sent on, may change anything. A reply promotes its pending sink; a refusal
     /// from the Daemon rolls it back; a timeout on a live link is ambiguous (the late reply
     /// would be dropped), so the link is closed and the reconnect re-attaches everything.
-    fn attach_done(&self, t: Uuid, epoch: u64, gen: u64, done: Done<'_>) {
+    /// `size`: the PTY size the attach `res` carried; told to the sink now in place when the
+    /// Daemon sends `term.size` to this Desktop (else nothing would follow a change).
+    fn attach_done(&self, t: Uuid, epoch: u64, gen: u64, done: Done<'_>, size: Option<(u16, u16)>) {
         let closing = {
             let mut st = self.lock();
             if st.gen != gen {
@@ -816,6 +830,16 @@ impl Shared {
                 Done::Ok => {
                     if pending_is_ours {
                         a.sink = a.pending.take().map(|p| p.1);
+                    }
+                    let sizes = st
+                        .status
+                        .daemon_capabilities
+                        .iter()
+                        .any(|c| c == xshell_protocol::cap::TERM_SIZE_DESKTOP);
+                    if let (true, Some((cols, rows)), Some(slot)) =
+                        (sizes, size, st.atts.get(&t).and_then(|a| a.sink.as_ref()))
+                    {
+                        slot.sink.size(cols, rows);
                     }
                     None
                 }
@@ -887,7 +911,7 @@ impl Shared {
         let sh = Arc::downgrade(self);
         let w: Waiter = Box::new(move |r| {
             if let Some(sh) = sh.upgrade() {
-                sh.attach_done(t, epoch, gen, done_of(&r));
+                sh.attach_done(t, epoch, gen, done_of(&r), attach_size(&r));
             }
             done(r);
         });
@@ -918,6 +942,13 @@ impl Shared {
             }
         }
     }
+}
+
+/// The PTY size an attach `res` carries (`{exitCode, cols, rows}`), if any.
+fn attach_size(r: &Result<Value, HostError>) -> Option<(u16, u16)> {
+    let v = r.as_ref().ok()?;
+    let dim = |k: &str| v.get(k)?.as_u64().and_then(|n| u16::try_from(n).ok());
+    Some((dim("cols")?, dim("rows")?))
 }
 
 fn done_of(r: &Result<Value, HostError>) -> Done<'_> {
@@ -1004,6 +1035,21 @@ impl LinkEvents for LinkObs {
                 .is_none_or(|target| target.matches(st.status.config_generation, st.identity))
             {
                 s.sink.exit(code, s.bytes);
+            }
+        }
+    }
+
+    fn term_size(&self, t: Uuid, cols: u16, rows: u16) {
+        let Some(sh) = self.sh.upgrade() else { return };
+        let st = sh.lock();
+        if st.gen != self.gen {
+            return;
+        }
+        if let Some(Some(s)) = st.atts.get(&t).map(|a| a.sink.as_ref()) {
+            if s.identity
+                .is_none_or(|target| target.matches(st.status.config_generation, st.identity))
+            {
+                s.sink.size(cols, rows);
             }
         }
     }
@@ -1730,6 +1776,43 @@ impl HostHandle {
         } else {
             dispatch(None, None).map(|_| crate::attachments::interaction())
         }
+    }
+    /// What the Tab's terminal emulator answered by itself (Lesani/xshell#127): it reaches the
+    /// program but is no interaction, so it takes no size, here or on the Daemon
+    /// (`term.reply`; a Daemon without it gets `term.input`, as before).
+    pub(crate) fn access_term_reply(
+        &self,
+        key: Uuid,
+        terminal: Uuid,
+        data: String,
+        target: Option<InputTarget>,
+    ) -> Result<(), HostError> {
+        let ep = quick(&self.sh.ep)?;
+        let target = target
+            .map(|target| {
+                if key == self.sh.direct_viewer {
+                    self.sh
+                        .mc
+                        .action_targets
+                        .direct(&self.sh.id, target, ep.input_target)
+                } else {
+                    Ok(target)
+                }
+            })
+            .transpose()?;
+        if target.is_some_and(|target| target != ep.input_target) {
+            return Err(HostError::offline("the input connection changed"));
+        }
+        let link = self.usable_endpoint(&ep)?;
+        link.notify(if ep.reply {
+            ClientMsg::TermReply { terminal, data }
+        } else {
+            ClientMsg::TermInput {
+                terminal,
+                data,
+                handled_completion_id: None,
+            }
+        })
     }
     pub(crate) fn access_term_resize(
         &self,
@@ -3160,6 +3243,7 @@ pub(crate) mod tests {
     pub struct VecSink {
         pub data: Mutex<Vec<u8>>,
         pub exits: Mutex<Vec<(i32, u64)>>,
+        pub sizes: Mutex<Vec<(u16, u16)>>,
         pub gone: std::sync::atomic::AtomicBool,
     }
 
@@ -3173,6 +3257,9 @@ pub(crate) mod tests {
         }
         fn exit(&self, code: i32, bytes: u64) {
             self.exits.lock().unwrap().push((code, bytes));
+        }
+        fn size(&self, cols: u16, rows: u16) {
+            self.sizes.lock().unwrap().push((cols, rows));
         }
     }
 
@@ -4167,6 +4254,87 @@ pub(crate) mod tests {
         assert_eq!(sink.exits.lock().unwrap().as_slice(), &[(4, 8)]);
         // The attachment survives the exit: the Terminal is still listed.
         assert!(sh.lock().atts.contains_key(&t));
+    }
+
+    /// Review of Lesani/xshell#127: an emulator's own answer goes as `term.reply` to a Daemon
+    /// that takes it (no size, no interaction), else as plain `term.input` as before; never
+    /// preceded by a resize.
+    #[test]
+    fn reply_goes_as_term_reply_where_offered() {
+        let sh = shared();
+        let t = Uuid::new_v4();
+        let mut p = connect_capable(&sh, vec![info(t)], &[xshell_protocol::cap::TERM_REPLY]);
+        let h = handle(&sh);
+        h.access_term_reply(h.direct_viewer(), t, "\u{1b}[1;1R".into(), None)
+            .unwrap();
+        let v = p.read_json();
+        assert_eq!(v["t"], "term.reply");
+        assert_eq!(v["data"], "\u{1b}[1;1R");
+        assert!(v.get("id").is_none());
+        let mut old = connect_capable(&sh, vec![info(t)], &[]);
+        h.access_term_reply(h.direct_viewer(), t, "\u{1b}[1;1R".into(), None)
+            .unwrap();
+        let v = old.read_json();
+        assert_eq!(v["t"], "term.input");
+        assert!(v.get("handledCompletionId").is_none());
+    }
+
+    /// Lesani/xshell#128: from a Daemon with `term.size.desktop`, the sink learns the PTY size
+    /// from the attach `res` and from every `term.size` after it, in wire order with the output.
+    #[test]
+    fn term_size_reaches_the_sink() {
+        let sh = shared();
+        let t = Uuid::new_v4();
+        let mut peer = connect_capable(
+            &sh,
+            vec![info(t)],
+            &[xshell_protocol::cap::TERM_SIZE_DESKTOP],
+        );
+        let h = handle(&sh);
+        let sink = Arc::new(VecSink::default());
+        let (w, rx) = res_slot();
+        h.term_attach(t, sink.clone(), w);
+        let id = peer.expect("term.attach")["id"].as_u64().unwrap();
+        let mut b = res_frame(id, Ok(json!({"exitCode": null, "cols": 120, "rows": 40})));
+        b.extend(out_frame(t, b"abc"));
+        b.extend(msg_frame(&ServerMsg::TermSize {
+            terminal: t,
+            cols: 80,
+            rows: 20,
+        }));
+        b.extend(msg_frame(&ServerMsg::TermSize {
+            terminal: Uuid::new_v4(),
+            cols: 1,
+            rows: 1,
+        }));
+        b.extend(out_frame(t, b"done"));
+        peer.write(&b);
+        rx.recv_timeout(T5).unwrap().unwrap();
+        sink.wait_text("done");
+        assert_eq!(
+            sink.sizes.lock().unwrap().as_slice(),
+            &[(120, 40), (80, 20)]
+        );
+    }
+
+    /// A Daemon without the capability: the size in its attach `res` is not taken as known
+    /// (no notice would follow a change), so the sink hears nothing.
+    #[test]
+    fn no_term_size_from_a_daemon_without_the_capability() {
+        let sh = shared();
+        let t = Uuid::new_v4();
+        let mut peer = connect_capable(&sh, vec![info(t)], &[]);
+        let h = handle(&sh);
+        let sink = Arc::new(VecSink::default());
+        let (w, rx) = res_slot();
+        h.term_attach(t, sink.clone(), w);
+        let id = peer.expect("term.attach")["id"].as_u64().unwrap();
+        let mut b = res_frame(id, Ok(json!({"exitCode": null, "cols": 120, "rows": 40})));
+        b.extend(out_frame(t, b"done"));
+        peer.write(&b);
+        rx.recv_timeout(T5).unwrap().unwrap();
+        sink.wait_text("done");
+        assert!(sink.sizes.lock().unwrap().is_empty());
     }
 
     #[test]

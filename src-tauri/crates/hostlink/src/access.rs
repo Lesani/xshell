@@ -92,6 +92,18 @@ impl HostAccess {
             Self::Broker(h) => h.term_input(terminal, data, observed, target),
         }
     }
+    /// An emulator's own answer: no interaction, no size ([`HostHandle::access_term_reply`]).
+    pub fn term_reply(
+        &self,
+        terminal: Uuid,
+        data: String,
+        target: Option<InputTarget>,
+    ) -> Result<(), HostError> {
+        match self {
+            Self::Direct(h) => h.access_term_reply(h.direct_viewer(), terminal, data, target),
+            Self::Broker(h) => h.term_reply(terminal, data, target),
+        }
+    }
     pub fn term_resize(&self, terminal: Uuid, cols: u16, rows: u16) -> Result<(), HostError> {
         match self {
             Self::Direct(h) => h

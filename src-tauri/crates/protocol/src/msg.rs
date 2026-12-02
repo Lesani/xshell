@@ -78,6 +78,14 @@ pub enum ClientMsg {
         )]
         handled_completion_id: Option<Uuid>,
     },
+    /// Bytes the sender's terminal emulator wrote by itself in answer to the program (a
+    /// cursor-position report, device attributes, a focus report). The Daemon handles them
+    /// exactly like `term.input`, Permission Prompts included (the same classification decides
+    /// whether they may answer one), except that they never take the Terminal's size
+    /// (capability [`crate::cap::TERM_REPLY`]). The bytes are not checked: the size is no
+    /// protection, as a sender that may type may take it by typing. Sent without an `id`.
+    #[serde(rename = "term.reply")]
+    TermReply { terminal: Uuid, data: String },
     /// Best-effort shared handling of the exact observed completion, without input or resize.
     #[serde(rename = "term.input-handled", rename_all = "camelCase")]
     TermInputHandled { terminal: Uuid, completion_id: Uuid },
@@ -850,6 +858,7 @@ const CLIENT_TYPES: &[&str] = &[
     "term.attach",
     "term.detach",
     "term.input",
+    "term.reply",
     "term.input-handled",
     "term.attended",
     "term.resize",
@@ -1828,6 +1837,64 @@ mod tests {
                 t: "term.size".into()
             }
         );
+    }
+
+    /// `term.reply` (review of Lesani/xshell#127): an emulator's own answer, golden; an older
+    /// Daemon reports the type as unknown (a per-message error), never a broken connection.
+    #[test]
+    fn term_reply_golden() {
+        assert_eq!(crate::cap::TERM_REPLY, "term.reply");
+        assert!(crate::CAPABILITIES.contains(&crate::cap::TERM_REPLY));
+        let id = Uuid::parse_str("00000000-0000-0000-0000-000000000007").unwrap();
+        let m = ClientMsg::TermReply {
+            terminal: id,
+            data: "\u{1b}[1;1R".into(),
+        };
+        let b = body(encode_msg(&m, None).unwrap());
+        assert_eq!(
+            String::from_utf8(b.clone()).unwrap(),
+            r#"{"t":"term.reply","terminal":"00000000-0000-0000-0000-000000000007","data":"\u001b[1;1R"}"#
+        );
+        assert_eq!(decode_inbound(&b).unwrap().msg, m);
+        let (v, t, id) = split(&b).unwrap();
+        let older: Vec<&str> = CLIENT_TYPES
+            .iter()
+            .copied()
+            .filter(|t| *t != "term.reply")
+            .collect();
+        assert!(matches!(
+            typed::<ClientMsg>(v, t, id, &older),
+            Err(DecodeError::UnknownType { .. })
+        ));
+    }
+
+    /// Lesani/xshell#128: a Desktop opts in to `term.size` by listing the capability in its
+    /// own `hello` (the Daemon lists it when it sends them). The hello with it, golden; and
+    /// the hello of an older Desktop or Daemon, without it, still decodes.
+    #[test]
+    fn term_size_desktop_capability_golden() {
+        assert_eq!(crate::cap::TERM_SIZE_DESKTOP, "term.size.desktop");
+        assert!(crate::CAPABILITIES.contains(&crate::cap::TERM_SIZE_DESKTOP));
+        let h = ClientMsg::Hello(Hello {
+            protocol: ProtocolRange { min: 1, max: 1 },
+            version: "1.6.0".into(),
+            capabilities: vec!["term".into(), crate::cap::TERM_SIZE_DESKTOP.into()],
+            build: None,
+        });
+        let b = body(encode_msg(&h, None).unwrap());
+        assert_eq!(
+            String::from_utf8(b.clone()).unwrap(),
+            r#"{"t":"hello","protocol":{"min":1,"max":1},"version":"1.6.0","capabilities":["term","term.size.desktop"]}"#
+        );
+        assert_eq!(decode_inbound(&b).unwrap().msg, h);
+        let old: Hello = serde_json::from_str(
+            r#"{"protocol":{"min":1,"max":1},"version":"1.6.0-rjw.12","capabilities":["term","term.mobile"]}"#,
+        )
+        .unwrap();
+        assert!(!old
+            .capabilities
+            .iter()
+            .any(|c| c == crate::cap::TERM_SIZE_DESKTOP));
     }
 
     fn info_with(status: Option<AgentStatus>) -> TerminalInfo {

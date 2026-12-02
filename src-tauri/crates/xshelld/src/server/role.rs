@@ -211,6 +211,7 @@ pub(crate) fn check(role: Role, ctx: &HostCtx, msg: &ClientMsg) -> Result<(), St
         ClientMsg::TermAttach { .. }
         | ClientMsg::TermDetach { .. }
         | ClientMsg::TermInput { .. }
+        | ClientMsg::TermReply { .. }
         | ClientMsg::TermResize { .. }
         | ClientMsg::TermClose { .. }
         | ClientMsg::TermRelaunch { .. } => Ok(()),

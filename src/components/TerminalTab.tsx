@@ -23,6 +23,8 @@ import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
+import { trackUserInput } from "../tabs/emulatorReplies";
+import { MIN_FOLLOW_FONT, SizeFollower, fitGrid, followFontSize, letterbox, sameSize, type Box, type Size } from "../tabs/terminalSize";
 import { GitBranch, ArrowUp, ArrowDown, RefreshCw, ChevronRight, ChevronDown, Plus, Minus, History, GitFork, Pencil, X as XIcon, Check, Search, AlertTriangle, Cloud, FolderTree, FileDiff, RotateCcw, ShieldOff } from "lucide-react";
 import { FileExplorerPanel, DRAG_PATH_MIME } from "./FileExplorerPanel";
 import { fileIconUrl, plainFolderIconUrl } from "../lib/fileIcons";
@@ -155,6 +157,9 @@ interface TerminalTabProps {
   tab: Tab;
   observedCompletionId?: string;
   isActive: boolean;
+  // The Desktop window has focus (and is not minimised). With `isActive`, it makes this Tab
+  // take its Daemon Terminal's size (#127).
+  windowForeground?: boolean;
   gitLazyPolling: boolean;
   gitChangesTree: boolean;
   rightPanel: RightPanel;
@@ -231,10 +236,14 @@ const DEFAULT_PANEL = 280;
 // panel is dragged to its widest, so it can cover most of the terminal but stay usable.
 const PANEL_EDGE_RESERVE = 140; // = the CSS max-width reserve on .terminal-side-panel
 
-export function TerminalTab({ tab, observedCompletionId, isActive, gitLazyPolling, gitChangesTree, rightPanel, onRightPanelChange, terminalBgColor, defaultFontSize, defaultShellId, fullscreenRendering, forceSyncOutput, webglRendering, terminalFontWeight, eagerInit, theme, projectEncodedName, showTerminalHeaderStats, onBranchSwitch, onSkipPermissionsChange, onCloseDeparted }: TerminalTabProps) {
+export function TerminalTab({ tab, observedCompletionId, isActive, windowForeground, gitLazyPolling, gitChangesTree, rightPanel, onRightPanelChange, terminalBgColor, defaultFontSize, defaultShellId, fullscreenRendering, forceSyncOutput, webglRendering, terminalFontWeight, eagerInit, theme, projectEncodedName, showTerminalHeaderStats, onBranchSwitch, onSkipPermissionsChange, onCloseDeparted }: TerminalTabProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const terminalRef = useRef<Terminal | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
+  // #127/#128: lays the xterm out for the Terminal's size (own fit, or the size another
+  // connection holds, scaled with bands) and claims the size for this Desktop.
+  const layoutRef = useRef<() => void>(() => {});
+  const claimSizeRef = useRef<() => void>(() => {});
   const webglAddonRef = useRef<WebglAddon | null>(null);
   const [_error, setError] = useState<string | null>(null);
   const tabRef = useRef(tab);
@@ -252,6 +261,8 @@ export function TerminalTab({ tab, observedCompletionId, isActive, gitLazyPollin
   useEffect(() => { rebindTransportRef.current?.(); }, [tab.host]);
   const startOptsRef = useRef<StartOptions | null>(null);
   const isActiveRef = useRef(isActive);
+  const windowForegroundRef = useRef(!!windowForeground);
+  windowForegroundRef.current = !!windowForeground;
   useEffect(() => { isActiveRef.current = isActive; }, [isActive]);
   // Daemon Tabs (Remote, and Local on "local"): Host Status drives the overlays; the live
   // list carries the exit code.
@@ -365,7 +376,7 @@ export function TerminalTab({ tab, observedCompletionId, isActive, gitLazyPollin
     fontSizeRef.current = clamped;
     if (terminalRef.current) {
       terminalRef.current.options.fontSize = clamped;
-      requestAnimationFrame(() => fitAddonRef.current?.fit());
+      requestAnimationFrame(() => layoutRef.current());
     }
     if (save) saveZoom(tabRef.current.id, clamped);
   }, []);
@@ -521,9 +532,14 @@ export function TerminalTab({ tab, observedCompletionId, isActive, gitLazyPollin
     const abort = new AbortController();
     const signal = abort.signal;
     // The Terminal's output sink, registered before anything starts.
+    // Set below, once the size layout exists (#128).
+    let onPtySize: (cols: number, rows: number) => void = () => {};
+    let onPtyReset: () => void = () => {};
+    const userInput = trackUserInput(term);
     const conn: MountedTerminal = mountTerminal(tabRef.current, {
       // RIS must share xterm's write queue: synchronous reset leaves queued bytes/parser state.
-      reset: () => term.write(new Uint8Array([0x1b, 0x63])),
+      reset: () => { onPtyReset(); term.write(new Uint8Array([0x1b, 0x63])); },
+      size: (cols, rows) => onPtySize(cols, rows),
       data: (bytes) => {
         if (!sawFirstOutputRef.current) {
           sawFirstOutputRef.current = true;
@@ -546,8 +562,178 @@ export function TerminalTab({ tab, observedCompletionId, isActive, gitLazyPollin
     const remoteHost = daemonHost(tabRef.current);
     let selectedHost = remoteHost ? registry.resolveAlias(remoteHost) : null;
     let inputDisposable: { dispose(): void } | null = null;
-    let resizeDisposable: { dispose(): void } | null = null;
     let resizeTimer: number | undefined;
+
+    // ── Size (#127, #128) ──────────────────────────────────────────────
+    // A Daemon Terminal's size follows the connection that last typed or sized its view. The
+    // own fit size is what this pane fits at the user's font size.
+    // Parser grid: once the Daemon reports the PTY size (`term.size.desktop`), xterm's cols/rows
+    // are that size, from the reported point of the output on, also while the Tab is hidden
+    // and while a claim of this Tab is on its way: output is drawn at the grid it was written
+    // for, never reflowed. Unknown (older Daemon, local PTY): the own fit size, as before.
+    // Visible layout: a grid other than the own fit is drawn with a smaller font so it fits,
+    // centred with bands; one that does not fit even at the smallest font scrolls. A smaller
+    // font, not a CSS scale: xterm maps mouse positions to cells from the element's screen
+    // position and its unscaled cell size, so a scale would put clicks and selections on the
+    // wrong cells; a translate (and scrolling) keeps them right.
+    const follower = new SizeFollower();
+    const containerEl = containerRef.current;
+    // The grid xterm started at: the parser's fallback before any own fit was measured.
+    const initialGrid: Size = { cols: term.cols, rows: term.rows };
+    let resizeArmed = false; // the backend started: own size changes are sent
+    let lastOwn: Size | null = null;
+    let following = false;
+    let settleTimer: number | undefined;
+    let ownCell: { font: number; cell: Box } | null = null;
+    // Bumped by every size notice and claim: a delayed bootstrap resize never overrides one.
+    let sizeEvents = 0;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const core = () => (term as any)._core;
+    const cellBox = (): Box | null => {
+      const c = core()?._renderService?.dimensions?.css?.cell;
+      return c && c.width > 0 && c.height > 0 ? { width: c.width, height: c.height } : null;
+    };
+    const scrollbar = (): number => term.options.scrollback === 0 ? 0 : (core()?.viewport?.scrollBarWidth ?? 0);
+    const px = (v: string) => parseInt(v) || 0;
+    // The pane as xterm's FitAddon measures it, so the own fit size is exactly today's.
+    const fitPane = (): Box | null => {
+      const el = term.element, parent = el?.parentElement;
+      if (!el || !parent || parent.offsetWidth === 0 || parent.offsetHeight === 0) return null;
+      const ps = window.getComputedStyle(parent), es = window.getComputedStyle(el);
+      return { width: Math.max(0, px(ps.width)) - px(es.paddingLeft) - px(es.paddingRight), height: px(ps.height) - px(es.paddingTop) - px(es.paddingBottom) };
+    };
+    // The content box the followed grid is centred in.
+    const contentPane = (): Box | null => {
+      if (!containerEl || containerEl.offsetWidth === 0) return null;
+      const cs = window.getComputedStyle(containerEl);
+      return { width: containerEl.clientWidth - px(cs.paddingLeft) - px(cs.paddingRight), height: containerEl.clientHeight - px(cs.paddingTop) - px(cs.paddingBottom) };
+    };
+    const ownFit = (): Size | null => {
+      const pane = fitPane();
+      if (!pane) return null;
+      const font = fontSizeRef.current;
+      if (term.options.fontSize === font) {
+        const c = cellBox();
+        if (c) ownCell = { font, cell: c };
+      } else if (!ownCell || ownCell.font !== font) {
+        term.options.fontSize = font; // measured at once; the follow layout sets it again
+        const c = cellBox();
+        if (!c) return null;
+        ownCell = { font, cell: c };
+      }
+      return ownCell ? fitGrid(pane, ownCell.cell, scrollbar()) : null;
+    };
+    // The parser grid; never sends anything.
+    const applyGrid = (size: Size | null) => {
+      if (size && (term.cols !== size.cols || term.rows !== size.rows)) {
+        core()?._renderService?.clear?.();
+        term.resize(size.cols, size.rows);
+      }
+    };
+    const clearFollow = () => {
+      const el = term.element;
+      if (el) { el.style.width = ""; el.style.height = ""; el.style.transform = ""; }
+      containerEl?.classList.remove("terminal-size-follow", "terminal-size-claiming", "terminal-size-scroll-x", "terminal-size-scroll-y");
+    };
+    const showOwn = () => {
+      if (following) { following = false; clearFollow(); }
+      if (term.options.fontSize !== fontSizeRef.current) term.options.fontSize = fontSizeRef.current;
+    };
+    const showFollow = (size: Size, claiming: boolean) => {
+      const pane = contentPane(), el = term.element;
+      if (!pane || !el || !ownCell) return;
+      following = true;
+      containerEl?.classList.add("terminal-size-follow");
+      // While this Tab's own claim travels, no hatched bands (they would only flash).
+      containerEl?.classList.toggle("terminal-size-claiming", claiming);
+      const sb = scrollbar();
+      let font = followFontSize(size, pane, ownCell.cell, fontSizeRef.current, sb);
+      if (term.options.fontSize !== font) term.options.fontSize = font;
+      // Cells do not scale exactly with the font: step down until the grid fits.
+      for (let i = 0; i < 16 && font > MIN_FOLLOW_FONT; i++) {
+        const c = cellBox();
+        if (!c || (size.cols * c.width + sb <= pane.width && size.rows * c.height <= pane.height)) break;
+        font = Math.max(MIN_FOLLOW_FONT, font - 0.25);
+        term.options.fontSize = font;
+      }
+      const c = cellBox();
+      if (!c) return;
+      const drawn = { width: Math.ceil(size.cols * c.width + sb), height: Math.ceil(size.rows * c.height) };
+      const at = letterbox(drawn, pane);
+      // Too large even at the smallest font: the pane scrolls over the whole grid.
+      containerEl?.classList.toggle("terminal-size-scroll-x", at.scrollX);
+      containerEl?.classList.toggle("terminal-size-scroll-y", at.scrollY);
+      el.style.width = `${drawn.width}px`;
+      el.style.height = `${drawn.height}px`;
+      el.style.transform = `translate(${at.x}px, ${at.y}px)`;
+    };
+    // Send the own size once the size settles (a drag of the window or a splitter sends one).
+    const scheduleResize = () => {
+      if (resizeTimer) window.clearTimeout(resizeTimer);
+      resizeTimer = window.setTimeout(() => {
+        resizeTimer = undefined;
+        if (lastOwn) resizeTerminal(tabRef.current, lastOwn.cols, lastOwn.rows);
+      }, 150);
+    };
+    const layout = () => {
+      if (signal.aborted) return;
+      const own = ownFit();
+      if (!own) {
+        // Hidden: nothing to measure or send. The parser takes the reported grid, or, when the
+        // size is unknown, the last own fit this pane measured (else the starting grid).
+        applyGrid(follower.grid(lastOwn ?? initialGrid));
+        return;
+      }
+      const now = performance.now();
+      const first = lastOwn === null;
+      const changed = !first && !sameSize(own, lastOwn);
+      lastOwn = own;
+      if (resizeArmed && (changed || (first && !remoteHost))) {
+        // This Tab's own size changed (window, splitter, zoom): it takes the size. A local PTY
+        // started while hidden gets its first real fit too.
+        if (remoteHost) { follower.claimed(own, now); sizeEvents++; }
+        scheduleResize();
+      }
+      applyGrid(follower.grid(own));
+      const mode = follower.mode(own);
+      if (mode.kind === "own") showOwn();
+      else showFollow(mode.size, follower.claiming(now));
+      if (settleTimer) window.clearTimeout(settleTimer);
+      settleTimer = undefined;
+      const at = follower.settlesAt(now);
+      if (at !== null) settleTimer = window.setTimeout(layout, Math.max(0, at - now) + 5);
+    };
+    layoutRef.current = layout;
+    // #127: take the size for this Desktop with one `term.resize` of the own fit size, even
+    // when it did not change. Never from a hidden Tab, before the Terminal started, or when
+    // the PTY already has this size.
+    const claimSize = () => {
+      if (!remoteHost || !resizeArmed || signal.aborted || document.visibilityState !== "visible") return;
+      const own = ownFit();
+      if (!own) return;
+      const now = performance.now();
+      if (!follower.shouldClaim(own, now)) return;
+      follower.claimed(own, now);
+      sizeEvents++;
+      if (resizeTimer) { window.clearTimeout(resizeTimer); resizeTimer = undefined; }
+      lastOwn = own;
+      resizeTerminal(tabRef.current, own.cols, own.rows);
+      layout();
+    };
+    claimSizeRef.current = claimSize;
+    // The PTY size from the Daemon, at its place in the output: queued behind what xterm has
+    // not parsed yet, so earlier output lands at the earlier grid and later output at this
+    // one, hidden or not. 0×0: unknown again (a new link; its Daemon may send no sizes).
+    onPtySize = (cols, rows) => {
+      term.write(new Uint8Array(0), () => {
+        sizeEvents++;
+        if (cols === 0 || rows === 0) follower.forget();
+        else follower.notice({ cols, rows });
+        layout();
+      });
+    };
+    // A resync attaches again: that attach reports the size anew.
+    onPtyReset = () => { follower.forget(); };
 
     Promise.all([loadZoom(tabRef.current.id, defaultFontSizeRef.current), ensureMonoFontsLoaded()]).then(async ([size]) => {
       if (signal.aborted) return;
@@ -565,7 +751,7 @@ export function TerminalTab({ tab, observedCompletionId, isActive, gitLazyPollin
           // One extra rAF lets any pending flex/layout work flush before we measure.
           requestAnimationFrame(() => {
             if (signal.aborted) return;
-            fitAddon.fit();
+            layout();
             spawnBackend(term, fitAddon);
           });
         } else if (eagerInit) {
@@ -584,12 +770,12 @@ export function TerminalTab({ tab, observedCompletionId, isActive, gitLazyPollin
     });
 
     const resizeObserver = new ResizeObserver(() => {
-      requestAnimationFrame(() => fitAddon.fit());
+      requestAnimationFrame(() => layout());
     });
     resizeObserver.observe(containerRef.current);
 
     const intersectionObserver = new IntersectionObserver((entries) => {
-      if (entries[0]?.isIntersecting) requestAnimationFrame(() => { fitAddon.fit(); term.focus(); });
+      if (entries[0]?.isIntersecting) requestAnimationFrame(() => { layout(); term.focus(); });
     });
     intersectionObserver.observe(containerRef.current);
 
@@ -605,33 +791,51 @@ export function TerminalTab({ tab, observedCompletionId, isActive, gitLazyPollin
       pasteFromClipboard();
     };
     containerRef.current.addEventListener("contextmenu", onContextMenu);
+    // #127: a click into the Tab takes the size (capture: before xterm handles it).
+    // Not a press on a scrollbar: the whole-grid fallback's (the container while it scrolls)
+    // or xterm's scrollback one (its viewport). Looking around never takes the size.
+    const onPointerDownClaim = (ev: MouseEvent) => {
+      const t = ev.target as Element | null;
+      if (t === containerEl && (containerEl?.classList.contains("terminal-size-scroll-x") || containerEl?.classList.contains("terminal-size-scroll-y"))) return;
+      if (t?.classList?.contains("xterm-viewport")) return;
+      claimSize();
+    };
+    containerRef.current.addEventListener("mousedown", onPointerDownClaim, true);
 
     async function spawnBackend(term: Terminal, _fitAddon: FitAddon) {
       if (!inputDisposable) inputDisposable = term.onData((data) => {
+        // First, before anything may return: whether this is the person's input.
+        const user = userInput.consume();
         // Remote Terminal while its Host is not usable: input is dropped, with a hint.
         const inputHost = pasteAction ? daemonHost(pasteAction) : daemonHost(tabRef.current);
-        if (inputHost && (!registry.isUsable(inputHost) || (!!tabRef.current.terminal && remoteTerminals.inputBlocked(tabRef.current.terminal, inputHost)))) { flashInputPaused(); return; }
+        if (inputHost && (!registry.isUsable(inputHost) || (!!tabRef.current.terminal && remoteTerminals.inputBlocked(tabRef.current.terminal, inputHost)))) { if (user) flashInputPaused(); return; }
+        // What xterm answered by itself (a cursor-position report, device attributes) is no
+        // interaction: it reaches the program without taking the size (#127 review).
+        if (!user) {
+          writeTerminalInput(pasteAction ?? captureTerminalInput(tabRef.current, null), data, true);
+          return;
+        }
+        // Typing takes the size; while another connection's size shows, send this Tab's own
+        // size first so the Daemon applies the current one.
+        if (following) claimSize();
         if (pasteAction) writeTerminalInput(pasteAction, data);
         else writeTerminal(tabRef.current, data, observedCompletionRef.current);
       });
 
       // Debounce the PTY resize (SIGWINCH). xterm reflows visually on every fit(), but Claude
       // (Ink) does a FULL redraw on each SIGWINCH — so firing one per animation frame while the
-      // user drags the git-panel splitter or resizes the window causes a redraw storm. We let
-      // fit() reflow xterm live for instant feedback, but coalesce the actual PTY resize to a
-      // single call ~150ms after the drag settles.
-      if (!resizeDisposable) resizeDisposable = term.onResize(({ cols, rows }) => {
-        if (resizeTimer) window.clearTimeout(resizeTimer);
-        resizeTimer = window.setTimeout(() => {
-          resizeTimer = undefined;
-          resizeTerminal(tabRef.current, cols, rows);
-        }, 150);
-      });
+      // user drags the git-panel splitter or resizes the window causes a redraw storm. `layout`
+      // reflows xterm live for instant feedback, but coalesces the actual PTY resize to a single
+      // call ~150ms after the drag settles. A followed size (#128) is never sent.
+      resizeArmed = true;
 
       try {
         const shell = localShellOptions(tabRef.current, defaultShellId);
-        const opts: StartOptions = { cols: term.cols, rows: term.rows, ...shell, fullscreenRendering, forceSyncOutput };
+        const own = lastOwn ?? { cols: term.cols, rows: term.rows };
+        const opts: StartOptions = { cols: own.cols, rows: own.rows, ...shell, fullscreenRendering, forceSyncOutput };
         startOptsRef.current = opts;
+        // Size notices and claims from here on win over the bootstrap resize below.
+        const bootstrap = sizeEvents;
         // A remote start that failed for a connection reason waits for the Host and retries.
         let r: Awaited<ReturnType<MountedTerminal["start"]>>;
         if (daemonHost(tabRef.current)) {
@@ -653,11 +857,20 @@ export function TerminalTab({ tab, observedCompletionId, isActive, gitLazyPollin
         // dimensions haven't changed (in which case onResize wouldn't fire on its own).
         // A remote Terminal's size follows the last Desktop that touched it, so a hidden
         // remote tab never sends it (it would steal the size from another Desktop).
+        // For a Daemon Terminal only one this Tab has just opened, in its active pane of a
+        // focused, visible window, and only while nothing has sized it since: an attach to an
+        // existing Terminal is passive and never takes the size (#127 review).
+        const opened = !!r && typeof r === "object" && "kind" in r && r.kind === "opened";
         setTimeout(() => {
-          if (!terminalRef.current || !fitAddonRef.current || signal.aborted) return;
-          if (remoteHost && !isActiveRef.current) return;
-          fitAddonRef.current.fit();
-          resizeTerminal(tabRef.current, terminalRef.current.cols, terminalRef.current.rows);
+          if (!terminalRef.current || signal.aborted) return;
+          if (remoteHost && !(opened && isActiveRef.current && windowForegroundRef.current
+            && document.visibilityState === "visible" && sizeEvents === bootstrap)) return;
+          layout();
+          const own = lastOwn;
+          if (!own) return;
+          if (remoteHost) { follower.claimed(own, performance.now()); sizeEvents++; }
+          resizeTerminal(tabRef.current, own.cols, own.rows);
+          layout();
         }, 250);
       } catch (err) {
         if (signal.aborted) return;
@@ -694,8 +907,12 @@ export function TerminalTab({ tab, observedCompletionId, isActive, gitLazyPollin
         return;
       }
       selectedHost = registry.resolveAlias(host);
-      const opts = { ...startOptsRef.current, cols: term.cols, rows: term.rows };
-      registry.waitUsable(host, signal).then(() => conn.reattach(opts, signal)).catch(() => {});
+      // The new attach reports the size again (if that Daemon takes `term.size.desktop`);
+      // without a report the Tab goes back to its own size.
+      follower.forget();
+      const own = lastOwn ?? { cols: term.cols, rows: term.rows };
+      const opts = { ...startOptsRef.current, cols: own.cols, rows: own.rows };
+      registry.waitUsable(host, signal).then(() => conn.reattach(opts, signal)).then(() => { window.setTimeout(layout, 300); }).catch(() => {});
     };
     rebindTransportRef.current = reattach;
     const matches = (h: string) => {
@@ -707,10 +924,13 @@ export function TerminalTab({ tab, observedCompletionId, isActive, gitLazyPollin
       if (matches(h) && ((tabRef.current.terminal && (remoteTerminals.hasIdentityRebind(tabRef.current.terminal) || remoteTerminals.needsResync(tabRef.current.terminal))) || registry.resolveAlias(h) !== selectedHost)) reattach();
     }) : null;
 
-    const containerEl = containerRef.current;
     return () => {
       resizeObserver.disconnect();
       intersectionObserver.disconnect();
+      containerEl?.removeEventListener("mousedown", onPointerDownClaim, true);
+      layoutRef.current = () => {};
+      claimSizeRef.current = () => {};
+      if (settleTimer) window.clearTimeout(settleTimer);
       containerEl?.removeEventListener("contextmenu", onContextMenu);
       containerEl?.removeEventListener("wheel", onWheel);
       abort.abort();
@@ -719,7 +939,7 @@ export function TerminalTab({ tab, observedCompletionId, isActive, gitLazyPollin
       rebindTransportRef.current = null;
       if (resizeTimer) window.clearTimeout(resizeTimer);
       inputDisposable?.dispose();
-      resizeDisposable?.dispose();
+      userInput.dispose();
       // Local: close the PTY. Remote: close the Terminal if the user closed the Tab, else
       // just detach — losing a Tab ends nothing on the Host.
       conn.end();
@@ -764,9 +984,13 @@ export function TerminalTab({ tab, observedCompletionId, isActive, gitLazyPollin
 
   // Refit terminal whenever either side panel opens/closes or the shared width changes
   useEffect(() => {
-    if (!fitAddonRef.current) return;
-    requestAnimationFrame(() => fitAddonRef.current?.fit());
+    requestAnimationFrame(() => layoutRef.current());
   }, [showGitPanel, showFilePanel, gitPanelWidth]);
+
+  // #127: switching to this Tab, or focusing the window while it shows, takes the size.
+  useEffect(() => {
+    if (isActive && windowForeground) claimSizeRef.current();
+  }, [isActive, windowForeground]);
 
   // Live-update the full xterm palette whenever the app theme or the user's bg-override
   // changes. Using `paletteFor` keeps the brand-relative colors (cursor, ANSI) consistent

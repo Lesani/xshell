@@ -687,11 +687,21 @@ impl Client {
 
     /// [`Client::in_process`], waiting up to `timeout` for each message.
     pub fn in_process_within(srv: &ServerHandle, role: Role, timeout: Duration) -> Client {
+        Self::in_process_offering(srv, role, timeout, &[])
+    }
+
+    /// [`Client::in_process_within`] whose hello also lists `caps`.
+    pub fn in_process_offering(
+        srv: &ServerHandle,
+        role: Role,
+        timeout: Duration,
+        caps: &[&str],
+    ) -> Client {
         let s = srv.connect_in_process(role).unwrap();
         let mut c = Client::from_io(s.try_clone().unwrap(), s.try_clone().unwrap());
         c._keep = Some(s);
         c.timeout = timeout;
-        c.hello(range(1, 1));
+        c.hello_offering(range(1, 1), caps);
         c
     }
 
@@ -845,6 +855,17 @@ impl Client {
 
     pub fn hello(&mut self, r: ProtocolRange) -> (Hello, Vec<TerminalInfo>) {
         self.hello_with(r, &["call", "term"])
+    }
+
+    /// The hello with `caps` listed after `call` and `term`.
+    pub fn hello_offering(
+        &mut self,
+        r: ProtocolRange,
+        caps: &[&str],
+    ) -> (Hello, Vec<TerminalInfo>) {
+        let mut all = vec!["call", "term"];
+        all.extend_from_slice(caps);
+        self.hello_with(r, &all)
     }
 
     /// [`Client::hello`], listing `caps` as this client's capabilities.

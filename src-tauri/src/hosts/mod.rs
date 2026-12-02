@@ -700,18 +700,63 @@ pub struct RemoteExit {
     pub bytes: u64,
 }
 
+/// The size channel's payload (Lesani/xshell#128): the Terminal's PTY size plus how many
+/// bytes `on_data` carried before it, so the frontend resizes at that point of the output.
+/// `0×0`: the size is unknown again (a new link; its Daemon may send none).
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemoteSize {
+    pub cols: u16,
+    pub rows: u16,
+    pub bytes: u64,
+}
+
 pub struct ChannelSink {
     pub data: Channel<Response>,
     pub exit: Channel<RemoteExit>,
     pub resync: Option<Channel<()>>,
+    /// `None` from a frontend that does not take sizes.
+    pub size: Option<Channel<RemoteSize>>,
+    /// Bytes sent on `data` so far: the watermark of a size.
+    pub sent: std::sync::atomic::AtomicU64,
+}
+
+impl ChannelSink {
+    pub fn new(
+        data: Channel<Response>,
+        exit: Channel<RemoteExit>,
+        resync: Option<Channel<()>>,
+        size: Option<Channel<RemoteSize>>,
+    ) -> Self {
+        Self {
+            data,
+            exit,
+            resync,
+            size,
+            sent: Default::default(),
+        }
+    }
 }
 
 impl TermSink for ChannelSink {
     fn data(&self, bytes: &[u8]) -> bool {
-        self.data.send(Response::new(bytes.to_vec())).is_ok()
+        let ok = self.data.send(Response::new(bytes.to_vec())).is_ok();
+        if ok {
+            self.sent
+                .fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::SeqCst);
+        }
+        ok
     }
     fn exit(&self, code: i32, bytes: u64) {
         let _ = self.exit.send(RemoteExit { code, bytes });
+    }
+    fn generation_reset(&self) {
+        self.size(0, 0);
+    }
+    fn size(&self, cols: u16, rows: u16) {
+        if let Some(channel) = &self.size {
+            let bytes = self.sent.load(std::sync::atomic::Ordering::SeqCst);
+            let _ = channel.send(RemoteSize { cols, rows, bytes });
+        }
     }
     fn resync_required(&self) {
         if let Some(channel) = &self.resync {
@@ -799,16 +844,18 @@ mod channel_sink_tests {
                 Ok(())
             }
         };
-        let first = ChannelSink {
-            data: Channel::new(channel("data")),
-            exit: Channel::new(channel("exit")),
-            resync: Some(Channel::new(channel("resync"))),
-        };
-        let other = ChannelSink {
-            data: Channel::new(channel("other-data")),
-            exit: Channel::new(channel("other-exit")),
-            resync: Some(Channel::new(channel("other-resync"))),
-        };
+        let first = ChannelSink::new(
+            Channel::new(channel("data")),
+            Channel::new(channel("exit")),
+            Some(Channel::new(channel("resync"))),
+            None,
+        );
+        let other = ChannelSink::new(
+            Channel::new(channel("other-data")),
+            Channel::new(channel("other-exit")),
+            Some(Channel::new(channel("other-resync"))),
+            None,
+        );
         let sink: &dyn TermSink = &first;
         assert!(sink.data(&[0, 128, 255]));
         sink.resync_required();
@@ -837,12 +884,63 @@ mod channel_sink_tests {
 
     #[test]
     fn older_callers_may_omit_the_resync_channel() {
-        let sink = ChannelSink {
-            data: Channel::new(|_| panic!("resync must not fabricate data")),
-            exit: Channel::new(|_| panic!("resync must not fabricate exit")),
-            resync: None,
-        };
+        let sink = ChannelSink::new(
+            Channel::new(|_| panic!("resync must not fabricate data")),
+            Channel::new(|_| panic!("resync must not fabricate exit")),
+            None,
+            None,
+        );
         sink.resync_required();
+        // Nor the size channel: a size is then dropped.
+        sink.size(80, 24);
+    }
+
+    /// Lesani/xshell#128: a size carries the bytes `data` sent before it.
+    #[test]
+    fn size_carries_its_data_watermark() {
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let messages_handle = messages.clone();
+        let channel = |name: &'static str| {
+            let messages = messages.clone();
+            move |body| {
+                messages.lock().unwrap().push((name, body));
+                Ok(())
+            }
+        };
+        let sink = ChannelSink::new(
+            Channel::new(channel("data")),
+            Channel::new(channel("exit")),
+            None,
+            Some(Channel::new(channel("size"))),
+        );
+        sink.size(120, 40);
+        assert!(sink.data(b"hello"));
+        sink.size(80, 20);
+        let messages = messages.lock().unwrap();
+        let sizes: Vec<serde_json::Value> = messages
+            .iter()
+            .filter(|(n, _)| *n == "size")
+            .map(|(_, b)| match b {
+                InvokeResponseBody::Json(body) => serde_json::from_str(body).unwrap(),
+                _ => panic!("size is JSON"),
+            })
+            .collect();
+        assert_eq!(
+            sizes,
+            vec![
+                serde_json::json!({"cols": 120, "rows": 40, "bytes": 0}),
+                serde_json::json!({"cols": 80, "rows": 20, "bytes": 5}),
+            ]
+        );
+        drop(messages);
+        // A new link: the size is unknown until its attach tells it.
+        sink.generation_reset();
+        let messages = messages_handle.lock().unwrap();
+        let last = messages.last().unwrap();
+        assert_eq!(last.0, "size");
+        assert!(
+            matches!(&last.1, InvokeResponseBody::Json(b) if serde_json::from_str::<serde_json::Value>(b).unwrap() == serde_json::json!({"cols": 0, "rows": 0, "bytes": 5}))
+        );
     }
 }
 

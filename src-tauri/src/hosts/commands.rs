@@ -234,6 +234,7 @@ pub async fn host_term_open(
     on_exit: Channel<RemoteExit>,
     on_resync: Option<JavaScriptChannelId>,
     adopt: Option<bool>,
+    on_size: Option<JavaScriptChannelId>,
 ) -> Result<OpenResult, HostError> {
     let h = handle(&state, &host)?;
     // `adopt`: answer the Terminal that already runs this agent session instead of a refusal
@@ -247,11 +248,12 @@ pub async fn host_term_open(
         first_message: None,
         adopt_existing: adopt.unwrap_or(false),
     };
-    let sink = Arc::new(ChannelSink {
-        data: on_data,
-        exit: on_exit,
-        resync: on_resync.map(|id| id.channel_on(webview)),
-    });
+    let sink = Arc::new(ChannelSink::new(
+        on_data,
+        on_exit,
+        on_resync.map(|id| id.channel_on(webview.clone())),
+        on_size.map(|id| id.channel_on(webview)),
+    ));
     let r = reply(|w| h.term_open(open, sink, w)).await?;
     Ok(OpenResult {
         pid: r.pid,
@@ -260,6 +262,8 @@ pub async fn host_term_open(
     })
 }
 
+// The argument list is the frontend IPC contract.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn host_term_attach(
     webview: tauri::Webview,
@@ -269,14 +273,16 @@ pub async fn host_term_attach(
     on_data: Channel<Response>,
     on_exit: Channel<RemoteExit>,
     on_resync: Option<JavaScriptChannelId>,
+    on_size: Option<JavaScriptChannelId>,
 ) -> Result<AttachResult, HostError> {
     let h = handle(&state, &host)?;
     let t = uuid(&terminal)?;
-    let sink = Arc::new(ChannelSink {
-        data: on_data,
-        exit: on_exit,
-        resync: on_resync.map(|id| id.channel_on(webview)),
-    });
+    let sink = Arc::new(ChannelSink::new(
+        on_data,
+        on_exit,
+        on_resync.map(|id| id.channel_on(webview.clone())),
+        on_size.map(|id| id.channel_on(webview)),
+    ));
     let exit_code = reply(|w| h.term_attach(t, sink, w)).await?;
     Ok(AttachResult { exit_code })
 }
@@ -304,7 +310,12 @@ pub fn host_term_input(
     data: String,
     handled_completion_id: Option<String>,
     input_target: Option<xshell_hostlink::handle::InputTarget>,
+    reply: Option<bool>,
 ) -> Result<(), HostError> {
+    // `reply`: the terminal emulator answered the program by itself (#127): no interaction.
+    if reply == Some(true) {
+        return handle(&state, &host)?.term_reply(uuid(&terminal)?, data, input_target);
+    }
     let observed = handled_completion_id.and_then(|id| Uuid::parse_str(&id).ok());
     handle(&state, &host)?.term_input(uuid(&terminal)?, data, observed, input_target)
 }

@@ -63,6 +63,9 @@ struct State {
     admission: Option<Result<Option<i32>, HostError>>,
     waiters: Vec<(u64, Attached)>,
     exit: Option<i32>,
+    /// The PTY size the physical attachment was last told (`term.size.desktop`), for a
+    /// viewer that joins after it.
+    size: Option<(u16, u16)>,
     reset_generation: Option<u64>,
 }
 pub(crate) struct Hub {
@@ -79,6 +82,7 @@ impl Hub {
                 admission: None,
                 waiters: Vec::new(),
                 exit: None,
+                size: None,
                 reset_generation: None,
             }),
             budget,
@@ -137,6 +141,12 @@ impl Hub {
             active: true,
             resize,
         };
+        // The size the replay was drawn at goes first, so the replay is parsed at it.
+        if !first {
+            if let Some((cols, rows)) = st.size {
+                viewer.sink.size(cols, rows);
+            }
+        }
         if let Some(replay) = replay {
             if !viewer.sink.data(&replay) {
                 return Err(HostError::busy());
@@ -153,6 +163,7 @@ impl Hub {
             st.admission_epoch += 1;
             st.admission = None;
             st.exit = None;
+            st.size = None;
             if let Some((replay, _)) = &mut st.replay {
                 *replay = ReplayBuffer::new(REPLAY);
             }
@@ -334,12 +345,23 @@ impl TermSink for Hub {
             }
         }
     }
+    fn size(&self, cols: u16, rows: u16) {
+        let mut st = self.state.lock().unwrap();
+        st.size = Some((cols, rows));
+        for viewer in st.viewers.values() {
+            if (viewer.fence)() {
+                viewer.sink.size(cols, rows);
+            }
+        }
+    }
     fn generation_reset(&self) {
         let mut st = self.state.lock().unwrap();
         if let Some((replay, _)) = &mut st.replay {
             *replay = ReplayBuffer::new(REPLAY);
         }
         st.exit = None;
+        // The new link's attach tells the size again, if that Daemon sends sizes at all.
+        st.size = None;
         for viewer in st.viewers.values_mut() {
             viewer.active = (viewer.fence)();
             viewer.sink.generation_reset();
@@ -385,6 +407,7 @@ mod tests {
     struct Sink {
         data: Mutex<Vec<u8>>,
         exits: Mutex<Vec<u64>>,
+        sizes: Mutex<Vec<(u16, u16)>>,
     }
     impl TermSink for Sink {
         fn data(&self, b: &[u8]) -> bool {
@@ -394,10 +417,107 @@ mod tests {
         fn exit(&self, _: i32, bytes: u64) {
             self.exits.lock().unwrap().push(bytes);
         }
+        fn size(&self, cols: u16, rows: u16) {
+            self.sizes.lock().unwrap().push((cols, rows));
+        }
     }
     fn fence(current: &Arc<AtomicBool>) -> Fence {
         let current = current.clone();
         Box::new(move || current.load(Ordering::Acquire))
+    }
+    fn access(current: &Arc<AtomicBool>, direct: bool) -> ViewerAccess {
+        ViewerAccess {
+            fence: fence(current),
+            config: 1,
+            resize: Box::new(|_, _| Ok(())),
+            direct,
+        }
+    }
+    /// Lesani/xshell#128: the PTY size reaches every current viewer, and a viewer that joins
+    /// the attachment later learns the last one; a fenced viewer hears nothing.
+    #[test]
+    fn size_reaches_viewers_and_late_joiners() {
+        let hub = Hub::new(ReplayBudget::default());
+        let (one, two, three) = (
+            Arc::new(Sink::default()),
+            Arc::new(Sink::default()),
+            Arc::new(Sink::default()),
+        );
+        let (live, fenced) = (
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let first = hub
+            .register(Uuid::new_v4(), one.clone(), access(&live, true), false)
+            .unwrap();
+        assert!(first.physical);
+        hub.size(120, 40);
+        hub.complete(first.epoch, Ok(None));
+        hub.register(Uuid::new_v4(), two.clone(), access(&fenced, false), false)
+            .unwrap();
+        assert_eq!(two.sizes.lock().unwrap().as_slice(), &[(120, 40)]);
+        fenced.store(false, Ordering::Release);
+        hub.size(80, 20);
+        hub.register(Uuid::new_v4(), three.clone(), access(&live, false), false)
+            .unwrap();
+        assert_eq!(one.sizes.lock().unwrap().as_slice(), &[(120, 40), (80, 20)]);
+        assert_eq!(two.sizes.lock().unwrap().as_slice(), &[(120, 40)]);
+        assert_eq!(three.sizes.lock().unwrap().as_slice(), &[(80, 20)]);
+    }
+
+    /// A late viewer learns the size before the replay it is drawn at, and a generation reset
+    /// forgets the size: the next link's Daemon may not send one.
+    #[test]
+    fn late_viewer_gets_size_before_replay_and_reset_forgets_it() {
+        #[derive(Default)]
+        struct Ordered(Mutex<Vec<String>>);
+        impl TermSink for Ordered {
+            fn data(&self, b: &[u8]) -> bool {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(format!("data:{}", String::from_utf8_lossy(b)));
+                true
+            }
+            fn exit(&self, _: i32, _: u64) {}
+            fn size(&self, c: u16, r: u16) {
+                self.0.lock().unwrap().push(format!("size:{c}x{r}"));
+            }
+            fn generation_reset(&self) {
+                self.0.lock().unwrap().push("reset".into());
+            }
+        }
+        let hub = Hub::new(ReplayBudget::default());
+        let live = Arc::new(AtomicBool::new(true));
+        let first = Arc::new(Ordered::default());
+        let r = hub
+            .register(Uuid::new_v4(), first.clone(), access(&live, true), false)
+            .unwrap();
+        hub.complete(r.epoch, Ok(None));
+        hub.size(160, 40);
+        hub.data(b"\x1b[1;150HX");
+        let late = Arc::new(Ordered::default());
+        hub.register(Uuid::new_v4(), late.clone(), access(&live, true), false)
+            .unwrap();
+        assert_eq!(
+            late.0.lock().unwrap().as_slice(),
+            // The replay opens with a reset (RIS).
+            &[
+                "size:160x40".to_string(),
+                "data:\x1bc\x1b[1;150HX".to_string()
+            ]
+        );
+        hub.reset_for_generation(2);
+        let after = Arc::new(Ordered::default());
+        hub.register(Uuid::new_v4(), after.clone(), access(&live, true), false)
+            .unwrap();
+        assert!(!after
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.starts_with("size")));
+        assert!(first.0.lock().unwrap().contains(&"reset".to_string()));
     }
     #[test]
     fn alias_fences_k2_replay_exit_and_size_while_independent_direct_viewer_continues() {

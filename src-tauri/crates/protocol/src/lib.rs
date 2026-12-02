@@ -42,6 +42,8 @@ pub const CAPABILITIES: &[&str] = &[
     cap::TERM_COMPLETION_ATTENTION,
     cap::TERM_ATTENDED,
     cap::TERM_OPEN_URL,
+    cap::TERM_SIZE_DESKTOP,
+    cap::TERM_REPLY,
     cap::DAEMON_UPGRADE,
     cap::DAEMON_UPGRADE_SELECTED,
     cap::DAEMON_DESKTOP_OWNED,
@@ -88,6 +90,20 @@ pub mod cap {
     /// [`crate::link::checked_url`] travel, and the Desktop checks again. Never sent to a
     /// Mobile; without the capability on either side nothing is sent.
     pub const TERM_OPEN_URL: &str = "term.open-url";
+    /// `term.size` for Desktops (Lesani/xshell#128). A Desktop that lists it in its `hello`
+    /// gets a `term.size` notice ([`crate::msg::ServerMsg::TermSize`]) whenever the PTY size
+    /// of a Terminal it is attached to changes, like a Mobile ([`TERM_MOBILE`]); the attach
+    /// `res` (`{exitCode, cols, rows}`) gives the size at attach. A Daemon lists it when it
+    /// sends them. The Desktop then shows a Terminal sized by another connection at that
+    /// size, scaled to fit, instead of reflowing it. Without it on both sides: no notices,
+    /// and a Desktop treats the PTY size as unknown.
+    pub const TERM_SIZE_DESKTOP: &str = "term.size.desktop";
+    /// `term.reply` ([`crate::msg::ClientMsg::TermReply`]): what a terminal emulator answers
+    /// by itself (a cursor-position report, device attributes) is handled like `term.input`,
+    /// Permission Prompts included, but never takes the Terminal's size, so a Desktop that
+    /// only shows a Terminal never takes it from the one in use. Without it a Desktop sends
+    /// those bytes as `term.input`.
+    pub const TERM_REPLY: &str = "term.reply";
     /// Durable custom-name updates and clears through `term.update` (computer Desktop only).
     /// See [`crate::terminal_meta`] for validation. Success confirms the native atomic-state
     /// save: synced file and atomic replacement, plus parent-directory sync on Unix.
