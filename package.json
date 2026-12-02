@@ -1,7 +1,7 @@
 {
   "name": "xshell",
   "private": true,
-  "version": "1.6.0-rjw.12",
+  "version": "1.6.0-rjw.13",
   "type": "module",
   "scripts": {
     "dev": "vite",
