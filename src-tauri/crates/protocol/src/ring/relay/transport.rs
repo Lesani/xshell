@@ -1,4 +1,4 @@
-//! Dialing a Relay: TCP, TLS through rustls (ring provider, webpki roots unless the caller
+//! Dialing a Relay: TCP, TLS through rustls (aws-lc-rs provider, webpki roots unless the caller
 //! brings its own `ClientConfig`), then the WebSocket upgrade through tungstenite. The stream
 //! runs in one of two modes: blocking with an absolute deadline (dialing, the handshake,
 //! authentication) or non-blocking under the IO loop's `poll`.
@@ -17,15 +17,18 @@ use tungstenite::handshake::HandshakeError;
 use tungstenite::protocol::WebSocketConfig;
 use tungstenite::WebSocket;
 
-/// The default TLS configuration: rustls with the `ring` provider and the Mozilla roots.
+/// The default TLS configuration: rustls with the aws-lc-rs provider and the Mozilla roots.
+/// Its key exchange offers the post-quantum hybrid X25519MLKEM768 first and classical X25519
+/// next, so a server without ML-KEM still negotiates X25519.
 pub fn default_tls() -> Result<Arc<ClientConfig>, RingError> {
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let cfg =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(|e| RingError::Connect(e.to_string()))?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+    let cfg = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| RingError::Connect(e.to_string()))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     Ok(Arc::new(cfg))
 }
 
@@ -376,5 +379,108 @@ pub(crate) fn map_ws_error(e: tungstenite::Error) -> RingError {
             RingError::Connect(format!("relay answered HTTP {}", resp.status()))
         }
         other => RingError::Connect(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rustls::crypto::SupportedKxGroup;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use rustls::{ClientConfig, ClientConnection, HandshakeKind, NamedGroup, ServerConfig};
+    use rustls::{RootCertStore, ServerConnection};
+    use std::sync::Arc;
+
+    #[test]
+    fn default_tls_offers_the_hybrid_group_first_and_x25519_next() {
+        let cfg = super::default_tls().unwrap();
+        let groups: Vec<NamedGroup> = cfg
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|g| g.name())
+            .collect();
+        assert_eq!(
+            groups[..2],
+            [NamedGroup::X25519MLKEM768, NamedGroup::X25519]
+        );
+    }
+
+    /// A full in-memory handshake: the client with `default_tls`'s provider, a server with
+    /// aws-lc-rs and `server_groups` (all its defaults when `None`). Returns the negotiated
+    /// group and the handshake kind, as each side sees them.
+    fn handshake(
+        server_groups: Option<Vec<&'static dyn SupportedKxGroup>>,
+    ) -> (NamedGroup, NamedGroup, HandshakeKind) {
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert = CertificateDer::from(ck.cert.der().to_vec());
+        let mut roots = RootCertStore::empty();
+        roots.add(cert.clone()).unwrap();
+        let provider = super::default_tls().unwrap().crypto_provider().clone();
+        let client = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let mut server_provider = rustls::crypto::aws_lc_rs::default_provider();
+        if let Some(g) = server_groups {
+            server_provider.kx_groups = g;
+        }
+        let key = PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der());
+        let server = ServerConfig::builder_with_provider(Arc::new(server_provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], PrivateKeyDer::Pkcs8(key))
+            .unwrap();
+        let mut c =
+            ClientConnection::new(Arc::new(client), "localhost".try_into().unwrap()).unwrap();
+        let mut s = ServerConnection::new(Arc::new(server)).unwrap();
+        macro_rules! pump {
+            ($from:expr, $to:expr) => {{
+                let mut buf = Vec::new();
+                while $from.wants_write() {
+                    $from.write_tls(&mut buf).unwrap();
+                }
+                let mut rd = &buf[..];
+                while !rd.is_empty() {
+                    $to.read_tls(&mut rd).unwrap();
+                    $to.process_new_packets().unwrap();
+                }
+            }};
+        }
+        for _ in 0..10 {
+            if !c.is_handshaking() && !s.is_handshaking() {
+                break;
+            }
+            pump!(c, s);
+            pump!(s, c);
+        }
+        assert!(!c.is_handshaking() && !s.is_handshaking());
+        (
+            c.negotiated_key_exchange_group().unwrap().name(),
+            s.negotiated_key_exchange_group().unwrap().name(),
+            c.handshake_kind().unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_post_quantum_server_negotiates_x25519mlkem768() {
+        assert_eq!(
+            handshake(None),
+            (
+                NamedGroup::X25519MLKEM768,
+                NamedGroup::X25519MLKEM768,
+                HandshakeKind::Full
+            )
+        );
+    }
+
+    #[test]
+    fn a_classical_server_negotiates_x25519_without_a_retry() {
+        let x25519 = rustls::crypto::aws_lc_rs::kx_group::X25519;
+        assert_eq!(
+            handshake(Some(vec![x25519])),
+            (NamedGroup::X25519, NamedGroup::X25519, HandshakeKind::Full)
+        );
     }
 }

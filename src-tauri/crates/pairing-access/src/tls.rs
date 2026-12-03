@@ -45,10 +45,10 @@ impl Identity {
         })
     }
     fn certified_key(&self) -> Result<rustls::sign::CertifiedKey, AccessError> {
-        // Use rustls's standard ring signer with borrowed DER. PrivateKeyDer implements
+        // Use rustls's standard aws-lc-rs signer with borrowed DER. PrivateKeyDer implements
         // Zeroize but does not wipe on drop; avoid making an unguarded serialized copy.
         let der = PrivatePkcs8KeyDer::from(self.key.as_slice()).into();
-        let signing_key = rustls::crypto::ring::sign::any_supported_type(&der)
+        let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&der)
             .map_err(|_| AccessError::InvalidRequest)?;
         let key = rustls::sign::CertifiedKey::new(self.chain(), signing_key);
         key.keys_match().map_err(|_| AccessError::InvalidRequest)?;
@@ -59,10 +59,8 @@ impl Identity {
     }
 }
 pub fn fingerprint(certificate: &Certificate) -> [u8; 32] {
-    ring::digest::digest(&ring::digest::SHA256, &certificate.0)
-        .as_ref()
-        .try_into()
-        .unwrap()
+    use sha2::Digest;
+    sha2::Sha256::digest(&certificate.0).into()
 }
 fn roots(peer: &Certificate) -> Result<RootCertStore, AccessError> {
     if peer.0.is_empty() || peer.0.len() > CERT_MAX {
@@ -78,14 +76,15 @@ pub fn client_config(
     identity: &Identity,
     peer: &Certificate,
 ) -> Result<Arc<ClientConfig>, AccessError> {
-    let mut config =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(|_| AccessError::InvalidRequest)?
-            .with_root_certificates(roots(peer)?)
-            .with_client_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(
-                identity.certified_key()?,
-            )));
+    let mut config = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .map_err(|_| AccessError::InvalidRequest)?
+    .with_root_certificates(roots(peer)?)
+    .with_client_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(
+        identity.certified_key()?,
+    )));
     config.resumption = rustls::client::Resumption::disabled();
     config.enable_early_data = false;
     Ok(Arc::new(config))
@@ -162,4 +161,42 @@ pub fn connect(
     }
     check_peer(stream.conn.peer_certificates(), peer)?;
     Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_client_offers_the_post_quantum_hybrid_first() {
+        let expires = time::OffsetDateTime::now_utc().unix_timestamp() as u64 + 3600;
+        let server = Identity::generate(true, expires).unwrap();
+        let client = Identity::generate(false, expires).unwrap();
+        let config = client_config(&client, &server.certificate).unwrap();
+        let groups: Vec<_> = config
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|g| g.name())
+            .collect();
+        assert_eq!(
+            groups[..2],
+            [
+                rustls::NamedGroup::X25519MLKEM768,
+                rustls::NamedGroup::X25519
+            ]
+        );
+    }
+
+    #[test]
+    fn the_fingerprint_is_sha256_of_the_der() {
+        // FIPS 180-2 test vector: SHA-256("abc").
+        let f = fingerprint(&Certificate(b"abc".to_vec()));
+        assert_eq!(
+            f[..4],
+            [0xba, 0x78, 0x16, 0xbf],
+            "SHA-256(\"abc\") starts ba7816bf"
+        );
+        assert_eq!(f[28..], [0xf2, 0x00, 0x15, 0xad]);
+    }
 }

@@ -7,9 +7,11 @@ rust-version = "1.89"
 [dependencies]
 xshell-hostlink = { path = "../hostlink" }
 xshell-protocol = { path = "../protocol", default-features = false, features = ["ring"] }
-rustls = { version = "=0.23.46", default-features = false, features = ["std", "ring"] }
-rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "ring"] }
-ring = "=0.17.14"
+# aws-lc-rs, X25519MLKEM768 first (as xshell-protocol's Relay client).
+rustls = { version = "=0.23.46", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum"] }
+rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "aws_lc_rs"] }
+# Certificate fingerprints (already in the tree through xshell-protocol).
+sha2 = "=0.10.9"
 time = "=0.3.47"
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -9,8 +9,8 @@ description = "The xshell wire protocol: framing, messages, version negotiation,
 [features]
 default = ["ring"]
 # The Ring: device keys, the Roster and its signature chain, the Relay wire types. Pure Rust,
-# no network code. (Named after the domain term; rustls's `ring` feature below is the crypto
-# library.)
+# no network code. (Named after the domain term, not the `ring` crypto library: TLS uses
+# aws-lc-rs, see `rustls` below.)
 ring = [
     "dep:ed25519-dalek",
     "dep:x25519-dalek",
@@ -46,7 +46,9 @@ zeroize = { version = "=1.8.2", optional = true }
 # `ring` dependency (`ring/std` without `?`). no_std + alloc is all we use.
 snow = { version = "=0.10.0", default-features = false, features = ["use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom"], optional = true }
 tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"], optional = true }
-rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+# TLS through aws-lc-rs with the post-quantum hybrid key exchange (X25519MLKEM768) offered
+# first and classical X25519 still offered. Not the `fips` variant.
+rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"], optional = true }
 webpki-roots = { version = "=1.0.9", optional = true }
 
 [target.'cfg(unix)'.dependencies]
@@ -56,7 +58,7 @@ libc = { version = "=0.2.185", optional = true }
 windows-sys = { version = "=0.61.2", features = ["Win32_Networking_WinSock"], optional = true }
 
 [dev-dependencies]
-rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "ring"] }
+rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "aws_lc_rs"] }
 # Builds the Ed25519 edge-case vectors (small-order R, non-canonical encodings).
 curve25519-dalek = { version = "=4.1.3", default-features = false }
 
@@ -83,3 +85,7 @@ required-features = ["test-relay"]
 [[test]]
 name = "ring_pairing"
 required-features = ["test-relay"]
+
+[[example]]
+name = "tls_group"
+required-features = ["relay-client"]

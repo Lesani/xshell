@@ -578,12 +578,12 @@ impl TestRelay {
                 .unwrap_or_else(|_| own.clone())
         });
         let tls = opts.tls.as_ref().map(|t| {
-            // 256-bit TLS 1.3 suites only: Fault::EmptyTlsRecords rebuilds the extracted key.
-            let mut provider = rustls::crypto::ring::default_provider();
-            provider.cipher_suites = vec![
-                rustls::crypto::ring::cipher_suite::TLS13_AES_256_GCM_SHA384,
-                rustls::crypto::ring::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
-            ];
+            // ChaCha20-Poly1305 only: Fault::EmptyTlsRecords rebuilds the extracted 256-bit key
+            // and seals records out of order, in parallel. aws-lc-rs's TLS 1.3 AES-GCM sealing
+            // key refuses that (it requires each record's nonce to follow the previous one).
+            let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+            provider.cipher_suites =
+                vec![rustls::crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256];
             let cfg = ServerConfig::builder_with_provider(Arc::new(provider))
                 .with_safe_default_protocol_versions()
                 .expect("tls versions")
@@ -1265,7 +1265,8 @@ fn empty_record_flood(ws: WebSocket<SConn>, shared: &Shared) {
             .map(|m| m.encode())
             .unwrap_or_default()
     };
-    // The test Relay offers only 256-bit suites, so the key copies into an `AeadKey`.
+    // The test Relay offers only ChaCha20-Poly1305 (a 256-bit key), so the key copies into an
+    // `AeadKey`.
     let Ok(key_bytes) = <[u8; 32]>::try_from(key.as_ref()) else {
         return;
     };

@@ -237,7 +237,7 @@ fn pairing_access_controller_rejects_wrong_same_key_and_excess_chain_servers() {
                 controller.proposal().certificate.0.clone(),
             ))
             .unwrap();
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
             Arc::new(roots),
             provider.clone(),
@@ -246,7 +246,7 @@ fn pairing_access_controller_rejects_wrong_same_key_and_excess_chain_servers() {
         .unwrap();
         let der = Zeroizing::new(key.serialize_der());
         let private = PrivatePkcs8KeyDer::from(der.as_slice()).into();
-        let signer = rustls::crypto::ring::sign::any_supported_type(&private).unwrap();
+        let signer = rustls::crypto::aws_lc_rs::sign::any_supported_type(&private).unwrap();
         let mut chain = vec![CertificateDer::from(actual.0.clone())];
         if scenario == "excessive-server-chain" {
             chain.push(CertificateDer::from(actual.0.clone()));

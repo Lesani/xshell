@@ -260,10 +260,7 @@ impl HttpReleaseSource {
     }
 
     async fn download(&self, version: &str, triple: &str) -> Result<Vec<u8>, String> {
-        if rustls::crypto::CryptoProvider::get_default().is_none() {
-            // As the updater does; fails only if another provider won the race.
-            let _ = rustls::crypto::ring::default_provider().install_default();
-        }
+        crate::install_tls_provider();
         let client = reqwest::Client::builder()
             .connect_timeout(self.connect_timeout)
             .timeout(self.timeout)

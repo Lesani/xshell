@@ -36,7 +36,10 @@ xshell-buildinfo = { path = "crates/buildinfo" }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tauri-plugin-store = "2"
-tauri-plugin-updater = "2"
+# Without its default `rustls-tls` feature, which enables rustls's `ring` provider and
+# installs it when none is set: its requests use the aws-lc-rs provider that `run` installs
+# (reqwest's rustls comes from `reqwest` below).
+tauri-plugin-updater = { version = "2", default-features = false, features = ["zip"] }
 tauri-plugin-process = "2"
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -47,11 +50,14 @@ xshell-protocol = { path = "crates/protocol" }
 xshell-hostlink = { path = "crates/hostlink" }
 xshell-pairing-access = { path = "crates/pairing-access" }
 dirs = { workspace = true }
-# All already in the tree via tauri-plugin-updater: no new crates.
+# Load-bearing for the updater too: tauri-plugin-updater above has no TLS feature of its own,
+# so its reqwest gets rustls only from this line's `rustls-no-provider` (feature unification).
+# Keep it; re-enabling the plugin's `rustls-tls` instead would bring `ring` back.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 # The latest release (hosts::latest), compared by semver precedence.
 semver = { workspace = true }
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+# The process-wide provider for reqwest: aws-lc-rs, X25519MLKEM768 first.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
 tokio = { version = "1", features = ["sync"] }
 sha2 = "0.10"
 # The pairing QR code (Settings → Mobile); no image or SVG renderers, the UI draws it.

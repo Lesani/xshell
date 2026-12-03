@@ -33,10 +33,7 @@ pub fn get_base(env: &dyn Fn(&str) -> Option<OsString>) -> (String, bool) {
 
 /// A client for the release server: connect 10 s, whole request 30 s, at most 5 redirects.
 fn client(https_only: bool) -> Result<reqwest::Client, String> {
-    if rustls::crypto::CryptoProvider::get_default().is_none() {
-        // As the binary download does; fails only if another provider won the race.
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    }
+    crate::install_tls_provider();
     let mut b = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))

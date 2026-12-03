@@ -48,7 +48,17 @@ pub(crate) fn agent(https_only: bool, overridden: bool) -> ureq::Agent {
         // after every answer (HTTP/1.0 style, without `connection: close`) otherwise races
         // the next request into a connection it is closing.
         .max_idle_connections(0)
-        .max_idle_connections_per_host(0);
+        .max_idle_connections_per_host(0)
+        .tls_config(
+            // aws-lc-rs, X25519MLKEM768 first: the provider every xshell TLS client uses.
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::Rustls)
+                .root_certs(ureq::tls::RootCerts::WebPki)
+                .unversioned_rustls_crypto_provider(std::sync::Arc::new(
+                    rustls::crypto::aws_lc_rs::default_provider(),
+                ))
+                .build(),
+        );
     if overridden {
         b = b.proxy(None);
     }

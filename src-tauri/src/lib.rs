@@ -772,7 +772,36 @@ async fn upload_abort(upload_id: String) -> Result<(), String> {
     .await
 }
 
+/// Makes aws-lc-rs (X25519MLKEM768 first, X25519 still offered) the process-wide rustls
+/// provider that reqwest uses (the release server, Daemon downloads, the updater). Fails only
+/// if a provider is already installed, which is then this one: nothing else installs one.
+pub(crate) fn install_tls_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
+}
+
+#[cfg(test)]
+mod tls_provider_tests {
+    /// Without a process provider, reqwest (`rustls-no-provider`) panics when it builds its
+    /// first client: the install must leave aws-lc-rs with the hybrid group first.
+    #[test]
+    fn install_leaves_aws_lc_rs_with_the_hybrid_group_first() {
+        super::install_tls_provider();
+        let p = rustls::crypto::CryptoProvider::get_default().expect("a process provider");
+        assert_eq!(p.kx_groups[0].name(), rustls::NamedGroup::X25519MLKEM768);
+        assert!(p
+            .kx_groups
+            .iter()
+            .any(|g| g.name() == rustls::NamedGroup::X25519));
+        reqwest::Client::builder()
+            .build()
+            .expect("a reqwest client with the installed provider");
+    }
+}
+
 pub fn run() {
+    install_tls_provider();
     xshell_core::files::cleanup_old_dropped_files(&ctx());
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
