@@ -95,11 +95,12 @@ So a Relay that hides or forks the chain fails the pin.
 
 ## 5. Session envelopes
 
-Members talk through pairwise `Noise_IK_25519_ChaChaPoly_BLAKE2s` sessions; each message is
-the payload of one Relay `env` (at most 65536 bytes). Every payload starts with a header:
+Members talk through pairwise `Noise_IK_25519_ChaChaPoly_BLAKE2s` sessions (version 1, this
+section) or the hybrid post-quantum profile (version 2, section 5.1); each message is the
+payload of one Relay `env` (at most 65536 bytes). Every payload starts with a header:
 
 ```text
-ver (u8) = 1 | kind (u8) | sid (16 bytes) | n (u64, big-endian)       26 bytes
+ver (u8) = 1 | 2 | kind (u8) | sid (16 bytes) | n (u64, big-endian)       26 bytes
 kind: 1 = HS1, 2 = HS2, 3 = DATA
 ```
 
@@ -153,6 +154,55 @@ above never sees a gap. A DATA payload with another `sid` is dropped.
 
 **Rekey:** none in v1. After 2^48 messages in one direction the session ends and the
 initiator opens a new one.
+
+### 5.1 Profile v2: hybrid post-quantum (ADR-0021)
+
+Version 2 of the header runs `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s` and ML-KEM-768
+(FIPS 203). The ML-KEM shared secret enters Noise as the pre-shared key, so the session
+keys depend on X25519 and ML-KEM: a recorded v2 session can only be read by breaking both.
+Not protected by it: the HS1 payload and the initiator's static key (they are encrypted
+before the PSK enters), and authentication, which stays X25519 bound to the Roster.
+
+```text
+HS1 = header(ver 2, kind 1) ‖ ek ‖ msg1      ek: 1184 bytes, the initiator's encapsulation key
+HS2 = header(ver 2, kind 2) ‖ ct ‖ msg2      ct: 1088 bytes, the responder's ciphertext
+prologue = "xshell-noise-v2\n" ‖ ringId ‖ "\n" ‖ initiatorSignKey ‖ "\n" ‖ responderSignKey
+           ‖ "\n" ‖ sid ‖ SHA-256(ek)
+psk      = SHA-256("xshell-pq-psk-v1\n" ‖ "session" ‖ ss ‖ SHA-256(ek) ‖ ct)   ss: 32 bytes
+```
+
+`msg1` is Noise `e, es, s, ss` with the `{"ts":…}` payload (`32 + 48 + payload + 16` bytes),
+`msg2` is `e, ee, se, psk` with the `{"ok":…}` payload (`32 + payload + 16` bytes). In v2 a
+handshake payload is 2 to 256 bytes, so a v2 HS1 is 1308 to 1562 bytes and a v2 HS2 1164 to
+1418 bytes in total; anything else is dropped before any handshake state is built or used.
+Within that range the split above is the only reading: a field one byte short or long fails
+the handshake. The Noise ephemeral key that starts `msg1` and `msg2` must be a usable X25519
+key (canonical, not of small order, as a `noiseKey` in `RELAY.md` section 2), else the
+message is dropped.
+
+- **Initiator:** a fresh session id, ML-KEM key pair (from OS entropy) and `ts` for every
+  attempt; the decapsulation key lives in memory for that attempt only. On HS2 it
+  decapsulates `ct`, sets PSK slot 2 and reads `msg2`. A `ct` that is swapped or altered
+  makes `msg2` fail its tag (ML-KEM's implicit rejection gives a wrong secret, not an error).
+- **Responder:** before any ML-KEM work, for an acceptance and a refusal alike, it requires
+  all of: the static key is a member of its current head under `from` (and that member is
+  not terminal, section 7), it is routing (not stopped), and `ts` is newer than every `ts`
+  it answered from that peer, in either version (one fence). Unlike v1, which refuses a
+  `daemon` before these checks, a v2 refusal comes only after them. Then it encapsulates to
+  `ek`, which runs the FIPS 203 encapsulation-key check; a key that fails it gets no answer
+  and moves no fence. It sets PSK slot 2 and writes `msg2`. Both answers advance the fence:
+  an acceptance (`{"ok":true}`) and a refusal (`{"ok":false,"error":"forbidden"}`), which
+  carries `ct` too and is authenticated the same way.
+- **DATA** is unchanged apart from the header version. A session keeps the version of its
+  handshake: an HS2 or a DATA message with another header version is dropped before any
+  state is used, as is one for another `sid`.
+- **No fallback.** Nothing chooses between versions at run time: an initiator opens one
+  version (v1 in release A; v2 from release B) and an open that fails, for any reason, is
+  not retried in the other. Release A answers both; release B will open v2 only and drop v1.
+
+Golden transcripts of both versions (fixed ephemerals and, for v2, the ML-KEM material of a
+NIST ACVP vector) are in `testdata/ring/sessions.json`; the ML-KEM-768 ACVP vectors used in
+the tests are in `testdata/ring/mlkem768-acvp.json`.
 
 ## 6. When a session ends
 

@@ -17,11 +17,16 @@
 //! than any it accepted from that peer ([`Freshness`]), so a replayed one never replaces a
 //! live session. An initiator retries with a new session id every `hs_timeout` until
 //! `open_timeout`, which covers a responder that has not seen the head listing it yet.
+//!
+//! **Versions** (ADR-0021): a responder answers v1 and v2 first messages alike, under one
+//! Freshness fence per peer. An initiator opens [`SessionsConfig::open_version`] on every
+//! attempt (v1 until release B), each with a new session id, timestamp and, for v2, KEM key.
+//! Nothing ever falls back to another version.
 
 use super::super::chain::RosterChain;
 use super::super::noise::{
     inner, read_hello, session_role, Freshness, Header, Initiator, Kind, NoiseError, Opener,
-    Sealer, Sid,
+    Sealer, Sid, Version,
 };
 use super::super::{DeviceKeys, Member, RingError, Role, SignKey, SignedRoster};
 use super::connector::{Connector, ConnectorEvents, LinkState};
@@ -46,6 +51,9 @@ pub struct SessionsConfig {
     /// A write waits this long for the Relay connection's queue to drain before it kills
     /// the session.
     pub write_stall: Duration,
+    /// The version [`Sessions::open`] opens. v1 by default (release A); release B opens v2.
+    /// There is no fallback: an open that fails in this version fails.
+    pub open_version: Version,
 }
 
 impl SessionsConfig {
@@ -57,6 +65,7 @@ impl SessionsConfig {
             queue_messages: 64,
             queue_bytes: 4 * 1024 * 1024,
             write_stall: Duration::from_secs(60),
+            open_version: Version::V1,
         }
     }
 }
@@ -123,6 +132,7 @@ struct Shared {
     member: Member,
     role: Role,
     sid: Sid,
+    version: Version,
     /// Taken for sealing and queueing each message, so wire order is nonce order.
     sealer: Mutex<Sealer>,
     /// Set (under `sealer`) once a close is being sent: no write follows it.
@@ -139,11 +149,13 @@ fn lk<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Shared {
     fn new(member: Member, role: Role, session: super::super::noise::Session) -> Arc<Shared> {
         let sid = session.sid();
+        let version = session.version();
         let (sealer, opener) = session.split();
         Arc::new(Shared {
             member,
             role,
             sid,
+            version,
             sealer: Mutex::new(sealer),
             closing: std::sync::atomic::AtomicBool::new(false),
             opener: Mutex::new(opener),
@@ -185,6 +197,8 @@ impl Shared {
 struct Pending {
     init: Initiator,
     member: Member,
+    /// The attempt's deadline: an answer after it is a timeout, whoever runs first.
+    until: Instant,
     /// The session, live as soon as the answer arrived (DATA may follow it at once).
     done: Option<Result<Arc<Shared>, SessionError>>,
 }
@@ -316,6 +330,7 @@ impl Inner {
             let mut st = lk(&self.st);
             let p = st.pending.get_mut(peer).map(|p| {
                 if p.done.is_none() {
+                    p.init.abandon();
                     p.done = Some(Err(SessionError::Timeout));
                 }
             });
@@ -334,6 +349,7 @@ impl Inner {
             let mut st = lk(&self.st);
             for p in st.pending.values_mut() {
                 if p.done.is_none() {
+                    p.init.abandon();
                     p.done = Some(Err(SessionError::Timeout));
                 }
             }
@@ -371,14 +387,16 @@ impl Inner {
         else {
             return;
         };
-        let Some(role) = session_role(hello.member().role) else {
+        let role = session_role(hello.member().role);
+        if role.is_none() && hello.version() == Version::V1 {
+            // v1 as it always was: refused at once.
             if let Ok(reply) = hello.refuse("forbidden") {
                 let _ = self.send(&from, &reply, Instant::now());
             }
             return;
-        };
+        }
         let member = hello.member().clone();
-        let (old, s, reply) = {
+        let (old, s, reply, role) = {
             let mut st = lk(&self.st);
             if st.detached || !st.fresh_in.fresh(&from, hello.ts()) {
                 return;
@@ -387,12 +405,25 @@ impl Inner {
                 return;
             }
             let ts = hello.ts();
+            // v2 encapsulates only past this point: the sender is effectively authorized and
+            // the HS1 fresh. A key that fails the FIPS 203 check gets no answer and leaves
+            // the fence as it was.
+            let Some(role) = role else {
+                // A v2 refusal is authenticated like an acceptance and fences its replays.
+                let Ok(reply) = hello.refuse("forbidden") else {
+                    return;
+                };
+                st.fresh_in.accept(from, ts);
+                drop(st);
+                let _ = self.send(&from, &reply, Instant::now());
+                return;
+            };
             let Ok((session, reply)) = hello.accept() else {
                 return;
             };
             st.fresh_in.accept(from, ts);
             let s = Shared::new(member.clone(), role, session);
-            (st.live.insert(from, s.clone()), s, reply)
+            (st.live.insert(from, s.clone()), s, reply, role)
         };
         if let Some(old) = old {
             old.end(End::Killed("replaced by a newer session".into()));
@@ -415,6 +446,15 @@ impl Inner {
             return;
         };
         if p.done.is_some() {
+            return;
+        }
+        if Instant::now() >= p.until {
+            // Too late for this attempt, even if its waiter has not woken yet: it retries
+            // with a new one, and this answer never becomes a session.
+            p.init.abandon();
+            p.done = Some(Err(SessionError::Timeout));
+            drop(st);
+            self.cv.notify_all();
             return;
         }
         let member = p.member.clone();
@@ -584,6 +624,7 @@ impl Sessions {
             // answer that arrives later never becomes a session.
             for p in st.pending.values_mut() {
                 if p.done.is_none() && !effective_member(head, &p.member, &terminal) {
+                    p.init.abandon();
                     p.done = Some(Err(SessionError::NotMember));
                 }
             }
@@ -634,14 +675,23 @@ impl Sessions {
                 .cloned()
                 .ok_or(SessionError::NotMember)?;
             let ts = lk(&inner.st).fresh_out.next(*peer, now_ms());
-            let (init, hs1) = Initiator::start(&inner.cfg.keys, chain.ring_id(), &member, ts)
-                .map_err(SessionError::Noise)?;
+            // A new session id, timestamp and (v2) KEM key per attempt, always this version.
+            let (init, hs1) = Initiator::start_version(
+                &inner.cfg.keys,
+                chain.ring_id(),
+                &member,
+                ts,
+                inner.cfg.open_version,
+            )
+            .map_err(SessionError::Noise)?;
             let sid = init.sid();
+            let attempt_end = (Instant::now() + inner.cfg.hs_timeout).min(deadline);
             let previous = lk(&inner.st).pending.insert(
                 *peer,
                 Pending {
                     init,
                     member,
+                    until: attempt_end,
                     done: None,
                 },
             );
@@ -656,10 +706,14 @@ impl Sessions {
                 peer: *peer,
                 sid,
             };
-            let attempt_end = (Instant::now() + inner.cfg.hs_timeout).min(deadline);
             let sent = loop {
                 if cancelled() {
                     return Err(SessionError::Cancelled);
+                }
+                // Never sends this attempt's HS1 after its deadline (a full queue that drains
+                // late): a fresh timestamp could still replace a live session there.
+                if Instant::now() >= attempt_end {
+                    break false;
                 }
                 if lk(&inner.st).detached {
                     return Err(SessionError::Detached);
@@ -695,6 +749,9 @@ impl Sessions {
                 }
                 let left = attempt_end.saturating_duration_since(Instant::now());
                 if left.is_zero() {
+                    // Retired under the same lock an answer takes: a late HS2 for this
+                    // attempt finds nothing pending and is dropped, never installed.
+                    st.pending.remove(peer);
                     break None;
                 }
                 drop(
@@ -791,6 +848,11 @@ impl SessionStream {
 
     pub fn sid(&self) -> Sid {
         self.s.sid
+    }
+
+    /// The session's negotiated version (the version its HS1 had).
+    pub fn version(&self) -> Version {
+        self.s.version
     }
 
     pub fn is_open(&self) -> bool {

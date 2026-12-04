@@ -24,6 +24,7 @@ pub mod entitlement;
 mod error;
 pub mod gateway;
 mod json;
+pub mod kem;
 pub mod keys;
 pub mod membership;
 pub mod noise;

@@ -5,15 +5,15 @@
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use xshell_protocol::ring::noise::{Header, Kind};
+use xshell_protocol::ring::noise::{Header, Initiator, Kind, Version};
 use xshell_protocol::ring::relay::contract::{self, TestRing, WAIT};
 use xshell_protocol::ring::relay::sessions::{
-    Incoming, SessionEvents, SessionStream, Sessions, SessionsConfig,
+    Incoming, SessionError, SessionEvents, SessionStream, Sessions, SessionsConfig,
 };
 use xshell_protocol::ring::relay::test_relay::{TestRelay, TestRelayOptions, Verdict};
 use xshell_protocol::ring::relay::wire::{ErrorCode, RelayFrame};
 use xshell_protocol::ring::relay::{Connector, ConnectorConfig, LinkState, RingTimeouts};
-use xshell_protocol::ring::{b64, DeviceKeys, Role};
+use xshell_protocol::ring::{b64, DeviceKeys, Member, Role, SignKey};
 
 fn relay() -> TestRelay {
     TestRelay::start_with(TestRelayOptions {
@@ -59,6 +59,17 @@ fn side(r: &TestRelay, ring: &TestRing, keys: &Arc<DeviceKeys>, echo: bool) -> S
 }
 
 fn side_with(r: &TestRelay, ring: &TestRing, keys: &Arc<DeviceKeys>, mode: Accept) -> Side {
+    side_opening(r, ring, keys, mode, None)
+}
+
+/// [`side_with`] whose opens use `version` (`None`: the default, as Desktops and Mobiles).
+fn side_opening(
+    r: &TestRelay,
+    ring: &TestRing,
+    keys: &Arc<DeviceKeys>,
+    mode: Accept,
+    version: Option<Version>,
+) -> Side {
     let accepted: Arc<Mutex<Vec<SessionStream>>> = Arc::default();
     let acc = accepted.clone();
     let accept: Option<Arc<dyn Fn(Incoming) + Send + Sync>> = if mode != Accept::None {
@@ -85,7 +96,11 @@ fn side_with(r: &TestRelay, ring: &TestRing, keys: &Arc<DeviceKeys>, mode: Accep
     } else {
         None
     };
-    let sessions = Sessions::new(cfg(keys), accept);
+    let mut c = cfg(keys);
+    if let Some(v) = version {
+        c.open_version = v;
+    }
+    let sessions = Sessions::new(c, accept);
     let mut client = contract::config(&r.target(), &ring.chain, keys.clone());
     client.timeouts = RingTimeouts {
         connect: Duration::from_secs(5),
@@ -733,4 +748,285 @@ fn session_events_forward_counted_acceptance_to_next() {
     };
     events.accepted();
     assert_eq!(accepted.0.load(Ordering::SeqCst), 1);
+}
+
+// ---- Profile v2 (ADR-0021 release A) ----------------------------------------------------
+
+fn daemon_member(ring: &TestRing) -> Member {
+    ring.chain
+        .head()
+        .member(&ring.daemon.sign_key())
+        .unwrap()
+        .clone()
+}
+
+fn inject_from(r: &TestRelay, ring: &TestRing, from: SignKey, to: SignKey, payload: &[u8]) {
+    let frame = RelayFrame::Env {
+        from,
+        payload: b64::encode(payload),
+    }
+    .encode();
+    assert!(r.inject(&ring.ring_id(), &to, &frame));
+}
+
+fn kind_of(p: &[u8]) -> Option<(Version, Kind)> {
+    Header::parse(p).ok().map(|(h, _)| (h.ver, h.kind))
+}
+
+#[test]
+fn a_release_a_responder_answers_v2_and_v1() {
+    let r = relay();
+    let ring = TestRing::new(&r.url());
+    let daemon = side(&r, &ring, &ring.daemon, true);
+    let seen: Arc<Mutex<Vec<(Version, Kind)>>> = Arc::default();
+    let w = seen.clone();
+    r.tamper(
+        &ring.ring_id(),
+        &ring.daemon.sign_key(),
+        Some(Box::new(move |_, p| {
+            w.lock().unwrap().extend(kind_of(&p));
+            Verdict::Deliver(vec![p])
+        })),
+    );
+    let mobile = side_opening(&r, &ring, &ring.mobile, Accept::None, Some(Version::V2));
+    let mut s = mobile.sessions.open(&ring.daemon.sign_key()).unwrap();
+    assert_eq!(s.version(), Version::V2);
+    echo_round(&mut s, b"post-quantum");
+    let big: Vec<u8> = (0..150_000u32).map(|i| (i % 253) as u8).collect();
+    echo_round(&mut s, &big);
+    let acc = daemon.accepted.lock().unwrap()[0].try_clone();
+    assert_eq!((acc.version(), acc.role()), (Version::V2, Role::Mobile));
+    // A release-A Desktop (the default configuration) still opens v1, to the same responder.
+    assert_eq!(
+        SessionsConfig::new(ring.desktop.clone()).open_version,
+        Version::V1
+    );
+    let desk = side(&r, &ring, &ring.desktop, false);
+    let mut d = desk.sessions.open(&ring.daemon.sign_key()).unwrap();
+    assert_eq!(d.version(), Version::V1);
+    echo_round(&mut d, b"classic");
+    assert_eq!(daemon.accepted.lock().unwrap()[1].version(), Version::V1);
+    let seen = seen.lock().unwrap().clone();
+    assert!(seen.contains(&(Version::V2, Kind::Hs1)));
+    assert!(seen.contains(&(Version::V2, Kind::Data)));
+    assert!(seen.contains(&(Version::V1, Kind::Hs1)));
+    assert!(seen.contains(&(Version::V1, Kind::Data)));
+}
+
+#[test]
+fn one_freshness_fence_across_versions() {
+    let r = relay();
+    let ring = TestRing::new(&r.url());
+    let daemon = side(&r, &ring, &ring.daemon, true);
+    let mobile = side_opening(&r, &ring, &ring.mobile, Accept::None, Some(Version::V2));
+    let mut s = mobile.sessions.open(&ring.daemon.sign_key()).unwrap();
+    echo_round(&mut s, b"live");
+    let dm = daemon_member(&ring);
+    let rid = ring.ring_id();
+    let count = || daemon.accepted.lock().unwrap().len();
+    let send = |v: Version, ts: u64| {
+        let (_, hs1) = Initiator::start_version(&ring.mobile, &rid, &dm, ts, v).unwrap();
+        inject_from(
+            &r,
+            &ring,
+            ring.mobile.sign_key(),
+            ring.daemon.sign_key(),
+            &hs1,
+        );
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    // Older than the v2 session's ts: stale in either version.
+    send(Version::V1, 1);
+    send(Version::V2, 1);
+    assert_eq!(count(), 1);
+    // A newer v1 HS1 is fresh (and replaces the session) ...
+    let later = contract::now_ms() + 60_000;
+    send(Version::V1, later);
+    wait_until("the newer v1 session", || count() == 2);
+    assert_eq!(daemon.accepted.lock().unwrap()[1].version(), Version::V1);
+    // ... and then a v2 HS1 below it is stale.
+    send(Version::V2, later - 1);
+    send(Version::V2, later);
+    assert_eq!(count(), 2);
+}
+
+#[test]
+fn a_v2_open_never_falls_back_to_v1() {
+    let r = relay();
+    let ring = TestRing::new(&r.url());
+    let daemon = side(&r, &ring, &ring.daemon, true);
+    let dropped: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+    let d = dropped.clone();
+    // A Relay that drops every v2 first message and passes everything else.
+    r.tamper(
+        &ring.ring_id(),
+        &ring.daemon.sign_key(),
+        Some(Box::new(move |_, p| {
+            if kind_of(&p).is_some_and(|(_, k)| k == Kind::Hs1) {
+                d.lock().unwrap().push(p);
+                return Verdict::Deliver(vec![]);
+            }
+            Verdict::Deliver(vec![p])
+        })),
+    );
+    let mobile = side_opening(&r, &ring, &ring.mobile, Accept::None, Some(Version::V2));
+    let t0 = Instant::now();
+    let e = mobile.sessions.open(&ring.daemon.sign_key()).err();
+    assert_eq!(e, Some(SessionError::Timeout));
+    assert!(t0.elapsed() >= Duration::from_secs(4));
+    let hs1s = dropped.lock().unwrap().clone();
+    assert!(hs1s.len() >= 3, "retries: {}", hs1s.len());
+    // Every attempt v2, each with its own session id and encapsulation key.
+    assert!(hs1s.iter().all(|p| p[0] == 2));
+    let mut sids: Vec<&[u8]> = hs1s.iter().map(|p| &p[2..18]).collect();
+    let mut eks: Vec<&[u8]> = hs1s.iter().map(|p| &p[26..26 + 1184]).collect();
+    sids.sort();
+    sids.dedup();
+    eks.sort();
+    eks.dedup();
+    assert_eq!((sids.len(), eks.len()), (hs1s.len(), hs1s.len()));
+    assert!(daemon.accepted.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_v2_refusal_is_answered_once_and_fences_its_replays() {
+    let r = relay();
+    let ring = TestRing::new(&r.url());
+    let _desk = side(&r, &ring, &ring.desktop, true);
+    let answers = Arc::new(Mutex::new(0usize));
+    let a = answers.clone();
+    r.tamper(
+        &ring.ring_id(),
+        &ring.daemon.sign_key(),
+        Some(Box::new(move |_, p| {
+            if kind_of(&p) == Some((Version::V2, Kind::Hs2)) {
+                *a.lock().unwrap() += 1;
+            }
+            Verdict::Deliver(vec![p])
+        })),
+    );
+    let hs1: Arc<Mutex<Option<Vec<u8>>>> = Arc::default();
+    let h = hs1.clone();
+    r.tamper(
+        &ring.ring_id(),
+        &ring.desktop.sign_key(),
+        Some(Box::new(move |_, p| {
+            if kind_of(&p) == Some((Version::V2, Kind::Hs1)) {
+                *h.lock().unwrap() = Some(p.clone());
+            }
+            Verdict::Deliver(vec![p])
+        })),
+    );
+    let daemon = side_opening(&r, &ring, &ring.daemon, Accept::None, Some(Version::V2));
+    match daemon.sessions.open(&ring.desktop.sign_key()) {
+        Err(SessionError::Refused(e)) => assert_eq!(e, "forbidden"),
+        Err(e) => panic!("expected a refusal, got {e}"),
+        Ok(_) => panic!("a daemon opened a session"),
+    }
+    assert_eq!(*answers.lock().unwrap(), 1);
+    let replay = hs1.lock().unwrap().clone().expect("captured HS1");
+    inject_from(
+        &r,
+        &ring,
+        ring.daemon.sign_key(),
+        ring.desktop.sign_key(),
+        &replay,
+    );
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        *answers.lock().unwrap(),
+        1,
+        "a replay gets no second answer"
+    );
+}
+
+#[test]
+fn an_unusable_encapsulation_key_gets_silence_and_moves_no_fence() {
+    let r = relay();
+    let ring = TestRing::new(&r.url());
+    let daemon = side(&r, &ring, &ring.daemon, true);
+    let _mobile = side(&r, &ring, &ring.mobile, false);
+    let answers = Arc::new(Mutex::new(0usize));
+    let a = answers.clone();
+    r.tamper(
+        &ring.ring_id(),
+        &ring.mobile.sign_key(),
+        Some(Box::new(move |_, p| {
+            if kind_of(&p).is_some_and(|(_, k)| k == Kind::Hs2) {
+                *a.lock().unwrap() += 1;
+            }
+            Verdict::Deliver(vec![p])
+        })),
+    );
+    let dm = daemon_member(&ring);
+    let rid = ring.ring_id();
+    let ts = contract::now_ms() + 60_000;
+    // Coefficients of 0xfff (>= q = 3329) everywhere: fails the FIPS 203 modulus check.
+    let bad = Box::new([0xffu8; 1184]);
+    let (_, hs1) =
+        Initiator::start_announcing_for_testing_only(&ring.mobile, &rid, &dm, ts, bad).unwrap();
+    inject_from(
+        &r,
+        &ring,
+        ring.mobile.sign_key(),
+        ring.daemon.sign_key(),
+        &hs1,
+    );
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(*answers.lock().unwrap(), 0);
+    assert!(daemon.accepted.lock().unwrap().is_empty());
+    // The same ts with a usable key is still fresh.
+    let (_, hs1) = Initiator::start_version(&ring.mobile, &rid, &dm, ts, Version::V2).unwrap();
+    inject_from(
+        &r,
+        &ring,
+        ring.mobile.sign_key(),
+        ring.daemon.sign_key(),
+        &hs1,
+    );
+    wait_until("the session with a usable key", || {
+        daemon.accepted.lock().unwrap().len() == 1
+    });
+    wait_until("its answer", || *answers.lock().unwrap() == 1);
+}
+
+#[test]
+fn a_late_answer_from_an_abandoned_v2_attempt_changes_nothing() {
+    let r = relay();
+    let ring = TestRing::new(&r.url());
+    let daemon = side(&r, &ring, &ring.daemon, true);
+    let held: Arc<Mutex<Option<Vec<u8>>>> = Arc::default();
+    let h = held.clone();
+    // The first answer is held back past the attempt's deadline; later ones pass.
+    r.tamper(
+        &ring.ring_id(),
+        &ring.mobile.sign_key(),
+        Some(Box::new(move |_, p| {
+            if kind_of(&p).is_some_and(|(_, k)| k == Kind::Hs2) {
+                let mut h = h.lock().unwrap();
+                if h.is_none() {
+                    *h = Some(p);
+                    return Verdict::Deliver(vec![]);
+                }
+            }
+            Verdict::Deliver(vec![p])
+        })),
+    );
+    let mobile = side_opening(&r, &ring, &ring.mobile, Accept::None, Some(Version::V2));
+    let mut s = mobile.sessions.open(&ring.daemon.sign_key()).unwrap();
+    assert_eq!(s.version(), Version::V2);
+    echo_round(&mut s, b"second attempt");
+    let late = held.lock().unwrap().clone().expect("held first answer");
+    inject_from(
+        &r,
+        &ring,
+        ring.daemon.sign_key(),
+        ring.mobile.sign_key(),
+        &late,
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(s.is_open());
+    echo_round(&mut s, b"undisturbed");
+    assert_eq!(mobile.sessions.peers(), vec![ring.daemon.sign_key()]);
+    let _ = &daemon.connector;
 }

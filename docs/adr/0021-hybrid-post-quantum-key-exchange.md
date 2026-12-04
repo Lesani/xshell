@@ -22,7 +22,7 @@ A session handshake keeps its X25519 Noise pattern and additionally runs **ML-KE
 
 ### Cutover: two releases, no fallback
 
-- **Release A** (with this ADR): every Desktop, Daemon and Mobile *accepts* both v1 and v2 HS1 as responder, and still *opens* v1 as initiator. There is no fallback logic: nothing decides between versions at run time, so a Relay has nothing to steer.
+- **Release A** (with this ADR): every session responder *accepts* both v1 and v2 HS1 (today only Daemons answer sessions, a Desktop's through its own Daemon; the Mobile only opens them), and every Desktop and Mobile still *opens* v1 as initiator. There is no fallback logic: nothing decides between versions at run time, so a Relay has nothing to steer.
 - **Release B**, once Mario confirms that his Hosts and phones all run A: every initiator opens v2 only; every responder refuses v1 (silence, as for any unparseable envelope). A B device talks to an A device over v2, because A accepts it.
 - A machine still older than A when B ships cannot reach a B device over the Ring. It is updated over SSH or with the install script from `get.xshell.sh`, as for any other machine the Ring cannot reach; the B release notes say so.
 - No per-peer version memory, no version hint from the Relay, no retry with v1 after a failure.

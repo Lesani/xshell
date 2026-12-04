@@ -1,17 +1,27 @@
 //! Pairwise Noise sessions between Ring members (sans-IO): the envelope header, the
-//! `Noise_IK_25519_ChaChaPoly_BLAKE2s` handshake bound to the Ring and both sign keys, and
-//! the transport that carries an ordered byte stream. A Relay carries the envelopes and sees
-//! only ciphertext. The driver that runs this over a Relay connection is
-//! `ring::relay::sessions`; the wire format is in `SESSIONS.md`, included in
-//! [`super::pairing`]'s docs.
+//! handshake bound to the Ring and both sign keys, and the transport that carries an ordered
+//! byte stream. A Relay carries the envelopes and sees only ciphertext. The driver that runs
+//! this over a Relay connection is `ring::relay::sessions`; the wire format is in
+//! `SESSIONS.md`, included in [`super::pairing`]'s docs.
+//!
+//! **Two profiles** (ADR-0021), told apart by the header's version byte:
+//! - v1: `Noise_IK_25519_ChaChaPoly_BLAKE2s`;
+//! - v2: `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s` with ML-KEM-768 ([`super::kem`]): HS1 carries
+//!   the initiator's one-time encapsulation key, HS2 the ciphertext, and the shared secret
+//!   enters Noise as the PSK, so the session keys depend on X25519 and ML-KEM.
+//!
+//! A responder reads both; an initiator opens the version it is told to and never falls back.
+//! Every object keeps the version it was made with: an answer or a DATA message of another
+//! version is dropped before any state is used.
 //!
 //! **Strict order.** DATA messages carry their AEAD nonce `n` in clear, and the receiver
 //! takes only `n == next`: a replayed, reordered, dropped or altered message ends the
 //! session ([`Opener`] is dead after its first failure). The stream above never sees a gap.
 
 use super::json::strict_object;
+use super::kem::{self, KemError, KemKey, CT_LEN, EK_LEN};
 use super::relay::wire::MAX_ENVELOPE_PAYLOAD;
-use super::{DeviceKeys, Member, RingId, Role, SignKey, SignedRoster, MAX_SAFE_INT};
+use super::{DeviceKeys, Member, NoiseKey, RingId, Role, SignKey, SignedRoster, MAX_SAFE_INT};
 use serde_json::Value;
 use snow::params::NoiseParams;
 use snow::{Builder, HandshakeState, StatelessTransportState};
@@ -19,17 +29,31 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-/// The session handshake.
+/// The v1 session handshake.
 pub const IK_PATTERN: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
-/// Prefix of a session's Noise prologue.
+/// The v2 session handshake: the ML-KEM PSK enters at the end of message 2.
+pub const IK_PSK2_PATTERN: &str = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
+/// Prefix of a v1 session's Noise prologue.
 pub const SESSION_PROLOGUE: &str = "xshell-noise-v1\n";
-/// The header's version byte.
+/// Prefix of a v2 session's Noise prologue.
+pub const SESSION_PROLOGUE_V2: &str = "xshell-noise-v2\n";
+/// The v1 header's version byte.
 pub const HEADER_VERSION: u8 = 1;
 /// `ver (u8) | kind (u8) | sid (16 bytes) | n (u64, big-endian)`.
 pub const HEADER_LEN: usize = 26;
 pub const SID_LEN: usize = 16;
 /// The AEAD tag.
 pub const TAG_LEN: usize = 16;
+/// An X25519 public key.
+pub const DH_LEN: usize = 32;
+/// The longest handshake payload a v2 message may carry.
+pub const MAX_HS_PAYLOAD: usize = 256;
+/// The shortest (`{}`).
+pub const MIN_HS_PAYLOAD: usize = 2;
+/// A v2 HS1's Noise message around its payload: `e`, the encrypted `s`, the payload's tag.
+pub const HS1_NOISE_OVERHEAD: usize = DH_LEN + DH_LEN + TAG_LEN + TAG_LEN;
+/// A v2 HS2's Noise message around its payload: `e` and the payload's tag.
+pub const HS2_NOISE_OVERHEAD: usize = DH_LEN + TAG_LEN;
 /// The largest stream chunk one DATA message carries: a full envelope payload minus the
 /// header, the tag and the inner type byte.
 pub const MAX_STREAM_CHUNK: usize = MAX_ENVELOPE_PAYLOAD - HEADER_LEN - TAG_LEN - 1;
@@ -53,6 +77,16 @@ pub const MAX_CLOSE_REASON: usize = 256;
 /// A session id, random per handshake, chosen by the initiator.
 pub type Sid = [u8; SID_LEN];
 
+/// A session profile: the header's version byte.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Default)]
+pub enum Version {
+    /// X25519 only.
+    #[default]
+    V1 = 1,
+    /// X25519 and ML-KEM-768 (ADR-0021).
+    V2 = 2,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     /// The initiator's handshake message.
@@ -65,6 +99,7 @@ pub enum Kind {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Header {
+    pub ver: Version,
     pub kind: Kind,
     pub sid: Sid,
     /// The AEAD nonce of a DATA message; 0 in handshake messages.
@@ -74,14 +109,14 @@ pub struct Header {
 impl Header {
     pub fn encode(&self) -> [u8; HEADER_LEN] {
         let mut h = [0u8; HEADER_LEN];
-        h[0] = HEADER_VERSION;
+        h[0] = self.ver as u8;
         h[1] = self.kind as u8;
         h[2..18].copy_from_slice(&self.sid);
         h[18..].copy_from_slice(&self.n.to_be_bytes());
         h
     }
 
-    /// Splits an envelope into its header and the Noise message after it.
+    /// Splits an envelope into its header and the bytes after it.
     pub fn parse(env: &[u8]) -> Result<(Header, &[u8]), NoiseError> {
         if env.len() < HEADER_LEN {
             return Err(NoiseError::Header("shorter than the header"));
@@ -89,9 +124,11 @@ impl Header {
         if env.len() > MAX_ENVELOPE_PAYLOAD {
             return Err(NoiseError::Header("longer than an envelope"));
         }
-        if env[0] != HEADER_VERSION {
-            return Err(NoiseError::Header("unknown version"));
-        }
+        let ver = match env[0] {
+            1 => Version::V1,
+            2 => Version::V2,
+            _ => return Err(NoiseError::Header("unknown version")),
+        };
         let kind = match env[1] {
             1 => Kind::Hs1,
             2 => Kind::Hs2,
@@ -106,7 +143,7 @@ impl Header {
         if kind != Kind::Data && n != 0 {
             return Err(NoiseError::Header("a handshake message with n != 0"));
         }
-        Ok((Header { kind, sid, n }, &env[HEADER_LEN..]))
+        Ok((Header { ver, kind, sid, n }, &env[HEADER_LEN..]))
     }
 }
 
@@ -115,13 +152,14 @@ impl Header {
 /// which it drops.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NoiseError {
-    /// Not a session envelope.
+    /// Not a session envelope, or not one of this version, or a v2 handshake whose widths
+    /// or ephemeral key are refused. Nothing was consumed.
     Header(&'static str),
     /// A handshake from a key that is not a member of the head under the Relay's `from`.
     UnknownPeer,
     /// For another session id.
     WrongSession,
-    /// The handshake or a message failed to decrypt.
+    /// The handshake or a message failed to decrypt (or a KEM operation failed).
     Crypto,
     /// Not the next message (a replay, a reorder or a gap).
     OutOfOrder { expected: u64, got: u64 },
@@ -155,9 +193,20 @@ impl fmt::Display for NoiseError {
 
 impl std::error::Error for NoiseError {}
 
-fn params() -> NoiseParams {
-    // A constant that parses; checked by the tests.
-    IK_PATTERN.parse().expect("IK pattern")
+impl From<KemError> for NoiseError {
+    fn from(_: KemError) -> Self {
+        NoiseError::Crypto
+    }
+}
+
+fn params(v: Version) -> NoiseParams {
+    // Constants that parse; checked by the tests.
+    match v {
+        Version::V1 => IK_PATTERN,
+        Version::V2 => IK_PSK2_PATTERN,
+    }
+    .parse()
+    .expect("IK pattern")
 }
 
 /// `"xshell-noise-v1\n" ‖ ringId ‖ "\n" ‖ initiatorSignKey ‖ "\n" ‖ responderSignKey ‖ "\n" ‖
@@ -169,16 +218,51 @@ pub fn prologue(ring: &RingId, initiator: &SignKey, responder: &SignKey, sid: &S
     p
 }
 
+/// The v2 prologue: as v1 under `"xshell-noise-v2\n"`, then `SHA-256(ek)`, which ties the
+/// exact encapsulation key to the authenticated HS1.
+pub fn prologue_v2(
+    ring: &RingId,
+    initiator: &SignKey,
+    responder: &SignKey,
+    sid: &Sid,
+    ek_hash: &[u8; 32],
+) -> Vec<u8> {
+    let mut p = format!("{SESSION_PROLOGUE_V2}{ring}\n{initiator}\n{responder}\n").into_bytes();
+    p.extend_from_slice(sid);
+    p.extend_from_slice(ek_hash);
+    p
+}
+
+/// A v2 handshake body after the header: a `prefix`-byte KEM field, then a Noise message of
+/// `overhead` plus a payload of [`MIN_HS_PAYLOAD`]..=[`MAX_HS_PAYLOAD`] bytes, whose leading
+/// ephemeral key must be a usable X25519 key (canonical, not of small order). Checked before
+/// any handshake state is built or used; a refusal is [`NoiseError::Header`].
+fn split_v2(body: &[u8], prefix: usize, overhead: usize) -> Result<(&[u8], &[u8]), NoiseError> {
+    if body.len() < prefix + overhead + MIN_HS_PAYLOAD {
+        return Err(NoiseError::Header("v2 handshake too short"));
+    }
+    if body.len() > prefix + overhead + MAX_HS_PAYLOAD {
+        return Err(NoiseError::Header("v2 handshake too long"));
+    }
+    let (field, msg) = body.split_at(prefix);
+    let mut e = [0u8; DH_LEN];
+    e.copy_from_slice(&msg[..DH_LEN]);
+    NoiseKey::from_bytes(e).map_err(|_| NoiseError::Header("unusable ephemeral key"))?;
+    Ok((field, msg))
+}
+
 fn new_sid() -> Result<Sid, NoiseError> {
     let mut sid = [0u8; SID_LEN];
     getrandom::getrandom(&mut sid).map_err(|_| NoiseError::Crypto)?;
     Ok(sid)
 }
 
-fn envelope(h: Header, msg: &[u8]) -> Vec<u8> {
-    let mut v = Vec::with_capacity(HEADER_LEN + msg.len());
+fn envelope(h: Header, parts: &[&[u8]]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(HEADER_LEN + parts.iter().map(|p| p.len()).sum::<usize>());
     v.extend_from_slice(&h.encode());
-    v.extend_from_slice(msg);
+    for p in parts {
+        v.extend_from_slice(p);
+    }
     v
 }
 
@@ -204,16 +288,24 @@ fn payload_object(p: &[u8]) -> Result<serde_json::Map<String, Value>, NoiseError
     strict_object(p).map_err(NoiseError::Payload)
 }
 
+/// An initiator's in-flight handshake: the Noise state and, for v2, the one-time KEM key and
+/// `SHA-256(ek)`. Taken as one, so every end of the attempt drops the KEM key with it.
+struct Attempt {
+    hs: HandshakeState,
+    kem: Option<(KemKey, [u8; 32])>,
+}
+
 /// The initiator's side of one handshake. A Desktop or a Mobile opens sessions; a Daemon only
 /// answers them.
 pub struct Initiator {
     /// `None` once the attempt ended.
-    hs: Option<HandshakeState>,
+    st: Option<Attempt>,
     sid: Sid,
+    version: Version,
 }
 
 impl Initiator {
-    /// The first message to `peer`, timestamped `ts` (ms; it must grow per peer, see
+    /// The first v1 message to `peer`, timestamped `ts` (ms; it must grow per peer, see
     /// [`Freshness`]).
     pub fn start(
         keys: &DeviceKeys,
@@ -221,46 +313,151 @@ impl Initiator {
         peer: &Member,
         ts: u64,
     ) -> Result<(Initiator, Vec<u8>), NoiseError> {
+        Self::start_version(keys, ring, peer, ts, Version::V1)
+    }
+
+    /// The first message of a `version` handshake: a fresh session id and, for v2, a fresh
+    /// ML-KEM key pair from OS entropy, for this attempt only.
+    pub fn start_version(
+        keys: &DeviceKeys,
+        ring: &RingId,
+        peer: &Member,
+        ts: u64,
+        version: Version,
+    ) -> Result<(Initiator, Vec<u8>), NoiseError> {
+        let kem = match version {
+            Version::V1 => None,
+            Version::V2 => Some(KemKey::generate()?),
+        };
+        Self::start_with(keys, ring, peer, ts, new_sid()?, kem, None)
+    }
+
+    /// A v2 first message that announces `ek` instead of its own key's (driver tests: an
+    /// encapsulation key that fails the FIPS 203 check). Never used outside tests.
+    #[doc(hidden)]
+    pub fn start_announcing_for_testing_only(
+        keys: &DeviceKeys,
+        ring: &RingId,
+        peer: &Member,
+        ts: u64,
+        ek: kem::EncapsulationKey,
+    ) -> Result<(Initiator, Vec<u8>), NoiseError> {
+        let (key, _) = KemKey::generate()?;
+        Self::start_with(keys, ring, peer, ts, new_sid()?, Some((key, ek)), None)
+    }
+
+    /// [`Initiator::start_version`] with its random inputs given (the golden tests fix them).
+    fn start_with(
+        keys: &DeviceKeys,
+        ring: &RingId,
+        peer: &Member,
+        ts: u64,
+        sid: Sid,
+        kem: Option<(KemKey, kem::EncapsulationKey)>,
+        fixed_e: Option<&[u8]>,
+    ) -> Result<(Initiator, Vec<u8>), NoiseError> {
         if ts > MAX_SAFE_INT {
             return Err(NoiseError::Payload("ts above 2^53-1".into()));
         }
-        let sid = new_sid()?;
         let secret = keys.noise_secret();
-        let pro = prologue(ring, &keys.sign_key(), &peer.sign_key, &sid);
-        let mut hs = Builder::new(params())
+        let (version, pro, kem, ek) = match kem {
+            None => (
+                Version::V1,
+                prologue(ring, &keys.sign_key(), &peer.sign_key, &sid),
+                None,
+                None,
+            ),
+            Some((key, ek)) => {
+                let eh = kem::ek_hash(&ek);
+                (
+                    Version::V2,
+                    prologue_v2(ring, &keys.sign_key(), &peer.sign_key, &sid, &eh),
+                    Some((key, eh)),
+                    Some(ek),
+                )
+            }
+        };
+        let mut b = Builder::new(params(version))
             .local_private_key(&secret[..])
             .and_then(|b| b.remote_public_key(peer.noise_key.as_bytes()))
-            .and_then(|b| b.prologue(&pro))
+            .and_then(|b| b.prologue(&pro));
+        if let Some(e) = fixed_e {
+            b = b.map(|b| b.fixed_ephemeral_key_for_testing_only(e));
+        }
+        let mut hs = b
             .and_then(|b| b.build_initiator())
             .map_err(|_| NoiseError::Crypto)?;
         let msg = write(&mut hs, format!("{{\"ts\":{ts}}}").as_bytes())?;
-        let env = envelope(
-            Header {
-                kind: Kind::Hs1,
+        let head = Header {
+            ver: version,
+            kind: Kind::Hs1,
+            sid,
+            n: 0,
+        };
+        let env = match &ek {
+            Some(ek) => envelope(head, &[&ek[..], &msg]),
+            None => envelope(head, &[&msg]),
+        };
+        Ok((
+            Initiator {
+                st: Some(Attempt { hs, kem }),
                 sid,
-                n: 0,
+                version,
             },
-            &msg,
-        );
-        Ok((Initiator { hs: Some(hs), sid }, env))
+            env,
+        ))
     }
 
     pub fn sid(&self) -> Sid {
         self.sid
     }
 
+    /// The version this initiator opened; its answer must have the same.
+    pub fn version(&self) -> Version {
+        self.version
+    }
+
+    /// Ends the attempt now: its Noise state and KEM key are dropped, later calls fail with
+    /// [`NoiseError::Dead`].
+    pub fn abandon(&mut self) {
+        self.st = None;
+    }
+
     /// Reads the responder's answer. [`NoiseError::WrongSession`] and [`NoiseError::Header`]
-    /// (not this handshake's answer) leave the initiator waiting; any other error ends the
-    /// attempt, and later calls fail with [`NoiseError::Dead`].
+    /// (not this handshake's answer: another session id, another version, refused v2 widths)
+    /// leave the initiator waiting; any other error ends the attempt, and later calls fail
+    /// with [`NoiseError::Dead`].
     pub fn finish(&mut self, env: &[u8]) -> Result<Session, NoiseError> {
-        if self.hs.is_none() {
+        if self.st.is_none() {
             return Err(NoiseError::Dead);
         }
-        let (h, msg) = Header::parse(env)?;
+        let (h, body) = Header::parse(env)?;
         if h.kind != Kind::Hs2 || h.sid != self.sid {
             return Err(NoiseError::WrongSession);
         }
-        let mut hs = self.hs.take().ok_or(NoiseError::Dead)?;
+        if h.ver != self.version {
+            return Err(NoiseError::Header("an answer of another version"));
+        }
+        let (ct, msg) = match self.version {
+            Version::V1 => (None, body),
+            Version::V2 => {
+                let (ct, msg) = split_v2(body, CT_LEN, HS2_NOISE_OVERHEAD)?;
+                let ct: &[u8; CT_LEN] = ct.try_into().map_err(|_| NoiseError::Crypto)?;
+                (Some(ct), msg)
+            }
+        };
+        // From here on the attempt is used up, whatever happens.
+        let Attempt { mut hs, kem } = self.st.take().ok_or(NoiseError::Dead)?;
+        match (ct, kem) {
+            (None, None) => {}
+            (Some(ct), Some((key, eh))) => {
+                let ss = key.decapsulate(ct)?;
+                drop(key);
+                let psk = kem::session_psk(&ss, &eh, ct);
+                hs.set_psk(2, &psk[..]).map_err(|_| NoiseError::Crypto)?;
+            }
+            _ => return Err(NoiseError::Crypto),
+        }
         let p = read(&mut hs, msg)?;
         let obj = payload_object(&p)?;
         match obj.get("ok") {
@@ -282,22 +479,27 @@ impl Initiator {
             .map_err(|_| NoiseError::Crypto)?;
         Ok(Session {
             sid: self.sid,
+            version: self.version,
             transport: Arc::new(t),
         })
     }
 }
 
-/// A verified first message, not answered yet: who sent it and when.
+/// A verified first message, not answered yet: who sent it, when, and in which version.
 pub struct Hello {
     hs: HandshakeState,
     sid: Sid,
     member: Member,
     ts: u64,
+    version: Version,
+    /// v2: the initiator's encapsulation key, used only when answering.
+    ek: Option<kem::EncapsulationKey>,
 }
 
-/// Reads an initiator's first message. The sender must be a member of `head` whose Noise
-/// key is the handshake's static key and whose sign key is the Relay's `from`; otherwise
-/// [`NoiseError::UnknownPeer`], which the driver drops without an answer.
+/// Reads an initiator's first message, of either version. The sender must be a member of
+/// `head` whose Noise key is the handshake's static key and whose sign key is the Relay's
+/// `from`; otherwise [`NoiseError::UnknownPeer`], which the driver drops without an answer.
+/// Nothing KEM-related happens here: a v2 key is only checked and used when answering.
 pub fn read_hello(
     keys: &DeviceKeys,
     ring: &RingId,
@@ -305,15 +507,43 @@ pub fn read_hello(
     head: &SignedRoster,
     env: &[u8],
 ) -> Result<Hello, NoiseError> {
-    let (h, msg) = Header::parse(env)?;
+    read_hello_with(keys, ring, from, head, env, None)
+}
+
+fn read_hello_with(
+    keys: &DeviceKeys,
+    ring: &RingId,
+    from: &SignKey,
+    head: &SignedRoster,
+    env: &[u8],
+    fixed_e: Option<&[u8]>,
+) -> Result<Hello, NoiseError> {
+    let (h, body) = Header::parse(env)?;
     if h.kind != Kind::Hs1 {
         return Err(NoiseError::WrongSession);
     }
+    let me = keys.sign_key();
+    let (ek, msg, pro) = match h.ver {
+        Version::V1 => (None, body, prologue(ring, from, &me, &h.sid)),
+        Version::V2 => {
+            if !cfg!(feature = "pq") {
+                // No ML-KEM in this build: never a Hello that could not be answered.
+                return Err(NoiseError::Header("v2 needs the pq feature"));
+            }
+            let (ek, msg) = split_v2(body, EK_LEN, HS1_NOISE_OVERHEAD)?;
+            let ek: Box<[u8; EK_LEN]> = Box::new(ek.try_into().map_err(|_| NoiseError::Crypto)?);
+            let pro = prologue_v2(ring, from, &me, &h.sid, &kem::ek_hash(&ek));
+            (Some(ek), msg, pro)
+        }
+    };
     let secret = keys.noise_secret();
-    let pro = prologue(ring, from, &keys.sign_key(), &h.sid);
-    let mut hs = Builder::new(params())
+    let mut b = Builder::new(params(h.ver))
         .local_private_key(&secret[..])
-        .and_then(|b| b.prologue(&pro))
+        .and_then(|b| b.prologue(&pro));
+    if let Some(e) = fixed_e {
+        b = b.map(|b| b.fixed_ephemeral_key_for_testing_only(e));
+    }
+    let mut hs = b
         .and_then(|b| b.build_responder())
         .map_err(|_| NoiseError::Crypto)?;
     let p = read(&mut hs, msg)?;
@@ -337,8 +567,13 @@ pub fn read_hello(
         sid: h.sid,
         member,
         ts,
+        version: h.ver,
+        ek,
     })
 }
+
+type Encapsulate<'a> =
+    &'a dyn Fn(&[u8; EK_LEN]) -> Result<(kem::Ciphertext, kem::SharedSecret), KemError>;
 
 impl Hello {
     pub fn member(&self) -> &Member {
@@ -353,42 +588,70 @@ impl Hello {
         self.sid
     }
 
-    /// Accepts: the session and the answer to send.
-    pub fn accept(mut self) -> Result<(Session, Vec<u8>), NoiseError> {
-        let msg = write(&mut self.hs, br#"{"ok":true}"#)?;
+    /// The version the initiator opened; the answer and the session keep it.
+    pub fn version(&self) -> Version {
+        self.version
+    }
+
+    /// Accepts: the session and the answer to send. v2 encapsulates to the initiator's key
+    /// here, so call it only once the sender is authorized; a key that fails the FIPS 203
+    /// check is [`NoiseError::Crypto`], and nothing must be sent.
+    pub fn accept(self) -> Result<(Session, Vec<u8>), NoiseError> {
+        self.accept_with(&kem::encapsulate)
+    }
+
+    fn accept_with(mut self, encap: Encapsulate<'_>) -> Result<(Session, Vec<u8>), NoiseError> {
+        let reply = self.answer(br#"{"ok":true}"#, encap)?;
         let t = self
             .hs
             .into_stateless_transport_mode()
             .map_err(|_| NoiseError::Crypto)?;
-        let reply = envelope(
-            Header {
-                kind: Kind::Hs2,
-                sid: self.sid,
-                n: 0,
-            },
-            &msg,
-        );
         Ok((
             Session {
                 sid: self.sid,
+                version: self.version,
                 transport: Arc::new(t),
             },
             reply,
         ))
     }
 
-    /// Refuses with `error` (`forbidden`): the answer to send.
-    pub fn refuse(mut self, error: &str) -> Result<Vec<u8>, NoiseError> {
+    /// Refuses with `error` (`forbidden`): the answer to send. In v2 it carries a ciphertext
+    /// like an acceptance, so the refusal is authenticated the same way.
+    pub fn refuse(self, error: &str) -> Result<Vec<u8>, NoiseError> {
+        self.refuse_with(error, &kem::encapsulate)
+    }
+
+    fn refuse_with(mut self, error: &str, encap: Encapsulate<'_>) -> Result<Vec<u8>, NoiseError> {
         let body = serde_json::json!({ "ok": false, "error": error }).to_string();
-        let msg = write(&mut self.hs, body.as_bytes())?;
-        Ok(envelope(
-            Header {
-                kind: Kind::Hs2,
-                sid: self.sid,
-                n: 0,
-            },
-            &msg,
-        ))
+        self.answer(body.as_bytes(), encap)
+    }
+
+    fn answer(&mut self, payload: &[u8], encap: Encapsulate<'_>) -> Result<Vec<u8>, NoiseError> {
+        let head = Header {
+            ver: self.version,
+            kind: Kind::Hs2,
+            sid: self.sid,
+            n: 0,
+        };
+        match (self.version, self.ek.take()) {
+            (Version::V1, None) => Ok(envelope(head, &[&write(&mut self.hs, payload)?])),
+            (Version::V2, Some(ek)) => {
+                if !(MIN_HS_PAYLOAD..=MAX_HS_PAYLOAD).contains(&payload.len()) {
+                    return Err(NoiseError::Payload("answer too long".into()));
+                }
+                let (ct, ss) = encap(&ek)?;
+                let psk = kem::session_psk(&ss, &kem::ek_hash(&ek), &ct);
+                drop(ss);
+                self.hs
+                    .set_psk(2, &psk[..])
+                    .map_err(|_| NoiseError::Crypto)?;
+                drop(psk);
+                let msg = write(&mut self.hs, payload)?;
+                Ok(envelope(head, &[&ct[..], &msg]))
+            }
+            _ => Err(NoiseError::Crypto),
+        }
     }
 }
 
@@ -403,7 +666,8 @@ pub fn session_role(role: Role) -> Option<Role> {
 
 /// The newest handshake timestamp accepted per peer, in memory: a first message with a `ts`
 /// not above it is a replay and never replaces a live session (as in WireGuard). A peer whose
-/// clock moved back is refused until the responder restarts.
+/// clock moved back is refused until the responder restarts. One fence per peer, whatever the
+/// version of the handshake.
 #[derive(Default, Debug)]
 pub struct Freshness(HashMap<SignKey, u64>);
 
@@ -430,6 +694,7 @@ impl Freshness {
 /// An established session, before it is split into its two directions.
 pub struct Session {
     sid: Sid,
+    version: Version,
     transport: Arc<StatelessTransportState>,
 }
 
@@ -438,17 +703,24 @@ impl Session {
         self.sid
     }
 
+    /// The negotiated version: every DATA message of this session carries it.
+    pub fn version(&self) -> Version {
+        self.version
+    }
+
     /// The sending and the receiving half; each keeps its own counter.
     pub fn split(self) -> (Sealer, Opener) {
         (
             Sealer {
                 sid: self.sid,
+                version: self.version,
                 t: self.transport.clone(),
                 n: 0,
                 dead: false,
             },
             Opener {
                 sid: self.sid,
+                version: self.version,
                 t: self.transport,
                 n: 0,
                 dead: false,
@@ -460,6 +732,7 @@ impl Session {
 /// Seals DATA messages in order.
 pub struct Sealer {
     sid: Sid,
+    version: Version,
     t: Arc<StatelessTransportState>,
     n: u64,
     dead: bool,
@@ -484,6 +757,7 @@ impl Sealer {
         let mut out = vec![0u8; HEADER_LEN + plain.len() + TAG_LEN];
         out[..HEADER_LEN].copy_from_slice(
             &Header {
+                ver: self.version,
                 kind: Kind::Data,
                 sid: self.sid,
                 n: self.n,
@@ -526,6 +800,7 @@ impl Sealer {
 /// Opens DATA messages in order; dead after its first failure.
 pub struct Opener {
     sid: Sid,
+    version: Version,
     t: Arc<StatelessTransportState>,
     n: u64,
     dead: bool,
@@ -533,8 +808,8 @@ pub struct Opener {
 
 impl Opener {
     /// The next message's type and body. [`NoiseError::WrongSession`] and
-    /// [`NoiseError::Header`] (not this session's message) leave the opener as it was; every
-    /// other error ends it.
+    /// [`NoiseError::Header`] (not this session's message, or not of its version) leave the
+    /// opener as it was; every other error ends it.
     pub fn open(&mut self, env: &[u8]) -> Result<(u8, Vec<u8>), NoiseError> {
         if self.dead {
             return Err(NoiseError::Dead);
@@ -542,6 +817,9 @@ impl Opener {
         let (h, msg) = Header::parse(env)?;
         if h.kind != Kind::Data || h.sid != self.sid {
             return Err(NoiseError::WrongSession);
+        }
+        if h.ver != self.version {
+            return Err(NoiseError::Header("a message of another version"));
         }
         self.dead = true;
         if h.n != self.n {
@@ -675,6 +953,7 @@ mod tests {
     #[test]
     fn header_refusals() {
         let h = Header {
+            ver: Version::V1,
             kind: Kind::Data,
             sid: [9; 16],
             n: 1 << 40,
@@ -682,9 +961,17 @@ mod tests {
         let enc = h.encode();
         assert_eq!(Header::parse(&enc).unwrap(), (h, &[][..]));
         assert!(Header::parse(&enc[..25]).is_err());
-        let mut bad = enc;
-        bad[0] = 2;
-        assert!(Header::parse(&bad).is_err());
+        let mut v2 = enc;
+        v2[0] = 2;
+        assert_eq!(Header::parse(&v2).unwrap().0.ver, Version::V2);
+        for ver in [0u8, 3, 0xff] {
+            let mut bad = enc;
+            bad[0] = ver;
+            assert_eq!(
+                Header::parse(&bad).err(),
+                Some(NoiseError::Header("unknown version"))
+            );
+        }
         let mut bad = enc;
         bad[1] = 4;
         assert!(Header::parse(&bad).is_err());
@@ -828,6 +1115,536 @@ mod tests {
         assert_eq!(mine.next(k, 100), 101);
         assert_eq!(mine.next(k, 50), 102);
         assert_eq!(mine.next(k, 500), 500);
+    }
+
+    /// Profile v2 (needs ML-KEM: the `pq` feature).
+    #[cfg(feature = "pq")]
+    mod v2 {
+        use super::*;
+        use serde_json::Value;
+
+        /// A v2 session from `from` to the Daemon: both halves on each side.
+        fn pair_v2(r: &Ring, from: &DeviceKeys) -> ((Sealer, Opener), (Sealer, Opener)) {
+            let id = r.chain.ring_id();
+            let (mut i, hs1) =
+                Initiator::start_version(from, id, &r.member(&r.daemon), 7, Version::V2).unwrap();
+            assert_eq!(hs1[0], 2);
+            let hello = read_hello(&r.daemon, id, &from.sign_key(), r.chain.head(), &hs1).unwrap();
+            assert_eq!(hello.version(), Version::V2);
+            let (rs, hs2) = hello.accept().unwrap();
+            assert_eq!(hs2[0], 2);
+            let is = i.finish(&hs2).unwrap();
+            assert_eq!((is.version(), rs.version()), (Version::V2, Version::V2));
+            (is.split(), rs.split())
+        }
+
+        fn v2_hello(r: &Ring, from: &DeviceKeys, ts: u64) -> (Initiator, Vec<u8>) {
+            Initiator::start_version(
+                from,
+                r.chain.ring_id(),
+                &r.member(&r.daemon),
+                ts,
+                Version::V2,
+            )
+            .unwrap()
+        }
+
+        fn read(r: &Ring, from: &DeviceKeys, hs1: &[u8]) -> Result<Hello, NoiseError> {
+            read_hello(
+                &r.daemon,
+                r.chain.ring_id(),
+                &from.sign_key(),
+                r.chain.head(),
+                hs1,
+            )
+        }
+
+        #[test]
+        fn v2_round_trip_and_sizes() {
+            assert!(IK_PSK2_PATTERN.parse::<NoiseParams>().is_ok());
+            let r = ring();
+            for from in [&r.mobile, &r.desk] {
+                let ((mut is, mut io), (mut rs, mut ro)) = pair_v2(&r, from);
+                for i in 0..3u8 {
+                    let env = is.seal(inner::STREAM, &[i; 10]).unwrap();
+                    assert_eq!(env[0], 2);
+                    assert_eq!(ro.open(&env).unwrap(), (inner::STREAM, vec![i; 10]));
+                    let back = rs.seal(inner::STREAM, &[i + 1; 3]).unwrap();
+                    assert_eq!(io.open(&back).unwrap(), (inner::STREAM, vec![i + 1; 3]));
+                }
+                // DATA does not grow in v2.
+                let full = is.seal(inner::STREAM, &vec![0; MAX_STREAM_CHUNK]).unwrap();
+                assert_eq!(full.len(), MAX_ENVELOPE_PAYLOAD);
+            }
+            // HS1 grows by the encapsulation key and HS2 by the ciphertext, nothing else.
+            let id = r.chain.ring_id();
+            let (_, v1) = Initiator::start(&r.mobile, id, &r.member(&r.daemon), 7).unwrap();
+            let (_, v2) = v2_hello(&r, &r.mobile, 7);
+            assert_eq!(v2.len(), v1.len() + EK_LEN);
+            assert_eq!(
+                v2.len(),
+                HEADER_LEN + EK_LEN + HS1_NOISE_OVERHEAD + br#"{"ts":7}"#.len()
+            );
+            let (_, a1) = read(&r, &r.mobile, &v1).unwrap().accept().unwrap();
+            let (_, a2) = read(&r, &r.mobile, &v2).unwrap().accept().unwrap();
+            assert_eq!(a2.len(), a1.len() + CT_LEN);
+        }
+
+        #[test]
+        fn every_v2_attempt_is_fresh() {
+            let r = ring();
+            let (a, ha) = v2_hello(&r, &r.mobile, 1);
+            let (b, hb) = v2_hello(&r, &r.mobile, 1);
+            assert_ne!(a.sid(), b.sid());
+            let ek = |h: &[u8]| h[HEADER_LEN..HEADER_LEN + EK_LEN].to_vec();
+            assert_ne!(ek(&ha), ek(&hb));
+            assert_ne!(
+                ha[HEADER_LEN + EK_LEN..][..32],
+                hb[HEADER_LEN + EK_LEN..][..32]
+            );
+        }
+
+        #[test]
+        fn v2_refusal_carries_the_ciphertext_and_is_authenticated() {
+            let r = ring();
+            let id = r.chain.ring_id();
+            let (mut i, hs1) =
+                Initiator::start_version(&r.daemon, id, &r.member(&r.desk), 1, Version::V2)
+                    .unwrap();
+            let hello =
+                read_hello(&r.desk, id, &r.daemon.sign_key(), r.chain.head(), &hs1).unwrap();
+            assert_eq!(session_role(hello.member().role), None);
+            let hs2 = hello.refuse("forbidden").unwrap();
+            let body = br#"{"ok":false,"error":"forbidden"}"#;
+            assert_eq!(
+                hs2.len(),
+                HEADER_LEN + CT_LEN + HS2_NOISE_OVERHEAD + body.len()
+            );
+            // A refusal with an altered ciphertext is not a refusal: it fails its tag.
+            let mut bad = hs2.clone();
+            bad[HEADER_LEN + 5] ^= 1;
+            let (mut j, hs1b) =
+                Initiator::start_version(&r.daemon, id, &r.member(&r.desk), 2, Version::V2)
+                    .unwrap();
+            let hb = read_hello(&r.desk, id, &r.daemon.sign_key(), r.chain.head(), &hs1b).unwrap();
+            let mut bad_b = hb.refuse("forbidden").unwrap();
+            bad_b[HEADER_LEN + 5] ^= 1;
+            assert_eq!(j.finish(&bad_b).err(), Some(NoiseError::Crypto));
+            assert_eq!(
+                i.finish(&hs2).err(),
+                Some(NoiseError::Refused("forbidden".into()))
+            );
+            assert_eq!(i.finish(&hs2).err(), Some(NoiseError::Dead));
+            // Never a refusal longer than a v2 initiator takes.
+            let (_, hs1c) =
+                Initiator::start_version(&r.daemon, id, &r.member(&r.desk), 3, Version::V2)
+                    .unwrap();
+            let hc = read_hello(&r.desk, id, &r.daemon.sign_key(), r.chain.head(), &hs1c).unwrap();
+            assert!(matches!(
+                hc.refuse(&"x".repeat(MAX_HS_PAYLOAD)),
+                Err(NoiseError::Payload(_))
+            ));
+        }
+
+        #[test]
+        fn v2_widths_are_strict() {
+            let r = ring();
+            let (_, hs1) = v2_hello(&r, &r.mobile, 7);
+            let min = HEADER_LEN + EK_LEN + HS1_NOISE_OVERHEAD + MIN_HS_PAYLOAD;
+            let max = HEADER_LEN + EK_LEN + HS1_NOISE_OVERHEAD + MAX_HS_PAYLOAD;
+            let mut short = hs1.clone();
+            short.truncate(min - 1);
+            assert_eq!(
+                read(&r, &r.mobile, &short).err(),
+                Some(NoiseError::Header("v2 handshake too short"))
+            );
+            let mut long = hs1.clone();
+            long.resize(max + 1, 0);
+            assert_eq!(
+                read(&r, &r.mobile, &long).err(),
+                Some(NoiseError::Header("v2 handshake too long"))
+            );
+            // In range but shifted (a byte missing from or added to ek): the split is the only
+            // reading, and the handshake fails.
+            let mut missing = hs1.clone();
+            missing.remove(HEADER_LEN + 100);
+            assert!(read(&r, &r.mobile, &missing).is_err());
+            let mut extra = hs1.clone();
+            extra.insert(HEADER_LEN + 100, 0);
+            assert!(read(&r, &r.mobile, &extra).is_err());
+            // An answer of the wrong width is not this handshake's answer: still waiting.
+            let (mut i, hs1) = v2_hello(&r, &r.mobile, 8);
+            let (_, hs2) = read(&r, &r.mobile, &hs1).unwrap().accept().unwrap();
+            let hmin = HEADER_LEN + CT_LEN + HS2_NOISE_OVERHEAD + MIN_HS_PAYLOAD;
+            let hmax = HEADER_LEN + CT_LEN + HS2_NOISE_OVERHEAD + MAX_HS_PAYLOAD;
+            let mut short = hs2.clone();
+            short.truncate(hmin - 1);
+            assert_eq!(
+                i.finish(&short).err(),
+                Some(NoiseError::Header("v2 handshake too short"))
+            );
+            let mut long = hs2.clone();
+            long.resize(hmax + 1, 0);
+            assert_eq!(
+                i.finish(&long).err(),
+                Some(NoiseError::Header("v2 handshake too long"))
+            );
+            assert!(i.finish(&hs2).is_ok());
+            // In range but shifted: refused (Header if the shifted ephemeral is unusable, else the
+            // tag fails), never a session.
+            let (mut i, hs1) = v2_hello(&r, &r.mobile, 9);
+            let (_, hs2) = read(&r, &r.mobile, &hs1).unwrap().accept().unwrap();
+            let mut missing = hs2.clone();
+            missing.remove(HEADER_LEN + 7);
+            assert!(i.finish(&missing).is_err());
+        }
+
+        #[test]
+        fn unusable_ephemeral_keys_are_refused_before_any_state() {
+            let r = ring();
+            for bad_e in NoiseKey::refused_examples() {
+                let (_, hs1) = v2_hello(&r, &r.mobile, 7);
+                let mut h = hs1.clone();
+                h[HEADER_LEN + EK_LEN..][..32].copy_from_slice(&bad_e);
+                assert_eq!(
+                    read(&r, &r.mobile, &h).err(),
+                    Some(NoiseError::Header("unusable ephemeral key"))
+                );
+                let (mut i, hs1) = v2_hello(&r, &r.mobile, 8);
+                let (_, hs2) = read(&r, &r.mobile, &hs1).unwrap().accept().unwrap();
+                let mut h = hs2.clone();
+                h[HEADER_LEN + CT_LEN..][..32].copy_from_slice(&bad_e);
+                assert_eq!(
+                    i.finish(&h).err(),
+                    Some(NoiseError::Header("unusable ephemeral key"))
+                );
+                // Refused before decapsulating: the genuine answer still completes.
+                assert!(i.finish(&hs2).is_ok());
+            }
+        }
+
+        #[test]
+        fn an_encapsulation_key_failing_the_fips_check_gets_no_answer() {
+            let r = ring();
+            let id = r.chain.ring_id();
+            let path = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/testdata/ring/mlkem768-acvp.json"
+            );
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            let bad = v["groups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|g| g["function"] == "encapsulationKeyCheck")
+                .unwrap()["tests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["testPassed"] == false)
+                .unwrap()["ek"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let ek: [u8; EK_LEN] = unhex(&bad).try_into().unwrap();
+            for answer in ["accept", "refuse"] {
+                let (_, hs1) = Initiator::start_announcing_for_testing_only(
+                    &r.mobile,
+                    id,
+                    &r.member(&r.daemon),
+                    7,
+                    Box::new(ek),
+                )
+                .unwrap();
+                // HS1 itself authenticates (the key's hash is in the prologue) ...
+                let hello = read(&r, &r.mobile, &hs1).unwrap();
+                // ... but no answer can be made to it.
+                let res = match answer {
+                    "accept" => hello.accept().map(|_| ()),
+                    _ => hello.refuse("forbidden").map(|_| ()),
+                };
+                assert_eq!(res.err(), Some(NoiseError::Crypto));
+            }
+        }
+
+        #[test]
+        fn swapped_or_altered_ciphertext_fails_the_handshake() {
+            let r = ring();
+            let (mut a, ha) = v2_hello(&r, &r.mobile, 1);
+            let (mut b, hb) = v2_hello(&r, &r.mobile, 2);
+            let (_, a2) = read(&r, &r.mobile, &ha).unwrap().accept().unwrap();
+            let (_, b2) = read(&r, &r.mobile, &hb).unwrap().accept().unwrap();
+            // b's ciphertext in a's answer.
+            let mut swapped = a2.clone();
+            swapped[HEADER_LEN..HEADER_LEN + CT_LEN].copy_from_slice(&b2[HEADER_LEN..][..CT_LEN]);
+            assert_eq!(a.finish(&swapped).err(), Some(NoiseError::Crypto));
+            assert_eq!(a.finish(&a2).err(), Some(NoiseError::Dead));
+            let mut flipped = b2.clone();
+            flipped[HEADER_LEN + CT_LEN - 1] ^= 0x80;
+            assert_eq!(b.finish(&flipped).err(), Some(NoiseError::Crypto));
+        }
+
+        #[test]
+        fn versions_never_mix() {
+            let r = ring();
+            let id = r.chain.ring_id();
+            // A v2 initiator ignores a relabelled answer and takes the genuine one.
+            let (mut i, hs1) = v2_hello(&r, &r.mobile, 1);
+            let (_, hs2) = read(&r, &r.mobile, &hs1).unwrap().accept().unwrap();
+            let mut relabel = hs2.clone();
+            relabel[0] = 1;
+            assert_eq!(
+                i.finish(&relabel).err(),
+                Some(NoiseError::Header("an answer of another version"))
+            );
+            let s2 = i.finish(&hs2).unwrap();
+            // And a v1 initiator the other way round.
+            let (mut i, hs1) = Initiator::start(&r.mobile, id, &r.member(&r.daemon), 2).unwrap();
+            let (_, hs2) = read(&r, &r.mobile, &hs1).unwrap().accept().unwrap();
+            let mut relabel = hs2.clone();
+            relabel[0] = 2;
+            assert_eq!(
+                i.finish(&relabel).err(),
+                Some(NoiseError::Header("an answer of another version"))
+            );
+            let s1 = i.finish(&hs2).unwrap();
+            assert_eq!((s1.version(), s2.version()), (Version::V1, Version::V2));
+            // A relabelled first message fails either way.
+            let (_, v2) = v2_hello(&r, &r.mobile, 3);
+            let mut as_v1 = v2.clone();
+            as_v1[0] = 1;
+            assert!(read(&r, &r.mobile, &as_v1).is_err());
+            let (_, v1) = Initiator::start(&r.mobile, id, &r.member(&r.daemon), 4).unwrap();
+            let mut as_v2 = v1.clone();
+            as_v2[0] = 2;
+            assert!(read(&r, &r.mobile, &as_v2).is_err());
+            // DATA of the other version is dropped before the opener moves; the genuine message
+            // then opens at the same nonce.
+            let ((mut is, _), (_, mut ro)) = pair_v2(&r, &r.mobile);
+            let env = is.seal(inner::STREAM, b"a").unwrap();
+            let mut relabel = env.clone();
+            relabel[0] = 1;
+            assert_eq!(
+                ro.open(&relabel).err(),
+                Some(NoiseError::Header("a message of another version"))
+            );
+            assert_eq!(ro.received(), 0);
+            assert_eq!(ro.open(&env).unwrap().1, b"a");
+            let ((mut is, _), (_, mut ro), _) = r.pair(&r.mobile);
+            let env = is.seal(inner::STREAM, b"b").unwrap();
+            let mut relabel = env.clone();
+            relabel[0] = 2;
+            assert_eq!(
+                ro.open(&relabel).err(),
+                Some(NoiseError::Header("a message of another version"))
+            );
+            assert_eq!(ro.open(&env).unwrap().1, b"b");
+        }
+
+        #[test]
+        fn an_abandoned_initiator_is_dead() {
+            let r = ring();
+            let (mut i, hs1) = v2_hello(&r, &r.mobile, 1);
+            let (_, hs2) = read(&r, &r.mobile, &hs1).unwrap().accept().unwrap();
+            i.abandon();
+            assert_eq!(i.finish(&hs2).err(), Some(NoiseError::Dead));
+        }
+
+        fn unhex(s: &str) -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        }
+
+        fn hex(b: &[u8]) -> String {
+            b.iter().map(|x| format!("{x:02x}")).collect()
+        }
+
+        /// The golden transcripts (`testdata/ring/sessions.json`): every random input fixed, the
+        /// v2 KEM material from the NIST ACVP ML-KEM-768 encapDecap vector tcId 26.
+        mod golden {
+            use super::*;
+            use zeroize::Zeroizing;
+
+            const PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/ring/sessions.json");
+            const SID: Sid = [0x5a; SID_LEN];
+            const TS: u64 = 1_767_225_600_000;
+            const INITIATOR_E: [u8; 32] = [0x61; 32];
+            const RESPONDER_E: [u8; 32] = [0x62; 32];
+            const ACVP_TC: u64 = 26;
+
+            struct Acvp {
+                ek: Vec<u8>,
+                dk: Vec<u8>,
+                c: Vec<u8>,
+                k: Vec<u8>,
+            }
+
+            fn acvp() -> Acvp {
+                let path = concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/testdata/ring/mlkem768-acvp.json"
+                );
+                let v: Value =
+                    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+                let t = v["groups"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|g| g["function"] == "encapsulation")
+                    .unwrap()["tests"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|t| t["tcId"] == ACVP_TC)
+                    .unwrap()
+                    .clone();
+                let f = |k: &str| unhex(t[k].as_str().unwrap());
+                Acvp {
+                    ek: f("ek"),
+                    dk: f("dk"),
+                    c: f("c"),
+                    k: f("k"),
+                }
+            }
+
+            fn transcript(version: Version) -> Value {
+                let r = ring();
+                let id = r.chain.ring_id();
+                let a = acvp();
+                let daemon = r.member(&r.daemon);
+                let kem = (version == Version::V2).then(|| {
+                    let ek: [u8; EK_LEN] = a.ek.clone().try_into().unwrap();
+                    (KemKey::from_raw(&a.dk).unwrap(), Box::new(ek))
+                });
+                let (mut i, hs1) =
+                    Initiator::start_with(&r.mobile, id, &daemon, TS, SID, kem, Some(&INITIATOR_E))
+                        .unwrap();
+                let fixed = |ek: &[u8; EK_LEN]| {
+                    assert_eq!(&ek[..], &a.ek[..]);
+                    let c: [u8; CT_LEN] = a.c.clone().try_into().unwrap();
+                    let k: [u8; kem::SS_LEN] = a.k.clone().try_into().unwrap();
+                    Ok((Box::new(c), Zeroizing::new(k)))
+                };
+                let hello = |hs1: &[u8]| {
+                    read_hello_with(
+                        &r.daemon,
+                        id,
+                        &r.mobile.sign_key(),
+                        r.chain.head(),
+                        hs1,
+                        Some(&RESPONDER_E),
+                    )
+                    .unwrap()
+                };
+                let refused = hello(&hs1).refuse_with("forbidden", &fixed).unwrap();
+                let (rs, hs2) = hello(&hs1).accept_with(&fixed).unwrap();
+                let is = i.finish(&hs2).unwrap();
+                assert_eq!((is.version(), rs.version()), (version, version));
+                let ((mut is, mut io), (mut rs, mut ro)) = (is.split(), rs.split());
+                let mut data = Vec::new();
+                for (from, body) in [("initiator", "ping"), ("responder", "pong")] {
+                    let (s, o) = if from == "initiator" {
+                        (&mut is, &mut ro)
+                    } else {
+                        (&mut rs, &mut io)
+                    };
+                    let env = s.seal(inner::STREAM, body.as_bytes()).unwrap();
+                    assert_eq!(
+                        o.open(&env).unwrap(),
+                        (inner::STREAM, body.as_bytes().to_vec())
+                    );
+                    data.push(json!({"from": from, "inner": inner::STREAM, "body": body, "envHex": hex(&env)}));
+                }
+                let close = is.seal_close("bye").unwrap();
+                assert_eq!(ro.open(&close).unwrap(), (inner::CLOSE, b"bye".to_vec()));
+                data.push(json!({"from": "initiator", "inner": inner::CLOSE, "body": "bye", "envHex": hex(&close)}));
+                let mut out = json!({
+                    "version": version as u8,
+                    "pattern": match version { Version::V1 => IK_PATTERN, Version::V2 => IK_PSK2_PATTERN },
+                    "ringId": id.to_string(),
+                    "initiator": {"role": "mobile", "signSeedHex": hex(&[5; 32]), "noiseSeedHex": hex(&[6; 32]), "signKey": r.mobile.sign_key().to_string(), "ephemeralSecretHex": hex(&INITIATOR_E)},
+                    "responder": {"role": "daemon", "signSeedHex": hex(&[3; 32]), "noiseSeedHex": hex(&[4; 32]), "signKey": r.daemon.sign_key().to_string(), "ephemeralSecretHex": hex(&RESPONDER_E)},
+                    "sidHex": hex(&SID),
+                    "ts": TS,
+                    "hs1Hex": hex(&hs1),
+                    "hs2AcceptHex": hex(&hs2),
+                    "hs2RefuseHex": hex(&refused),
+                    "data": data,
+                });
+                if version == Version::V2 {
+                    let ek: [u8; EK_LEN] = a.ek.clone().try_into().unwrap();
+                    let c: [u8; CT_LEN] = a.c.clone().try_into().unwrap();
+                    let k: [u8; kem::SS_LEN] = a.k.clone().try_into().unwrap();
+                    let eh = kem::ek_hash(&ek);
+                    out["kem"] = json!({
+                        "acvp": format!("mlkem768-acvp.json, encapsulation tcId {ACVP_TC} (ek, dk, c, k)"),
+                        "ekSha256Hex": hex(&eh),
+                        "pskHex": hex(&kem::session_psk(&k, &eh, &c)[..]),
+                    });
+                    out["prologueHex"] = json!(hex(&prologue_v2(
+                        id,
+                        &r.mobile.sign_key(),
+                        &r.daemon.sign_key(),
+                        &SID,
+                        &eh
+                    )));
+                } else {
+                    out["prologueHex"] = json!(hex(&prologue(
+                        id,
+                        &r.mobile.sign_key(),
+                        &r.daemon.sign_key(),
+                        &SID
+                    )));
+                }
+                out
+            }
+
+            fn all() -> Value {
+                json!({
+                    "description": "Golden session handshakes (SESSIONS.md section 5): every random input fixed (session id, Noise ephemeral secrets, and for v2 the ML-KEM key pair and encapsulation from the NIST ACVP vector named in kem.acvp). Devices are DeviceKeys::from_seeds(signSeed, noiseSeed); the Roster is genesis by a Desktop (seeds 01/02) at version 1, then the Daemon and the Mobile at version 2. Each transcript: HS1, the accepting HS2, the refusing HS2 to the same HS1, then DATA. Regenerate with `cargo test -p xshell-protocol --features relay-client --lib -- --ignored bless_session_goldens`.",
+                    "v1": transcript(Version::V1),
+                    "v2": transcript(Version::V2),
+                })
+            }
+
+            use serde_json::json;
+
+            #[test]
+            fn session_goldens_match_testdata() {
+                let want: Value =
+                    serde_json::from_str(&std::fs::read_to_string(PATH).unwrap()).unwrap();
+                assert_eq!(
+                    all(),
+                    want,
+                    "regenerate with bless_session_goldens if intended"
+                );
+                // The golden v2 answer opens with the golden key and nothing else: replayed onto
+                // an initiator with another KEM key, it fails.
+                let r = ring();
+                let (mut other, _) = Initiator::start_with(
+                    &r.mobile,
+                    r.chain.ring_id(),
+                    &r.member(&r.daemon),
+                    TS,
+                    SID,
+                    Some(KemKey::generate().unwrap()),
+                    Some(&INITIATOR_E),
+                )
+                .unwrap();
+                let hs2 = unhex(want["v2"]["hs2AcceptHex"].as_str().unwrap());
+                assert_eq!(other.finish(&hs2).err(), Some(NoiseError::Crypto));
+            }
+
+            #[test]
+            #[ignore]
+            fn bless_session_goldens() {
+                let mut s = serde_json::to_string_pretty(&all()).unwrap();
+                s.push('\n');
+                std::fs::write(PATH, s).unwrap();
+            }
+        }
     }
 
     #[test]

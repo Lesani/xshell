@@ -3,6 +3,7 @@
 
 use super::*;
 use std::sync::Arc;
+use xshell_protocol::ring::noise::Version;
 use xshell_protocol::ring::relay::contract;
 use xshell_protocol::ring::relay::sessions::{SessionEvents, Sessions, SessionsConfig};
 use xshell_protocol::ring::relay::test_relay::{TestRelay, TestRelayOptions};
@@ -90,11 +91,25 @@ pub struct Peer {
 
 impl Peer {
     pub fn new(r: &TestRelay, chain: &RosterChain, keys: &Arc<DeviceKeys>) -> Peer {
+        Peer::on(&r.target(), chain, keys, None)
+    }
+
+    /// A peer on any Relay (the test Relay or workerd) whose opens use `version` (`None`:
+    /// the default, as a release's Desktops and Mobiles).
+    pub fn on(
+        target: &contract::RelayTarget,
+        chain: &RosterChain,
+        keys: &Arc<DeviceKeys>,
+        version: Option<Version>,
+    ) -> Peer {
         let mut sc = SessionsConfig::new(keys.clone());
         sc.hs_timeout = Duration::from_millis(500);
         sc.open_timeout = Duration::from_secs(5);
+        if let Some(v) = version {
+            sc.open_version = v;
+        }
         let sessions = Sessions::new(sc, None);
-        let mut client = contract::config(&r.target(), chain, keys.clone());
+        let mut client = contract::config(target, chain, keys.clone());
         client.timeouts = timeouts();
         let mut cc = ConnectorConfig::new(client);
         cc.backoff_unit = Duration::from_millis(10);
