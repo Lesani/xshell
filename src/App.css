@@ -1970,10 +1970,30 @@ input, textarea, [contenteditable="true"], .xterm, .xterm *, .selectable { user-
 }
 
 /* Outside the stable Terminal portals: changing Host/focus never remounts a Terminal. */
-.host-update-banner:has(.host-update-action) { padding: 8px 12px; border-bottom: 1px solid var(--border-default); background: var(--bg-elevated); flex-shrink: 0; }
 .host-update-action { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 12px; }
 .host-update-action .host-row-error { flex-basis: 100%; }
-.host-update-banner .host-update-action + .host-update-action { margin-top: 6px; }
+/* The Update Notices (CONTEXT.md): bottom-right over the content, below dialogs and the
+   bottom-centre .app-notice. Only the notices take clicks, never the empty column. */
+.update-notices { position: fixed; right: 16px; bottom: 16px; z-index: 900; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; max-width: min(380px, calc(100vw - 32px)); pointer-events: none; }
+.update-notices > * { pointer-events: auto; }
+.update-notice { box-sizing: border-box; min-width: 240px; max-width: 100%; max-height: 50vh; overflow: auto; display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-radius: 8px; background: var(--bg-elevated); border: 1px solid var(--border-strong); color: var(--text-primary); font-size: 12px; box-shadow: 0 6px 24px rgba(0,0,0,0.35); }
+.update-notice-local { min-width: 0; color: var(--text-secondary); }
+.update-notice-head { display: flex; align-items: center; gap: 8px; }
+.update-notice-headline { flex: 1; min-width: 0; font-weight: 600; }
+.update-notice-fold { padding: 2px 8px; }
+.update-notice-rows, .update-notice-run { display: flex; flex-direction: column; gap: 6px; }
+.update-notice-rows { border-top: 1px solid var(--border-subtle); padding-top: 8px; }
+.update-notice-run { color: var(--text-secondary); }
+.update-notice-row { display: flex; flex-wrap: wrap; align-items: center; column-gap: 8px; row-gap: 4px; }
+.update-notice-name { font-weight: 600; overflow-wrap: anywhere; }
+.update-notice-versions { flex: 1; min-width: 0; color: var(--text-secondary); }
+.update-notice-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-left: auto; }
+.update-notice-controls:has(.host-row-error) { flex-basis: 100%; justify-content: flex-end; }
+.update-notice-controls .host-row-error { flex-basis: 100%; order: 1; }
+.update-notice-actions { display: flex; justify-content: flex-end; gap: 6px; }
+/* The action that updates stands out from Dismiss and the fold toggle. */
+.update-notice .update-notice-primary:not(:disabled) { color: var(--accent-terracotta); font-weight: 600; }
+.update-notice-actions:empty { display: none; }
 
 /* Shared Terminal names: a small Tab-only menu and the existing settings modal chrome. */
 .tab-name-menu {

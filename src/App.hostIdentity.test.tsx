@@ -76,20 +76,20 @@ async function setup(startRingOnly = false, localAlias = false, pinSaved = false
   return { container, registry, pendingOpens, publish, click };
 }
 
-// The bar offers the row's own action, and confirming it updates the row id `H`: the alias
+// The Update Notice offers the row's own action, and confirming it updates the row id `H`: the alias
 // `R` the Project or Tab holds never names the update target.
 async function expectRowUpdate(f: Awaited<ReturnType<typeof setup>>) {
-  const button = f.container.querySelector(".main-content > .host-update-banner .host-update-action button");
+  const button = f.container.querySelector("[data-update-notices] [data-update-action]");
   expect(button?.textContent).toBe("Use this Desktop’s build");
   expect(vi.mocked(invoke).mock.calls.some(([command]) => command === "host_upgrade")).toBe(false);
-  await f.click(".main-content > .host-update-banner .host-update-action button");
+  await f.click("[data-update-notices] [data-update-action]");
   expect(f.container.querySelector(".host-confirm-panel")).not.toBeNull();
   await f.click(".host-confirm-panel .btn-primary");
   const upgrades = vi.mocked(invoke).mock.calls.filter(([command]) => command === "host_upgrade");
   expect(upgrades.map(([, args]) => (args as { host: string }).host)).toEqual([H]);
 }
 
-it("mixed r/h history Open retains original operational Ring identity and its bar updates the row id, never the alias", async () => {
+it("mixed r/h history Open retains original operational Ring identity and its Update Notice updates the row id, never the alias", async () => {
   const f = await setup(true);
   await f.publish("K1", "none", H);
   await f.click(".session-item");
@@ -125,7 +125,7 @@ it.each(["all", "projects", "history", "pi"])("App and mounted Picker never rela
   if (mode === "pi") expect(picker.textContent).toContain("K2-Pi");
 });
 
-it("a requested Ring alias shows the row's own update in the bar and confirms it for the row id", async () => {
+it("a requested Ring alias shows the row's own update in the Update Notice and confirms it for the row id", async () => {
   const f = await setup();
   await f.click(`[data-drop-path='host:${R}:/projects/K1-Claude']`);
   await expectRowUpdate(f);

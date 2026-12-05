@@ -16,7 +16,7 @@ import type { HostConfig, HostSnapshot, HostStatus, TerminalInfo } from "./hosts
 const nativeListeners = vi.hoisted(() => new Map<string, Set<(event: { payload: unknown }) => void>>());
 
 // Only native IPC/store/updater and the xterm/PTY renderer are mocked. In particular,
-// App startup, Local migration, registry, navigation, selector and Banner stay real.
+// App startup, Local migration, registry, navigation, selector and the Update Notice stay real.
 vi.mock("@tauri-apps/api/core", async importOriginal => ({
   ...await importOriginal<typeof import("@tauri-apps/api/core")>(),
   invoke: vi.fn(),
@@ -113,13 +113,15 @@ async function focusPane(terminal: TerminalInfo) {
   await act(async () => { pane!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerId: 1 })); });
   expect(pane!.classList.contains("group-pane-active")).toBe(true);
 }
-const banner = () => container.querySelector(".main-content > .host-update-banner");
-// The bar lists every eligible Remote Host wherever the user is; what is left is this computer's.
-const rows = () => [...banner()?.querySelectorAll(".host-update-action") ?? []];
-const remoteRow = (host: HostConfig) => rows().find(r => r.textContent?.includes(host.name));
-const localRows = () => rows().filter(r => ![hostA, hostB].some(h => r.textContent?.includes(h.name)));
+const notices = () => container.querySelector("[data-update-notices]");
+const notice = () => notices()?.querySelector("[data-hosts-notice]");
+// The Hosts notice lists every eligible Remote Host wherever the user is; this computer has
+// only its switching line in the Desktop slot.
+const rows = () => [...notice()?.querySelectorAll("[data-update-row]") ?? []];
+const remoteRow = (host: HostConfig) => rows().find(r => r.getAttribute("data-update-row") === host.id);
+const localRows = () => [...notices()?.querySelectorAll("[data-local-switching]") ?? []];
 const localText = () => localRows().map(r => r.textContent).join("");
-const order = () => rows().map(r => [hostA, hostB].find(h => r.textContent?.includes(h.name))?.name ?? "local");
+const order = () => [...localRows().map(() => "local"), ...rows().map(r => [hostA, hostB].find(h => r.getAttribute("data-update-row") === h.id)?.name)];
 function expectNoControls() {
   expect(localRows().flatMap(r => [...r.querySelectorAll("button, a, input, [role='button']")]).length).toBe(0);
 }
@@ -127,22 +129,22 @@ function expectNoControls() {
 // "check Settings" guidance (only a progress line while it switches).
 function expectLocalNotice(context: string, _description?: string) {
   expect(localText(), `${context}: no Local notice`).toBe("");
-  expect(banner()?.textContent ?? "").not.toContain(settingsHint);
-  expect(banner()?.textContent ?? "").not.toContain("This computer");
-  expect(banner()?.textContent ?? "").not.toMatch(/3b9c9a89c10e|7ab4537a9baf/);
+  expect(notices()?.textContent ?? "").not.toContain(settingsHint);
+  expect(notices()?.textContent ?? "").not.toContain("This computer");
+  expect(notices()?.textContent ?? "").not.toMatch(/3b9c9a89c10e|7ab4537a9baf/);
   expectNoControls();
-  // No Remote focus: the Remote Hosts keep their configured order.
+  // The Remote Hosts keep their configured order.
   expect(order(), context).toEqual([hostA.name, hostB.name]);
 }
-// The focused Remote Host comes first; the other is still offered.
+// Wherever the user is, both Remote Hosts in configured order: no focus ordering.
 function expectRemoteNotice(host: HostConfig) {
-  const other = host === hostA ? hostB : hostA;
-  expect(order()).toEqual([host.name, other.name]);
-  expect(remoteRow(host)?.textContent).toContain(`${host.name}: Update available`);
-  expect(banner()?.textContent).not.toMatch(/3b9c9a89c10e|7ab4537a9baf/);
-  expect(remoteRow(host)?.querySelector("button")?.textContent).toBe("Use this Desktop’s build");
-  expect(banner()?.textContent).not.toContain("This computer");
-  expect(banner()?.textContent).not.toContain(settingsHint);
+  expect(order()).toEqual([hostA.name, hostB.name]);
+  expect(remoteRow(host)?.textContent).toContain(host.name);
+  expect(remoteRow(host)?.textContent).toContain("Update available");
+  expect(notices()?.textContent).not.toMatch(/3b9c9a89c10e|7ab4537a9baf/);
+  expect(remoteRow(host)?.querySelector("[data-update-action]")?.textContent).toBe("Use this Desktop’s build");
+  expect(notices()?.textContent).not.toContain("This computer");
+  expect(notices()?.textContent).not.toContain(settingsHint);
 }
 async function localStatus(patch: Partial<HostStatus>) {
   const status = { ...eligibleStatus(LOCAL_HOST), ...patch };
@@ -152,7 +154,7 @@ async function localStatus(patch: Partial<HostStatus>) {
   expect(registry.getStatus(LOCAL_HOST)).toEqual(status);
 }
 
-it("shows only text guidance for eligible native Local Daemon contexts while the bar keeps every Remote action, the focused one first, with status/navigation guards", async () => {
+it("shows only text guidance for eligible native Local Daemon contexts while the Update Notice keeps every Remote action in configured order, with status/navigation guards", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, json: async () => [] })));
   const snapshots: HostSnapshot[] = [
@@ -228,6 +230,9 @@ it("shows only text guidance for eligible native Local Daemon contexts while the
   expect(registry.getSnapshot().live[LOCAL_HOST]?.map(t => t.terminal)).toEqual([localTerminal.terminal, localSplitTerminal.terminal]);
   expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === "local_migration_journal_read")).toHaveLength(1);
   expect(unexpectedNativeCalls).toEqual([]);
+  // The Hosts notice starts collapsed; unfolded once, it stays so for the whole window.
+  expect(rows()).toEqual([]);
+  await click("[data-update-notices] [data-update-fold]");
 
   // Eligible Local metadata alone does not make global Home a Host context; the Remote
   // Hosts are offered anyway.
@@ -264,7 +269,8 @@ it("shows only text guidance for eligible native Local Daemon contexts while the
 
   await click('[aria-label="Settings"]');
   expect(container.querySelector(".tb-settings-btn.active")).not.toBeNull();
-  expect(banner()).toBeNull();
+  // Settings shows the notice too.
+  expectLocalNotice("Settings");
   await clickText(".settings-nav-item", "Hosts");
   const localSection = [...container.querySelectorAll(".settings-section")].find(section => section.querySelector(".settings-section-title")?.textContent === "This computer");
   expect(localSection, "existing This computer Settings section").toBeDefined();
@@ -274,7 +280,7 @@ it("shows only text guidance for eligible native Local Daemon contexts while the
   const replace = [...localSection!.querySelectorAll("button")].find(button => button.textContent?.trim() === "Replace with Desktop’s build");
   expect(replace, "existing Settings replacement control").toBeDefined();
   expect(replace!.disabled).toBe(false);
-  expect(banner()).toBeNull();
+  expectRemoteNotice(hostA);
 
   await click(".ds-home");
   expect(container.querySelector(".project-detail-split")).toBeNull();

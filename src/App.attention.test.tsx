@@ -317,7 +317,7 @@ it("actual Host update confirmation keeps a covered completion unread and unsave
   await setup({}, ["a"]); await mount(); await publish([finished("a")]); await select("a"); await focus(true);
   expect(seen()[key("a")]).toBe(f);
   await act(async () => { registry.applyStatus({ ...status(host.id), status: "build-differs", updateAction: "replace" }); });
-  await click(container.querySelector<HTMLButtonElement>(".host-update-banner .host-update-action button"));
+  await click(container.querySelector<HTMLButtonElement>("[data-update-notices] [data-update-action]"));
   expect(container.querySelector(".settings-overlay .host-confirm-panel")).not.toBeNull();
   await act(async () => { registry.applyTerminals(host.id, [finished("a", g)]); });
   expect(unread("a")).toBe(true);

@@ -2,9 +2,6 @@ import { sameBuild } from "../buildId";
 import { fmt } from "./strings";
 import { invoke } from "@tauri-apps/api/core";
 import { registry } from "./registry";
-import { collectLeafIds } from "../layout";
-import { daemonHost, LOCAL_HOST } from "./localHost";
-import type { LayoutNode, ProjectInfo } from "../types";
 import type { HostConfig, HostStatus } from "./types";
 
 export type UpdateAction = "update" | "replace";
@@ -14,16 +11,6 @@ export type UpdateAction = "update" | "replace";
 export function updateAction(status: HostStatus | undefined): UpdateAction | null {
   if (!status || status.updateUnavailable || status.routeUpdateUnavailable || !["connected", "upgrade-pending", "build-differs", "incompatible"].includes(status.status)) return null;
   return status.updateAction ?? null;
-}
-
-export function activeUpdateHost(active: string, tabs: readonly { id: string; host?: string; terminal?: string }[], groups: readonly { id: string; layout: LayoutNode }[], focused: Record<string, string>, selectedProject: Pick<ProjectInfo, "host"> | null): string | undefined {
-  if (active === "home") return selectedProject ? selectedProject.host ?? LOCAL_HOST : undefined;
-  if (active === "settings") return undefined;
-  const group = groups.find(g => g.id === active);
-  const leaves = group ? collectLeafIds(group.layout) : [];
-  const leaf = group ? (leaves.includes(focused[active]) ? focused[active] : leaves[0]) : active;
-  const tab = tabs.find(t => t.id === leaf);
-  return tab ? tab.host ?? daemonHost(tab) ?? undefined : undefined;
 }
 
 export type UpdateTarget = { configGeneration: number; linkGeneration: number; daemonVersion: string | null; daemonBuild: HostStatus["daemonBuild"] };
@@ -201,26 +188,38 @@ export class HostUpdates {
       return { host: c.host, outcome: "skipped", reason: skipReason(current) ?? "offline" };
     }
     const settled = this.waitSettled(c);
-    this.set({ invoking: { ...this.state.invoking, [id]: true }, sources: { ...this.state.sources, [id]: c.source } });
+    // As `confirm`: an earlier failure of this machine is over once it starts again.
+    this.set({ invoking: { ...this.state.invoking, [id]: true }, errors: { ...this.state.errors, [id]: "" }, sources: { ...this.state.sources, [id]: c.source } });
     try {
       await this.call("host_upgrade", { host: id, target: c.target });
       settled.started();
     } catch (e) {
       settled.cancel();
+      // As `confirm`: the Host already came back on the expected version (seen while the
+      // request was open, whatever its status since), so a lost or late answer is no failure.
+      const back = settled.arrived();
+      if (back) return { host: c.host, outcome: "ok", version: back.version };
       const error = typeof e === "string" ? e : (e as { message?: string })?.message ?? String(e);
-      return { host: c.host, outcome: "failed", error };
+      return this.failed(c.host, error);
     } finally {
       this.set({ invoking: { ...this.state.invoking, [id]: false } });
     }
     const r = await settled.promise;
     return typeof r === "object" ? { host: c.host, outcome: "ok", version: r.version }
       : r === false ? { host: c.host, outcome: "skipped", reason: "current" }
-      : { host: c.host, outcome: "failed", error: r };
+      : this.failed(c.host, r);
+  }
+
+  // A failed machine of "Update all" keeps its error, as a single update does: after the run
+  // is closed it is an ordinary failed row with Retry (Update Notice, Settings).
+  private failed(host: UpdateHost, error: string): AllResult {
+    this.set({ errors: { ...this.state.errors, [host.id]: error } });
+    return { host, outcome: "failed", error };
   }
 
   // Settles with the version it arrived on, `false` (the Host said it is already current) or
   // an error.
-  private waitSettled(c: Confirmation): { promise: Promise<{ version: string } | false | string>; cancel: () => void; started: () => void } {
+  private waitSettled(c: Confirmation): { promise: Promise<{ version: string } | false | string>; cancel: () => void; started: () => void; arrived: () => { version: string } | null } {
     let finish!: (r: { version: string } | false | string) => void;
     const promise = new Promise<{ version: string } | false | string>(resolve => { finish = resolve; });
     let over = false;
@@ -230,12 +229,14 @@ export class HostUpdates {
     // not have looked yet.
     let answered = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    // The evidence of a successful arrival, kept once seen (the `succeeded` latch of `confirm`).
+    let arrival: { version: string } | null = null;
     const end = (r: { version: string } | false | string) => { if (over) return; over = true; stop(); clearTimeout(timer); finish(r); };
     const check = () => {
       const s = this.statusOf(c.host.id);
       if (!s) return;
       if (s.phase !== null) began = true;
-      if (arrived(s, c)) end({ version: s.daemonVersion ?? c.expectedVersion });
+      if (arrived(s, c)) { arrival = { version: s.daemonVersion ?? c.expectedVersion }; end(arrival); }
       else if (answered && alreadyCurrent(s, c)) end(false);
       else if (began && s.errorHint === "update-failed" && s.phase === null && s.lastError) end(s.lastError);
     };
@@ -243,6 +244,7 @@ export class HostUpdates {
     return {
       promise,
       cancel: () => { if (!over) { over = true; stop(); clearTimeout(timer); } },
+      arrived: () => arrival,
       // The deadline runs from the answer: until then the request itself is bounded by the
       // backend (a Host fetching a release may take most of it before it restarts).
       started: () => {

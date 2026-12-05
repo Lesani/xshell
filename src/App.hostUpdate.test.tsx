@@ -12,7 +12,7 @@ import { keyOf } from "./hosts/projectKey";
 import type { ProjectInfo, Tab } from "./types";
 import type { HostConfig, HostSnapshot, HostStatus, TerminalInfo } from "./hosts/types";
 
-// Keep App, navigation components, Host registry, selector, Banner and Action real.
+// Keep App, navigation components, Host registry, the Update Notice and Action real.
 // Only the native boundary and xterm/PTY rendering are replaced.
 vi.mock("@tauri-apps/api/core", async importOriginal => ({
   ...await importOriginal<typeof import("@tauri-apps/api/core")>(),
@@ -68,24 +68,17 @@ async function click(selector: string) {
   expect(element, `navigation target ${selector}`).not.toBeNull();
   await act(async () => { element!.click(); });
 }
-const banner = () => container.querySelector(".main-content > .host-update-banner");
-const rows = () => [...banner()?.querySelectorAll(".host-update-action") ?? []];
-const rowOf = (host: HostConfig) => rows().find(r => r.textContent?.includes(host.name));
-// The bar's machines in order, by name.
-const order = () => rows().map(r => [hostA, hostB].find(h => r.textContent?.includes(h.name))?.name);
-function expectNotice(host: HostConfig, owned = false) {
-  // Soft assertions let the rest of the navigation controls execute on the RED tree.
+const notice = () => container.querySelector("[data-update-notices] [data-hosts-notice]");
+const rows = () => [...notice()?.querySelectorAll("[data-update-row]") ?? []];
+const rowOf = (host: HostConfig) => container.querySelector(`[data-update-notices] [data-update-row="${host.id}"]`);
+// The notice's machines in order, by name.
+const order = () => rows().map(r => [hostA, hostB].find(h => r.getAttribute("data-update-row") === h.id)?.name);
+function expectOffer(host: HostConfig) {
   const row = rowOf(host);
-  expect.soft(row?.textContent ?? "", `${host.name} notice in production App banner`).toContain(host.name);
-  if (owned) {
-    expect.soft(row?.textContent).toContain(`${host.name}: Update available`);
-    expect.soft(row?.textContent).toContain(`Update xshell on ${host.name}. xshell there manages terminals, so this update must be made on that machine.`);
-    expect.soft(row?.querySelector("button")).toBeNull();
-    expect.soft(container.querySelector(".host-confirm-panel")).toBeNull();
-  } else expect.soft(row?.querySelector("button")?.textContent ?? "", `${host.name} replacement action`).toBe("Use this Desktop’s build");
+  expect.soft(row?.textContent ?? "", `${host.name} row in the Update Notice`).toContain(host.name);
+  expect.soft(row?.querySelector("[data-update-action]")?.textContent ?? "", `${host.name} replacement action`).toBe("Use this Desktop’s build");
 }
-
-it("lists every eligible Remote Host in the production App bar, the focused one first, with Desktop-owned guidance per row", async () => {
+it("shows one Update Notice for every eligible Remote Host on Home, Settings and every Tab, in configured order, without Desktop-owned machines", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   // The updater's optional changelog fetch must not use the network.
   vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, json: async () => [] })));
@@ -149,79 +142,74 @@ it("lists every eligible Remote Host in the production App bar, the focused one 
   expect(registry.getStatus(hostA.id)?.updateAction).toBe("replace");
   expect(registry.getStatus(hostB.id)?.updateAction).toBe("replace");
 
-  // Global Home: no Host context, yet every eligible Remote Host is offered.
+  // Global Home: no Host context, yet every eligible Remote Host is counted. Collapsed first.
+  expect(container.querySelector(".host-update-banner")).toBeNull();
+  expect(notice()?.querySelector("[data-hosts-notice-count]")?.textContent).toBe("2 machines have an update");
+  expect(notice()?.querySelector("[data-update-all]")?.textContent).toBe("Update all (2)");
+  expect(rows()).toEqual([]);
+  const fold = notice()!.querySelector<HTMLButtonElement>("[data-update-fold]")!;
+  expect(fold.getAttribute("aria-expanded")).toBe("false");
+  // Nothing in the notice took focus.
+  expect(notice()!.contains(document.activeElement)).toBe(false);
+  await click("[data-update-notices] [data-update-fold]");
   expect(order()).toEqual([hostA.name, hostB.name]);
-  expectNotice(hostA);
-  expectNotice(hostB);
+  expectOffer(hostA);
+  expectOffer(hostB);
   await click(`[data-drop-path='${keyOf(projectA)}']`);
   expect(container.querySelector(".project-detail-main .sessions-view-title")?.textContent).toContain(projectA.name);
   expect(order()).toEqual([hostA.name, hostB.name]);
 
-  // A real restored Local Tab has no Remote focus; both machines stay offered.
+  // A real restored Local Tab: both machines stay offered, the fold state is kept.
   await click('[data-drag-id="local-tab"]');
   expect(container.querySelector('[data-drag-id="local-tab"].active')).not.toBeNull();
-  expect(container.querySelector(".project-detail-main .sessions-view-title")?.textContent).toBe(projectA.name);
   expect(order()).toEqual([hostA.name, hostB.name]);
-  expect(banner()?.querySelector("[data-local-switching]")).toBeNull();
+  expect(container.querySelector("[data-local-switching]")).toBeNull();
 
+  // A Terminal of either machine changes nothing: no focus ordering any more.
   await click('[data-drag-id="remote-terminal-a"]');
   expect(order()).toEqual([hostA.name, hostB.name]);
-
-  // A Terminal of B puts B first and still offers A.
   await click('[data-drag-id="remote-terminal-b"]');
-  expect(order()).toEqual([hostB.name, hostA.name]);
-  expectNotice(hostB);
-  expectNotice(hostA);
-
+  expect(order()).toEqual([hostA.name, hostB.name]);
   await click(`[data-drop-path='${keyOf(projectB)}']`);
-  expect(container.querySelector(".project-detail-main .sessions-view-title")?.textContent).toBe(projectB.name);
-  expect(order()).toEqual([hostB.name, hostA.name]);
+  expect(order()).toEqual([hostA.name, hostB.name]);
 
-  // Settings has its own rows: no bar.
-  await click(`[data-drop-path='${keyOf(projectA)}']`);
+  // Settings shows the notice too.
   await click('[aria-label="Settings"]');
   expect(container.querySelector(".tb-settings-btn.active")).not.toBeNull();
-  expect(banner()).toBeNull();
+  expect(order()).toEqual([hostA.name, hostB.name]);
 
-  // Explicit Go Home clears the selected Remote Project; the bar lists both again.
-  await click(`[data-drop-path='${keyOf(projectA)}']`);
   await click(".ds-home");
-  expect(container.querySelector("[data-drop-path].active")).toBeNull();
-  expect(container.querySelector(".project-detail-split")).toBeNull();
   expect(order()).toEqual([hostA.name, hostB.name]);
 
-  await click(`[data-drop-path='${keyOf(localProject)}']`);
-  expect(order()).toEqual([hostA.name, hostB.name]);
-
-  // Eligibility remains authoritative in the existing Host status / Action seam.
-  await click(`[data-drop-path='${keyOf(projectA)}']`);
-  // A positively identified Desktop-owned target keeps build eligibility, but neither
-  // production surface may open a confirmation or invoke a native update.
+  // A Desktop-owned machine has no Update button: it leaves the notice (the other remains,
+  // now in the single form) and never opens a confirmation.
   for (const status of ["build-differs", "incompatible", "reconnecting"] as const) {
     await act(async () => { registry.applyStatus({ ...eligibleStatus(hostA.id), status, updateUnavailable: "desktop-owned" }); });
-    expectNotice(hostA, true);
-    expectNotice(hostB);
-    expect(banner()?.textContent).not.toContain("Windows");
+    expect(rowOf(hostA)).toBeNull();
+    expect(order()).toEqual([hostB.name]);
+    expect(notice()?.querySelector("[data-update-fold]")).toBeNull();
+    expect(notice()?.querySelector("[data-update-all]")).toBeNull();
+    expectOffer(hostB);
+    expect(notice()?.textContent).not.toContain("Windows");
     hostUpdates.ask(hostA, registry.getStatus(hostA.id)!);
     expect(hostUpdates.getSnapshot().confirmation).toBeNull();
   }
-  // An old target's exact refusal stays visible, alongside ownership-specific guidance.
+  // Also with an error: the notice stays silent about it; Settings keeps the guidance.
   const legacyRefusal = "xshell on this machine runs these terminals; update xshell there instead";
   await act(async () => { registry.applyStatus({ ...eligibleStatus(hostA.id), updateUnavailable: "desktop-owned", errorHint: "update-failed", lastError: legacyRefusal }); });
-  // Never the backend's text: the approved line, beside the ownership guidance.
-  expect(banner()?.textContent).not.toContain(legacyRefusal);
-  expect(rowOf(hostA)?.textContent).toContain("reconnected after the update");
+  expect(rowOf(hostA)).toBeNull();
+  expect(container.querySelector("[data-update-notices]")?.textContent).not.toContain(legacyRefusal);
   await click('[aria-label="Settings"]');
   const hostsTab = [...container.querySelectorAll<HTMLElement>(".settings-nav-item")].find(b => b.textContent === "Hosts");
   expect(hostsTab).toBeDefined();
   await act(async () => { hostsTab!.click(); });
   const row = [...container.querySelectorAll(".host-row")].find(r => r.textContent?.includes(hostA.name));
   expect.soft(row?.textContent).toContain(`Update xshell on ${hostA.name}. xshell there manages terminals, so this update must be made on that machine.`);
+  expect.soft(row?.textContent).toContain("reconnected after the update");
+  expect.soft(row?.textContent).not.toContain(legacyRefusal);
   expect.soft(row?.querySelector(".host-update-action button")).toBeNull();
-  await click(`[data-drop-path='${keyOf(projectB)}']`);
-  expectNotice(hostB);
-  await click(`[data-drop-path='${keyOf(projectA)}']`);
-  // A current machine leaves the bar; the other stays.
+  await click(".ds-home");
+  // A current machine stays out; the other stays.
   const matching = eligibleStatus(hostA.id);
   await act(async () => {
     registry.applyStatus({ ...matching, status: "connected", updateAction: null, daemonBuild: matching.desktopBuild });
@@ -233,7 +221,7 @@ it("lists every eligible Remote Host in the production App bar, the focused one 
   });
   expect(order()).toEqual([hostB.name]);
 
-  // A Host whose config is removed leaves the bar, even with its Project still selected.
+  // A Host whose config is removed leaves the notice.
   await act(async () => {
     registry.applyStatus(eligibleStatus(hostA.id));
   });
@@ -241,13 +229,12 @@ it("lists every eligible Remote Host in the production App bar, the focused one 
   await act(async () => { await registry.configure([hostB]); });
   expect(registry.config(hostA.id)).toBeUndefined();
   expect(order()).toEqual([hostB.name]);
-  expect(banner()?.textContent).not.toContain(hostA.name);
-  // Nothing offered anywhere: no row (the bar's padding needs a row, App.css).
+  expect(notice()?.textContent).not.toContain(hostA.name);
+  // Nothing offered anywhere: no notice at all.
   await act(async () => {
     registry.applyStatus({ ...eligibleStatus(hostB.id), status: "connected", updateAction: null, daemonBuild: matching.desktopBuild });
   });
-  expect(rows()).toEqual([]);
-  expect(banner()?.textContent ?? "").toBe("");
+  expect(container.querySelector("[data-update-notices]")).toBeNull();
   // No replacement is invoked by navigation or rendering an eligible action.
   expect(vi.mocked(invoke).mock.calls.some(([command]) => command === "host_upgrade")).toBe(false);
   expect(vi.mocked(invoke).mock.calls.some(([command, args]) => command === "host_call" && /prepare|upgrade|update/.test(String((args as { method?: string })?.method)))).toBe(false);

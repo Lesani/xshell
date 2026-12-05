@@ -87,8 +87,9 @@ it("actual App discovers/selects Ring history without saved SSH or Local Daemon;
     await click(`[data-drop-path='${key}']`);
     expect(container.querySelector(".project-detail-main .sessions-view-title")?.textContent).toBe("RingProject");
     expect(container.textContent).toContain("Retained Ring history");
-    expect(container.querySelector(".main-content > .host-update-banner")?.textContent).toContain("this update must be made on that machine");
-    expect(container.querySelector(".main-content > .host-update-banner button")).toBeNull();
+    // A Desktop-owned machine has no Update button: not in the Update Notice; its guidance stays in Settings.
+    expect(container.querySelector("[data-update-notices]")).toBeNull();
+    expect(container.querySelector(".host-update-banner")).toBeNull();
     await click('[aria-label="Settings"]');
     const hostsNav = Array.from(container.querySelectorAll<HTMLElement>(".settings-nav-item")).find(e => e.textContent === "Hosts")!;
     await act(async () => { hostsNav.click(); });

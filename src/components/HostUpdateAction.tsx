@@ -1,58 +1,39 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { exactUpdateConnected, hostUpdates, skipReason, updateAction, updateRunning, updateSource, type AllResult, type UpdateHost } from "../hosts/hostUpdate";
-import { skippedVersions } from "../hosts/skippedVersions";
+import { hostUpdates, skipReason, updateAction, updateRunning, updateSource, type AllResult, type UpdateHost } from "../hosts/hostUpdate";
+import { progressKey, updateError } from "../hosts/updateNotice";
 import { useHostsSnapshot } from "../hosts/useHosts";
 import { fmt } from "../hosts/strings";
 import type { HostStatus } from "../hosts/types";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { CodeCopy } from "./CodeCopy";
 
-// The command that updates xshell on a machine that cannot take an update over the Ring
-// (`host_install_command`), fetched once per window and kind of machine: PowerShell for a
-// machine known to be Windows (never `curl | sh` there), else the shell installer.
-type InstallKind = "windows" | "unix";
-const installKind = (os: string | null | undefined): InstallKind => os === "windows" ? "windows" : "unix";
-const installCommands = new Map<InstallKind, Promise<string>>();
-const installResolved = new Map<InstallKind, string>();
-export function fetchInstallCommand(call: typeof invoke = invoke, os?: string | null): Promise<string> {
-  const kind = installKind(os);
-  let p = installCommands.get(kind);
-  if (!p) {
-    p = (kind === "windows" ? call<string>("host_install_command", { os: "windows" }) : call<string>("host_install_command"))
-      .then(c => { installResolved.set(kind, c); return c; }, e => { installCommands.delete(kind); throw e; });
-    installCommands.set(kind, p);
-  }
-  return p;
+// The PowerShell command that updates xshell on a Windows machine whose xshell manages its
+// terminals (`host_install_command`), fetched once per window.
+let installCommand: Promise<string> | null = null;
+let installResolved: string | null = null;
+export function fetchInstallCommand(call: typeof invoke = invoke): Promise<string> {
+  return installCommand ??= call<string>("host_install_command", { os: "windows" })
+    .then(c => { installResolved = c; return c; }, e => { installCommand = null; throw e; });
 }
 
-function useInstallCommand(wanted: boolean, os: string | null | undefined): string | null {
-  const kind = installKind(os);
-  const [fetched, setFetched] = useState<{ kind: InstallKind; command: string } | null>(null);
-  const command = fetched?.kind === kind ? fetched.command : installResolved.get(kind) ?? null;
+function useInstallCommand(wanted: boolean): string | null {
+  const [fetched, setFetched] = useState<string | null>(null);
+  const command = fetched ?? installResolved;
   useEffect(() => {
     if (!wanted || command) return;
     let live = true;
-    fetchInstallCommand(invoke, kind).then(c => { if (live) setFetched({ kind, command: c }); }, () => {});
+    fetchInstallCommand().then(c => { if (live) setFetched(c); }, () => {});
     return () => { live = false; };
-  }, [wanted, command, kind]);
+  }, [wanted, command]);
   return wanted ? command : null;
-}
-
-/// A machine whose xshell cannot take an update over the Ring: how to update it there.
-export function RingUpdateUnsupported({ name, os }: { name: string; os?: string | null }) {
-  const command = useInstallCommand(true, os);
-  return <span className="host-update-unsupported">
-    <span>{fmt("update.tooOld", { name })}</span>
-    {command && <CodeCopy text={command} />}
-  </span>;
 }
 
 /// A machine whose xshell manages its terminals and cannot take this update over the Ring:
 /// update xshell there. A Windows one from before Ring updates (rjw.9 D5) also gets the
 /// PowerShell command in the same copy box.
 function DesktopOwned({ name, os }: { name: string; os?: string | null }) {
-  const command = useInstallCommand(os === "windows", os);
+  const command = useInstallCommand(os === "windows");
   return <span className="host-update-unsupported">
     <span>{fmt("hosts.update.desktopOwned", { host: name })}</span>
     {command && <CodeCopy text={command} />}
@@ -62,8 +43,13 @@ function DesktopOwned({ name, os }: { name: string; os?: string | null }) {
 // A failed update in approved words only: never the backend's text, a Host id or a build.
 // COPY-GAP: no text for a generic update failure; "hasn't reconnected" is the nearest.
 // The backend may report an outcome already in approved words (update.rolledBack, …): kept.
-const APPROVED = (["update.rolledBack", "update.offline", "update.busy", "update.notBack", "update.tooOld", "update.noBuild", "update.downloadFailed", "update.verifyFailed", "update.alreadyCurrent"] as const)
-  .map(k => new RegExp(`^${fmt(k).replace(/[.*+?^$()|[\]\\]/g, "\\$&").replace(/\\?\{\w+\\?\}/g, ".+")}$`));
+const APPROVED_KEYS = ["update.rolledBack", "update.offline", "update.busy", "update.notBack", "update.noBuild", "update.downloadFailed", "update.verifyFailed", "update.alreadyCurrent"] as const;
+const APPROVED = APPROVED_KEYS.map(k => ({ key: k, re: new RegExp(`^${fmt(k).replace(/[.*+?^$()|[\]\\]/g, "\\$&").replace(/\\?\{\w+\\?\}/g, ".+")}$`) }));
+
+/// A line in approved words, and whether its template names the machine (`{name}`/`{host}`):
+/// decided by the template, never by searching the text for the name.
+export type UpdateLine = { text: string; named: boolean };
+const names = (key: Parameters<typeof fmt>[0]) => /\{(name|host)\}/.test(fmt(key));
 
 // "This updates 1 machine…" / "This updates {n} machines…".
 export function updateAllBody(n: number): string {
@@ -71,26 +57,32 @@ export function updateAllBody(n: number): string {
 }
 
 export function updateErrorText(name: string, error: string): string {
-  if (APPROVED.some(re => re.test(error.trim())) && !/r_[0-9a-f]{8}/.test(error)) return error.trim();
-  console.debug("update failed:", error.split(":")[0]);
-  // The Daemon's failure codes when it fetches a release itself.
-  if (error.includes("update-download-failed")) return fmt("update.downloadFailed", { name });
-  if (error.includes("update-verify-failed")) return fmt("update.verifyFailed", { name });
-  if (/offline|unreachable|not connected/i.test(error)) return fmt("update.offline", { name });
-  if (/\bbusy\b/i.test(error)) return fmt("update.busy", { name });
-  return fmt("update.notBack", { name });
+  return updateErrorLine(name, error).text;
 }
 
-// What a machine's update row is made of; `visible`: it has anything to show.
+export function updateErrorLine(name: string, error: string): UpdateLine {
+  const approved = /r_[0-9a-f]{8}/.test(error) ? undefined : APPROVED.find(a => a.re.test(error.trim()));
+  if (approved) return { text: error.trim(), named: names(approved.key) };
+  console.debug("update failed:", error.split(":")[0]);
+  // The Daemon's failure codes when it fetches a release itself.
+  if (error.includes("update-download-failed")) return { text: fmt("update.downloadFailed", { name }), named: true };
+  if (error.includes("update-verify-failed")) return { text: fmt("update.verifyFailed", { name }), named: true };
+  if (/offline|unreachable|not connected/i.test(error)) return { text: fmt("update.offline", { name }), named: true };
+  if (/\bbusy\b/i.test(error)) return { text: fmt("update.busy", { name }), named: true };
+  return { text: fmt("update.notBack", { name }), named: true };
+}
+
+// What a machine's update row is made of; `visible`: it has anything to show. A machine whose
+// xshell is too old for an update over the Ring (`ring-update-unsupported`) simply offers
+// nothing (plan D8); only an identity-bound alias explains itself.
 function updateRow(id: string, status: HostStatus | undefined, state: ReturnType<typeof hostUpdates.getSnapshot>) {
-  const healthy = exactUpdateConnected(status);
   const action = status?.host === id ? updateAction(status) : null;
   const busy = updateRunning(status, state.invoking[id]);
   const replace = (action ?? status?.updateAction) === "replace";
-  const error = healthy ? null : state.errors[id] || (status?.errorHint === "update-failed" ? status.lastError : null);
+  const error = updateError(id, status, state);
   const unavailable = status?.updateUnavailable && (!!status.updateAction || !!status.routeUpdateUnavailable) ? status.updateUnavailable : null;
-  const route = status?.routeUpdateUnavailable;
-  return { action, busy, replace, error, unavailable, route, visible: !!(action || busy || unavailable || route || error) };
+  const alias = status?.routeUpdateUnavailable === "identity-bound-alias";
+  return { action, busy, replace, error, unavailable, alias, visible: !!(action || busy || unavailable || alias || error) };
 }
 
 /// `HostUpdateAction` renders something for this machine.
@@ -98,10 +90,9 @@ export function hasUpdateRow(id: string, status: HostStatus | undefined, state: 
   return updateRow(id, status, state).visible;
 }
 
-// `skippable` (the bar only): "Skip this version" beside the action button.
-export function HostUpdateAction({ host, status, description = false, skippable = false }: { host: UpdateHost; status: HostStatus | undefined; description?: boolean; skippable?: boolean }) {
+export function HostUpdateAction({ host, status, description = false }: { host: UpdateHost; status: HostStatus | undefined; description?: boolean }) {
   const state = useSyncExternalStore(hostUpdates.subscribe, hostUpdates.getSnapshot, hostUpdates.getSnapshot);
-  const { action, busy, replace, error, unavailable, route, visible } = updateRow(host.id, status, state);
+  const { action, busy, replace, error, unavailable, alias, visible } = updateRow(host.id, status, state);
   const blocked = !!state.confirmation || !!(state.all && !state.all.done);
   // A running update may no longer offer itself; then its source is the one confirmed.
   const source = updateSource(status) ?? (busy ? state.sources[host.id] : null);
@@ -110,32 +101,33 @@ export function HostUpdateAction({ host, status, description = false, skippable 
     {/* Never a build hash: a different build is just "Update available". */}
     {description && !busy && status && (action || unavailable) && <span>{source === "release" ? fmt("update.release.older", { host: host.name, daemonVersion: status.daemonVersion ?? "", version: status.updateVersion ?? "" })
       : replace ? `${host.name}: ${fmt("update.available")}` : fmt("hosts.update.older", { host: host.name, daemonVersion: status.daemonVersion ?? "", desktopVersion: status.desktopVersion })}</span>}
-    {route === "ring-update-unsupported" && !unavailable && <RingUpdateUnsupported name={host.name} os={status?.os} />}
-    {route === "identity-bound-alias" && <span>This identity-bound alias cannot update the Daemon. Use its configured SSH route.</span>}
+    {alias && <span>This identity-bound alias cannot update the Daemon. Use its configured SSH route.</span>}
     {unavailable ? unavailable === "desktop-owned" ? <DesktopOwned name={host.name} os={status?.os} /> : <span>{fmt("hosts.update.oldOwner", { host: host.name })}</span> : <>
-      {/* With a description (the bar, Hosts settings) the progress line names its machine: the bar may list several. */}
-      {busy ? <span role="status">{description && `${host.name}: `}{fmt(status?.phase === "upgrading" ? "update.restarting" : source === "release" && status?.phase !== "installing" ? "update.downloading" : "update.sending")}</span>
-        : action && <>
-          <button className="btn btn-ghost settings-action-btn" disabled={blocked} onClick={() => status && hostUpdates.ask(host, status)}>{fmt(error ? "update.retry" : replace ? "hosts.update.replace" : "update.action")}</button>
-          {skippable && <button className="btn btn-ghost settings-action-btn" data-update-skip disabled={blocked} onClick={() => skippedVersions.skip(host.id, status)}>{fmt("update.skip")}</button>}
-        </>}
+      {/* With a description (Hosts settings) the progress line names its machine. */}
+      {busy ? <span role="status">{description && `${host.name}: `}{fmt(progressKey(status, source))}</span>
+        : action && <button className="btn btn-ghost settings-action-btn" disabled={blocked} onClick={() => status && hostUpdates.ask(host, status)}>{fmt(error ? "update.retry" : replace ? "hosts.update.replace" : "update.action")}</button>}
     </>}
     {error && <span className="host-row-error" role="alert">{updateErrorText(host.name, error)}</span>}
   </div>;
 }
 
-/// One line of an "Update all" result.
-function resultText(r: AllResult): string {
+/// One line of an "Update all" result (Settings and the Update Notice).
+export function resultText(r: AllResult): string {
+  return resultLine(r).text;
+}
+
+/// The same with whether it names its machine (the notice prefixes the name when it does not).
+export function resultLine(r: AllResult): UpdateLine {
   switch (r.outcome) {
-    case "ok": return `${r.host.name}: ${fmt("update.done", { new: r.version })}`;
-    case "failed": return updateErrorText(r.host.name, r.error ?? "");
+    case "ok": return { text: `${r.host.name}: ${fmt("update.done", { new: r.version })}`, named: true };
+    case "failed": return updateErrorLine(r.host.name, r.error ?? "");
     case "skipped":
       switch (r.reason) {
-        case "current": return `${r.host.name}: ${fmt("update.current")}`;
-        case "offline": return fmt("update.offline", { name: r.host.name });
-        case "unsupported": return fmt("update.tooOld", { name: r.host.name });
-        case "desktop": return fmt("hosts.update.desktopOwned", { host: r.host.name });
-        case "busy": return fmt("update.busy", { name: r.host.name });
+        case "current": return { text: `${r.host.name}: ${fmt("update.current")}`, named: true };
+        case "offline": return { text: fmt("update.offline", { name: r.host.name }), named: true };
+        case "unsupported": return { text: fmt("update.all.leftOut", { name: r.host.name }), named: true };
+        case "desktop": return { text: fmt("hosts.update.desktopOwned", { host: r.host.name }), named: true };
+        case "busy": return { text: fmt("update.busy", { name: r.host.name }), named: true };
       }
   }
 }

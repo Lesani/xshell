@@ -1,7 +1,8 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { activeUpdateHost, exactUpdateConnected, HostUpdates, SETTLE_MS, skipReason, updateAction, updateSource } from "./hostUpdate";
+import { exactUpdateConnected, HostUpdates, SETTLE_MS, skipReason, updateAction, updateSource } from "./hostUpdate";
 import type { HostStatus, HostConfig } from "./types";
-import type { LayoutNode } from "../types";
+import { updateTargetKey } from "./skippedVersions";
+import { hostsNotice } from "./updateNotice";
 
 const host: HostConfig = { id: "h_aaaaaaaa", name: "Linux", sshTarget: "fixture" };
 const status = (patch: Partial<HostStatus> = {}): HostStatus => ({ host: host.id, status: "upgrade-pending", phase: null, lastError: null, errorHint: null, daemonVersion: "1.4.0", desktopVersion: "1.5.0", protocol: 1, os: "linux", arch: "x86_64", incompatibleReason: null, nextRetryAt: null, sinceMs: 1, configGeneration: 2, linkGeneration: 3, updateAction: "update", ...patch });
@@ -13,57 +14,6 @@ describe("Host update targeting and eligibility", () => {
     expect(updateAction(status({ updateAction: null, status: "incompatible", incompatibleReason: "daemon-older" }))).toBeNull();
     expect(updateAction(status({ os: "windows", updateUnavailable: "windows-owner" }))).toBeNull();
     expect(updateAction(status({ status: "offline" }))).toBeNull();
-  });
-  it("targets the selected Project's Host on Home, never global Home or Settings", () => {
-    const projectA = { host: "h_a" };
-    const projectB = { host: "h_b" };
-    expect(activeUpdateHost("home", [], [], {}, projectA)).toBe("h_a");
-    expect(activeUpdateHost("home", [], [], {}, projectB)).toBe("h_b");
-    expect(activeUpdateHost("home", [], [], {}, null)).toBeUndefined();
-    expect(activeUpdateHost("home", [], [], {}, {})).toBe("local");
-    expect(activeUpdateHost("settings", [], [], {}, projectA)).toBeUndefined();
-    expect(activeUpdateHost("settings", [], [], {}, {})).toBeUndefined();
-  });
-  it("keeps Terminal precedence over a stale Project, including Local and unresolved Terminals", () => {
-    const tabs = [{ id: "a", host: "h_a" }, { id: "b", host: "h_b" }, { id: "local" }];
-    const projectA = { host: "h_a" };
-    expect(activeUpdateHost("b", tabs, [], {}, projectA)).toBe("h_b");
-    expect(activeUpdateHost("local", tabs, [], {}, projectA)).toBeUndefined();
-    expect(activeUpdateHost("missing", tabs, [], {}, projectA)).toBeUndefined();
-  });
-  it("targets a resolved Local Daemon Tab but never an in-process Tab or unresolved leaf", () => {
-    const tabs = [{ id: "daemon", terminal: "local-terminal" }, { id: "in-process" }, { id: "remote", host: "h_a", terminal: "remote-terminal" }];
-    const projectB = { host: "h_b" };
-    expect(activeUpdateHost("daemon", tabs, [], {}, projectB)).toBe("local");
-    expect(activeUpdateHost("in-process", tabs, [], {}, projectB)).toBeUndefined();
-    expect(activeUpdateHost("missing", tabs, [], {}, projectB)).toBeUndefined();
-    expect(activeUpdateHost("remote", tabs, [], {}, {})).toBe("h_a");
-  });
-  it("targets a mixed split's focused Host with the existing first-leaf fallback", () => {
-    const tabs = [{ id: "daemon", terminal: "local-terminal" }, { id: "remote", host: "h_a", terminal: "remote-terminal" }];
-    const groups: { id: string; layout: LayoutNode }[] = [{ id: "g", layout: { kind: "split", direction: "col", ratio: 0.5, children: [{ kind: "leaf", tabId: "daemon" }, { kind: "leaf", tabId: "remote" }] } }];
-    const projectB = { host: "h_b" };
-    expect(activeUpdateHost("g", tabs, groups, { g: "daemon" }, projectB)).toBe("local");
-    expect(activeUpdateHost("g", tabs, groups, { g: "remote" }, {})).toBe("h_a");
-    expect(activeUpdateHost("g", tabs, groups, {}, projectB)).toBe("local");
-    expect(activeUpdateHost("g", tabs, groups, { g: "missing" }, projectB)).toBe("local");
-    expect(activeUpdateHost("g", tabs.filter(t => t.id !== "daemon"), groups, { g: "daemon" }, projectB)).toBeUndefined();
-    expect(activeUpdateHost("g", tabs.filter(t => t.id !== "daemon"), groups, {}, projectB)).toBeUndefined();
-  });
-  it("targets the focused split leaf, with first-leaf fallback, instead of a stale Project", () => {
-    const tabs = [{ id: "a", host: "h_a" }, { id: "b", host: "h_b" }];
-    const groups: { id: string; layout: LayoutNode }[] = [{ id: "g", layout: { kind: "split", direction: "col", ratio: 0.5, children: [{ kind: "leaf", tabId: "a" }, { kind: "leaf", tabId: "b" }] } }];
-    expect(activeUpdateHost("g", tabs, groups, { g: "b" }, { host: "h_a" })).toBe("h_b");
-    expect(activeUpdateHost("g", tabs, groups, { g: "missing" }, { host: "h_b" })).toBe("h_a");
-    expect(activeUpdateHost("g", tabs, groups, {}, { host: "h_b" })).toBe("h_a");
-  });
-  it("never falls back to a stale Project when a split leaf is Local or unresolved", () => {
-    const tabs = [{ id: "a", host: "h_a" }, { id: "local" }];
-    const groups: { id: string; layout: LayoutNode }[] = [{ id: "g", layout: { kind: "split", direction: "col", ratio: 0.5, children: [{ kind: "leaf", tabId: "a" }, { kind: "leaf", tabId: "local" }] } }];
-    const projectB = { host: "h_b" };
-    expect(activeUpdateHost("g", tabs, groups, { g: "local" }, projectB)).toBeUndefined();
-    expect(activeUpdateHost("g", tabs.filter(t => t.id !== "a"), groups, { g: "a" }, projectB)).toBeUndefined();
-    expect(activeUpdateHost("g", tabs.filter(t => t.id !== "a"), groups, { g: "missing" }, projectB)).toBeUndefined();
   });
   it("binds one confirmation across surfaces, cancel has no effect, and keeps invocation errors", async () => {
     const invoke = vi.fn().mockRejectedValue({ message: "stage failed" });
@@ -195,6 +145,21 @@ describe("Update all", () => {
     ]);
   });
 
+  // Plan amendment 4: a failed machine of the run keeps its error, so after Close the Update
+  // Notice lists it as an ordinary failed row with Retry, also when its target was skipped.
+  it("keeps each failure as the machine's error after the run: refusal, time limit, skipped target", async () => {
+    const f = fixture({ r_a: older("r_a"), r_b: older("r_b") }, 50);
+    f.replies.set("r_a", async () => { throw { message: "not online" }; });
+    f.updates.askAll([a, b].map(h => ({ host: h, status: f.statuses[h.id] })));
+    await f.updates.confirmAll();
+    expect(f.updates.getSnapshot().errors).toMatchObject({ r_a: "not online", r_b: "box-b hasn't reconnected after the update. Check that machine, then try connecting again." });
+    f.updates.dismissAll();
+    expect(f.updates.getSnapshot().all).toBeNull();
+    const skips = { loaded: true, skipped: { r_a: updateTargetKey(f.statuses.r_a)!, r_b: updateTargetKey(f.statuses.r_b)! } };
+    const n = hostsNotice({ hosts: [a, b], status: f.statuses, updates: f.updates.getSnapshot(), skips, acks: {} })!;
+    expect(n.machines.map(m => [m.host.id, m.error, m.offer])).toEqual([["r_a", "not online", "update"], ["r_b", "box-b hasn't reconnected after the update. Check that machine, then try connecting again.", "update"]]);
+  });
+
   it("does nothing without an eligible machine, and cancel starts nothing", async () => {
     const f = fixture({ r_c: healthy("r_c", 2) });
     f.updates.askAll([{ host: c, status: f.statuses.r_c }]);
@@ -277,6 +242,42 @@ describe("Updates from the latest release", () => {
     const g = fixture({ r_a: { ...release("r_a"), daemonVersion: "1.4.0" } }, 60_000);
     g.replies.set("r_a", async () => { g.push(sent); g.push({ ...sent, daemonVersion: "1.7.0", linkGeneration: 5 }); return null; });
     expect(await run(g)).toEqual([{ host: a, outcome: "ok", version: "1.5.0" }]);
+  });
+
+  // Plan amendment 5: a run clears the machine's earlier error when it starts it, so an
+  // acknowledged failure cannot come back after a successful run.
+  it("clears an earlier, acknowledged failure when the run starts the machine", async () => {
+    const sent = status({ host: "r_a", status: "upgrade-pending", updateAction: "update", updateSource: "release", updateVersion: "1.6.0", daemonVersion: "1.5.0", daemonBuild: build, desktopBuild: build, linkGeneration: 4 });
+    const f = fixture({ r_a: { ...release("r_a"), daemonVersion: "1.4.0" } }, 60_000);
+    f.replies.set("r_a", async () => { throw { message: "busy" }; });
+    f.updates.askAll([{ host: a, status: f.statuses.r_a }]);
+    await f.updates.confirmAll();
+    f.updates.dismissAll();
+    const acks = { r_a: "busy" };
+    const skips = { loaded: true, skipped: {} };
+    expect(hostsNotice({ hosts: [a], status: f.statuses, updates: f.updates.getSnapshot(), skips, acks })!.machines[0].error).toBeNull();
+    f.replies.set("r_a", async () => { setTimeout(() => f.push(sent), 5); return null; });
+    expect(await run(f)).toEqual([{ host: a, outcome: "ok", version: "1.5.0" }]);
+    f.updates.dismissAll();
+    expect(f.updates.getSnapshot().errors.r_a).toBe("");
+    // 1.6.0 is still offered (the Desktop sent its own build): an offer, no failure row,
+    // even with the acknowledgement gone.
+    const n = hostsNotice({ hosts: [a], status: f.statuses, updates: f.updates.getSnapshot(), skips, acks: {} })!;
+    expect(n.machines.map(m => [m.host.id, m.error])).toEqual([["r_a", null]]);
+  });
+
+  // Sol (slice review): the Host came back on the build this Desktop sent, went offline, and
+  // only then the request failed (its answer lost): that machine was updated, not failed.
+  it("a rejection after the expected arrival is a success, also with an offline status between", async () => {
+    const sent = status({ host: "r_a", status: "upgrade-pending", updateAction: "update", updateSource: "release", updateVersion: "1.6.0", daemonVersion: "1.5.0", daemonBuild: build, desktopBuild: build, linkGeneration: 4 });
+    const f = fixture({ r_a: { ...release("r_a"), daemonVersion: "1.4.0" } }, 60_000);
+    f.replies.set("r_a", async () => { f.push(sent); f.push({ ...sent, status: "offline" }); throw { message: "the answer was lost" }; });
+    expect(await run(f)).toEqual([{ host: a, outcome: "ok", version: "1.5.0" }]);
+    expect(f.updates.getSnapshot().errors.r_a).toBe("");
+    f.updates.dismissAll();
+    f.push(sent);
+    const n = hostsNotice({ hosts: [a], status: f.statuses, updates: f.updates.getSnapshot(), skips: { loaded: true, skipped: {} }, acks: {} })!;
+    expect(n.machines.map(m => [m.host.id, m.error])).toEqual([["r_a", null]]);
   });
 
   it("a Host already on this Desktop's version that only reconnects has not been updated", async () => {

@@ -6,7 +6,7 @@ vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) })
 import { invoke } from "@tauri-apps/api/core";
 import { registry } from "../hosts/registry";
 import { hostUpdates } from "../hosts/hostUpdate";
-import { HostUpdateAction, updateAllBody, updateErrorText } from "./HostUpdateAction";
+import { HostUpdateAction, resultLine, updateAllBody, updateErrorText } from "./HostUpdateAction";
 import type { HostStatus } from "../hosts/types";
 const host = { id: "h_aaaaaaaa", name: "Windows fixture", sshTarget: "test" };
 const status: HostStatus = { host: host.id, status: "build-differs", phase: null, lastError: null, errorHint: null, daemonVersion: "1.5.0", desktopVersion: "1.5.0", protocol: 1, os: "windows", arch: "x86_64", incompatibleReason: null, nextRetryAt: null, sinceMs: 1, updateAction: "replace" };
@@ -84,22 +84,13 @@ it("keeps the Ring limitation and Desktop-owner diagnosis independently visible 
   expect(html).not.toContain("<button");
 });
 
-it("shows how to update a Ring machine whose xshell cannot take an update over the Ring", async () => {
-  vi.mocked(invoke).mockImplementation(async command => command === "host_install_command" ? "curl -fsSL https://github.com/Lesani/xshell/releases/download/v1.5.0/install.sh | sh" : null);
-  const { fetchInstallCommand } = await import("./HostUpdateAction");
-  expect(await fetchInstallCommand()).toContain("/install.sh | sh");
-  const html = render({ os: null, routeUpdateUnavailable: "ring-update-unsupported", updateUnavailable: null, updateAction: null, status: "upgrade-pending" });
-  expect(html).toContain("Windows fixture is too old to update through your Ring. Update xshell directly on that machine.");
-  expect(html).not.toContain("Use this Desktop");
-});
-
 // rjw.9 D5: a Windows machine that cannot take the update over the Ring is told to update
 // xshell there with PowerShell, in the same copy box; never the `curl | sh` command.
 it("shows the PowerShell command, never curl | sh, for a Windows machine that cannot take the update", async () => {
   vi.mocked(invoke).mockImplementation(async (command, args) => command !== "host_install_command" ? null
     : (args as { os?: string } | undefined)?.os === "windows" ? "irm https://get.xshell.sh/install.ps1 | iex" : "curl -fsSL https://get.xshell.sh | sh");
   const { fetchInstallCommand } = await import("./HostUpdateAction");
-  expect(await fetchInstallCommand(invoke, "windows")).toBe("irm https://get.xshell.sh/install.ps1 | iex");
+  expect(await fetchInstallCommand(invoke)).toBe("irm https://get.xshell.sh/install.ps1 | iex");
   expect(vi.mocked(invoke)).toHaveBeenCalledWith("host_install_command", { os: "windows" });
   // A Windows machine on rjw.8 over the Ring: the Desktop-owned sentence, the command, no button.
   const owned = render({ os: "windows", routeUpdateUnavailable: "ring-update-unsupported", updateUnavailable: "desktop-owned", updateAction: null, status: "upgrade-pending" });
@@ -108,11 +99,9 @@ it("shows the PowerShell command, never curl | sh, for a Windows machine that ca
   expect(owned).not.toContain("curl");
   expect(owned).not.toContain(">Update</button>");
   expect(owned).not.toContain("Use this Desktop");
-  // A Windows machine reported as too old: still PowerShell.
-  const old = render({ os: "windows", routeUpdateUnavailable: "ring-update-unsupported", updateUnavailable: null, updateAction: null, status: "upgrade-pending" });
-  expect(old).toContain("too old to update through your Ring");
-  expect(old).toContain("irm https://get.xshell.sh/install.ps1 | iex");
-  expect(old).not.toContain("curl");
+  // A machine too old for an update over the Ring offers nothing (plan D8): no row at all.
+  expect(render({ os: "windows", routeUpdateUnavailable: "ring-update-unsupported", updateUnavailable: null, updateAction: null, status: "upgrade-pending" })).toBe("");
+  expect(render({ os: null, routeUpdateUnavailable: "ring-update-unsupported", updateUnavailable: null, updateAction: null, status: "upgrade-pending" })).toBe("");
   // A Desktop-owned Linux machine keeps its sentence alone, as before.
   const linux = render({ os: "linux", routeUpdateUnavailable: "ring-update-unsupported", updateUnavailable: "desktop-owned", updateAction: null, status: "upgrade-pending" });
   expect(linux).toContain("xshell there manages terminals");
@@ -190,5 +179,19 @@ describe("progress rows", () => {
   it("stay as they are in Ring member rows", () => {
     expect(ringRow({ phase: "upgrading" })).toContain('<span role="status">Restarting…</span>');
     expect(ringRow({ phase: "upgrading" })).not.toContain("Windows fixture");
+  });
+});
+
+// Sol (slice review): whether a result line names its machine comes from its template, not
+// from finding the name in the text: a machine called "xshell" occurs in update.noBuild.
+describe("result lines", () => {
+  it("say by their template whether they name the machine", () => {
+    const xshell = { id: "r_x", name: "xshell" };
+    const noBuild = "This xshell cannot update this type of machine. Update xshell directly on that machine.";
+    expect(resultLine({ host: xshell, outcome: "failed", error: noBuild })).toEqual({ text: noBuild, named: false });
+    expect(resultLine({ host: xshell, outcome: "failed", error: "offline: gone" })).toEqual({ text: "xshell is offline. Try updating it when it is online.", named: true });
+    expect(resultLine({ host: xshell, outcome: "failed", error: "The update failed. xshell is back on version 1.4.0. Try again." }).named).toBe(true);
+    expect(resultLine({ host: xshell, outcome: "ok", version: "1.7.0" })).toEqual({ text: "xshell: Updated to 1.7.0.", named: true });
+    expect(resultLine({ host: xshell, outcome: "skipped", reason: "unsupported" }).named).toBe(true);
   });
 });
