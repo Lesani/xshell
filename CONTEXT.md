@@ -22,6 +22,13 @@ The **Host** the **Desktop** runs on, served by that machine's **Daemon** over a
 **Remote Host**:
 Any **Host** other than the **Local Host**, reached through its **Daemon**.
 
+**Update Notice**:
+The message in the bottom-right corner of a **Desktop** that offers an update: one for this **Desktop**, one for all connected **Hosts** together. Dismissing it hides that offer until a newer version exists.
+_Avoid_: update bar, banner, toast
+
+**Release Channel**:
+The line of builds a **Desktop** follows: stable (releases) or dev (every published development build, and each release). Chosen per **Desktop**; a machine updated at a **Desktop**'s request moves to that **Desktop**'s channel, and a **Desktop** updated this way adopts it.
+
 **Host Status**:
 A **Desktop**'s view of whether it can reach a **Host**: connected, reconnecting, offline, upgrade pending, build differs (the **Daemon** runs this version from another build, or from an unknown one; usable, and the user may replace it with this **Desktop**'s build), xshell closed (its **Daemon** said goodbye to the **Relay** on a clean exit), unreachable (the **Relay** connection dropped without a goodbye), or needs update.
 
@@ -202,7 +209,7 @@ A **Desktop**'s personal arrangement of pinned **Projects** into folders, with t
 - Several **Desktops** may show the same **Terminal** at once; all may type into it, and its size follows whichever **Desktop** last interacted with it
 - A **Mobile** only claims a **Terminal**'s size when typing into its **Terminal View**; viewing, and replying from the **Chat View**, never resize it. When a **Mobile** that holds the size leaves, the size returns to the **Desktop** that last held it
 - A **Daemon** that restarts relaunches its **Terminals**, resuming each agent's session; on Windows the **Local Host**'s come back this way when the **Desktop** starts its **GUI-bound Daemon** again
-- Devices of different versions keep working together: a **Terminal** can always be seen, interacted with and remotely updated; a feature one side lacks is not offered or answers with a message. Any **Desktop** newer than a machine can update that machine's **Daemon** over the **Ring**
+- Devices of different versions keep working together: a **Terminal** can always be seen, interacted with and remotely updated; a feature one side lacks is not offered or answers with a message. A **Desktop** can update any machine of its **Ring** to the latest release: that machine's **Daemon** and, where one is installed, its **Desktop**, open or closed
 
 ## Example dialogue
 
