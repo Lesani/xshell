@@ -391,7 +391,8 @@ fn resume_of_live_session_returns_it() {
         OpenReply {
             pid: first.pid,
             terminal: Some(t),
-            existed: true
+            existed: true,
+            save_uncertain: false
         }
     );
     // Nothing started, saved or listed (other changes of the one Terminal may be listed).
@@ -492,7 +493,8 @@ fn resume_during_relaunch_returns_the_relaunching_terminal() {
     e.desk.send(
         &ClientMsg::TermRelaunch {
             terminal: t,
-            skip_permissions: true,
+            skip_permissions: Some(true),
+            startup_parameters: None,
         },
         Some(id),
     );
@@ -523,7 +525,8 @@ fn resume_after_failed_relaunch_starts_new() {
         .desk
         .request(&ClientMsg::TermRelaunch {
             terminal: t,
-            skip_permissions: true,
+            skip_permissions: Some(true),
+            startup_parameters: None,
         })
         .unwrap_err();
     assert_eq!(err, "previous process did not exit");
@@ -549,6 +552,7 @@ fn persisted(t: Uuid, spec: LaunchSpec, created_at_ms: u64) -> PersistedTerminal
         created_at_ms,
         leader: None,
         prompt_id_floor: None,
+        closing: false,
     }
 }
 
@@ -579,9 +583,11 @@ fn restored_terminal_owns_its_session() {
     e.assert_launches(SID, 1);
 }
 
-/// D9: duplicates from an older state file are all kept, and the oldest is the session.
+/// D9 with A12: duplicates from an older state file are all kept listed, but only one runs:
+/// the one with a recorded process, else the newest. The others are listed as ended, and
+/// the running one is the session.
 #[test]
-fn restored_duplicates_are_kept_and_the_oldest_is_returned() {
+fn restored_duplicates_are_kept_and_one_runs() {
     let (newer, older) = (Uuid::new_v4(), Uuid::new_v4());
     let (h, cwd) = restored(|cwd| {
         vec![
@@ -590,16 +596,55 @@ fn restored_duplicates_are_kept_and_the_oldest_is_returned() {
         ]
     });
     let mut e = env_in(h, cwd, |_| {});
-    e.assert_launches(SID, 2);
-    assert_eq!(e.listed_on(SID).len(), 2);
+    e.assert_launches(SID, 1);
+    let listed = e.listed_on(SID);
+    assert_eq!(listed.len(), 2);
     let r = open_reply(
         e.mob_a
             .request(&adopt_msg(Uuid::new_v4(), e.claude(SID)))
             .unwrap(),
     );
     assert!(r.existed);
+    assert_eq!(r.terminal, Some(newer));
+    e.assert_launches(SID, 1);
+    // The ended duplicate cannot be relaunched while the other runs the session (A11).
+    let err = e
+        .desk
+        .request(&ClientMsg::TermRelaunch {
+            terminal: older,
+            skip_permissions: Some(true),
+            startup_parameters: None,
+        })
+        .unwrap_err();
+    assert_eq!(err, xshell_protocol::msg::SESSION_OPEN);
+    e.assert_launches(SID, 1);
+}
+
+/// A12: of duplicates, the record with a recorded process runs, even when it is older.
+#[test]
+fn restored_duplicate_with_a_process_runs() {
+    let (newer, older) = (Uuid::new_v4(), Uuid::new_v4());
+    let (h, cwd) = restored(|cwd| {
+        let mut o = persisted(older, claude_spec(cwd, Some(SID)), 2);
+        o.leader = Some(Leader {
+            pid: 999_999,
+            start_time: Some(42),
+            groups: vec![],
+        });
+        vec![persisted(newer, claude_spec(cwd, Some(SID)), 5), o]
+    });
+    let mut e = env_in(h, cwd, |c| c.cleanup_override = Some(gone));
+    e.assert_launches(SID, 1);
+    let r = open_reply(
+        e.mob_a
+            .request(&adopt_msg(Uuid::new_v4(), e.claude(SID)))
+            .unwrap(),
+    );
     assert_eq!(r.terminal, Some(older));
-    e.assert_launches(SID, 2);
+}
+
+fn gone(_: &Leader, _: Duration) -> Cleanup {
+    Cleanup::Empty
 }
 
 fn unkillable(_: &Leader, _: Duration) -> Cleanup {
@@ -631,7 +676,8 @@ fn unresolved_restored_terminal_owns_its_session() {
         OpenReply {
             pid: None,
             terminal: Some(t),
-            existed: true
+            existed: true,
+            save_uncertain: false
         }
     );
     e.assert_launches(SID, 0);

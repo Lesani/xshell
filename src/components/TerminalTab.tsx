@@ -6,11 +6,17 @@ import hljs from "highlight.js/lib/common";
 import { invoke } from "@tauri-apps/api/core";
 import { hostInvoke } from "../hosts/hostInvoke";
 import { startPoll } from "../hosts/poll";
-import type { HostId } from "../hosts/types";
+import type { AgentStatus, HostId } from "../hosts/types";
 import { captureTerminalInput, writeTerminalInput, remoteTerminals, type TerminalInputAction, localShellOptions, mountTerminal, relaunchTerminal, resizeTerminal, startWithRetry, writeTerminal, type MountedTerminal, type StartOptions } from "../hosts/terminalTransport";
 import { usesClaudeBranchDetection } from "../tabs/sessionBranch";
 import { sessionKeyOf, sessionKeyOfTab } from "../hosts/projectKey";
 import { skipPermsOn, skipPermsState } from "../tabs/skipPermissions";
+import { applyFailure, chipList, heldByAgent, paramsButtonState, paramsOf, removable, type ApplyFailure } from "../tabs/startupParameters";
+import { knownTerminalLists, offeredParameters, useOfferedParameters } from "../tabs/offeredParameters";
+import { agentStatusOf } from "../tabs/agentStatus";
+import { StartupParametersPopover } from "./StartupParametersPopover";
+import { BindingRevision, RelaunchGuard } from "../tabs/relaunchGuard";
+import type { AgentId } from "../agents";
 import { registry, HostUnknownError, isRelayAway } from "../hosts/registry";
 import { useHostLive, useHostStatus, useHostsSnapshot } from "../hosts/useHosts";
 import { fmt } from "../hosts/strings";
@@ -25,7 +31,7 @@ import { WebglAddon } from "@xterm/addon-webgl";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { trackUserInput } from "../tabs/emulatorReplies";
 import { MIN_FOLLOW_FONT, SizeFollower, fitGrid, followFontSize, letterbox, sameSize, type Box, type Size } from "../tabs/terminalSize";
-import { GitBranch, ArrowUp, ArrowDown, RefreshCw, ChevronRight, ChevronDown, Plus, Minus, History, GitFork, Pencil, X as XIcon, Check, Search, AlertTriangle, Cloud, FolderTree, FileDiff, RotateCcw, ShieldOff } from "lucide-react";
+import { GitBranch, ArrowUp, ArrowDown, RefreshCw, ChevronRight, ChevronDown, Plus, Minus, History, GitFork, Pencil, X as XIcon, Check, Search, AlertTriangle, Cloud, FolderTree, FileDiff, RotateCcw, ShieldOff, SlidersHorizontal } from "lucide-react";
 import { FileExplorerPanel, DRAG_PATH_MIME } from "./FileExplorerPanel";
 import { fileIconUrl, plainFolderIconUrl } from "../lib/fileIcons";
 import "@xterm/xterm/css/xterm.css";
@@ -237,6 +243,9 @@ const DEFAULT_PANEL = 280;
 // panel is dragged to its widest, so it can cover most of the terminal but stay usable.
 const PANEL_EDGE_RESERVE = 140; // = the CSS max-width reserve on .terminal-side-panel
 
+// In-process Tabs never show Startup Parameters; their Agent Status map is not needed here.
+const NO_LOCAL_STATUS: ReadonlyMap<string, AgentStatus> = new Map();
+
 export function TerminalTab({ tab, observedCompletionId, isActive, windowForeground, gitLazyPolling, gitChangesTree, rightPanel, onRightPanelChange, terminalBgColor, defaultFontSize, defaultShellId, fullscreenRendering, forceSyncOutput, webglRendering, terminalFontWeight, eagerInit, theme, projectEncodedName, showTerminalHeaderStats, onBranchSwitch, onSkipPermissionsChange, onCloseDeparted }: TerminalTabProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const terminalRef = useRef<Terminal | null>(null);
@@ -327,7 +336,16 @@ export function TerminalTab({ tab, observedCompletionId, isActive, windowForegro
   // Skip permissions. `ended` comes from the exit sink, which a relaunch never fires; the
   // confirmation anchors at the activity-bar button; a failure shows as a dismissable banner.
   const [ended, setEnded] = useState(false);
-  const [skipBusy, setSkipBusy] = useState(false);
+  // One Relaunch at a time per Tab, for both rail buttons (skip permissions, Startup
+  // Parameters). The ref is the synchronous guard (B10): two clicks before React commits
+  // still start one Relaunch; the state renders the overlay and the disabled buttons.
+  const [relaunchBusy, setRelaunchBusy] = useState(false);
+  const relaunchGuardRef = useRef(new RelaunchGuard());
+  // Startup Parameters (#141): the popover's anchor while open, its Apply in flight, and the
+  // failure of its last Apply (the popover stays open on a failure, P-16).
+  const [paramsOpen, setParamsOpen] = useState<DOMRect | null>(null);
+  const [paramsApplying, setParamsApplying] = useState(false);
+  const [paramsError, setParamsError] = useState<ApplyFailure | null>(null);
   const [skipConfirm, setSkipConfirm] = useState<DOMRect | null>(null);
   const [skipError, setSkipError] = useState<string | null>(null);
   const skipErrorTimerRef = useRef<number | null>(null);
@@ -1122,17 +1140,61 @@ export function TerminalTab({ tab, observedCompletionId, isActive, windowForegro
   const applySkipPermissions = useCallback(async (value: boolean) => {
     setSkipConfirm(null);
     hideTt();
-    setSkipBusy(true);
-    try {
-      await relaunchTerminal(tab, value);
-      if (!tab.terminal) onSkipPermissionsChange(tab.id, value);
-    } catch (err) {
-      const error = typeof err === "string" ? err : (err as { message?: string })?.message ?? String(err);
-      showSkipError(fmt("tab.skipPerms.failed", { error }));
-    } finally {
-      setSkipBusy(false);
-    }
+    const rev = bindingRef.current.current;
+    const run = relaunchGuardRef.current.run(async () => {
+      setRelaunchBusy(true);
+      try {
+        await relaunchTerminal(tab, { skipPermissions: value });
+        if (bindingRef.current.current !== rev) return; // a result of the previous binding (B9)
+        if (!tab.terminal) onSkipPermissionsChange(tab.id, value);
+      } catch (err) {
+        if (bindingRef.current.current !== rev) return;
+        const error = typeof err === "string" ? err : (err as { message?: string })?.message ?? String(err);
+        showSkipError(fmt("tab.skipPerms.failed", { error }));
+      } finally {
+        setRelaunchBusy(false);
+      }
+    });
+    await run;
   }, [tab, onSkipPermissionsChange, showSkipError, hideTt]);
+
+  // The Tab's binding revision (B9): it goes up whenever the Daemon behind the Tab changes (the
+  // Tab's Host, what that id resolves to, a retained identity, a config replacement), also when
+  // it comes back to an earlier one (A -> B -> A). Both Relaunch actions check it at submit and
+  // at settlement; the popover's draft is dropped when it changes.
+  const bindingHost = daemonHost(tab);
+  const bindingKey = [bindingHost ?? "", bindingHost ? registry.resolveAlias(bindingHost) : "",
+    tab.terminal && bindingHost ? remoteTerminals.identityHost(tab.terminal, bindingHost) : "",
+    hostStatus?.configGeneration ?? "", tab.terminal ?? ""].join("|");
+  const bindingRef = useRef(new BindingRevision());
+  const bindingRev = bindingRef.current.observe(bindingKey);
+  // Apply Startup Parameters: one Relaunch that sends only the list (B7). On success the typed
+  // entries it sent join the offered list and the popover closes; on a failure it stays open.
+  const applyParams = useCallback(async (list: string[], typed: string[], draftRev: number) => {
+    const binding = bindingRef.current.current;
+    if (draftRev !== binding) return; // the draft was made for an earlier binding
+    const agent = (tab.agent || "claude") as AgentId;
+    const run = relaunchGuardRef.current.run(async () => {
+      hideTt();
+      setParamsError(null);
+      setParamsApplying(true);
+      setRelaunchBusy(true);
+      try {
+        await relaunchTerminal(tab, { startupParameters: list });
+        if (bindingRef.current.current !== binding) return;
+        offeredParameters.added(agent, typed);
+        setParamsOpen(null);
+      } catch (err) {
+        if (bindingRef.current.current !== binding) return;
+        const message = typeof err === "string" ? err : (err as { message?: string })?.message ?? String(err);
+        setParamsError(applyFailure(message, list));
+      } finally {
+        setParamsApplying(false);
+        setRelaunchBusy(false);
+      }
+    });
+    await run;
+  }, [tab, hideTt]);
 
   // Switch to `branch`. When the working tree is dirty we ask for confirmation up front —
   // git itself may still allow the switch (non-conflicting changes), but the user wanted the
@@ -1407,7 +1469,32 @@ export function TerminalTab({ tab, observedCompletionId, isActive, windowForegro
   const remoteStateText = departed ? null : ringOffline ? fmtc("tab.offline.state", { name: machine }) : terminalHostStateText(remoteState, localDaemonTab, hostName, null); // never the backend error
   const remoteEnded = !!tab.terminal && !!hostLive?.some(t => t.terminal === tab.terminal && t.exitCode != null);
   const agentLabel = AGENTS[tab.agent || "claude"].label;
-  const skipState = skipPermsState(tab, { live: hostLive, status: hostStatus, hostName, localEnded: ended, busy: skipBusy });
+  const relaunchCtx = { live: hostLive, status: hostStatus, hostName, localEnded: ended, busy: relaunchBusy };
+  const skipState = skipPermsState(tab, relaunchCtx);
+  // Startup Parameters (#141): the button, the list from the live spec, the offered list of
+  // this agent and the entries every Terminal this Desktop knows holds (for the X, P-15).
+  const paramsState = paramsButtonState(tab, relaunchCtx);
+  const params = paramsOf(tab, hostLive);
+  const paramsAgent = (tab.agent || "claude") as AgentId;
+  const offered = useOfferedParameters();
+  const paramsHeld = useMemo(() => heldByAgent(knownTerminalLists(hostsSnap)).get(paramsAgent) ?? new Set<string>(), [hostsSnap, paramsAgent]);
+  const paramsStatus = agentStatusOf(tab, { live: hostLive, status: hostStatus, local: NO_LOCAL_STATUS });
+  const paramsWorking = paramsStatus?.status === "working" && !paramsStatus.stale;
+  // The popover closes by itself when the button goes away or the Tab stops being active,
+  // except while its Apply runs (the result must land in it, P-16).
+  const paramsHidden = paramsState.kind === "hidden";
+  useEffect(() => {
+    if (paramsApplying) return;
+    if (paramsHidden || !isActive) { setParamsOpen(null); setParamsError(null); }
+  }, [paramsHidden, isActive, paramsApplying]);
+  // A new Host binding closes it (B9); a result of the previous binding is ignored.
+  const firstBinding = useRef(true);
+  useEffect(() => {
+    if (firstBinding.current) { firstBinding.current = false; return; }
+    setParamsOpen(null);
+    setParamsError(null);
+  }, [bindingRev]);
+
   const skipOn = skipState.kind !== "hidden" && skipPermsOn(tab, hostLive);
   const skipTooltip = skipState.kind === "disabled" ? skipState.reason : fmt(skipOn ? "tab.skipPerms.button.disable" : "tab.skipPerms.button.enable");
 
@@ -1422,6 +1509,11 @@ export function TerminalTab({ tab, observedCompletionId, isActive, windowForegro
         {skipOn && (
           <span className="terminal-skip-perms-chip" onMouseEnter={(e) => showTt(fmt("tab.skipPerms.chipTooltip", { agent: agentLabel }), e.currentTarget)} onMouseLeave={hideTt}>
             <ShieldOff size={10} />{fmt("tab.skipPerms.chip")}
+          </span>
+        )}
+        {paramsState.kind !== "hidden" && params.length > 0 && (
+          <span className="terminal-params-chip" data-params-chip onMouseEnter={(e) => showTt(fmt("tab.params.chipTooltip", { agent: agentLabel, list: chipList(params) }), e.currentTarget)} onMouseLeave={hideTt}>
+            <SlidersHorizontal size={10} />{fmt("tab.params.chip")}
           </span>
         )}
         {tab.groupId && (
@@ -1526,7 +1618,7 @@ export function TerminalTab({ tab, observedCompletionId, isActive, windowForegro
               <span>{remoteStateText ?? (isClaudeSession ? `Starting ${AGENTS[tab.agent || "claude"].label}…` : "Starting shell…")}</span>
             </div>
           )}
-          {skipBusy && (
+          {relaunchBusy && (
             <div className="terminal-loading-overlay terminal-relaunch-overlay">
               <div className="spinner" />
               <span>{fmt("tab.skipPerms.restarting", { agent: agentLabel })}</span>
@@ -1644,12 +1736,34 @@ export function TerminalTab({ tab, observedCompletionId, isActive, windowForegro
               <button
                 className={`terminal-activity-btn ${skipOn ? "terminal-activity-danger" : ""}`}
                 disabled={skipState.kind === "disabled"}
-                onClick={(e) => { if (skipState.kind !== "available") return; hideTt(); setSkipConfirm(e.currentTarget.getBoundingClientRect()); }}
+                onClick={(e) => { if (skipState.kind !== "available") return; hideTt(); if (!paramsApplying) setParamsOpen(null); setSkipConfirm(e.currentTarget.getBoundingClientRect()); }}
                 onMouseEnter={(e) => showTt(skipTooltip, e.currentTarget)}
                 onMouseLeave={hideTt}
                 aria-label={fmt(skipOn ? "tab.skipPerms.button.disable" : "tab.skipPerms.button.enable")}
               >
                 <ShieldOff size={15} />
+              </button>
+            )}
+            {paramsState.kind !== "hidden" && (
+              <button
+                className={`terminal-activity-btn ${paramsOpen ? "active" : ""}`}
+                data-params-button
+                disabled={paramsState.kind === "disabled"}
+                onClick={(e) => {
+                  if (paramsState.kind !== "available") return;
+                  hideTt();
+                  setSkipConfirm(null);
+                  setParamsError(null);
+                  // Focus returns here when the popover closes.
+                  e.currentTarget.focus();
+                  setParamsOpen(paramsOpen ? null : e.currentTarget.getBoundingClientRect());
+                }}
+                onMouseEnter={(e) => showTt(paramsState.kind === "disabled" ? paramsState.reason : fmt("tab.params.button"), e.currentTarget)}
+                onMouseLeave={hideTt}
+                aria-label={paramsState.kind === "disabled" ? paramsState.reason : fmt("tab.params.button")}
+              >
+                <SlidersHorizontal size={15} />
+                {params.length > 0 && <span className="terminal-activity-dot" />}
               </button>
             )}
           </div>
@@ -1691,6 +1805,27 @@ export function TerminalTab({ tab, observedCompletionId, isActive, windowForegro
             <button className="file-ctx-item" onClick={() => setSkipConfirm(null)}><XIcon size={13} /><span>{fmt("tab.skipPerms.cancel")}</span></button>
           </div>
         </>
+      )}
+      {paramsOpen && paramsState.kind !== "hidden" && (
+        <StartupParametersPopover
+          key={bindingRev}
+          anchor={paramsOpen}
+          agent={paramsAgent}
+          agentLabel={agentLabel}
+          spec={params}
+          offered={offered[paramsAgent] ?? []}
+          held={paramsHeld}
+          blocked={paramsApplying ? null : (paramsState.kind === "disabled" ? paramsState.reason : null)}
+          working={paramsWorking}
+          applying={paramsApplying}
+          error={paramsError}
+          onApply={(list, typed) => { void applyParams(list, typed, bindingRev); }}
+          onRemove={(entry) => {
+            // Rechecked at the click against every list known now (B12).
+            if (removable(entry, paramsAgent, heldByAgent(knownTerminalLists(registry.getSnapshot())))) offeredParameters.remove(paramsAgent, entry);
+          }}
+          onClose={() => { setParamsOpen(null); setParamsError(null); }}
+        />
       )}
       {branchDropdown && tab.projectPath && gitStatus && (
         <BranchDropdown

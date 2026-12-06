@@ -368,6 +368,8 @@ fn spawn_terminal(
         skip_permissions,
         // Launch prefixes are per Remote Host; local Terminals run the agent directly.
         launch_prefix: None,
+        // The in-process PTY is a test override only (F9): no Startup Parameters.
+        startup_parameters: None,
     };
     let sink = Arc::new(ChannelSink {
         data: on_data,
@@ -1477,6 +1479,7 @@ mod tests {
             force_sync_output: None,
             skip_permissions: None,
             launch_prefix: None,
+            startup_parameters: None,
         };
         let mut ran = false;
         let r = local_pty_command(&none, || {

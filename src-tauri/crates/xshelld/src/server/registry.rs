@@ -2,6 +2,7 @@
 
 use super::orphans::{self, Cleanup};
 use super::outbox::Outbox;
+use super::session_settings::SessionSettings;
 use super::terminal::{self, SessionHold, Terminal};
 use super::transport::{self, Listener};
 use super::{conn, role, Config, ConnId, ExitReason, Role, TestPoint};
@@ -71,7 +72,41 @@ pub(crate) struct Daemon {
     pub desktop: super::desktop::DesktopState,
     /// The update its owning Windows Desktop carries out (slice 5, `--owner-updates`).
     pub owner_updates: super::owner_update::OwnerUpdates,
+    /// The settings of agent sessions (Startup Parameters, #141). Taken only under the
+    /// registry lock, never while `saves` is held; changed only together with the save that
+    /// holds the change ([`Daemon::commit_staged`]).
+    pub session_settings: Mutex<SessionSettings>,
 }
+
+/// Why a staged save did not take.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum SaveError {
+    /// Nothing was installed: the state file and the Daemon are as before.
+    NotSaved(String),
+    /// The snapshot was put in place but could not be confirmed durable; the Daemon took the
+    /// change (it matches the state file).
+    Uncertain(String),
+}
+
+impl From<SaveError> for String {
+    fn from(e: SaveError) -> String {
+        match e {
+            SaveError::NotSaved(e) => e,
+            // A custom title's own form is the client's contract.
+            SaveError::Uncertain(e) if e.starts_with(xshell_protocol::CUSTOM_TITLE_NOT_DURABLE) => {
+                e
+            }
+            SaveError::Uncertain(e) => format!("saved, but not confirmed durable: {e}"),
+        }
+    }
+}
+
+/// A snapshot of the state file: its version, the Terminal records and the session settings.
+pub(crate) type Snapshot = (
+    u64,
+    Vec<state::PersistedTerminal>,
+    Vec<state::PersistedSessionSettings>,
+);
 
 /// Installed snapshots suppress older prepared writes, but only a confirmed durable
 /// supersession may confirm a waiting prompt floor. Access only under `Daemon.saves`.
@@ -171,6 +206,19 @@ impl Daemon {
         sid: &str,
         cwd: &str,
     ) -> Option<(Arc<Terminal>, SessionHold)> {
+        self.session_owner_except(reg, agent, sid, cwd, None)
+    }
+
+    /// [`Daemon::session_owner`] among the Terminals other than `except`: the one ownership
+    /// check every record move uses (open, Relaunch, a `term.update` relink, a session link).
+    pub fn session_owner_except(
+        &self,
+        reg: &Registry,
+        agent: &str,
+        sid: &str,
+        cwd: &str,
+        except: Option<Uuid>,
+    ) -> Option<(Arc<Terminal>, SessionHold)> {
         let rank = |h: SessionHold| match h {
             SessionHold::Live => 0,
             SessionHold::Closing => 1,
@@ -179,7 +227,7 @@ impl Daemon {
         };
         reg.terminals
             .values()
-            .filter(|t| t.runs_session(agent, sid, cwd))
+            .filter(|t| Some(t.id) != except && t.runs_session(agent, sid, cwd))
             .map(|t| (t.clone(), t.session_hold()))
             .filter(|(_, h)| *h != SessionHold::Ended)
             .min_by_key(|(t, h)| (rank(*h), t.created_at_ms(), t.id))
@@ -273,17 +321,21 @@ impl Daemon {
         Ok(())
     }
 
-    /// Make `spec` and `meta` `t`'s record, as a `term.update` and the Daemon's own Codex
-    /// link do: checked against the list budget first (refused: nothing changes), then
-    /// stored, persisted and published. A changed session drops the previous session's last
-    /// line, reads the new one's and resets its session streams.
+    /// Make `spec` and `meta` `t`'s record, as a `term.update` and the Daemon's own session
+    /// link do: checked against the list budget first (refused: nothing changes), then saved
+    /// as one staged snapshot with the session settings it implies (a new session gets the
+    /// Terminal's settings, P-7), and only then installed and published. A save that fails
+    /// before it is put in place changes nothing ([`SaveError::NotSaved`]); one put in place
+    /// but not confirmed durable is installed and reported ([`SaveError::Uncertain`]). A
+    /// changed session drops the previous session's last line, reads the new one's and
+    /// resets its session streams.
     pub fn apply_record(
         &self,
         reg: &Registry,
         t: &Terminal,
         spec: LaunchSpec,
         meta: Map<String, Value>,
-    ) -> Result<(), String> {
+    ) -> Result<(), SaveError> {
         self.apply_record_update(reg, t, spec, meta, false)
     }
 
@@ -294,78 +346,154 @@ impl Daemon {
         spec: LaunchSpec,
         meta: Map<String, Value>,
         custom_title_touched: bool,
-    ) -> Result<(), String> {
-        validate_custom_title_record(&meta).map_err(|e| e.to_string())?;
-        self.check_budget(reg, t.id, &spec, &meta)?;
-        let durable = custom_title_touched || t.custom_title_changed(&meta);
-        let mut uncertain = None;
-        if durable {
-            if !conn::offered(&self.cfg, xshell_protocol::cap::TERM_CUSTOM_TITLE) {
-                return Err(
-                    "this Daemon does not support custom Tab names; update it first".into(),
-                );
-            }
-            if reg.frozen {
-                return Err("xshelld is upgrading or shutting down".into());
-            }
-            let version = self.snap_seq.fetch_add(1, Ordering::SeqCst) + 1;
-            let list: Vec<_> = reg
-                .terminals
-                .values()
-                .map(|entry| {
-                    if entry.id == t.id {
-                        entry.persisted_with_record(&spec, &meta)
-                    } else {
-                        entry.persisted()
-                    }
-                })
-                .collect();
-            let mut last = self.saves.lock().unwrap();
-            let prepared = state::prepare(&self.cfg.paths.state, &list, "tmp")
-                .map_err(|e| self.save_failed(e))?;
-            let result = prepared.commit_staged_with_sync_hook(|| {
-                if self.test_point(t.id, TestPoint::CustomTitleDirectorySync) {
-                    Err(std::io::Error::other(
-                        "injected custom-title directory sync failure",
-                    ))
-                } else {
-                    Ok(())
-                }
-            });
-            match result {
-                Ok(()) => {
-                    last.version = version;
-                    last.durable = true;
-                }
-                Err(e) if e.installed => {
-                    last.version = version;
-                    last.durable = false;
-                    uncertain = Some(format!(
-                        "{} {}",
-                        xshell_protocol::CUSTOM_TITLE_NOT_DURABLE,
-                        self.save_failed(e.error)
-                    ));
-                }
-                Err(e) => return Err(self.save_failed(e.error)),
-            }
-            // Never take a Terminal lock, relink or broadcast under saves.
-            drop(last);
+    ) -> Result<(), SaveError> {
+        let refuse = |e: String| SaveError::NotSaved(e);
+        validate_custom_title_record(&meta).map_err(|e| refuse(e.to_string()))?;
+        self.check_budget(reg, t.id, &spec, &meta).map_err(refuse)?;
+        let title = custom_title_touched || t.custom_title_changed(&meta);
+        if title && !conn::offered(&self.cfg, xshell_protocol::cap::TERM_CUSTOM_TITLE) {
+            return Err(refuse(
+                "this Daemon does not support custom Tab names; update it first".into(),
+            ));
         }
         let relinked = spec.session_id != t.spec().session_id;
+        // A move to a session another Terminal holds is refused: never two agents on one
+        // session, whoever names it (a Desktop's `term.update`, an agent's report).
+        if relinked {
+            if let Some((agent, sid)) = spec.agent_session() {
+                if self
+                    .session_owner_except(reg, agent, sid, &spec.cwd, Some(t.id))
+                    .is_some()
+                {
+                    return Err(refuse(xshell_protocol::msg::SESSION_OPEN.to_string()));
+                }
+            }
+        }
+        let mut staged = self.stage_settings();
+        if relinked {
+            staged.remember(&spec);
+        }
+        let saved = self.commit_staged(reg, Some((t, &spec, &meta)), staged);
+        if let Err(SaveError::NotSaved(e)) = saved {
+            return Err(SaveError::NotSaved(e));
+        }
         t.set_record(spec, meta);
         if relinked {
             t.set_last_line(None);
             self.last_lines.request(t.id);
             self.session_streams.wake(t.id);
         }
-        if !durable {
-            self.persist(reg);
-        }
         self.broadcast_terminals(reg);
-        match uncertain {
-            Some(e) => Err(e),
-            None => Ok(()),
+        match saved {
+            Err(SaveError::Uncertain(e)) if title => Err(SaveError::Uncertain(format!(
+                "{} {e}",
+                xshell_protocol::CUSTOM_TITLE_NOT_DURABLE
+            ))),
+            r => r,
         }
+    }
+
+    /// A copy of the session settings to stage a change on. Under the registry lock.
+    pub fn stage_settings(&self) -> SessionSettings {
+        self.session_settings.lock().unwrap().clone()
+    }
+
+    /// Save one snapshot: every Terminal's record (`record`: `t`'s replaced by the candidate
+    /// spec and metadata) and the `staged` session settings. `staged` becomes the Daemon's
+    /// settings when the snapshot was put in place (durable or not); a save that failed
+    /// before changes nothing. Under the registry lock; refused while frozen.
+    pub fn commit_staged(
+        &self,
+        reg: &Registry,
+        record: Option<(&Terminal, &LaunchSpec, &Map<String, Value>)>,
+        staged: SessionSettings,
+    ) -> Result<(), SaveError> {
+        if reg.frozen {
+            return Err(SaveError::NotSaved(
+                "xshelld is upgrading or shutting down".into(),
+            ));
+        }
+        let version = self.snap_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let list: Vec<_> = reg
+            .terminals
+            .values()
+            .map(|entry| match record {
+                Some((t, spec, meta)) if entry.id == t.id => {
+                    entry.persisted_with_record(spec, meta)
+                }
+                _ => entry.persisted(),
+            })
+            .collect();
+        let settings = self.settings_view(reg, &staged, record.map(|(t, spec, _)| (t.id, spec)));
+        let r = {
+            let mut last = self.saves.lock().unwrap();
+            match state::prepare_with(&self.cfg.paths.state, &list, Some(&settings), "tmp") {
+                Err(e) => Err(SaveError::NotSaved(self.save_failed(e))),
+                Ok(prepared) => {
+                    let id = record.map(|(t, _, _)| t.id);
+                    let r = prepared.commit_staged_with_sync_hook(|| self.sync_hook(id));
+                    match r {
+                        Ok(()) => {
+                            last.version = version;
+                            last.durable = true;
+                            Ok(())
+                        }
+                        Err(e) if e.installed => {
+                            last.version = version;
+                            last.durable = false;
+                            Err(SaveError::Uncertain(self.save_failed(e.error)))
+                        }
+                        Err(e) => Err(SaveError::NotSaved(self.save_failed(e.error))),
+                    }
+                }
+            }
+        };
+        // Never under `saves`.
+        if !matches!(r, Err(SaveError::NotSaved(_))) {
+            *self.session_settings.lock().unwrap() = staged;
+        }
+        r
+    }
+
+    /// The session settings a snapshot holds: `committed` (the store, or a change staged on
+    /// it) with each Relaunch in progress laid over it: its session gets the settings of the
+    /// pending spec, derived from the same pending spec as the record the snapshot writes
+    /// (also when the agent linked another session meanwhile; `record` is a candidate spec of
+    /// one Terminal). The store itself changes only when the Relaunch succeeds, so a failed
+    /// one leaves it exactly as it was, evicted entries included.
+    fn settings_view(
+        &self,
+        reg: &Registry,
+        committed: &SessionSettings,
+        record: Option<(Uuid, &LaunchSpec)>,
+    ) -> Vec<state::PersistedSessionSettings> {
+        let mut view = None::<SessionSettings>;
+        for t in reg.terminals.values() {
+            let base = match record {
+                Some((id, spec)) if id == t.id => spec.clone(),
+                _ => t.spec(),
+            };
+            if let Some(pending) = t.pending_spec_on(&base) {
+                view.get_or_insert_with(|| committed.clone())
+                    .remember(&pending);
+            }
+        }
+        view.as_ref().unwrap_or(committed).list()
+    }
+
+    /// The test seams after the rename, before the directory sync.
+    fn sync_hook(&self, record: Option<Uuid>) -> std::io::Result<()> {
+        if record.is_some_and(|id| self.test_point(id, TestPoint::CustomTitleDirectorySync)) {
+            return Err(std::io::Error::other(
+                "injected custom-title directory sync failure",
+            ));
+        }
+        if self.test_point(Uuid::nil(), TestPoint::StateDirectorySync) {
+            return Err(std::io::Error::other(
+                "injected state directory sync failure",
+            ));
+        }
+        Ok(())
     }
 
     /// Send `f`, a message about `terminal` (running `spec`), to every connection that
@@ -389,18 +517,16 @@ impl Daemon {
         if reg.frozen {
             return Ok(());
         }
-        let (version, list) = self.snapshot(reg);
-        let mut last = self.saves.lock().unwrap();
-        let prepared =
-            state::prepare(&self.cfg.paths.state, &list, "tmp").map_err(|e| self.save_failed(e))?;
-        self.commit_snapshot(&mut last, version, prepared)
+        self.commit_staged(reg, None, self.stage_settings())
+            .map_err(String::from)
     }
 
     /// What the state file would hold now, and the snapshot's version.
-    pub fn snapshot(&self, reg: &Registry) -> (u64, Vec<state::PersistedTerminal>) {
+    pub fn snapshot(&self, reg: &Registry) -> Snapshot {
         let version = self.snap_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let list = reg.terminals.values().map(|t| t.persisted()).collect();
-        (version, list)
+        let committed = self.session_settings.lock().unwrap().clone();
+        (version, list, self.settings_view(reg, &committed, None))
     }
 
     /// Save a snapshot taken for `terminal`'s new prompt-id floor, with no registry lock held:
@@ -409,12 +535,12 @@ impl Daemon {
     pub fn save_snapshot(
         &self,
         terminal: Uuid,
-        (version, list): (u64, Vec<state::PersistedTerminal>),
+        (version, list, settings): Snapshot,
     ) -> Result<(), String> {
         self.test_point(terminal, TestPoint::PromptPersist);
         let tag = format!("{version}.tmp");
-        let prepared =
-            state::prepare(&self.cfg.paths.state, &list, &tag).map_err(|e| self.save_failed(e))?;
+        let prepared = state::prepare_with(&self.cfg.paths.state, &list, Some(&settings), &tag)
+            .map_err(|e| self.save_failed(e))?;
         let mut last = self.saves.lock().unwrap();
         if version <= last.version {
             prepared.discard();
@@ -424,26 +550,7 @@ impl Daemon {
                 Err("superseding terminal snapshot is not confirmed durable".into())
             };
         }
-        self.commit_snapshot(&mut last, version, prepared)
-    }
-
-    /// All saves record installation even on a post-rename failure, so no older prompt
-    /// snapshot can overwrite it or falsely confirm its pending floor.
-    fn commit_snapshot(
-        &self,
-        last: &mut SaveStatus,
-        version: u64,
-        prepared: state::Prepared,
-    ) -> Result<(), String> {
-        let r = prepared.commit_staged_with_sync_hook(|| {
-            if self.test_point(Uuid::nil(), TestPoint::StateDirectorySync) {
-                Err(std::io::Error::other(
-                    "injected state directory sync failure",
-                ))
-            } else {
-                Ok(())
-            }
-        });
+        let r = prepared.commit_staged_with_sync_hook(|| self.sync_hook(None));
         match r {
             Ok(()) => {
                 last.version = version;
@@ -503,9 +610,12 @@ impl Daemon {
     }
 
     /// Relaunch every persisted Terminal under its UUID, ending leftovers of the previous
-    /// run first. A Terminal that fails to start is dropped. `false`: [`Config::abort`]
-    /// fired, so restore stopped early and saved nothing (the state file keeps every
-    /// Terminal for the next start).
+    /// run first. A Terminal that fails to start is dropped. Of several records that run one
+    /// agent session only one starts (A12): the one with a recorded process, else the newest;
+    /// the others are listed as ended. The session settings are the file's; a file of an
+    /// older build (no `sessionSettings` key) seeds them from the records once. `false`:
+    /// [`Config::abort`] fired, so restore stopped early and saved nothing (the state file
+    /// keeps every Terminal for the next start).
     pub fn restore(self: &Arc<Self>) -> bool {
         let loaded = match state::load(&self.cfg.paths.state) {
             Ok(l) => l,
@@ -529,16 +639,42 @@ impl Daemon {
         }
         let mut reg = self.reg.lock().unwrap();
         let had = loaded.terminals.len();
+        {
+            let (max, max_bytes) = (
+                self.cfg.session_settings_max,
+                self.cfg.session_settings_max_bytes,
+            );
+            let mut settings = match loaded.session_settings {
+                Some(list) => SessionSettings::from_loaded(list, max, max_bytes),
+                None => {
+                    // The upgrade from a build before Startup Parameters: the records name
+                    // each session's last settings (oldest record first, so the newest wins
+                    // a shared session and is evicted last).
+                    let mut s = SessionSettings::new(max, max_bytes);
+                    let mut records: Vec<_> = loaded.terminals.iter().collect();
+                    records.sort_by_key(|p| p.created_at_ms);
+                    for p in records {
+                        s.remember(&p.spec);
+                    }
+                    s
+                }
+            };
+            std::mem::swap(&mut *self.session_settings.lock().unwrap(), &mut settings);
+        }
+        let starts = session_starters(&loaded.terminals);
+        let mut unresolved_sessions: Vec<SessionKey> = Vec::new();
+        let mut pending: Vec<(state::PersistedTerminal, bool)> = Vec::new();
         for mut p in loaded.terminals {
             if sanitize_restored_custom_title(&mut p.meta) {
                 crate::log!("WARN", "sanitized restored customTitle for {}", p.terminal);
             }
-            self.test_point(p.terminal, TestPoint::Restore);
             if self.aborted() {
                 // Under the lock: no exit of a Terminal restored so far saves a shorter list.
                 reg.frozen = true;
                 return false;
             }
+            // Every leftover is ended (or found unresolved) before anything starts, so a
+            // session one of them may still run is known before its other records start.
             // No budget check here: budgets bound new mutations, and a record saved under an
             // earlier limit is never dropped for its size.
             if let Some(leader) = &p.leader {
@@ -554,11 +690,43 @@ impl Daemon {
                         p.terminal,
                         terminal::UNRESOLVED_EXIT
                     );
+                    unresolved_sessions.extend(session_key(&p.spec));
+                    let closing = p.closing;
                     let t = terminal::unresolved(self, p);
+                    // A closed one keeps its intent: the next start retries ending it.
+                    t.set_close_intent(closing);
                     reg.terminals.insert(t.id, t);
                     self.restore_failures.fetch_add(1, Ordering::SeqCst);
                     continue;
                 }
+            }
+            if p.closing {
+                // Closed before the stop: its leftovers are ended above; it stays gone.
+                crate::log!("INFO", "not restoring {}: it was closed", p.terminal);
+                continue;
+            }
+            let start = starts.contains(&p.terminal);
+            pending.push((p, start));
+        }
+        for (mut p, start) in pending {
+            self.test_point(p.terminal, TestPoint::Restore);
+            if self.aborted() {
+                reg.frozen = true;
+                return false;
+            }
+            // Another record of its session starts, or one restored without a process (its
+            // leftovers may still run) holds it: listed as ended, never a second agent.
+            let held = session_key(&p.spec).is_some_and(|k| unresolved_sessions.contains(&k));
+            if !start || held {
+                crate::log!(
+                    "WARN",
+                    "not relaunching {}: another restored terminal runs its session; listed as ended",
+                    p.terminal
+                );
+                p.leader = None;
+                let t = terminal::ended(self, p);
+                reg.terminals.insert(t.id, t);
+                continue;
             }
             let floor = p.prompt_id_floor.unwrap_or(0);
             if self.cfg.test_fail_restore && self.restore_failures.load(Ordering::SeqCst) == 0 {
@@ -805,22 +973,47 @@ impl Daemon {
     }
 }
 
-/// Log every agent session more than one restored Terminal resumes (a state file written
-/// before capability `term.open-existing`, or a relinked Terminal). All of them are kept: a
-/// Terminal is never ended silently; `term.open` resumes the oldest.
+/// The key of the agent session a spec runs: agent, session id, and for Pi the Project.
+type SessionKey = (String, String, String);
+
+fn session_key(spec: &LaunchSpec) -> Option<SessionKey> {
+    let (a, s) = spec.agent_session()?;
+    let project = if a == "pi" {
+        xshell_core::pi::project_key(&spec.cwd)
+    } else {
+        String::new()
+    };
+    Some((a.to_string(), s.to_string(), project))
+}
+
+/// The records restore starts (A12): every record without a session, and of each session's
+/// records one: the newest with a recorded process (it was running), else the newest.
+fn session_starters(records: &[state::PersistedTerminal]) -> std::collections::HashSet<Uuid> {
+    let mut best: BTreeMap<SessionKey, (bool, u64, Uuid)> = BTreeMap::new();
+    let mut out = std::collections::HashSet::new();
+    for p in records.iter().filter(|p| !p.closing) {
+        let Some(k) = session_key(&p.spec) else {
+            out.insert(p.terminal);
+            continue;
+        };
+        let cand = (p.leader.is_some(), p.created_at_ms, p.terminal);
+        let e = best.entry(k).or_insert(cand);
+        if cand > *e {
+            *e = cand;
+        }
+    }
+    out.extend(best.into_values().map(|(_, _, id)| id));
+    out
+}
+
+/// Log every agent session more than one restored Terminal names (a state file written
+/// before capability `term.open-existing`, or a relinked Terminal). All of them are kept
+/// listed; only one runs (see [`session_starters`]).
 fn warn_restored_duplicates(reg: &Registry) {
-    let mut seen: BTreeMap<(String, String, String), Vec<Uuid>> = BTreeMap::new();
+    let mut seen: BTreeMap<SessionKey, Vec<Uuid>> = BTreeMap::new();
     for t in reg.terminals.values() {
-        let spec = t.spec();
-        if let Some((a, s)) = spec.agent_session() {
-            let project = if a == "pi" {
-                xshell_core::pi::project_key(&spec.cwd)
-            } else {
-                String::new()
-            };
-            seen.entry((a.to_string(), s.to_string(), project))
-                .or_default()
-                .push(t.id);
+        if let Some(k) = session_key(&t.spec()) {
+            seen.entry(k).or_default().push(t.id);
         }
     }
     for ((agent, sid, project), ids) in seen.into_iter().filter(|(_, ids)| ids.len() > 1) {
@@ -831,7 +1024,7 @@ fn warn_restored_duplicates(reg: &Registry) {
         };
         crate::log!(
             "WARN",
-            "{} restored terminals resume {agent} session {sid}{scope}: {ids:?}; all are kept",
+            "{} restored terminals name {agent} session {sid}{scope}: {ids:?}; all are kept, one runs",
             ids.len()
         );
     }

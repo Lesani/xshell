@@ -82,7 +82,8 @@ impl Env {
 fn relaunch_msg(t: Uuid, skip: bool) -> ClientMsg {
     ClientMsg::TermRelaunch {
         terminal: t,
-        skip_permissions: skip,
+        skip_permissions: Some(skip),
+        startup_parameters: None,
     }
 }
 
@@ -294,7 +295,11 @@ fn relaunch_refusals_leave_process() {
             "cursor-agent has no flag to skip permission prompts".into(),
         ),
         (fresh, "no session to resume".into()),
-        (ended, "terminal has exited".into()),
+        // An ended Terminal may be relaunched (A1), but not a raw shell.
+        (
+            ended,
+            "a raw shell has no permission prompts to skip".to_string(),
+        ),
         (unknown, format!("unknown terminal {unknown}")),
     ];
     for (t, err) in cases {

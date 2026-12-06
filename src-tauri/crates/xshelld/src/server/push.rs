@@ -1826,6 +1826,7 @@ mod tests {
                 created_at_ms: 0,
                 leader: None,
                 prompt_id_floor: None,
+                closing: false,
             },
         );
         t.reset_status_for_test();
@@ -1863,6 +1864,7 @@ mod tests {
                 created_at_ms: 0,
                 leader: None,
                 prompt_id_floor: None,
+                closing: false,
             },
         );
         t.reset_status_for_test();

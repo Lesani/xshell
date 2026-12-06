@@ -18,7 +18,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 use xshell_core::agent_status::{AgentStatus, HookAgent, TerminalHooks, Tracker};
-use xshell_core::launch::{relaunch_spec, LaunchSpec};
+use xshell_core::launch::{relaunch_spec, LaunchSpec, RelaunchChange};
 use xshell_core::prompt::{composer, composer_images, extract, screen_tail, ScreenModel};
 use xshell_core::terminal::replay::ReplayBuffer;
 use xshell_core::terminal::state::{Leader, PersistedTerminal, ProcIdentity};
@@ -38,13 +38,17 @@ struct Record {
     spec: LaunchSpec,
     meta: Map<String, Value>,
     created_at_ms: u64,
-    /// The `skipPermissions` a Relaunch in progress will start with. Persisted in its place,
-    /// so a restart during the Relaunch restores what the user asked for.
-    pending_skip: Option<bool>,
+    /// The change a Relaunch in progress will start with (skip-permissions, Startup
+    /// Parameters). Persisted in its place, so a restart during the Relaunch restores what
+    /// the user asked for.
+    pending: Option<RelaunchChange>,
     /// The process a Relaunch started to replace this Terminal's, persisted as this
     /// Terminal's leader from the moment it exists until it is listed in its own right or
     /// confirmed gone: a restart in between ends it instead of running a second agent.
     replacement: Option<Leader>,
+    /// A `term.close` was accepted: persisted (`closing`) before the close is acknowledged,
+    /// so a restart in between ends the process instead of starting it again.
+    close_intent: bool,
 }
 
 struct TermIo {
@@ -56,6 +60,10 @@ struct TermIo {
 struct TermOutput {
     replay: ReplayBuffer,
     subs: HashMap<ConnId, Arc<Outbox>>,
+    /// The connections attached to this Terminal after its process ended (its subscribers
+    /// at the exit, and attaches since): a Relaunch of the ended Terminal hands them the new
+    /// process (A15). A detach removes one.
+    watchers: HashMap<ConnId, Arc<Outbox>>,
     /// Set when `term.exit` is published; no output follows it.
     exit_code: Option<i32>,
 }
@@ -100,7 +108,22 @@ impl Life {
         }
     }
 
-    /// Whether a Relaunch may start.
+    /// Whether a Relaunch may start on a Terminal in this state, also one whose process
+    /// ended by itself (A1); `unresolved` (restored without a process while its previous
+    /// run's leftovers may still run) never. `Ok(true)`: the process has ended.
+    fn check_restart(&self, unresolved: bool) -> Result<bool, String> {
+        if self.closing {
+            Err("terminal is closing".into())
+        } else if self.relaunching {
+            Err("terminal is already relaunching".into())
+        } else if self.exited.is_some() && unresolved {
+            Err("terminal is unresolved: leftovers of its previous run may still be running".into())
+        } else {
+            Ok(self.exited.is_some())
+        }
+    }
+
+    /// Whether this run is live: not exited, not closing, not relaunching.
     fn check_relaunch(&self) -> Result<(), String> {
         if self.exited.is_some() {
             Err("terminal has exited".into())
@@ -1173,12 +1196,12 @@ pub(crate) fn spawn_with(
         let launcher = d.cfg.job_launcher.as_deref();
         (job, win::command(&plan, launcher, &name))
     };
-    // A first message runs the resolved executable by its exact path: only the launcher
-    // starts it that way (portable-pty would search again, PATHEXT included), it must still
-    // be there, and the whole command line, the launcher's words included, must fit
-    // CreateProcess's limit.
+    // A first message or Startup Parameters run the resolved executable by its exact path:
+    // only the launcher starts it that way (portable-pty would search again, PATHEXT
+    // included), it must still be there, and the whole command line, the launcher's words
+    // included, must fit CreateProcess's limit.
     #[cfg(windows)]
-    if first.is_some() {
+    if first.is_some() || xshell_core::launch::has_startup_parameters(&spec) {
         use xshell_core::direct_exec as de;
         if d.cfg.job_launcher.is_none() {
             return Err(de::NO_LAUNCHER.to_string().into());
@@ -1280,8 +1303,9 @@ pub(crate) fn spawn_with(
             spec,
             meta,
             created_at_ms,
-            pending_skip: None,
+            pending: None,
             replacement: None,
+            close_intent: false,
         }),
         io: Mutex::new(TermIo {
             master: Some(master),
@@ -1290,6 +1314,7 @@ pub(crate) fn spawn_with(
         out: Mutex::new(TermOutput {
             replay: ReplayBuffer::new(d.cfg.replay_capacity),
             subs: HashMap::new(),
+            watchers: HashMap::new(),
             exit_code: None,
         }),
         input: Mutex::new(Some(tx)),
@@ -2166,7 +2191,8 @@ impl Terminal {
         {
             let mut o = self.out.lock().unwrap();
             o.exit_code = Some(code);
-            o.subs.clear();
+            let subs = std::mem::take(&mut o.subs);
+            o.watchers.extend(subs);
         }
         // Ends the input thread, which drops the PTY writer.
         self.input.lock().unwrap().take();
@@ -2235,27 +2261,40 @@ impl Terminal {
             .map_err(|e| e.replace("terminal is already relaunching", "terminal is relaunching"))
     }
 
-    /// Whether a Relaunch may start now.
-    pub fn check_relaunch(&self) -> Result<(), String> {
-        self.life.lock().unwrap().check_relaunch()
+    /// Whether a Relaunch may start now: `Ok(true)` when the process has ended (a Relaunch
+    /// starts it again), `Ok(false)` when it runs.
+    pub fn check_relaunch(&self) -> Result<bool, String> {
+        self.life
+            .lock()
+            .unwrap()
+            .check_restart(self.is_unresolved())
     }
 
-    /// Reserve the Terminal for a Relaunch to `skip`: from now on its exit is held back and
-    /// the state file names the pending spec. Refused while it has exited, is closing or is
-    /// already relaunching.
-    pub fn begin_relaunch(&self, skip: bool) -> Result<(), String> {
+    /// Restored without a process while its previous run's leftovers may still run.
+    pub fn is_unresolved(&self) -> bool {
+        self.pid.is_none() && self.kept_leader.is_some()
+    }
+
+    /// Reserve the Terminal for a Relaunch with `change`: from now on its exit is held back
+    /// (it holds its session) and the state file names the pending spec. Refused while it
+    /// is closing, already relaunching or unresolved. `Ok(true)`: its process had ended.
+    pub fn begin_relaunch(&self, change: &RelaunchChange) -> Result<bool, String> {
         let mut r = self.record.lock().unwrap();
         let mut l = self.life.lock().unwrap();
-        l.check_relaunch()?;
+        let ended = l.check_restart(self.is_unresolved())?;
         l.relaunching = true;
-        r.pending_skip = Some(skip);
-        Ok(())
+        r.pending = Some(change.clone());
+        Ok(ended)
     }
 
     /// Undo [`Terminal::begin_relaunch`] after a failed Relaunch: publish an exit held back
     /// in the meantime, exactly once, and drop the pending spec from the state file.
-    pub fn abort_relaunch(self: &Arc<Self>, d: &Arc<Daemon>, reg: &mut Registry) {
-        self.record.lock().unwrap().pending_skip = None;
+    pub fn abort_relaunch(
+        self: &Arc<Self>,
+        d: &Arc<Daemon>,
+        reg: &mut Registry,
+    ) -> Result<(), String> {
+        self.record.lock().unwrap().pending = None;
         if let Some(r) = self.open_links() {
             super::session_link::readmit_one(d, self, r);
         }
@@ -2264,10 +2303,37 @@ impl Terminal {
             l.relaunching = false;
             l.held_exit.take()
         };
-        match held {
-            Some(code) => self.finish_exit(d, reg, code),
-            None => d.persist(reg),
+        // The pending spec is gone from the record and from the session settings in one
+        // save (the store never held it). A rollback that cannot be saved is reported.
+        let saved = if reg.frozen {
+            Ok(())
+        } else {
+            d.commit_staged(reg, None, d.stage_settings())
+                .map_err(String::from)
+        };
+        if let Some(code) = held {
+            self.finish_exit(d, reg, code);
         }
+        saved
+    }
+
+    /// The spec a Relaunch in progress will start, on `base` (the record's spec, or a
+    /// candidate for it); `None` without one.
+    pub fn pending_spec_on(&self, base: &LaunchSpec) -> Option<LaunchSpec> {
+        let r = self.record.lock().unwrap();
+        r.pending
+            .as_ref()
+            .and_then(|change| relaunch_spec(base, change).ok())
+    }
+
+    /// Whether a `term.close` of this Terminal was accepted.
+    pub fn close_intent(&self) -> bool {
+        self.record.lock().unwrap().close_intent
+    }
+
+    /// Record (or drop) the intent of an accepted `term.close`, for the state file.
+    pub fn set_close_intent(&self, on: bool) {
+        self.record.lock().unwrap().close_intent = on;
     }
 
     /// Name (or stop naming) the process a Relaunch started to replace this one's.
@@ -2291,8 +2357,11 @@ impl Terminal {
             let mut io = self.io.lock().unwrap();
             let mut o = self.out.lock().unwrap();
             let (cols, rows) = io.arb.current();
+            // An ended Terminal's watchers get the new process too (A15).
+            let mut subs = std::mem::take(&mut o.subs);
+            subs.extend(std::mem::take(&mut o.watchers));
             (
-                std::mem::take(&mut o.subs),
+                subs,
                 std::mem::replace(&mut io.arb, SizeArbiter::new(cols, rows)),
             )
         };
@@ -2391,6 +2460,7 @@ impl Terminal {
                 }) {
                     ob.push_about(self.id, f);
                 }
+                o.watchers.insert(conn, ob.clone());
             }
             None => {
                 o.subs.insert(conn, ob.clone());
@@ -2409,6 +2479,7 @@ impl Terminal {
                 ob.cancel_output(self.id);
             }
         }
+        o.watchers.remove(&conn);
         match io.arb.forget(conn) {
             Some(sz) if self.apply_size(&io, sz).is_ok() => {
                 self.notify_size(&o, sz);
@@ -3007,8 +3078,9 @@ impl Terminal {
         });
         let (base_spec, meta) = candidate.unwrap_or((&r.spec, &r.meta));
         let spec = r
-            .pending_skip
-            .and_then(|skip| relaunch_spec(base_spec, skip).ok())
+            .pending
+            .as_ref()
+            .and_then(|change| relaunch_spec(base_spec, change).ok())
             .unwrap_or_else(|| base_spec.clone());
         PersistedTerminal {
             terminal: self.id,
@@ -3021,6 +3093,7 @@ impl Terminal {
                 .or_else(|| r.replacement.clone())
                 .or_else(|| self.kept_leader.clone()),
             prompt_id_floor: self.prompt.lock().unwrap().persist_floor(),
+            closing: r.close_intent,
         }
     }
 }
@@ -3032,6 +3105,18 @@ pub(crate) const UNRESOLVED_EXIT: i32 = -1;
 /// A restored Terminal without a process: listed as exited (`UNRESOLVED_EXIT`), its record
 /// and previous leader kept in the state file until `term.close` removes it.
 pub(crate) fn unresolved(d: &Arc<Daemon>, p: PersistedTerminal) -> Arc<Terminal> {
+    without_process(d, p)
+}
+
+/// A restored Terminal not started because another record of its session starts (A12):
+/// listed as ended (`UNRESOLVED_EXIT`) with no leader, so it holds no session; a Relaunch
+/// may start it again.
+pub(crate) fn ended(d: &Arc<Daemon>, mut p: PersistedTerminal) -> Arc<Terminal> {
+    p.leader = None;
+    without_process(d, p)
+}
+
+fn without_process(d: &Arc<Daemon>, p: PersistedTerminal) -> Arc<Terminal> {
     let mut status = StatusCell::new(Tracker::new(&p.spec), 0);
     let ended = status.tracker.on_exit();
     status.stamp(ended, now_ms());
@@ -3041,8 +3126,9 @@ pub(crate) fn unresolved(d: &Arc<Daemon>, p: PersistedTerminal) -> Arc<Terminal>
             spec: p.spec,
             meta: p.meta,
             created_at_ms: p.created_at_ms,
-            pending_skip: None,
+            pending: None,
             replacement: None,
+            close_intent: false,
         }),
         io: Mutex::new(TermIo {
             master: None,
@@ -3051,6 +3137,7 @@ pub(crate) fn unresolved(d: &Arc<Daemon>, p: PersistedTerminal) -> Arc<Terminal>
         out: Mutex::new(TermOutput {
             replay: ReplayBuffer::new(d.cfg.replay_capacity),
             subs: HashMap::new(),
+            watchers: HashMap::new(),
             exit_code: Some(UNRESOLVED_EXIT),
         }),
         input: Mutex::new(None),
@@ -3620,6 +3707,7 @@ mod status_tests {
                 created_at_ms: 0,
                 leader: None,
                 prompt_id_floor: None,
+                closing: false,
             },
         );
         t.reset_status_for_test();
@@ -3676,10 +3764,11 @@ mod status_tests {
             created_at_ms: 789,
             leader: Some(kept.clone()),
             prompt_id_floor: Some(999),
+            closing: false,
         };
         let t = unresolved(&d, p.clone());
         t.restore_prompt_floor(999);
-        t.record.lock().unwrap().pending_skip = Some(true);
+        t.record.lock().unwrap().pending = Some(RelaunchChange::skip(true));
         let mut spec = p.spec.clone();
         spec.session_id = Some("new".into());
         let meta = json!({"title":"latest", "customTitle":"name", "other":42})
@@ -3832,6 +3921,7 @@ mod status_tests {
             created_at_ms: 0,
             leader: None,
             prompt_id_floor: None,
+            closing: false,
         };
         let prev = unresolved(&d, persisted());
         let next = unresolved(&d, persisted());
@@ -3888,6 +3978,7 @@ mod status_tests {
             created_at_ms: 0,
             leader: None,
             prompt_id_floor: None,
+            closing: false,
         };
         let prev = unresolved(&d, persisted());
         let prog = dir.path().join("quiet");
@@ -3975,6 +4066,7 @@ mod status_tests {
                 created_at_ms: 0,
                 leader: None,
                 prompt_id_floor: None,
+                closing: false,
             },
         );
         let desk = Outbox::with_pace(1 << 20, 1 << 21, None, None, false);

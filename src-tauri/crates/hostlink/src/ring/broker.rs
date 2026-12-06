@@ -60,6 +60,8 @@ pub(crate) struct BrokerRequest {
 /// This is not a Host-frame tunnel. Membership/lifecycle/consent never pass through Call.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "kebab-case")]
+// `Open` carries a whole launch spec; operations are built once per request, not stored.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum BrokerOperation {
     CompanionPending {
         request: xshell_protocol::ring::companion::CompanionAdminRequest,
@@ -105,7 +107,12 @@ pub(crate) enum BrokerOperation {
     },
     Relaunch {
         terminal: Uuid,
-        skip: bool,
+        /// Absent: keep the Terminal's value (A18).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skip: Option<bool>,
+        /// Startup Parameters (#141). Absent: keep the Terminal's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        startup_parameters: Option<Vec<String>>,
     },
     Kick,
     /// `term.attended` of the follower process `attendant`. Sent only to an owner whose
@@ -1186,11 +1193,16 @@ impl Session {
                 session_id,
                 meta,
             } => h.term_update(terminal, session_id, meta, done),
-            BrokerOperation::Relaunch { terminal, skip } => {
+            BrokerOperation::Relaunch {
+                terminal,
+                skip,
+                startup_parameters,
+            } => {
                 let session = self.clone();
                 h.term_relaunch(
                     terminal,
                     skip,
+                    startup_parameters,
                     Box::new(move |r| {
                         session.finish(id, r.map(|pid| serde_json::json!({"pid": pid})))
                     }),
@@ -2251,12 +2263,17 @@ impl BrokerHostProxy {
     pub fn term_relaunch(
         &self,
         terminal: Uuid,
-        skip: bool,
+        skip: Option<bool>,
+        startup_parameters: Option<Vec<String>>,
         w: Box<dyn FnOnce(Result<Option<u32>, HostError>) + Send>,
     ) {
         self.client.request(
             self,
-            BrokerOperation::Relaunch { terminal, skip },
+            BrokerOperation::Relaunch {
+                terminal,
+                skip,
+                startup_parameters,
+            },
             None,
             Box::new(move |r| {
                 w(r.map(|v| {
@@ -2850,6 +2867,38 @@ mod tests {
     use super::*;
     use crate::config::test_host;
     use crate::manager::tests::{test_config, NullObserver};
+
+    #[test]
+    fn broker_relaunch_carries_startup_parameters() {
+        let t = Uuid::new_v4();
+        let op = BrokerOperation::Relaunch {
+            terminal: t,
+            skip: None,
+            startup_parameters: Some(vec!["--model opus".into()]),
+        };
+        let v = serde_json::to_value(&op).unwrap();
+        assert_eq!(v["operation"], "relaunch");
+        assert!(v.get("skip").is_none(), "{v}");
+        assert_eq!(v["startup_parameters"], serde_json::json!(["--model opus"]));
+        let back: BrokerOperation = serde_json::from_value(v).unwrap();
+        assert!(matches!(
+            back,
+            BrokerOperation::Relaunch { skip: None, startup_parameters: Some(p), .. } if p == ["--model opus"]
+        ));
+        // The shape before Startup Parameters still parses.
+        let old: BrokerOperation = serde_json::from_value(
+            serde_json::json!({"operation": "relaunch", "terminal": t, "skip": true}),
+        )
+        .unwrap();
+        assert!(matches!(
+            old,
+            BrokerOperation::Relaunch {
+                skip: Some(true),
+                startup_parameters: None,
+                ..
+            }
+        ));
+    }
     #[test]
     fn attended_is_sent_only_to_an_owner_that_lists_the_feature() {
         // An owner from before the feature: its welcome has no `features`.

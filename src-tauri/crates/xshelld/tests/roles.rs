@@ -116,7 +116,8 @@ fn per_terminal(t: Uuid) -> Vec<ClientMsg> {
         },
         ClientMsg::TermRelaunch {
             terminal: t,
-            skip_permissions: true,
+            skip_permissions: Some(true),
+            startup_parameters: None,
         },
         ClientMsg::TermClose { terminal: t },
     ]
@@ -468,7 +469,8 @@ fn mobile_refuses_relaunch_of_shell_and_wrapped_agent() {
     let mut e = env();
     let relaunch = |t| ClientMsg::TermRelaunch {
         terminal: t,
-        skip_permissions: true,
+        skip_permissions: Some(true),
+        startup_parameters: None,
     };
     let shell = e.desk_open(e.shell());
     refused(e.mob.request(&relaunch(shell)));
@@ -491,6 +493,89 @@ fn mobile_refuses_relaunch_of_shell_and_wrapped_agent() {
     assert_eq!(e.desk.request(&upd), Ok(Value::Null));
     e.mob.attach(t);
     refused(e.mob.request(&relaunch(t)));
+    // A parameters-only Relaunch is refused the same way (no extra power, no extra hole).
+    let params = |t| ClientMsg::TermRelaunch {
+        terminal: t,
+        skip_permissions: None,
+        startup_parameters: Some(vec!["--model opus".into()]),
+    };
+    refused(e.mob.request(&params(shell)));
+    refused(e.mob.request(&params(wrapped)));
+    refused(e.mob.request(&params(t)));
+}
+
+/// P-10: a Mobile changes the Startup Parameters of an agent Terminal it sees, like a
+/// Desktop; the core rules refuse the same entries for both roles.
+#[test]
+fn mobile_relaunch_changes_parameters() {
+    let mut e = env();
+    let t = Uuid::new_v4();
+    e.mob.open(t, e.claude());
+    e.fake.wait_pids(1);
+    let r = e
+        .mob
+        .request(&ClientMsg::TermRelaunch {
+            terminal: t,
+            skip_permissions: None,
+            startup_parameters: Some(vec!["--model opus".into()]),
+        })
+        .unwrap();
+    assert_eq!(r["relaunched"], json!(true));
+    let l = e.fake.wait_launches(2);
+    assert_eq!(l[1], ["--resume", SID, "--model", "opus"]);
+    let e2 = e
+        .mob
+        .request(&ClientMsg::TermRelaunch {
+            terminal: t,
+            skip_permissions: None,
+            startup_parameters: Some(vec!["--resume x".into()]),
+        })
+        .unwrap_err();
+    assert!(
+        e2.starts_with(r#"startup parameter refused: "--resume x": managed: "#),
+        "{e2}"
+    );
+}
+
+/// P-8 for a Mobile: opening a session with stored settings starts it with them, whatever
+/// the Mobile's request carries; the list shows them (P-11).
+#[test]
+fn mobile_open_gets_stored_settings() {
+    let mut e = env();
+    let t = e.desk_open(LaunchSpec {
+        skip_permissions: Some(true),
+        startup_parameters: Some(vec!["--model opus".into()]),
+        ..e.claude()
+    });
+    e.fake.wait_pids(1);
+    e.desk
+        .request(&ClientMsg::TermClose { terminal: t })
+        .unwrap();
+    e.desk.terminals_where(|l| l.is_empty());
+    let t2 = Uuid::new_v4();
+    e.mob.open(t2, e.claude());
+    let l = e.fake.wait_launches(2);
+    assert_eq!(l[1], [SKIP, "--resume", SID, "--model", "opus"]);
+    let list = e
+        .mob
+        .terminals_where(|l| l.iter().any(|i| i.terminal == t2));
+    let i = list.iter().find(|i| i.terminal == t2).unwrap();
+    assert_eq!(i.spec.startup_parameters, Some(vec!["--model opus".into()]));
+    assert_eq!(i.spec.skip_permissions, Some(true));
+}
+
+#[test]
+fn mobile_list_shows_startup_parameters() {
+    let mut e = env();
+    let t = e.desk_open(LaunchSpec {
+        startup_parameters: Some(vec!["--effort high".into()]),
+        ..e.claude()
+    });
+    let list = e.mob.terminals_where(|l| l.iter().any(|i| i.terminal == t));
+    assert_eq!(
+        list[0].spec.startup_parameters,
+        Some(vec!["--effort high".into()])
+    );
 }
 
 #[test]
@@ -618,7 +703,8 @@ fn mobile_relaunches_agent() {
         .mob
         .request(&ClientMsg::TermRelaunch {
             terminal: t,
-            skip_permissions: true,
+            skip_permissions: Some(true),
+            startup_parameters: None,
         })
         .unwrap();
     assert_eq!(r["relaunched"], json!(true));
@@ -1094,7 +1180,8 @@ fn mobile_list_hides_wrapped_agent_through_relaunch() {
         .desk
         .request(&ClientMsg::TermRelaunch {
             terminal: w,
-            skip_permissions: true,
+            skip_permissions: Some(true),
+            startup_parameters: None,
         })
         .unwrap();
     assert_eq!(r["relaunched"], json!(true));

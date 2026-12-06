@@ -2417,13 +2417,15 @@ impl HostHandle {
         }
     }
 
-    /// `term.relaunch`: restart the Terminal with `skipPermissions` set to `skip`. Answers
-    /// the pid now running it. Refused without sending anything when the Daemon of the
-    /// current link does not advertise the `term.relaunch` capability.
+    /// `term.relaunch`: restart the Terminal with `skipPermissions` set to `skip` and its
+    /// Startup Parameters replaced by `startup_parameters` (each `None`: keep the
+    /// Terminal's). Answers the pid now running it. Refused without sending anything when
+    /// the Daemon of the current link does not advertise the `term.relaunch` capability.
     pub fn term_relaunch(
         &self,
         t: Uuid,
-        skip: bool,
+        skip: Option<bool>,
+        startup_parameters: Option<Vec<String>>,
         w: Box<dyn FnOnce(Result<Option<u32>, HostError>) + Send>,
     ) {
         let once = Once::new(w);
@@ -2448,6 +2450,7 @@ impl HostHandle {
                     ClientMsg::TermRelaunch {
                         terminal: t,
                         skip_permissions: skip,
+                        startup_parameters: startup_parameters.clone(),
                     },
                     self.sh.mc.term_timeout,
                     Box::new(move |r: Reply| {
@@ -4354,7 +4357,7 @@ pub(crate) mod tests {
             HostErrorCode::Offline
         );
         let (waiter, receiver) = res_slot();
-        access.term_relaunch(terminal, true, waiter);
+        access.term_relaunch(terminal, Some(true), None, waiter);
         assert_eq!(
             receiver.recv_timeout(T5).unwrap().unwrap_err().code,
             HostErrorCode::Offline
@@ -5705,7 +5708,8 @@ pub(crate) mod tests {
             Ok(OpenReply {
                 pid: Some(77),
                 terminal: Some(owner),
-                existed: true
+                existed: true,
+                save_uncertain: false
             })
         );
         assert!(!sh.lock().atts.contains_key(&t));
@@ -5731,7 +5735,8 @@ pub(crate) mod tests {
             Ok(OpenReply {
                 pid: Some(5),
                 terminal: None,
-                existed: false
+                existed: false,
+                save_uncertain: false
             })
         );
         assert!(sh.lock().atts.contains_key(&t2));
@@ -5769,7 +5774,8 @@ pub(crate) mod tests {
             Ok(OpenReply {
                 pid: Some(9),
                 terminal: Some(owner),
-                existed: true
+                existed: true,
+                save_uncertain: false
             })
         );
         assert!(!sh.lock().atts.contains_key(&t));
@@ -6097,15 +6103,44 @@ pub(crate) mod tests {
         let mut peer = connect_capable(&sh, vec![info(t)], &["term", "term.relaunch"]);
         let h = handle(&sh);
         let (w, rx) = res_slot();
-        h.term_relaunch(t, true, w);
+        h.term_relaunch(t, Some(true), None, w);
         let m = peer.expect("term.relaunch");
         assert_eq!(m["terminal"], json!(t));
         assert_eq!(m["skipPermissions"], json!(true));
+        assert!(m.get("startupParameters").is_none(), "{m}");
         peer.reply(
             m["id"].as_u64().unwrap(),
             Ok(json!({"pid": 7, "relaunched": true})),
         );
         assert_eq!(rx.recv_timeout(T5).unwrap(), Ok(Some(7)));
+    }
+
+    #[test]
+    fn relaunch_sends_startup_parameters() {
+        let sh = shared();
+        let t = Uuid::new_v4();
+        let mut peer = connect_capable(&sh, vec![info(t)], &["term", "term.relaunch"]);
+        let h = handle(&sh);
+        let (w, rx) = res_slot();
+        h.term_relaunch(t, None, Some(vec!["--model opus".into()]), w);
+        let m = peer.expect("term.relaunch");
+        assert!(m.get("skipPermissions").is_none(), "{m}");
+        assert_eq!(m["startupParameters"], json!(["--model opus"]));
+        peer.reply(
+            m["id"].as_u64().unwrap(),
+            Ok(json!({"pid": 8, "relaunched": true})),
+        );
+        assert_eq!(rx.recv_timeout(T5).unwrap(), Ok(Some(8)));
+        let (w, rx) = res_slot();
+        h.term_relaunch(t, Some(false), Some(vec![]), w);
+        let m = peer.expect("term.relaunch");
+        assert_eq!(m["skipPermissions"], json!(false));
+        assert_eq!(m["startupParameters"], json!([]));
+        peer.reply(
+            m["id"].as_u64().unwrap(),
+            Ok(json!({"pid": 9, "relaunched": true})),
+        );
+        assert_eq!(rx.recv_timeout(T5).unwrap(), Ok(Some(9)));
     }
 
     #[test]
@@ -6115,7 +6150,7 @@ pub(crate) mod tests {
         let (mut peer, _link, _) = connect(&sh, vec![info(t)]);
         let h = handle(&sh);
         let (w, rx) = res_slot();
-        h.term_relaunch(t, true, w);
+        h.term_relaunch(t, Some(true), None, w);
         let e = rx.recv_timeout(T5).unwrap().unwrap_err();
         assert_eq!(e.code, HostErrorCode::Invalid);
         assert_nothing_sent(&h, &mut peer, t);
@@ -6229,7 +6264,7 @@ pub(crate) mod tests {
         let (mut peer, _link, _) = connect(&sh, vec![info(t)]);
         let h = handle(&sh);
         let (w, rx) = res_slot();
-        h.term_relaunch(t, false, w);
+        h.term_relaunch(t, Some(false), None, w);
         assert_eq!(
             rx.recv_timeout(T5).unwrap().unwrap_err().code,
             HostErrorCode::Invalid

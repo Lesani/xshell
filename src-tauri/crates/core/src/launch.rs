@@ -4,6 +4,7 @@ use crate::agent_status::{
 use crate::claude::encode_project_name;
 use crate::ctx::HostCtx;
 use crate::direct_exec::{self, DirectExec};
+use crate::startup_params::{self, Refusal, RefusalCode};
 use portable_pty::CommandBuilder;
 use std::path::PathBuf;
 
@@ -128,26 +129,133 @@ pub fn permission_flag(agent_bin: &str) -> Option<&'static str> {
     }
 }
 
-/// The spec a Relaunch starts: `spec` with `skip_permissions` set to `skip`. Refused for raw
-/// shells, agents without a [`permission_flag`] and Terminals with no session to resume, since
-/// a Relaunch that cannot resume would silently drop the conversation.
-pub fn relaunch_spec(spec: &LaunchSpec, skip: bool) -> Result<LaunchSpec, String> {
-    if spec.shell_mode.as_deref() == Some("raw") {
-        return Err("a raw shell has no permission prompts to skip".into());
+/// What a Relaunch changes (`term.relaunch`): each setting `None` keeps the Terminal's value,
+/// `Some` replaces it. `startup_parameters: Some(vec![])` clears them.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RelaunchChange {
+    pub skip_permissions: Option<bool>,
+    pub startup_parameters: Option<Vec<String>>,
+}
+
+impl RelaunchChange {
+    /// A change of `skipPermissions` only (the Desktop's skip button, the local PTY).
+    pub fn skip(skip: bool) -> Self {
+        Self {
+            skip_permissions: Some(skip),
+            startup_parameters: None,
+        }
     }
-    let agent_bin = agent_binary(spec.agent.as_deref());
-    if permission_flag(agent_bin).is_none() {
-        return Err(format!(
-            "{agent_bin} has no flag to skip permission prompts"
-        ));
+}
+
+/// The spec a Relaunch starts: `spec` with `change` applied. Refused when `change` names no
+/// setting, for raw shells, for Terminals with no session to resume (a Relaunch that cannot
+/// resume would silently drop the conversation), for turning skip-permissions on (or
+/// changing nothing else) on an agent without a [`permission_flag`], and when the resulting
+/// Startup Parameters are refused ([`check_startup_parameters`]).
+pub fn relaunch_spec(spec: &LaunchSpec, change: &RelaunchChange) -> Result<LaunchSpec, String> {
+    if change.skip_permissions.is_none() && change.startup_parameters.is_none() {
+        return Err("term.relaunch needs skipPermissions or startupParameters".into());
+    }
+    if spec.shell_mode.as_deref() == Some("raw") {
+        if let Some(first) = change.startup_parameters.iter().flatten().next() {
+            return Err(shell_refusal(first));
+        }
+        return Err("a raw shell has no permission prompts to skip".into());
     }
     if spec.session_id.as_deref().is_none_or(str::is_empty) {
         return Err("no session to resume".into());
     }
-    Ok(LaunchSpec {
-        skip_permissions: Some(skip),
+    let agent_bin = agent_binary(spec.agent.as_deref());
+    let has_flag = permission_flag(agent_bin).is_some();
+    if !has_flag && (change.skip_permissions == Some(true) || change.startup_parameters.is_none()) {
+        return Err(format!(
+            "{agent_bin} has no flag to skip permission prompts"
+        ));
+    }
+    let next = LaunchSpec {
+        skip_permissions: match change.skip_permissions {
+            Some(skip) if has_flag => Some(skip),
+            _ => spec.skip_permissions,
+        },
+        startup_parameters: match &change.startup_parameters {
+            Some(list) => startup_params::normalize(Some(list.clone())),
+            None => spec.startup_parameters.clone(),
+        },
         ..spec.clone()
-    })
+    };
+    check_startup_parameters(&next)?;
+    Ok(next)
+}
+
+/// Whether `spec` carries Startup Parameters (a non-empty list).
+pub fn has_startup_parameters(spec: &LaunchSpec) -> bool {
+    startup_params::has(spec)
+}
+
+/// `entry` as a refusal may show it: a recognized credential option of any agent is
+/// redacted, whatever the refusal is for.
+fn redacted(entry: &str) -> String {
+    ["claude", "codex", "pi"]
+        .iter()
+        .map(|a| startup_params::shown(a, entry))
+        .find(|s| s != entry.trim())
+        .unwrap_or_else(|| entry.trim().to_string())
+}
+
+fn shell_refusal(first: &str) -> String {
+    Refusal::new(
+        redacted(first),
+        RefusalCode::Shell,
+        "a shell has no Startup Parameters",
+    )
+    .into()
+}
+
+/// Whether `spec` runs its agent through a wrapping shell (`shellId`/`shellCommand`).
+fn wrapped(spec: &LaunchSpec) -> bool {
+    let set = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.is_empty());
+    set(&spec.shell_command) || set(&spec.shell_id)
+}
+
+/// The launch-shape rules of Startup Parameters (A9), with `windows` the platform rules: a
+/// raw shell has none; a launch through a wrapping shell is refused (no user text ever goes
+/// into shell source); on Windows a launch prefix is refused too (it would cross `cmd.exe`).
+fn check_parameter_shape(spec: &LaunchSpec, windows: bool) -> Result<(), String> {
+    let Some(first) = spec.startup_parameters.iter().flatten().next() else {
+        return Ok(());
+    };
+    if spec.shell_mode.as_deref() == Some("raw") {
+        return Err(shell_refusal(first));
+    }
+    let prefixed = spec.launch_prefix.is_some();
+    if wrapped(spec) || (windows && prefixed) {
+        let why = if windows {
+            "on Windows, Startup Parameters need the agent run directly (no shell, no launch prefix)"
+        } else {
+            "Startup Parameters need the agent run directly or under a launch prefix, not inside a shell"
+        };
+        return Err(Refusal::new(redacted(first), RefusalCode::Wrapped, why).into());
+    }
+    Ok(())
+}
+
+/// Check `spec`'s Startup Parameters as the planner will: the launch shape, the entries and
+/// the agent's rules (`startup_params::words`), and on Windows that the agent starts without
+/// `cmd.exe`. `Ok` without parameters. The Daemon calls it to refuse early.
+pub fn check_startup_parameters(spec: &LaunchSpec) -> Result<(), String> {
+    if !has_startup_parameters(spec) {
+        return Ok(());
+    }
+    check_parameter_shape(spec, cfg!(windows))?;
+    let agent_bin = agent_binary(spec.agent.as_deref());
+    startup_params::words(
+        agent_bin,
+        spec.startup_parameters.as_deref().unwrap_or_default(),
+    )?;
+    if let Some(resolve) = windows_resolver() {
+        resolve(agent_bin)?;
+    }
+    Ok(())
 }
 
 // Resume args per agent:
@@ -380,6 +488,18 @@ fn plan_command_inner(
     let first_words = first
         .map(|msg| first_words(spec, &agent_args, msg))
         .transpose()?;
+    // Startup Parameters (P-3): checked once, their words go after every argument xshell
+    // sets and before a first message's `--`. Only where xshell passes argv without a shell.
+    let has_params = has_startup_parameters(spec);
+    let param_words = if has_params {
+        check_parameter_shape(spec, direct.is_some())?;
+        startup_params::words(
+            agent_bin,
+            spec.startup_parameters.as_deref().unwrap_or_default(),
+        )?
+    } else {
+        Vec::new()
+    };
     if mode != "raw" && spec.skip_permissions == Some(true) {
         if let Some(flag) = permission_flag(agent_bin) {
             // `codex resume` is a subcommand with its own options, so the flag goes after it.
@@ -409,7 +529,7 @@ fn plan_command_inner(
         && prefix.is_empty()
         && effective_shell.is_none_or(str::is_empty);
     let direct_exec = match direct {
-        Some(resolve) if first.is_some() || native_pi => Some(resolve(agent_bin)?),
+        Some(resolve) if first.is_some() || native_pi || has_params => Some(resolve(agent_bin)?),
         _ => None,
     };
     // CMD parses command text (CALL expands it again), not just Windows argv. Decline
@@ -445,6 +565,7 @@ fn plan_command_inner(
         }
         None => {}
     }
+    agent_args.extend(param_words);
     // Last: everything after `--` is the message. A first message needs a direct agent, so
     // it is never part of a shell's command line: on Unix the agent is exec'd with it as one
     // argv word, on Windows the resolved executable gets it (see `direct_exec` above).
@@ -534,9 +655,16 @@ fn plan_command_inner(
             }
             "gitbash" | "bash" | "zsh" | "fish" => {
                 // bash -i -c "claude arg1 arg2; exec bash -i"
-                fn q(s: &str) -> String {
-                    format!("'{}'", s.replace('\'', "'\\''"))
-                }
+                // POSIX single quotes: nothing inside is special, a quote is `'\''`. Inside
+                // fish's single quotes `\'` and `\\` are escapes, so fish gets its own form.
+                let fish = shell_kind == "fish";
+                let q = |s: &str| -> String {
+                    if fish {
+                        format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
+                    } else {
+                        format!("'{}'", s.replace('\'', "'\\''"))
+                    }
+                };
                 let mut s = if prefix.is_empty() {
                     String::from(agent_bin)
                 } else {
@@ -1059,6 +1187,7 @@ mod tests {
                 force_sync_output: Some(true),
                 skip_permissions: Some(true),
                 launch_prefix: None,
+                startup_parameters: None,
             }
         );
         // Optional fields may be missing.
@@ -1372,14 +1501,14 @@ mod tests {
             ..spec("/w")
         };
         assert_eq!(
-            relaunch_spec(&base, true),
+            relaunch_spec(&base, &RelaunchChange::skip(true)),
             Ok(LaunchSpec {
                 skip_permissions: Some(true),
                 ..base.clone()
             })
         );
         assert_eq!(
-            relaunch_spec(&skipping(base.clone()), false)
+            relaunch_spec(&skipping(base.clone()), &RelaunchChange::skip(false))
                 .unwrap()
                 .skip_permissions,
             Some(false)
@@ -1389,9 +1518,9 @@ mod tests {
             agent: None,
             ..base.clone()
         };
-        assert!(relaunch_spec(&claude, true).is_ok());
+        assert!(relaunch_spec(&claude, &RelaunchChange::skip(true)).is_ok());
 
-        let refused = |s: LaunchSpec| relaunch_spec(&s, true).unwrap_err();
+        let refused = |s: LaunchSpec| relaunch_spec(&s, &RelaunchChange::skip(true)).unwrap_err();
         assert_eq!(
             refused(LaunchSpec {
                 shell_mode: Some("raw".into()),
@@ -1437,7 +1566,7 @@ mod tests {
         };
         for s in [&agent, &wrapped, &prefixed] {
             for skip in [true, false] {
-                let next = relaunch_spec(s, skip).unwrap();
+                let next = relaunch_spec(s, &RelaunchChange::skip(skip)).unwrap();
                 assert_eq!(next.is_direct_agent(), s.is_direct_agent(), "{s:?}");
             }
         }
@@ -2144,7 +2273,7 @@ mod tests {
         let refuse = |bin: &str| Err(direct_exec::not_direct(bin));
         assert_eq!(
             direct_plan(&ctx, &claude, None, Some("hi there"), &refuse).unwrap_err(),
-            "a first message on Windows needs claude installed as an .exe or an npm package"
+            direct_exec::not_direct("claude")
         );
         // The message rules come first: the resolver is not asked for a refused message.
         let never = |_: &str| -> Result<DirectExec, String> { panic!("resolved") };
@@ -2157,7 +2286,7 @@ mod tests {
         assert_eq!(quotes.len(), FIRST_MESSAGE_MAX_BYTES);
         assert_eq!(
             direct_plan(&ctx, &claude, None, Some(&quotes), &npm).unwrap_err(),
-            "a first message is too long for a Windows host"
+            direct_exec::TOO_LONG
         );
         // A plain maximum-size one does.
         let plain = "x ".repeat(FIRST_MESSAGE_MAX_BYTES / 2);
@@ -2446,7 +2575,7 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
         assert_eq!(p.env, plan_env(&[]));
         let (_, expected) = os_default("pi", &[]);
         assert_eq!(p.args, expected);
-        assert!(relaunch_spec(&s, true).is_err());
+        assert!(relaunch_spec(&s, &RelaunchChange::skip(true)).is_err());
     }
 
     /// A Terminal started through a symlink: Claude Code keeps its sessions under the real
@@ -2477,5 +2606,488 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
             claude_session_files(&fx.ctx(), &real, sid),
             vec![under_real]
         );
+    }
+
+    // ── Startup Parameters (#141) ──
+
+    fn with_params(s: LaunchSpec, list: &[&str]) -> LaunchSpec {
+        LaunchSpec {
+            startup_parameters: Some(strings(list)),
+            ..s
+        }
+    }
+
+    fn plan_inner(
+        ctx: &HostCtx,
+        s: &LaunchSpec,
+        first: Option<&str>,
+        jsonl: bool,
+        resolve: Option<Resolver>,
+    ) -> Result<CommandPlan, String> {
+        let h = hooks();
+        plan_command_inner(
+            ctx,
+            s,
+            Some(TerminalHooks {
+                hooks: &h,
+                terminal: TID.parse().unwrap(),
+                run: 3,
+            }),
+            first,
+            &|_, _| jsonl,
+            resolve,
+        )
+    }
+
+    #[test]
+    fn params_after_hooks_claude() {
+        let fx = Fixture::new();
+        let s = with_params(
+            LaunchSpec {
+                session_id: Some("SID".into()),
+                skip_permissions: Some(true),
+                ..spec("/w")
+            },
+            &["--model opus"],
+        );
+        let p = plan_inner(&fx.ctx(), &s, None, true, None).unwrap();
+        assert_eq!(
+            p.args,
+            strings(&[
+                "--dangerously-skip-permissions",
+                "--resume",
+                "SID",
+                "--settings",
+                "/h/.xshell/daemon/claude-hooks.json",
+                "--model",
+                "opus"
+            ])
+        );
+    }
+
+    #[test]
+    fn params_codex_new_and_resume() {
+        let fx = Fixture::new();
+        let base = with_params(
+            LaunchSpec {
+                agent: Some("codex".into()),
+                skip_permissions: Some(true),
+                ..spec("/w")
+            },
+            &["-m o3"],
+        );
+        let overrides = hooks().codex_overrides();
+        let p = plan_inner(&fx.ctx(), &base, None, false, None).unwrap();
+        let mut want = strings(&["--dangerously-bypass-approvals-and-sandbox"]);
+        want.extend(overrides.clone());
+        want.extend(strings(&["-m", "o3"]));
+        assert_eq!(p.args, want);
+        let resumed = LaunchSpec {
+            session_id: Some("SID".into()),
+            ..base
+        };
+        let p = plan_inner(&fx.ctx(), &resumed, None, false, None).unwrap();
+        let mut want = strings(&[
+            "resume",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "SID",
+        ]);
+        want.extend(overrides);
+        want.extend(strings(&["-m", "o3"]));
+        assert_eq!(p.args, want);
+    }
+
+    #[test]
+    fn params_pi_after_extension() {
+        let fx = Fixture::new();
+        let mut h = hooks();
+        h.pi_extension = Some("/x/pi-status.js".into());
+        let s = with_params(
+            LaunchSpec {
+                agent: Some("pi".into()),
+                session_id: Some("SID".into()),
+                ..spec("/w")
+            },
+            &["--thinking high"],
+        );
+        let p = plan_command_inner(
+            &fx.ctx(),
+            &s,
+            Some(TerminalHooks {
+                hooks: &h,
+                terminal: TID.parse().unwrap(),
+                run: 3,
+            }),
+            None,
+            &|_, _| false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            p.args,
+            strings(&[
+                "--session-id",
+                "SID",
+                "--extension",
+                "/x/pi-status.js",
+                "--thinking",
+                "high"
+            ])
+        );
+    }
+
+    #[test]
+    fn params_before_first_message() {
+        let fx = Fixture::new();
+        for agent in ["claude", "codex"] {
+            let s = with_params(
+                LaunchSpec {
+                    agent: Some(agent.into()),
+                    session_id: (agent == "claude").then(|| "SID".into()),
+                    ..spec("/w")
+                },
+                &["--model opus"],
+            );
+            let p = plan_inner(&fx.ctx(), &s, Some("hi there"), false, None).unwrap();
+            let n = p.args.len();
+            assert_eq!(
+                p.args[n - 4..],
+                strings(&["--model", "opus", "--", "hi there"]),
+                "{agent}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn params_with_launch_prefix() {
+        let fx = Fixture::new();
+        let s = with_params(
+            LaunchSpec {
+                session_id: Some("SID".into()),
+                launch_prefix: Some(strings(&["w", "--flag"])),
+                ..spec("/w")
+            },
+            &["--model opus"],
+        );
+        let p = plan_command_inner(&fx.ctx(), &s, None, None, &|_, _| true, None).unwrap();
+        assert_eq!(p.program, "w");
+        assert_eq!(
+            p.args,
+            strings(&["--flag", "claude", "--resume", "SID", "--model", "opus"])
+        );
+    }
+
+    /// A9: a launch through a wrapping shell is refused on every platform; no user text ever
+    /// goes into shell source.
+    #[test]
+    fn params_wrapped_refused() {
+        let fx = Fixture::new();
+        let base = with_params(
+            LaunchSpec {
+                session_id: Some("SID".into()),
+                ..spec("/w")
+            },
+            &["--append-system-prompt \"it's\""],
+        );
+        for (id, cmd) in [
+            ("bash", "/bin/bash"),
+            ("zsh", "/bin/zsh"),
+            ("fish", "/usr/bin/fish"),
+            ("gitbash", "bash.exe"),
+            ("powershell", "pwsh"),
+            ("cmd", "cmd.exe"),
+            ("", "/bin/sh"),
+            ("bash", ""),
+        ] {
+            let s = LaunchSpec {
+                shell_id: Some(id.into()).filter(|s: &String| !s.is_empty()),
+                shell_command: Some(cmd.into()).filter(|s: &String| !s.is_empty()),
+                ..base.clone()
+            };
+            let e = plan_inner(&fx.ctx(), &s, None, false, None).unwrap_err();
+            let r = Refusal::parse(&e).unwrap_or_else(|| panic!("{id}: {e}"));
+            assert_eq!(r.code, RefusalCode::Wrapped, "{id}");
+            assert_eq!(r.entry, "--append-system-prompt \"it's\"");
+            assert_eq!(check_startup_parameters(&s).unwrap_err(), e);
+            // Without parameters the same launch plans as before.
+            let plain = LaunchSpec {
+                startup_parameters: None,
+                ..s.clone()
+            };
+            if id != "gitbash" {
+                assert!(
+                    plan_inner(&fx.ctx(), &plain, None, false, None).is_ok(),
+                    "{id}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn params_raw_shell_refused() {
+        let fx = Fixture::new();
+        let s = with_params(
+            LaunchSpec {
+                shell_mode: Some("raw".into()),
+                ..spec("/w")
+            },
+            &["--model x"],
+        );
+        let e = plan_inner(&fx.ctx(), &s, None, false, None).unwrap_err();
+        assert_eq!(Refusal::parse(&e).unwrap().code, RefusalCode::Shell);
+        let e = relaunch_spec(
+            &LaunchSpec {
+                session_id: Some("s".into()),
+                ..s.clone()
+            },
+            &RelaunchChange {
+                skip_permissions: None,
+                startup_parameters: Some(strings(&["--model x"])),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(Refusal::parse(&e).unwrap().code, RefusalCode::Shell);
+    }
+
+    #[test]
+    fn params_refused_entry_fails_the_plan() {
+        let fx = Fixture::new();
+        let s = with_params(
+            LaunchSpec {
+                session_id: Some("SID".into()),
+                ..spec("/w")
+            },
+            &["--model opus", "--resume x"],
+        );
+        let e = plan_inner(&fx.ctx(), &s, None, false, None).unwrap_err();
+        let r = Refusal::parse(&e).unwrap();
+        assert_eq!(
+            (r.code, r.entry.as_str()),
+            (RefusalCode::Managed, "--resume x")
+        );
+    }
+
+    /// F8: inside fish single quotes `\'` and `\\` are escapes; the fish wrapper quotes them.
+    #[test]
+    fn fish_wrapper_quotes_backslash_and_quote() {
+        let fx = Fixture::new();
+        let s = LaunchSpec {
+            session_id: Some(r"x\';cmd;'".into()),
+            shell_id: Some("fish".into()),
+            shell_command: Some("/usr/bin/fish".into()),
+            ..spec("/w")
+        };
+        let p = plan_command_inner(&fx.ctx(), &s, None, None, &|_, _| false, None).unwrap();
+        assert_eq!(
+            p.args[2],
+            r"claude '--session-id' 'x\\\';cmd;\'' ; exec fish -i".replace(" ;", ";")
+        );
+        // bash keeps the POSIX form.
+        let bash = LaunchSpec {
+            shell_id: Some("bash".into()),
+            shell_command: Some("/bin/bash".into()),
+            ..s
+        };
+        let p = plan_command_inner(&fx.ctx(), &bash, None, None, &|_, _| false, None).unwrap();
+        assert_eq!(
+            p.args[2],
+            r"claude '--session-id' 'x\'\'';cmd;'\'''; exec bash -i"
+        );
+    }
+
+    fn fake_exe() -> DirectExec {
+        DirectExec {
+            program: PathBuf::from(r"C:\npm\node.exe"),
+            lead_args: strings(&[r"C:\npm\node_modules\claude\cli.js"]),
+        }
+    }
+
+    #[test]
+    fn params_windows_direct() {
+        let fx = Fixture::new();
+        let ctx = fx.ctx();
+        let s = with_params(
+            LaunchSpec {
+                session_id: Some("SID".into()),
+                ..spec("C:\\w")
+            },
+            &[r#"--append-system-prompt 'a&b|c%PATH%^"d"!'"#],
+        );
+        let npm = |_: &str| Ok(fake_exe());
+        let p = direct_plan(&ctx, &s, None, None, &npm).unwrap();
+        assert_eq!(p.program, r"C:\npm\node.exe");
+        assert_eq!(
+            p.args,
+            strings(&[
+                r"C:\npm\node_modules\claude\cli.js",
+                "--session-id",
+                "SID",
+                "--append-system-prompt",
+                r#"a&b|c%PATH%^"d"!"#
+            ])
+        );
+    }
+
+    #[test]
+    fn params_windows_wrapped_or_prefixed_refused() {
+        let fx = Fixture::new();
+        let ctx = fx.ctx();
+        let base = with_params(
+            LaunchSpec {
+                session_id: Some("SID".into()),
+                ..spec("C:\\w")
+            },
+            &["--model opus"],
+        );
+        let npm = |_: &str| Ok(fake_exe());
+        for s in [
+            LaunchSpec {
+                shell_id: Some("cmd".into()),
+                shell_command: Some("cmd.exe".into()),
+                ..base.clone()
+            },
+            LaunchSpec {
+                shell_id: Some("powershell".into()),
+                shell_command: Some("powershell.exe".into()),
+                ..base.clone()
+            },
+            LaunchSpec {
+                shell_id: Some("gitbash".into()),
+                ..base.clone()
+            },
+            LaunchSpec {
+                launch_prefix: Some(strings(&["wrap.exe"])),
+                ..base.clone()
+            },
+        ] {
+            let e = direct_plan(&ctx, &s, None, None, &npm).unwrap_err();
+            assert_eq!(
+                Refusal::parse(&e).map(|r| r.code),
+                Some(RefusalCode::Wrapped),
+                "{s:?}: {e}"
+            );
+        }
+        // Without parameters a prefix plans as before.
+        let prefixed = LaunchSpec {
+            launch_prefix: Some(strings(&["wrap.exe"])),
+            startup_parameters: None,
+            ..base
+        };
+        assert!(direct_plan(&ctx, &prefixed, None, None, &npm).is_ok());
+    }
+
+    #[test]
+    fn params_windows_unresolvable_refused() {
+        let fx = Fixture::new();
+        let s = with_params(
+            LaunchSpec {
+                session_id: Some("SID".into()),
+                ..spec("C:\\w")
+            },
+            &["--model opus"],
+        );
+        let refuse = |bin: &str| Err(direct_exec::not_direct(bin));
+        assert_eq!(
+            direct_plan(&fx.ctx(), &s, None, None, &refuse).unwrap_err(),
+            direct_exec::not_direct("claude")
+        );
+    }
+
+    #[test]
+    fn relaunch_spec_rules() {
+        let claude = LaunchSpec {
+            session_id: Some("SID".into()),
+            startup_parameters: Some(strings(&["--model opus"])),
+            ..spec("/w")
+        };
+        let change = |skip: Option<bool>, params: Option<&[&str]>| RelaunchChange {
+            skip_permissions: skip,
+            startup_parameters: params.map(strings),
+        };
+        // None keeps the parameters.
+        let next = relaunch_spec(&claude, &change(Some(true), None)).unwrap();
+        assert_eq!(next.startup_parameters, claude.startup_parameters);
+        assert_eq!(next.skip_permissions, Some(true));
+        // Some([]) clears to None; skip absent keeps the spec's.
+        let next = relaunch_spec(&skipping(claude.clone()), &change(None, Some(&[]))).unwrap();
+        assert_eq!(next.startup_parameters, None);
+        assert_eq!(next.skip_permissions, Some(true));
+        // Some replaces and trims.
+        let next = relaunch_spec(&claude, &change(None, Some(&[" --effort high "]))).unwrap();
+        assert_eq!(next.startup_parameters, Some(strings(&["--effort high"])));
+        // Neither field: refused.
+        assert!(relaunch_spec(&claude, &change(None, None)).is_err());
+        // Pi: parameters only is allowed; skip true refused; nothing to change refused.
+        let pi = LaunchSpec {
+            agent: Some("pi".into()),
+            ..claude.clone()
+        };
+        let next = relaunch_spec(&pi, &change(Some(false), Some(&["--thinking high"]))).unwrap();
+        assert_eq!(next.startup_parameters, Some(strings(&["--thinking high"])));
+        assert_eq!(next.skip_permissions, None);
+        assert_eq!(
+            relaunch_spec(&pi, &change(Some(true), Some(&["--thinking high"]))).unwrap_err(),
+            "pi has no flag to skip permission prompts"
+        );
+        assert_eq!(
+            relaunch_spec(&pi, &change(Some(false), None)).unwrap_err(),
+            "pi has no flag to skip permission prompts"
+        );
+        // No session: refused.
+        let new_chat = LaunchSpec {
+            session_id: None,
+            ..claude.clone()
+        };
+        assert_eq!(
+            relaunch_spec(&new_chat, &change(None, Some(&["--a"]))).unwrap_err(),
+            "no session to resume"
+        );
+        // A refused entry fails the Relaunch.
+        let e = relaunch_spec(&claude, &change(None, Some(&["--resume x"]))).unwrap_err();
+        assert_eq!(Refusal::parse(&e).unwrap().code, RefusalCode::Managed);
+    }
+
+    /// Review finding 3: the wrapped-launch and raw-shell refusals never echo a credential.
+    #[test]
+    fn shape_refusals_redact_credentials() {
+        let fx = Fixture::new();
+        let wrapped = with_params(
+            LaunchSpec {
+                agent: Some("pi".into()),
+                session_id: Some("SID".into()),
+                shell_id: Some("bash".into()),
+                shell_command: Some("/bin/bash".into()),
+                ..spec("/w")
+            },
+            &["--session x --api-key KEY123"],
+        );
+        let raw = LaunchSpec {
+            shell_mode: Some("raw".into()),
+            ..wrapped.clone()
+        };
+        for s in [&wrapped, &raw] {
+            let e = plan_inner(&fx.ctx(), s, None, false, None).unwrap_err();
+            assert!(!e.contains("KEY123"), "{e}");
+            assert_eq!(Refusal::parse(&e).unwrap().entry, "--api-key …");
+        }
+    }
+
+    /// Re-review finding 2: a wrapped launch never shows inline configuration either.
+    #[test]
+    fn wrapped_refusal_hides_inline_configuration() {
+        let fx = Fixture::new();
+        let s = with_params(
+            LaunchSpec {
+                session_id: Some("SID".into()),
+                shell_id: Some("bash".into()),
+                shell_command: Some("/bin/bash".into()),
+                ..spec("/w")
+            },
+            &[r#"--settings '{"env":{"TOKEN":"abc"}}'"#],
+        );
+        let e = plan_inner(&fx.ctx(), &s, None, false, None).unwrap_err();
+        assert!(!e.contains("abc"), "{e}");
+        assert_eq!(Refusal::parse(&e).unwrap().entry, "--settings …");
     }
 }

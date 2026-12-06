@@ -159,8 +159,11 @@ fn check_session_id(spec: &LaunchSpec) -> Result<(), String> {
 }
 
 /// A Mobile's Relaunch, on the spec it would start: the Terminal's current one, which a
-/// Desktop's `term.update` may have changed since it opened. A Relaunch only changes
-/// `skipPermissions`; one that ever changes more must go through [`check_open`] instead.
+/// Desktop's `term.update` may have changed since it opened. A Relaunch changes
+/// `skipPermissions` and Startup Parameters, never the agent, the directory, the shell or the
+/// session; one that ever changes more must go through [`check_open`] instead. A Mobile may
+/// change Startup Parameters like a Desktop (P-10, ADR-0004); the core rules refuse the same
+/// entries for both roles, and a parameter never changes `is_direct_agent`.
 pub(crate) fn check_relaunch(role: Role, spec: &LaunchSpec) -> Result<(), String> {
     if role == Role::Desktop {
         return Ok(());
@@ -1093,6 +1096,10 @@ pub(crate) mod tests {
             ),
             staging: Default::default(),
             restore_failures: Default::default(),
+            session_settings: Mutex::new(super::super::session_settings::SessionSettings::new(
+                256,
+                128 * 1024,
+            )),
             desktop: Default::default(),
             owner_updates: Default::default(),
         })
@@ -1115,6 +1122,7 @@ pub(crate) mod tests {
                 created_at_ms: 0,
                 leader: None,
                 prompt_id_floor: None,
+                closing: false,
             },
         );
         d.reg.lock().unwrap().terminals.insert(id, t.clone());

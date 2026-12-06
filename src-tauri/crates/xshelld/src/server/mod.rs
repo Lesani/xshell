@@ -25,6 +25,7 @@ mod calls;
 #[cfg(any(unix, windows))]
 pub(crate) mod companion;
 mod session_link;
+mod session_settings;
 #[cfg(unix)]
 pub use companion::registration_child;
 #[cfg(any(unix, windows))]
@@ -117,6 +118,10 @@ pub struct Config {
     pub max_terminal_bytes: usize,
     /// Largest serialized `terminals` list; keeps it far below the 64 MiB frame limit.
     pub max_list_bytes: usize,
+    /// The most agent sessions whose settings (Startup Parameters, skip-permissions) the
+    /// state file keeps, and the most bytes they take; the oldest write is evicted first.
+    pub session_settings_max: usize,
+    pub session_settings_max_bytes: usize,
     /// The agent hook client agents run (`<exe> event …`): this executable by default.
     /// `None` launches agents without hooks, so they report no Agent Status.
     pub event_exe: Option<PathBuf>,
@@ -649,6 +654,8 @@ impl Config {
             resize_persist_delay: Duration::from_secs(1),
             max_terminal_bytes: 256 * 1024,
             max_list_bytes: 16 * 1024 * 1024,
+            session_settings_max: 256,
+            session_settings_max_bytes: 128 * 1024,
             event_exe: std::env::current_exe().ok(),
             job_launcher: std::env::current_exe().ok(),
             gui_bound: None,
@@ -904,6 +911,7 @@ impl Server {
             cfg.max_session_queue,
         );
         let drops = drops::Drops::new(cfg.drop_grace);
+        let cfg_settings = (cfg.session_settings_max, cfg.session_settings_max_bytes);
         #[cfg(any(unix, windows))]
         let expiry_span = cfg.ring_expiry_span;
         let d = Arc::new(Daemon {
@@ -938,6 +946,10 @@ impl Server {
             session_streams,
             staging: Default::default(),
             restore_failures: std::sync::atomic::AtomicUsize::new(0),
+            session_settings: Mutex::new(session_settings::SessionSettings::new(
+                cfg_settings.0,
+                cfg_settings.1,
+            )),
             desktop: Default::default(),
             owner_updates: Default::default(),
         });

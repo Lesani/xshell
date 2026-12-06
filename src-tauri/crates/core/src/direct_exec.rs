@@ -42,21 +42,24 @@ pub const COMMAND_LINE_BUDGET: usize = 32_000;
 /// whole command line again before it starts anything.
 pub const LAUNCHER_RESERVE: usize = 1_024;
 
-/// The refusal for a first message whose command line does not fit [`COMMAND_LINE_BUDGET`].
-pub const TOO_LONG: &str = "a first message is too long for a Windows host";
+/// The refusal for a direct start (a first message, Startup Parameters, native Pi) whose
+/// command line does not fit [`COMMAND_LINE_BUDGET`].
+pub const TOO_LONG: &str = "the agent's command line is too long for a Windows host";
 
-/// The refusal for a first message on a Daemon with no launcher (an in-process server): without
+/// The refusal for a direct start on a Daemon with no launcher (an in-process server): without
 /// it portable-pty would search the program again, PATHEXT included.
-pub const NO_LAUNCHER: &str = "a first message on Windows needs the xshelld launcher";
+pub const NO_LAUNCHER: &str = "this start on Windows needs the xshelld launcher";
 
 /// The refusal for an agent that cannot start without `cmd.exe`.
 pub fn not_direct(bin: &str) -> String {
-    format!("a first message on Windows needs {bin} installed as an .exe or an npm package")
+    format!(
+        "on Windows, xshell starts {bin} only when it is installed as an .exe or an npm package"
+    )
 }
 
 /// The refusal for an npm-installed agent with no `node.exe` to run it.
 pub fn no_node(bin: &str) -> String {
-    format!("a first message on Windows needs node.exe on PATH to start {bin}")
+    format!("on Windows, node.exe must be on PATH to start {bin}")
 }
 
 // ── The search ──

@@ -478,19 +478,39 @@ describe("skip permissions", () => {
 
   it("relaunch routes local tabs to relaunch_terminal with their current session", async () => {
     invoke.mockResolvedValue(true);
-    await relaunchTerminal({ ...tab, sessionId: "linked-later" }, false);
+    await relaunchTerminal({ ...tab, sessionId: "linked-later" }, { skipPermissions: false });
     expect(invoke.mock.calls).toEqual([["relaunch_terminal", { id: "terminal-s1-abc", skipPermissions: false, sessionId: "linked-later", agent: "codex" }]]);
   });
 
   it("relaunch routes remote tabs to host_term_relaunch", async () => {
     invoke.mockResolvedValue({ pid: 7 });
-    await relaunchTerminal({ id: "remote-u9", type: "terminal", title: "T", host: H, terminal: "u9", sessionId: "s" }, true);
+    await relaunchTerminal({ id: "remote-u9", type: "terminal", title: "T", host: H, terminal: "u9", sessionId: "s" }, { skipPermissions: true });
     expect(invoke.mock.calls).toEqual([["host_term_relaunch", { host: H, terminal: "u9", skipPermissions: true }]]);
+  });
+
+  it("a skip-permissions change sends no startupParameters key (B7: the list is kept)", async () => {
+    invoke.mockResolvedValue({ pid: 7 });
+    await relaunchTerminal({ id: "remote-u9", type: "terminal", title: "T", host: H, terminal: "u9" }, { skipPermissions: false });
+    expect(Object.keys(calls("host_term_relaunch")[0][1]).sort()).toEqual(["host", "skipPermissions", "terminal"]);
+  });
+
+  it("a Startup Parameters change sends the list and no skipPermissions key", async () => {
+    invoke.mockResolvedValue({ pid: 7 });
+    await relaunchTerminal({ id: "remote-u9", type: "terminal", title: "T", host: H, terminal: "u9" }, { startupParameters: ["--model opus", "--verbose"] });
+    expect(calls("host_term_relaunch")[0][1]).toEqual({ host: H, terminal: "u9", startupParameters: ["--model opus", "--verbose"] });
+    invoke.mockClear();
+    await relaunchTerminal({ id: "remote-u9", type: "terminal", title: "T", host: H, terminal: "u9" }, { startupParameters: [] });
+    expect(calls("host_term_relaunch")[0][1]).toEqual({ host: H, terminal: "u9", startupParameters: [] });
+  });
+
+  it("an in-process Tab with Startup Parameters throws and invokes nothing", async () => {
+    await expect(relaunchTerminal(tab, { startupParameters: ["--model opus"] })).rejects.toThrow("Startup Parameters need a Daemon");
+    expect(invoke).not.toHaveBeenCalled();
   });
 
   it("a failed relaunch rejects with the Host's error", async () => {
     invoke.mockRejectedValue({ code: "invalid", message: "nope" });
-    await expect(relaunchTerminal({ ...tab, host: H, terminal: "u9" }, true)).rejects.toEqual({ code: "invalid", message: "nope" });
+    await expect(relaunchTerminal({ ...tab, host: H, terminal: "u9" }, { skipPermissions: true })).rejects.toEqual({ code: "invalid", message: "nope" });
   });
 });
 
@@ -504,7 +524,7 @@ describe("local Daemon Tabs (terminal set, no host) route host_term_* with \"loc
     await t.start(opts);
     writeTerminal(local, "x");
     resizeTerminal(local, 10, 5);
-    await relaunchTerminal(local, true);
+    await relaunchTerminal(local, { skipPermissions: true });
     markClosing([local]);
     await flush();
     t.end();

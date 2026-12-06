@@ -405,10 +405,7 @@ fn first_message_refused_for_unresolvable_agent() {
         "hello & echo pwned",
     )
     .unwrap_err();
-    assert_eq!(
-        e,
-        "a first message on Windows needs claude installed as an .exe or an npm package"
-    );
+    assert_eq!(e, xshell_core::direct_exec::not_direct("claude"));
     assert!(Client::connect(&h.pipe).hello().1.is_empty());
     assert!(h.state_ids().is_empty());
     std::thread::sleep(Duration::from_millis(500));
@@ -504,10 +501,7 @@ fn first_message_dangling_exe_never_runs_batch_sibling() {
         "hello & echo pwned",
     )
     .unwrap_err();
-    assert_eq!(
-        e,
-        "a first message on Windows needs claude installed as an .exe or an npm package"
-    );
+    assert_eq!(e, xshell_core::direct_exec::not_direct("claude"));
     assert!(Client::connect(&h.pipe).hello().1.is_empty());
     std::thread::sleep(Duration::from_millis(500));
     assert!(!canary.exists());
@@ -529,10 +523,7 @@ fn first_message_refuses_com() {
         "hi there",
     )
     .unwrap_err();
-    assert_eq!(
-        e,
-        "a first message on Windows needs claude installed as an .exe or an npm package"
-    );
+    assert_eq!(e, xshell_core::direct_exec::not_direct("claude"));
     assert!(Client::connect(&h.pipe).hello().1.is_empty());
     assert!(h.state_ids().is_empty());
 }
@@ -556,7 +547,7 @@ fn first_message_command_line_budget() {
         &quotes,
     )
     .unwrap_err();
-    assert_eq!(e, "a first message is too long for a Windows host");
+    assert_eq!(e, xshell_core::direct_exec::TOO_LONG);
     assert!(Client::connect(&h.pipe).hello().1.is_empty());
     assert!(!argv.exists());
 
@@ -566,6 +557,110 @@ fn first_message_command_line_budget() {
     c.attach(t);
     c.output_until(t, &word);
     assert_eq!(read_argv(&argv)[4..], ["--".to_string(), plain]);
+}
+
+fn with_params(launch: LaunchSpec, params: &[&str]) -> LaunchSpec {
+    LaunchSpec {
+        startup_parameters: Some(params.iter().map(|p| p.to_string()).collect()),
+        ..launch
+    }
+}
+
+/// Startup Parameters (#141) reach an npm-installed Claude Code as argv words, byte for
+/// byte: the launch never crosses `cmd.exe`, so nothing parses them.
+#[test]
+fn startup_parameters_reach_npm_claude_unchanged() {
+    let h = TestHome::new();
+    npm_agent(&h, "claude");
+    let (argv, word) = (h.dir.path().join("argv.json"), nonce());
+    let _d = start_fake(&h, &argv, &word, &[]);
+    let mut c = Client::connect(&h.pipe);
+    c.hello();
+    let t = Uuid::new_v4();
+    let value = r#"a&b|c%PATH%^"d"!"#;
+    c.request(&open_msg(
+        t,
+        with_params(
+            claude_new_chat(&h.project("p")),
+            &[&format!("--append-system-prompt '{value}'"), "--model opus"],
+        ),
+    ))
+    .unwrap();
+    c.attach(t);
+    c.output_until(t, &word);
+    assert_eq!(
+        read_argv(&argv)[4..],
+        ["--append-system-prompt", value, "--model", "opus"]
+    );
+    // A Relaunch replaces them, still without cmd.exe.
+    fs::remove_file(&argv).unwrap();
+    c.request(&ClientMsg::TermRelaunch {
+        terminal: t,
+        skip_permissions: None,
+        startup_parameters: Some(vec!["--effort high".into()]),
+    })
+    .unwrap();
+    assert!(read_argv(&argv).ends_with(&["--effort".to_string(), "high".to_string()]));
+}
+
+/// A wrapping shell or a launch prefix would cross `cmd.exe` or shell source: refused,
+/// nothing starts.
+#[test]
+fn startup_parameters_refused_for_wrapped_agent_on_windows() {
+    let h = TestHome::new();
+    npm_agent(&h, "claude");
+    let _d = Daemon::start(&h);
+    let mut c = Client::connect(&h.pipe);
+    c.hello();
+    let base = with_params(claude_new_chat(&h.project("p")), &["--model opus"]);
+    for launch in [
+        LaunchSpec {
+            shell_id: Some("cmd".into()),
+            shell_command: Some("cmd.exe".into()),
+            ..base.clone()
+        },
+        LaunchSpec {
+            shell_id: Some("powershell".into()),
+            shell_command: Some("powershell.exe".into()),
+            ..base.clone()
+        },
+        LaunchSpec {
+            launch_prefix: Some(vec!["cmd.exe".into(), "/C".into()]),
+            ..base.clone()
+        },
+    ] {
+        let e = c.request(&open_msg(Uuid::new_v4(), launch)).unwrap_err();
+        let r = xshell_protocol::startup_params::Refusal::parse(&e)
+            .unwrap_or_else(|| panic!("not a refusal: {e}"));
+        assert_eq!(
+            r.code,
+            xshell_protocol::startup_params::RefusalCode::Wrapped
+        );
+    }
+    assert!(Client::connect(&h.pipe).hello().1.is_empty());
+}
+
+/// A hand-written batch file can only run through `cmd.exe`: refused, nothing starts.
+#[test]
+fn startup_parameters_refused_for_unresolvable_agent() {
+    let h = TestHome::new();
+    let canary = h.dir.path().join("ran.txt");
+    h.script(
+        "claude",
+        &format!("echo ran> \"{}\"\n{SLEEP}", canary.display()),
+    );
+    let _d = Daemon::start(&h);
+    let mut c = Client::connect(&h.pipe);
+    c.hello();
+    let e = c
+        .request(&open_msg(
+            Uuid::new_v4(),
+            with_params(claude_new_chat(&h.project("p")), &["--model opus"]),
+        ))
+        .unwrap_err();
+    assert_eq!(e, xshell_core::direct_exec::not_direct("claude"));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!canary.exists());
 }
 
 #[test]

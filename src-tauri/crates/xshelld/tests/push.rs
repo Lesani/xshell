@@ -781,7 +781,8 @@ fn retry_dropped_after_relaunch() {
         p.desk
             .request(&ClientMsg::TermRelaunch {
                 terminal: t.0,
-                skip_permissions: true,
+                skip_permissions: Some(true),
+                startup_parameters: None,
             })
             .expect("relaunch");
         wait_run(Path::new(&p.cwd("app")), t.0, Some(t.1));

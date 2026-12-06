@@ -45,6 +45,8 @@ import { pollDue, startPoll } from "./hosts/poll";
 import { cache } from "./hosts/cache";
 import { adoptTab, applyFocusRemovals, dissolveSmallGroups, keepsFocusWhenListed, applyGroupRemovals, applyTabDeltas, focusOf, reconcileHosts, remoteTabId, type Focus } from "./hosts/reconcile";
 import { localEdits, metaSync } from "./hosts/metaSync";
+import { knownTerminalLists, offeredParameters } from "./tabs/offeredParameters";
+import { heldByAgent } from "./tabs/startupParameters";
 import { refusal, planNewChat, planNewShell, planOpenSession, type OpenContext, type Plan } from "./hosts/sessionOps";
 import { markClosing, pendingOpens, pendingUuids, remoteTerminals, settlePendingCloses } from "./hosts/terminalTransport";
 import { hasLaunchPrefix, moveProjectSettings, moveSidebarLayout, moveTerminalKeys, ringMoveTarget, waitRingMoveTarget, type RingStayReason } from "./hosts/sshRing";
@@ -1607,6 +1609,9 @@ export default function App() {
   }, [tabs, applyFocus]);
   // The user went elsewhere meanwhile: never pull them back.
   useEffect(() => { if (!keepsFocusWhenListed(activeTabId)) focusWhenListedRef.current = null; }, [activeTabId]);
+  // Startup Parameters (#141, P-15): every parameter seen on any Terminal this Desktop knows
+  // (live lists, and the retained lists of offline Hosts) joins its agent's offered list.
+  useEffect(() => { if (tabsRestored) offeredParameters.seen(heldByAgent(knownTerminalLists(hostsSnap))); }, [tabsRestored, hostsSnap.live]); // eslint-disable-line react-hooks/exhaustive-deps
   // Pending closes follow the Hosts: a machine that left the Ring gets none (its Terminal is
   // forgotten), a Host that became available gets its close.
   useEffect(() => { if (tabsRestored) settlePendingCloses(); }, [tabsRestored, hostsSnap]);
@@ -1681,7 +1686,8 @@ export default function App() {
   }, [tabsRestored, hostsSnap.live, hostsSnap.available, reconcileTick, rightPanelsLoaded, updateRightPanels, updateCompletionSeen]);
 
   // Push local edits of remote Tabs (linked session id, title) to their Terminal's meta.
-  // Only while the Host is usable; a failed call is retried once (amendment 17).
+  // Only while the Host is usable; a failed call is retried once (amendment 17), one refused
+  // by a frozen Daemon is kept and retried with backoff (B17).
   const [metaTick, setMetaTick] = useState(0);
   useEffect(() => {
     if (!tabsRestored) return;
@@ -1700,12 +1706,20 @@ export default function App() {
       };
       invoke("host_term_update", args)
         .then(() => { metaSync.settled(u, true); reconcileAgain(); })
-        .catch(() => {
-          metaSync.settled(u, false);
+        .catch((err) => {
+          // A frozen Daemon keeps the edit and it is tried again with backoff (B17).
+          metaSync.settled(u, false, err);
           reconcileAgain();
-          if (metaSync.hasPending()) window.setTimeout(() => setMetaTick(n => n + 1), 2000);
+          const kept = metaSync.nextKeptIn();
+          if (kept !== null) window.setTimeout(() => setMetaTick(n => n + 1), kept + 50);
+          else if (metaSync.hasPending()) window.setTimeout(() => setMetaTick(n => n + 1), 2000);
         });
     }
+    // A kept edit that was not due yet comes back on its own (a thaw publishes nothing).
+    const due = metaSync.nextKeptIn();
+    if (due === null) return;
+    const timer = window.setTimeout(() => setMetaTick(n => n + 1), due + 50);
+    return () => window.clearTimeout(timer);
   }, [tabs, tabsRestored, hostsSnap.status, metaTick]);
 
   // Dissolve a group when it has 0 or 1 leaves left; 1-leaf groups are pointless.

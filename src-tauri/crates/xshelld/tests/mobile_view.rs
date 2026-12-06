@@ -598,7 +598,8 @@ fn relaunch_keeps_mobile_size_ownership_and_pacing() {
         .desk
         .request(&ClientMsg::TermRelaunch {
             terminal: e.t,
-            skip_permissions: true,
+            skip_permissions: Some(true),
+            startup_parameters: None,
         })
         .unwrap();
     assert_eq!(r["relaunched"], json!(true));

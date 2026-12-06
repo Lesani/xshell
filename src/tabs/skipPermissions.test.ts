@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { skipPermsOn, skipPermsState, type SkipPermsContext } from "./skipPermissions";
+import { relaunchBlocked, skipPermsOn, skipPermsState, type SkipPermsContext } from "./skipPermissions";
 import { AGENTS, AGENT_IDS } from "../agents";
 import { fmt } from "../hosts/strings";
 import type { Tab } from "../types";
@@ -89,5 +89,26 @@ describe("skipPermsState: local Daemon Tabs read the \"local\" list", () => {
     expect(skipPermsOn(ld, [info({ skipPermissions: true })])).toBe(true);
     expect(skipPermsState(ld, ctx({ live: [info({ skipPermissions: true })], status: status("connected"), hostName: "This computer" }))).toEqual({ kind: "available", on: true });
     expect(skipPermsState(ld, ctx({ live: [info()], status: status("reconnecting"), hostName: "This computer" }))).toEqual(disabled(fmt("tab.skipPerms.disabled.hostUnavailable", { host: "This computer" })));
+  });
+});
+
+describe("relaunchBlocked: the rule both Relaunch buttons share", () => {
+  const on = status("connected");
+  it("gives each reason in order, and null when a Relaunch is possible", () => {
+    const host = fmt("tab.skipPerms.disabled.hostUnavailable", { host: "Dev" });
+    expect(relaunchBlocked(remote, ctx({ status: status("offline", []), live: [info()] }))).toBe(host);
+    expect(relaunchBlocked(remote, ctx({ status: on, live: [] }))).toBe(host);
+    expect(relaunchBlocked(remote, ctx({ status: on, live: [info()], busy: true }))).toBe(fmt("tab.skipPerms.button.busy"));
+    expect(relaunchBlocked(remote, ctx({ status: on, live: [info({}, 1)] }))).toBe(fmt("tab.skipPerms.disabled.ended"));
+    expect(relaunchBlocked(remote, ctx({ status: on, live: [info({ sessionId: null })] }))).toBe(fmt("tab.skipPerms.disabled.noSession"));
+    expect(relaunchBlocked(remote, ctx({ status: on, live: [info()] }))).toBeNull();
+    expect(relaunchBlocked(local, ctx())).toBeNull();
+  });
+  it("lets an ended Terminal with a session through when endedOk", () => {
+    expect(relaunchBlocked(remote, ctx({ status: on, live: [info({}, 1)] }), { endedOk: true })).toBeNull();
+    expect(relaunchBlocked(remote, ctx({ status: on, live: [info({ sessionId: null }, 1)] }), { endedOk: true })).toBe(fmt("tab.skipPerms.disabled.noSession"));
+  });
+  it("does not check the relaunch capability (the skip button does)", () => {
+    expect(relaunchBlocked(remote, ctx({ status: status("connected", ["call", "term"]), live: [info()] }))).toBeNull();
   });
 });

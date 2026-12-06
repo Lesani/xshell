@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { MetaSync, localEdits } from "./metaSync";
+import { MAX_FREEZE_RETRIES, MetaSync, freezeBackoff, isFreezeRefusal, localEdits } from "./metaSync";
 import { reconcile, applyReconcile, tabFromTerminal } from "./reconcile";
 import type { Tab } from "../types";
 import type { TerminalInfo } from "./types";
@@ -206,5 +206,103 @@ describe("shared names stay outside automatic MetaSync", () => {
     expect(d.update[0].title).toBe("Session");
     expect(d.update[0].customTitle).toBeUndefined();
     expect(m.takeUpdates(d.update)).toEqual([]);
+  });
+});
+
+describe("metaSync: a frozen Daemon (B17)", () => {
+  const frozen = { code: "remote", message: "xshelld is upgrading or shutting down" };
+  const clock = () => { const c = { t: 1000, now: () => c.t }; return c; };
+  const make = (c: { now: () => number }, logs: string[] = []) => new MetaSync(h => h, c.now, m => logs.push(m));
+
+  it("keeps an edit refused while frozen, retries it with backoff on the same connection, and it arrives once", () => {
+    const c = clock();
+    const m = make(c);
+    const t = tabFromTerminal(H, info("u", "s1", "Old"));
+    const renamed = { ...t, title: "New" };
+    m.markDirty(t.id, "title", "New");
+    const [first] = m.takeUpdates([renamed]);
+    m.settled(first, false, frozen);
+    expect(m.isDirty(t.id, "title")).toBe(true);
+    expect(m.nextKeptIn()).toBe(freezeBackoff(1));
+    expect(m.takeUpdates([renamed])).toEqual([]); // not due yet
+    c.t += freezeBackoff(1);
+    const [second] = m.takeUpdates([renamed]);
+    expect(second).toMatchObject({ meta: { title: "New" } });
+    m.settled(second, false, frozen); // still frozen: more than the one retry of other failures
+    c.t += freezeBackoff(2);
+    const [third] = m.takeUpdates([renamed]);
+    expect(m.takeUpdates([renamed])).toEqual([]);
+    m.settled(third, true); // thawed
+    m.observe(H, [info("u", "s1", "New")], [renamed]);
+    expect(m.isDirty(t.id, "title")).toBe(false);
+    expect(m.takeUpdates([renamed])).toEqual([]);
+  });
+
+  it("drops a kept edit after the retry bound, with a log line", () => {
+    const c = clock();
+    const logs: string[] = [];
+    const m = make(c, logs);
+    const t = tabFromTerminal(H, info("u", "s1", "Old"));
+    m.markDirty(t.id, "title", "A");
+    for (let i = 0; i <= MAX_FREEZE_RETRIES; i++) {
+      c.t += 60_000;
+      const [u] = m.takeUpdates([t]);
+      expect(u).toBeDefined();
+      m.settled(u, false, frozen);
+    }
+    expect(m.isDirty(t.id, "title")).toBe(false);
+    expect(logs.join("\n")).toContain("stayed frozen");
+  });
+
+  it("drops a kept edit when the Tab is bound to another Host or Terminal", () => {
+    const c = clock();
+    const logs: string[] = [];
+    const m = make(c, logs);
+    const t = tabFromTerminal(H, info("u", "s1", "Old"));
+    m.markDirty(t.id, "title", "A");
+    m.settled(m.takeUpdates([t])[0], false, frozen);
+    c.t += 60_000;
+    expect(m.takeUpdates([{ ...t, host: "h_other000" }])).toEqual([]);
+    expect(m.isDirty(t.id, "title")).toBe(false);
+    expect(logs).toHaveLength(1);
+  });
+
+  it("a newer edit of the same field replaces the kept one", () => {
+    const c = clock();
+    const m = make(c);
+    const t = tabFromTerminal(H, info("u", "s1", "Old"));
+    m.markDirty(t.id, "title", "A");
+    m.settled(m.takeUpdates([t])[0], false, frozen);
+    m.markDirty(t.id, "title", "B");
+    expect(m.takeUpdates([t]).map(x => x.meta?.title)).toEqual(["B"]);
+  });
+
+  it("a late reply to an older attempt never settles a newer edit (A -> B -> A)", () => {
+    const m = make(clock());
+    const t = tabFromTerminal(H, info("u", "s1", "Old"));
+    m.markDirty(t.id, "title", "A");
+    const [a1] = m.takeUpdates([t]);
+    m.markDirty(t.id, "title", "B");
+    m.markDirty(t.id, "title", "A");
+    const [a2] = m.takeUpdates([t]);
+    expect(a2.tokens.title).not.toBe(a1.tokens.title);
+    m.settled(a1, true); // the late reply to the first A
+    expect(m.takeUpdates([t])).toEqual([]); // a2 still in flight, not settled by a1
+    m.settled(a1, false, { code: "remote", message: "invalid" });
+    m.settled(a2, false, { code: "remote", message: "invalid" }); // a2's own failure: one retry
+    expect(m.takeUpdates([t]).map(x => x.meta?.title)).toEqual(["A"]);
+  });
+
+  it("offline, busy and incompatible keep the rule from before: one retry, then dropped", () => {
+    for (const code of ["offline", "busy", "incompatible"]) {
+      const m = make(clock());
+      const t = tabFromTerminal(H, info("u", "s1", "Old"));
+      m.markDirty(t.id, "title", "A");
+      m.settled(m.takeUpdates([t])[0], false, { code, message: "x" });
+      m.settled(m.takeUpdates([t])[0], false, { code, message: "x" });
+      expect(m.isDirty(t.id, "title")).toBe(false);
+    }
+    expect(isFreezeRefusal({ code: "remote", message: "restart failed: xshelld is upgrading or shutting down" })).toBe(true);
+    expect(isFreezeRefusal({ code: "offline", message: "xshelld is upgrading or shutting down" })).toBe(false);
   });
 });

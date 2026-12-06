@@ -222,7 +222,7 @@ pub fn close(h: &HostHandle, t: Uuid) {
 }
 
 pub fn relaunch(h: &HostHandle, t: Uuid, skip: bool) -> Result<Option<u32>, HostError> {
-    sync(|w| h.term_relaunch(t, skip, w))
+    sync(|w| h.term_relaunch(t, Some(skip), None, w))
 }
 
 pub fn upgrade(h: &HostHandle) -> Result<Value, HostError> {

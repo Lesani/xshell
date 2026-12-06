@@ -790,7 +790,8 @@ fn relaunch_drops_prompt() {
     e.desk
         .request(&ClientMsg::TermRelaunch {
             terminal: t.id,
-            skip_permissions: true,
+            skip_permissions: Some(true),
+            startup_parameters: None,
         })
         .unwrap();
     t.wait_pids(2);

@@ -305,7 +305,8 @@ fn a_relaunched_terminal_opens_only_for_its_new_run() {
     let r = c
         .request(&ClientMsg::TermRelaunch {
             terminal: t,
-            skip_permissions: true,
+            skip_permissions: Some(true),
+            startup_parameters: None,
         })
         .expect("term.relaunch");
     assert_eq!(r["relaunched"], true, "{r}");

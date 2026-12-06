@@ -21,6 +21,12 @@ pub struct LaunchSpec {
     /// shells ignore it. Remote Terminals get it from the Host's configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_prefix: Option<Vec<String>>,
+    /// Startup Parameters (Lesani/xshell#141): the entries as the user typed them, trimmed,
+    /// each one text such as `--model opus` (not argv words). `None` and empty mean none; the
+    /// Daemon stores `None` for an empty list. `xshell-core` splits them into argv words and
+    /// checks them per agent; raw shells and launches through a wrapping shell have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_parameters: Option<Vec<String>>,
 }
 
 impl LaunchSpec {
@@ -199,5 +205,38 @@ mod tests {
             ..agent("/p")
         };
         assert_eq!(prefixed.agent_session(), Some(("claude", "s1")));
+    }
+
+    #[test]
+    fn startup_parameters_omitted_when_none() {
+        let v = serde_json::to_value(LaunchSpec::default()).unwrap();
+        assert!(v.get("startupParameters").is_none(), "{v}");
+    }
+
+    #[test]
+    fn startup_parameters_camel_case_roundtrip() {
+        let s = LaunchSpec {
+            startup_parameters: Some(vec!["--model opus".into()]),
+            ..agent("/p")
+        };
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["startupParameters"], serde_json::json!(["--model opus"]));
+        assert_eq!(serde_json::from_value::<LaunchSpec>(v).unwrap(), s);
+        let empty = LaunchSpec {
+            startup_parameters: Some(vec![]),
+            ..agent("/p")
+        };
+        let v = serde_json::to_value(&empty).unwrap();
+        assert_eq!(v["startupParameters"], serde_json::json!([]));
+        assert_eq!(serde_json::from_value::<LaunchSpec>(v).unwrap(), empty);
+    }
+
+    /// A spec as the rjw.15 build wrote and listed it.
+    #[test]
+    fn spec_without_startup_parameters_parses() {
+        let raw = r#"{"agent":"claude","sessionId":"s1","cwd":"/p","shellMode":"claude","shellCommand":null,"shellId":null,"fullscreenRendering":null,"forceSyncOutput":null,"skipPermissions":true}"#;
+        let s: LaunchSpec = serde_json::from_str(raw).unwrap();
+        assert_eq!(s.startup_parameters, None);
+        assert_eq!(s.skip_permissions, Some(true));
     }
 }

@@ -15,6 +15,7 @@ pub mod negotiate;
 pub mod pairing_access;
 #[cfg(feature = "ring")]
 pub mod ring;
+pub mod startup_params;
 pub mod terminal_input;
 pub mod terminal_meta;
 

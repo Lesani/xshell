@@ -1,11 +1,22 @@
-//! `term.relaunch`: end a Terminal's process and start it again under the same UUID with
-//! `skipPermissions` changed, resuming the agent's session. Attached connections stay
-//! attached: they see the old output, a reset, then the new process's output, and never a
-//! `term.exit`. A Relaunch that fails after the old process ended leaves the Terminal listed
-//! as ended with its spec unchanged, as if the process had exited by itself.
+//! `term.relaunch`: end a Terminal's process and start it again under the same UUID with its
+//! settings changed (`skipPermissions`, Startup Parameters; each absent keeps the Terminal's
+//! value), resuming the agent's session. Attached connections stay attached: they see the
+//! old output, a reset, then the new process's output, and never a `term.exit`. A Relaunch
+//! that fails after the old process ended leaves the Terminal listed as ended with its spec
+//! unchanged, as if the process had exited by itself.
+//!
+//! A Terminal whose process ended by itself (a Startup Parameter the agent refused, an agent
+//! update that dropped a flag) can be relaunched too, when it has a session to resume and no
+//! other Terminal holds that session (A1, A11): nothing is signalled, and every connection
+//! that still shows the Terminal gets the new process (A15). The same settings start it
+//! again; there is no no-op for an ended Terminal.
+//!
+//! The new settings are stored for the session (`session_settings`) with the save that lists
+//! the replacement; a Relaunch whose save failed says so in its reply.
 
 use super::conn::reply;
 use super::outbox::Outbox;
+use super::registry::SaveError;
 use super::registry::{Daemon, Registry};
 use super::role::{self, Role};
 use super::terminal::{self, SpawnError, Terminal};
@@ -14,26 +25,28 @@ use serde_json::json;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
-use xshell_core::launch::relaunch_spec;
+use xshell_core::launch::{relaunch_spec, LaunchSpec, RelaunchChange};
 use xshell_core::terminal::state::Leader;
+use xshell_protocol::msg::SESSION_OPEN;
 
 /// How long past the kill grace the old process may take to end before the Relaunch gives
 /// up. SIGKILL is sent at the grace, so this only covers reaping and draining its output.
 const EXIT_SLACK: Duration = Duration::from_secs(3);
 
 /// Validate and reserve the Terminal, then end and restart it on a worker thread. Answers
-/// `{pid, relaunched}`; `relaunched` is false when `skip` is already the Terminal's value.
+/// `{pid, relaunched}`; `relaunched` is false when a running Terminal has the requested
+/// settings already.
 pub(crate) fn start(
     d: &Arc<Daemon>,
     ob: &Arc<Outbox>,
     id: Option<u64>,
     terminal: Uuid,
-    skip: bool,
+    change: RelaunchChange,
     role: Role,
 ) {
     let mut reg = d.reg.lock().unwrap();
-    let t = match reserve(d, &reg, terminal, skip, role) {
-        Ok(Reserved::Started(t)) => t,
+    let (t, ended) = match reserve(d, &reg, terminal, &change, role) {
+        Ok(Reserved::Started(t, ended)) => (t, ended),
         Ok(Reserved::Unchanged(pid)) => {
             drop(reg);
             reply(ob, id, Ok(json!({ "pid": pid, "relaunched": false })));
@@ -45,25 +58,57 @@ pub(crate) fn start(
             return;
         }
     };
-    d.persist(&reg);
+    // The intent is saved before anything is signalled: the pending spec and, laid over the
+    // store, its session's settings, in one snapshot. A restart from here on restores the
+    // Terminal with the new settings and opens the session with them too. Not saved:
+    // the Relaunch fails here and the process is untouched.
+    if let Err(SaveError::NotSaved(e)) = d.commit_staged(&reg, None, d.stage_settings()) {
+        let rollback = t.abort_relaunch(d, &mut reg);
+        drop(reg);
+        reply(
+            ob,
+            id,
+            Err(with_rollback(
+                format!("cannot save the relaunch: {e}"),
+                rollback,
+            )),
+        );
+        return;
+    }
     let (d2, t2, ob2) = (d.clone(), t.clone(), ob.clone());
     let r = if d.test_point(terminal, TestPoint::StartWorker) {
         Err(std::io::Error::other("refused by a test hook"))
     } else {
         std::thread::Builder::new()
             .name(format!("relaunch-{}", &terminal.simple().to_string()[..8]))
-            .spawn(move || run(&d2, &t2, skip, role, &ob2, id))
+            .spawn(move || run(&d2, &t2, &change, ended, role, &ob2, id))
             .map(drop)
     };
     if let Err(e) = r {
-        t.abort_relaunch(d, &mut reg);
+        let rollback = t.abort_relaunch(d, &mut reg);
         drop(reg);
-        reply(ob, id, Err(format!("cannot start the relaunch: {e}")));
+        reply(
+            ob,
+            id,
+            Err(with_rollback(
+                format!("cannot start the relaunch: {e}"),
+                rollback,
+            )),
+        );
+    }
+}
+
+/// `error`, and a rollback save that failed after it.
+fn with_rollback(error: String, rollback: Result<(), String>) -> String {
+    match rollback {
+        Ok(()) => error,
+        Err(e) => format!("{error}; the rollback is not saved either: {e}"),
     }
 }
 
 enum Reserved {
-    Started(Arc<Terminal>),
+    /// Reserved; whether its process had ended already.
+    Started(Arc<Terminal>, bool),
     /// Already at the requested value: the current pid.
     Unchanged(Option<u32>),
 }
@@ -74,24 +119,47 @@ fn reserve(
     d: &Arc<Daemon>,
     reg: &Registry,
     terminal: Uuid,
-    skip: bool,
+    change: &RelaunchChange,
     role: Role,
 ) -> Result<Reserved, String> {
     if reg.frozen {
         return Err("xshelld is upgrading or shutting down".into());
     }
     let t = role::listed(reg, role, &terminal)?.clone();
-    t.check_relaunch()?;
+    let ended = t.check_relaunch()?;
     let current = t.spec();
     role::check_relaunch(role, &current)?;
-    let spec = relaunch_spec(&current, skip)?;
-    if current.skip_permissions.unwrap_or(false) == skip {
+    let spec = relaunch_spec(&current, change)?;
+    let same = current.skip_permissions.unwrap_or(false) == spec.skip_permissions.unwrap_or(false)
+        && xshell_core::startup_params::normalize(current.startup_parameters.clone())
+            == spec.startup_parameters;
+    if same && !ended {
         return Ok(Reserved::Unchanged(t.info().pid));
+    }
+    if ended {
+        check_session_free(d, reg, &t, &spec)?;
     }
     let (_, meta, _, _) = t.relaunch_parts();
     d.check_budget(reg, terminal, &spec, &meta)?;
-    t.begin_relaunch(skip)?;
-    Ok(Reserved::Started(t))
+    let ended = t.begin_relaunch(change)?;
+    Ok(Reserved::Started(t, ended))
+}
+
+/// A11: no other listed Terminal (live, closing, relaunching or unresolved) holds the session
+/// `spec` names. Under the registry lock.
+fn check_session_free(
+    d: &Daemon,
+    reg: &Registry,
+    t: &Terminal,
+    spec: &LaunchSpec,
+) -> Result<(), String> {
+    let Some((agent, sid)) = spec.agent_session() else {
+        return Ok(());
+    };
+    match d.session_owner_except(reg, agent, sid, &spec.cwd, Some(t.id)) {
+        Some(_) => Err(SESSION_OPEN.to_string()),
+        None => Ok(()),
+    }
 }
 
 /// The worker: end the old process, then, under the registry lock, start the replacement
@@ -100,13 +168,17 @@ fn reserve(
 fn run(
     d: &Arc<Daemon>,
     t: &Arc<Terminal>,
-    skip: bool,
+    change: &RelaunchChange,
+    ended: bool,
     role: Role,
     ob: &Arc<Outbox>,
     id: Option<u64>,
 ) {
     let deadline = Instant::now() + d.cfg.kill_grace + EXIT_SLACK;
-    t.signal_groups(d.cfg.kill_grace);
+    // An ended process is not signalled: its pid may belong to another process by now.
+    if !ended {
+        t.signal_groups(d.cfg.kill_grace);
+    }
     d.test_point(t.id, TestPoint::Signalled);
     let exited = t.wait_exited(deadline);
     let timed_out = d.test_point(t.id, TestPoint::Waited { exited }) || !exited;
@@ -119,9 +191,16 @@ fn run(
     let mut reg = d.reg.lock().unwrap();
     if timed_out {
         // Its exit may have landed since the wait gave up; it is published now, once.
-        t.abort_relaunch(d, &mut reg);
+        let rollback = t.abort_relaunch(d, &mut reg);
         drop(reg);
-        reply(ob, id, Err("previous process did not exit".into()));
+        reply(
+            ob,
+            id,
+            Err(with_rollback(
+                "previous process did not exit".into(),
+                rollback,
+            )),
+        );
         return;
     }
     if !d.is_current(&reg, t) {
@@ -133,17 +212,31 @@ fn run(
         );
         return;
     }
-    match replacement(d, &reg, t, skip, role) {
+    match replacement(d, &reg, t, change, role) {
         Ok(next) => {
             let dropped = t.hand_over(&next);
             let pid = next.info().pid;
+            let mut staged = d.stage_settings();
+            staged.remember(&next.spec());
             reg.terminals.insert(next.id, next);
-            d.persist(&reg);
+            let saved = d.commit_staged(&reg, None, staged);
             d.broadcast_terminals(&reg);
             drop(reg);
             d.last_lines.request(t.id);
             d.nudge_overflowed(dropped);
-            reply(ob, id, Ok(json!({ "pid": pid, "relaunched": true })));
+            // The replacement runs either way; the client learns whether it is saved (A13).
+            let r = match saved {
+                Ok(()) => Ok(json!({ "pid": pid, "relaunched": true })),
+                Err(SaveError::NotSaved(e)) => Err(format!(
+                    "relaunched (pid {}), but cannot save the terminal list: {e}",
+                    pid.unwrap_or(0)
+                )),
+                Err(SaveError::Uncertain(e)) => Err(format!(
+                    "relaunched (pid {}), but the terminal list is not confirmed saved: {e}",
+                    pid.unwrap_or(0)
+                )),
+            };
+            reply(ob, id, r);
         }
         Err(e) => {
             if let Some(failed) = e.started {
@@ -156,9 +249,9 @@ fn run(
                     t.set_replacement(None);
                 }
             }
-            t.abort_relaunch(d, &mut reg);
+            let rollback = t.abort_relaunch(d, &mut reg);
             drop(reg);
-            reply(ob, id, Err(e.message));
+            reply(ob, id, Err(with_rollback(e.message, rollback)));
         }
     }
 }
@@ -170,7 +263,7 @@ fn replacement(
     d: &Arc<Daemon>,
     reg: &Registry,
     t: &Arc<Terminal>,
-    skip: bool,
+    change: &RelaunchChange,
     role: Role,
 ) -> Result<Arc<Terminal>, SpawnError> {
     if reg.frozen {
@@ -178,8 +271,11 @@ fn replacement(
     }
     let (spec, meta, created_at_ms, size) = t.relaunch_parts();
     role::check_relaunch(role, &spec)?;
-    let spec = relaunch_spec(&spec, skip)?;
+    let spec = relaunch_spec(&spec, change)?;
     d.check_budget(reg, t.id, &spec, &meta)?;
+    // Immediately before the spawn, under the lock: never two processes for one session
+    // (A11). The session may have changed since the reservation (a link).
+    check_session_free(d, reg, t, &spec)?;
     let spawned = |leader: &Leader| {
         t.set_replacement(Some(leader.clone()));
         d.persist(reg);

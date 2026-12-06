@@ -43,9 +43,13 @@
 //! the session is one the agent keeps (or, for Pi's `new`, one nobody keeps), in this
 //! Terminal's directory, never that this Terminal's agent reported it.
 //!
-//! When a switch counts: once the record naming the new session is installed and saved. A
-//! link whose save fails is undone and not the agent's; none is made while the Daemon is
-//! frozen (an update or a stop has saved its last state). A report still waiting is
+//! When a switch counts: once the record naming the new session is saved. `apply_record`
+//! stages one save and installs and publishes the record only after it took (A20): a save
+//! that fails before it is put in place changes nothing and the link is not the agent's; one
+//! put in place but not confirmed durable is installed (it matches the state file) and the
+//! link counts. None is made while the Daemon is frozen (an update or a stop has saved its
+//! last state). The Terminal keeps its settings (skip-permissions, Startup Parameters) and
+//! they are stored for the new session in the same save (P-7). A report still waiting is
 //! resolved before a start reads the session, and from then on new reports are refused
 //! (not acknowledged): a Relaunch closes the Terminal's reports and resolves the waiting one
 //! once the old process has ended ([`finish_for_relaunch`]); a graceful stop or update closes
@@ -57,13 +61,11 @@
 //! and Codex lookups, checked at every entry); out of it a report is dropped and the start
 //! goes on with the record. A single filesystem call that never returns is not bounded. A
 //! crash may lose a report still waiting.
-//! Open (slice P1): the record is published and saved by `apply_record` before the link
-//! knows the save is durable.
 //!
 //! The agent's own report wins: once linked, a `term.update` naming another session is
 //! refused (`conn.rs`).
 
-use super::registry::{Daemon, Registry};
+use super::registry::{Daemon, Registry, SaveError};
 use super::terminal::{PendingLink, Report, Terminal};
 use super::TestPoint;
 use std::sync::Arc;
@@ -284,19 +286,23 @@ fn decide(
         return;
     }
     let waiting = !last && Instant::now() < p.at + d.cfg.last_line_retry;
-    // Under the lock: no other Terminal runs a Pi session this one would move to (a
-    // misaddressed report, or a session another Pi process writes).
+    // Under the lock: no other Terminal holds the session this one would move to (a
+    // misaddressed report, or a session another agent process runs), for every agent. The
+    // same check `apply_record` makes; here it is logged as such.
     let held = |sid: &str| {
-        agent == HookAgent::Pi
-            && current.session_id.as_deref() != Some(sid)
-            && reg.terminals.values().any(|o| {
-                o.id != t.id && {
-                    let s = o.spec();
-                    hook_agent(&s) == Some(HookAgent::Pi) && s.session_id.as_deref() == Some(sid)
-                }
-            })
+        current.session_id.as_deref() != Some(sid) && {
+            let name = current
+                .agent
+                .as_deref()
+                .filter(|a| !a.is_empty())
+                .unwrap_or("claude");
+            d.session_owner_except(&reg, name, sid, &current.cwd, Some(t.id))
+                .is_some()
+        }
     };
     let why = match checked {
+        // Decided (review): an agent that switched to a held session is not surfaced as a
+        // conflict; the report is dropped and logged, a restart resumes the recorded session.
         Ok(()) if held(&p.sid) => "another terminal runs it".to_string(),
         Ok(()) => return link(d, &reg, t, p, name),
         Err(Refused::Missing(_) | Refused::NewEmpty) if waiting => return,
@@ -314,21 +320,27 @@ fn decide(
     );
 }
 
-/// Link `t` to report `p`'s session and make it the agent's, once the record is installed
-/// and saved; a save that fails undoes it.
+/// Link `t` to report `p`'s session and make it the agent's, once the record is saved; a
+/// save that fails before it is put in place changes nothing.
 fn link(d: &Daemon, reg: &Registry, t: &Arc<Terminal>, p: &PendingLink, name: &str) {
     if t.spec().session_id.as_deref() == Some(p.sid.as_str()) {
         t.commit_link(p.gen);
         return;
     }
-    let (old, old_meta) = t.updated(None, None);
     let (next, meta) = t.updated(Some(p.sid.clone()), None);
-    let r = d.apply_record(reg, t, next, meta).and_then(|()| {
-        d.try_persist(reg).inspect_err(|_| {
-            // Back to what the state file holds.
-            let _ = d.apply_record(reg, t, old, old_meta);
-        })
-    });
+    let r = match d.apply_record(reg, t, next, meta) {
+        // Installed: the record names the session in memory and in the state file.
+        Err(SaveError::Uncertain(e)) => {
+            crate::log!(
+                "WARN",
+                "terminal {}: the link to {name} session {} is not confirmed durable: {e}",
+                t.id,
+                p.sid
+            );
+            Ok(())
+        }
+        r => r.map_err(String::from),
+    };
     match r {
         // Only a link that took is the agent's session.
         Ok(()) => {
@@ -514,6 +526,7 @@ mod tests {
                 created_at_ms: 0,
                 leader: None,
                 prompt_id_floor: None,
+                closing: false,
             },
         );
         d.reg.lock().unwrap().terminals.insert(id, t.clone());

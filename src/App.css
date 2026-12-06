@@ -710,6 +710,34 @@ input, textarea, [contenteditable="true"], .xterm, .xterm *, .selectable { user-
 .skip-perms-confirm { width: 270px; max-width: 92vw; }
 .skip-perms-confirm .file-ctx-confirm { max-width: none; padding-top: 2px; }
 .skip-perms-confirm-title { padding: 7px 10px 0; font-size: 12px; font-weight: 600; color: var(--text-primary); }
+/* Startup Parameters (#141): rail dot, header chip and popover. */
+.terminal-activity-dot { position: absolute; top: 4px; right: 4px; width: 6px; height: 6px; border-radius: 50%; background: var(--accent-terracotta); box-shadow: 0 0 0 2px var(--bg-surface); pointer-events: none; }
+.terminal-params-chip { display: inline-flex; align-items: center; gap: 4px; font-size: 9px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; padding: 1px 6px; border-radius: 8px; background: var(--bg-active); color: var(--text-secondary); flex-shrink: 0; }
+.startup-params-popover { width: 320px; max-width: 92vw; max-height: 70vh; overflow-y: auto; }
+.startup-params-note { padding: 2px 10px 4px; font-size: 11px; line-height: 1.4; color: var(--text-muted); }
+.startup-params-empty { padding: 6px 10px; }
+.startup-params-list { max-height: 40vh; overflow-y: auto; display: flex; flex-direction: column; gap: 1px; margin: 2px 0; }
+.startup-params-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 2px 6px 2px 8px; border-radius: var(--radius-sm); }
+.startup-params-row:hover { background: var(--bg-hover); }
+.startup-params-row.refused { background: color-mix(in oklab, var(--error) 14%, transparent); }
+.startup-params-check { display: flex; align-items: center; gap: 7px; flex: 1; min-width: 0; cursor: pointer; padding: 3px 0; }
+.startup-params-check input { margin: 0; flex-shrink: 0; accent-color: var(--accent-terracotta); }
+.startup-params-text { font-family: var(--font-mono, monospace); font-size: 11px; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.startup-params-remove { display: flex; align-items: center; justify-content: center; width: 20px; height: 20px; border: none; border-radius: var(--radius-sm); background: transparent; color: var(--text-muted); cursor: pointer; flex-shrink: 0; }
+.startup-params-remove:hover:not(:disabled) { background: var(--bg-active); color: var(--text-primary); }
+.startup-params-row .startup-params-error { flex-basis: 100%; padding: 0 0 3px 21px; }
+.startup-params-add { display: flex; gap: 6px; padding: 4px 8px; }
+.startup-params-add input { flex: 1; min-width: 0; font-family: var(--font-mono, monospace); font-size: 11px; padding: 4px 6px; background: var(--bg-deep); color: var(--text-primary); border: 1px solid var(--border-default); border-radius: var(--radius-sm); outline: none; }
+.startup-params-add input:focus { border-color: var(--accent-terracotta); }
+.startup-params-add-btn, .startup-params-cancel, .startup-params-apply { display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; font-size: 11px; border-radius: var(--radius-sm); border: 1px solid var(--border-default); background: transparent; color: var(--text-secondary); cursor: pointer; }
+.startup-params-add-btn:hover:not(:disabled), .startup-params-cancel:hover:not(:disabled) { background: var(--bg-hover); color: var(--text-primary); }
+.startup-params-apply { background: var(--accent-terracotta); border-color: var(--accent-terracotta); color: #fff; font-weight: 600; }
+.startup-params-apply:hover:not(:disabled) { filter: brightness(1.08); }
+.startup-params-popover button:disabled { opacity: 0.45; cursor: default; }
+.startup-params-error { padding: 2px 10px 4px; font-size: 11px; line-height: 1.4; color: var(--accent-coral); }
+.startup-params-buttons { display: flex; justify-content: flex-end; gap: 6px; padding: 6px 8px 4px; }
+.startup-params-live { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; }
+.startup-params-spin { width: 10px; height: 10px; border: 2px solid rgba(255,255,255,0.4); border-top-color: #fff; border-radius: 50%; animation: spin 0.8s linear infinite; }
 @keyframes agentStatusPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 /* min-height keeps the git and file-explorer headers the same height so their bottom dividers
    line up. The git header is the taller of the two (its branch dropdown button adds padding +

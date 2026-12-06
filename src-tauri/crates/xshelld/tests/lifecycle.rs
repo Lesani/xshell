@@ -124,6 +124,7 @@ fn failed_relaunch_dropped() {
         created_at_ms: 1,
         leader: None,
         prompt_id_floor: None,
+        closing: false,
     };
     let cwd = h.project("p");
     save_atomic(
@@ -198,6 +199,7 @@ fn persisted(id: Uuid, cwd: &std::path::Path, title: &str) -> PersistedTerminal 
         created_at_ms: 1,
         leader: None,
         prompt_id_floor: None,
+        closing: false,
     }
 }
 

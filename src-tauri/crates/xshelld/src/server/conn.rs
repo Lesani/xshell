@@ -6,6 +6,7 @@ use super::agent;
 use super::calls::spawn_call;
 use super::outbox::{writer_loop, Outbox, PaceCfg};
 use super::prompt_cell::InputCarry;
+use super::registry::SaveError;
 use super::registry::{frame, now_ms, Daemon};
 use super::relaunch;
 use super::role::{self, Role};
@@ -525,6 +526,7 @@ impl Conn {
                 pid: owner.info().pid,
                 terminal: Some(owner.id),
                 existed: true,
+                save_uncertain: false,
             };
             return Ok(json!(r));
         }
@@ -549,7 +551,7 @@ impl Conn {
             ClientMsg::Call { method, params } => {
                 spawn_call(&d, &self.ob, &self.inflight, self.role, id, method, params)
             }
-            ClientMsg::TermOpen { spec } => {
+            ClientMsg::TermOpen { mut spec } => {
                 // Reserved on both roles, including null, before adoption or spawning.
                 if spec
                     .meta
@@ -590,8 +592,24 @@ impl Conn {
                             return;
                         }
                         d.test_point(spec.terminal, TestPoint::OpenLooked);
+                        // P-8: a session that has stored settings starts with them, whatever
+                        // the request carries; a new chat with what it carries. The planner
+                        // checks the effective spec (A14).
+                        let stored = d
+                            .session_settings
+                            .lock()
+                            .unwrap()
+                            .get(agent, sid, &spec.launch.cwd)
+                            .cloned();
+                        if let Some(e) = stored {
+                            spec.launch.skip_permissions = e.skip_permissions.then_some(true);
+                            spec.launch.startup_parameters =
+                                (!e.startup_parameters.is_empty()).then_some(e.startup_parameters);
+                        }
                     }
                 }
+                spec.launch.startup_parameters =
+                    xshell_core::startup_params::normalize(spec.launch.startup_parameters);
                 let r = if reg.frozen {
                     Err(("xshelld is upgrading or shutting down".to_string(), None))
                 } else if reg.terminals.contains_key(&spec.terminal) {
@@ -619,12 +637,29 @@ impl Conn {
                         // The open succeeds only once the Terminal is in the state file, so
                         // a client that got OK can rely on it surviving a Daemon restart.
                         // Otherwise it is ended unlisted (its exit is then not published).
-                        if let Err(e) = d.try_persist(&reg) {
-                            reg.terminals.remove(&t.id);
-                            drop(reg);
-                            refuse_after_end(&d, &self.ob, id, t, e);
-                            return;
-                        }
+                        // Its session's settings are saved with it (P-6).
+                        let mut staged = d.stage_settings();
+                        staged.remember(&t.spec());
+                        // Put in place but not confirmed durable: the record may start at
+                        // the next boot, so the Terminal stays listed and the reply says so
+                        // (never reported as failed).
+                        let save_uncertain = match d.commit_staged(&reg, None, staged) {
+                            Ok(()) => false,
+                            Err(SaveError::Uncertain(e)) => {
+                                crate::log!(
+                                    "WARN",
+                                    "terminal {} opened, but its save is not confirmed durable: {e}",
+                                    t.id
+                                );
+                                true
+                            }
+                            Err(e @ SaveError::NotSaved(_)) => {
+                                reg.terminals.remove(&t.id);
+                                drop(reg);
+                                refuse_after_end(&d, &self.ob, id, t, e.into());
+                                return;
+                            }
+                        };
                         d.touch_idle(&mut reg);
                         d.broadcast_terminals(&reg);
                         drop(reg);
@@ -633,6 +668,7 @@ impl Conn {
                             pid,
                             terminal: Some(t.id),
                             existed: false,
+                            save_uncertain,
                         };
                         reply(&self.ob, id, Ok(json!(r)));
                     }
@@ -787,21 +823,46 @@ impl Conn {
             }
             ClientMsg::TermClose { terminal } => {
                 let mut reg = d.reg.lock().unwrap();
+                // No Close is acknowledged that a restart could undo: once the registry is
+                // frozen (its last state saved) every Close is refused, and an accepted
+                // Close is in the state file before it is acknowledged.
                 let r = match role::listed(&reg, self.role, &terminal).cloned() {
                     Err(e) => Err(e),
+                    Ok(_) if reg.frozen => Err("xshelld is upgrading or shutting down".to_string()),
+                    // Closed before a restart that could not confirm its process gone: it
+                    // stays a cleanup record (leader kept, its session held) until a start
+                    // confirms it; another Close changes nothing.
+                    Ok(t) if t.is_unresolved() && t.close_intent() => Ok(Value::Null),
                     Ok(t) if t.is_exited() => {
-                        // Nothing left to signal; the pid may already be reused.
-                        if !reg.frozen {
-                            reg.terminals.remove(&terminal);
-                            d.persist(&reg);
-                            d.touch_idle(&mut reg);
-                            d.broadcast_terminals(&reg);
+                        // Nothing left to signal; the pid may already be reused. A close that
+                        // cannot remove the record is refused (A15).
+                        reg.terminals.remove(&terminal);
+                        match d.commit_staged(&reg, None, d.stage_settings()) {
+                            Err(SaveError::NotSaved(e)) => {
+                                reg.terminals.insert(terminal, t);
+                                Err(e)
+                            }
+                            r => {
+                                d.touch_idle(&mut reg);
+                                d.broadcast_terminals(&reg);
+                                close_saved(terminal, r)
+                            }
                         }
-                        Ok(Value::Null)
                     }
                     Ok(t) => {
-                        t.kill(d.cfg.kill_grace);
-                        Ok(Value::Null)
+                        // The intent first, in the state file: a restart before the process
+                        // has ended ends it and does not start it again.
+                        t.set_close_intent(true);
+                        match d.commit_staged(&reg, None, d.stage_settings()) {
+                            Err(SaveError::NotSaved(e)) => {
+                                t.set_close_intent(false);
+                                Err(e)
+                            }
+                            r => {
+                                t.kill(d.cfg.kill_grace);
+                                close_saved(terminal, r)
+                            }
+                        }
                     }
                 };
                 drop(reg);
@@ -851,7 +912,9 @@ impl Conn {
                         )),
                         _ => {
                             let (spec, meta) = t.updated(session_id, meta);
-                            d.apply_record_update(&reg, t, spec, meta, touched).map(|()| Value::Null)
+                            d.apply_record_update(&reg, t, spec, meta, touched)
+                                .map(|()| Value::Null)
+                                .map_err(String::from)
                         }
                     },
                 };
@@ -861,7 +924,18 @@ impl Conn {
             ClientMsg::TermRelaunch {
                 terminal,
                 skip_permissions,
-            } => relaunch::start(&d, &self.ob, id, terminal, skip_permissions, self.role),
+                startup_parameters,
+            } => relaunch::start(
+                &d,
+                &self.ob,
+                id,
+                terminal,
+                xshell_core::RelaunchChange {
+                    skip_permissions,
+                    startup_parameters,
+                },
+                self.role,
+            ),
             // Not typing: no burst of output pacing, no size claim, nothing touched.
             ClientMsg::TermAnswer {
                 terminal,
@@ -1304,9 +1378,9 @@ impl Conn {
                 let ring = super::ring_connected(&d);
                 #[cfg(target_os = "linux")]
                 let who = self.requester();
+                let _settled = super::session_link::settle_all(&d);
                 // Off Linux nothing in it can fail; the closure stays for the Linux path.
                 #[cfg_attr(not(target_os = "linux"), allow(clippy::redundant_closure_call))]
-                let _settled = super::session_link::settle_all(&d);
                 let prepared = (|| -> Result<(), String> {
                     let mut reg = d.reg.lock().unwrap();
                     if !reg.frozen {
@@ -1490,6 +1564,19 @@ fn selected_linux(
     crate::upgrade::begin(&d.cfg.home, &dir, ring, desktop.as_ref())?;
     reg.frozen = true;
     Ok(tx)
+}
+
+/// The answer to a Close whose save was put in place: success, also when its durability
+/// could not be confirmed (logged): the Close has taken effect and is in the state file.
+fn close_saved(terminal: Uuid, r: Result<(), SaveError>) -> Result<Value, String> {
+    if let Err(e) = r {
+        crate::log!(
+            "WARN",
+            "terminal {terminal} closed, but its save is not confirmed durable: {}",
+            String::from(e)
+        );
+    }
+    Ok(Value::Null)
 }
 
 #[cfg(test)]

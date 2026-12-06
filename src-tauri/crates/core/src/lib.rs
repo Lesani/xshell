@@ -35,6 +35,7 @@ pub mod prompt;
 pub mod server;
 pub mod sessions;
 pub mod skills;
+pub mod startup_params;
 pub mod stats;
 pub mod terminal;
 pub mod time;
@@ -46,6 +47,7 @@ pub(crate) mod testutil;
 pub use ctx::HostCtx;
 pub use dispatch::{dispatch, METHODS};
 pub use launch::{
-    first_message_args, plan_command, plan_command_first, plan_command_with, CommandPlan,
-    LaunchSpec, FIRST_MESSAGE_MAX_BYTES,
+    check_startup_parameters, first_message_args, plan_command, plan_command_first,
+    plan_command_with, relaunch_spec, CommandPlan, LaunchSpec, RelaunchChange,
+    FIRST_MESSAGE_MAX_BYTES,
 };

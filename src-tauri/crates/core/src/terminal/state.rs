@@ -55,18 +55,67 @@ pub struct PersistedTerminal {
     /// Daemon handed out), so they never repeat across a restart, whatever the clock does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_id_floor: Option<u64>,
+    /// A `term.close` was accepted: a restart ends what is left of its process and never
+    /// starts the Terminal again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closing: bool,
+}
+
+/// The settings of one agent session (Startup Parameters, Lesani/xshell#141): what opening
+/// the session again starts it with when no Terminal runs it. Key: `agent` and `session_id`,
+/// for Pi also the Project of `cwd` (Pi session ids are Project-scoped).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedSessionSettings {
+    pub agent: String,
+    pub session_id: String,
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_permissions: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub startup_parameters: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
 pub struct StateFile {
     pub version: u32,
     pub terminals: Vec<PersistedTerminal>,
+    /// The session settings, oldest write first. `None` (no key) in a file of a build before
+    /// Startup Parameters (rjw.15): the Daemon then seeds them from the Terminal records once.
+    /// The Daemon always writes the key, also empty.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_settings"
+    )]
+    pub session_settings: Option<Vec<PersistedSessionSettings>>,
+}
+
+/// The settings entries that parse: a bad entry is skipped, never fatal (it must not move the
+/// whole file aside and lose the Terminals). A value that is not an array reads as empty.
+fn lenient_settings<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Vec<PersistedSessionSettings>>, D::Error> {
+    let v = Value::deserialize(d)?;
+    let Value::Array(items) = v else {
+        return Ok(Some(Vec::new()));
+    };
+    Ok(Some(
+        items
+            .into_iter()
+            .filter_map(|i| serde_json::from_value(i).ok())
+            .collect(),
+    ))
 }
 
 /// What [`load`] found.
 #[derive(Debug, Default)]
 pub struct Loaded {
     pub terminals: Vec<PersistedTerminal>,
+    /// The session settings; `None` when the file has no `sessionSettings` key (a file of an
+    /// older build, or no file).
+    pub session_settings: Option<Vec<PersistedSessionSettings>>,
     /// Set when the file was unreadable and was renamed to this path.
     pub moved_aside: Option<PathBuf>,
 }
@@ -82,6 +131,7 @@ pub fn load(path: &Path) -> io::Result<Loaded> {
     match serde_json::from_slice::<StateFile>(&bytes) {
         Ok(f) => Ok(Loaded {
             terminals: f.terminals,
+            session_settings: f.session_settings,
             moved_aside: None,
         }),
         Err(_) => {
@@ -95,6 +145,7 @@ pub fn load(path: &Path) -> io::Result<Loaded> {
             fs::rename(path, &aside)?;
             Ok(Loaded {
                 terminals: Vec::new(),
+                session_settings: None,
                 moved_aside: Some(aside),
             })
         }
@@ -116,8 +167,28 @@ pub struct Prepared {
 }
 
 /// The first half of [`save_atomic`]: write `list` to `<path>.<tag>` and sync it. Writers
-/// that prepare concurrently use distinct tags.
+/// that prepare concurrently use distinct tags. Writes no session settings (see
+/// [`prepare_with`]).
 pub fn prepare(path: &Path, list: &[PersistedTerminal], tag: &str) -> io::Result<Prepared> {
+    prepare_with(path, list, None, tag)
+}
+
+/// [`save_atomic`] with session settings (`Some`: the key is written, also when empty).
+pub fn save_atomic_with(
+    path: &Path,
+    list: &[PersistedTerminal],
+    settings: Option<&[PersistedSessionSettings]>,
+) -> io::Result<()> {
+    prepare_with(path, list, settings, "tmp")?.commit()
+}
+
+/// [`prepare`] with session settings (`Some`: the key is written, also when empty).
+pub fn prepare_with(
+    path: &Path,
+    list: &[PersistedTerminal],
+    settings: Option<&[PersistedSessionSettings]>,
+    tag: &str,
+) -> io::Result<Prepared> {
     let dir = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "state path has no parent"))?;
@@ -129,6 +200,7 @@ pub fn prepare(path: &Path, list: &[PersistedTerminal], tag: &str) -> io::Result
     let file = StateFile {
         version: STATE_VERSION,
         terminals: list.to_vec(),
+        session_settings: settings.map(<[_]>::to_vec),
     };
     let json = serde_json::to_vec_pretty(&file).map_err(io::Error::other)?;
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
@@ -245,6 +317,7 @@ mod tests {
                 ],
             }),
             prompt_id_floor: Some(1_700_000_000_123),
+            closing: false,
         }
     }
 
@@ -300,6 +373,7 @@ mod tests {
         assert_eq!(v["promptIdFloor"], json!(1_700_000_000_123u64));
         let none = serde_json::to_value(PersistedTerminal {
             prompt_id_floor: None,
+            closing: false,
             ..e
         })
         .unwrap();
@@ -410,5 +484,109 @@ mod tests {
         let l = load(&path).unwrap();
         assert_eq!(l.terminals.len(), 1);
         assert_eq!(l.terminals[0].leader, None);
+    }
+
+    fn settings(agent: &str, sid: &str) -> PersistedSessionSettings {
+        PersistedSessionSettings {
+            agent: agent.into(),
+            session_id: sid.into(),
+            cwd: "/w".into(),
+            skip_permissions: agent == "claude",
+            startup_parameters: vec!["--model opus".into()],
+        }
+    }
+
+    #[test]
+    fn session_settings_roundtrip() {
+        let fx = Fixture::new();
+        let path = fx.dir.path().join("terminals.json");
+        let list = vec![settings("codex", "b"), settings("claude", "a")];
+        save_atomic_with(&path, &[entry("/a")], Some(&list)).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"sessionSettings\""), "{text}");
+        let l = load(&path).unwrap();
+        assert_eq!(l.session_settings, Some(list));
+        // Off values are omitted per entry.
+        let off = PersistedSessionSettings {
+            skip_permissions: false,
+            ..settings("pi", "c")
+        };
+        let v = serde_json::to_value(&off).unwrap();
+        assert!(v.get("skipPermissions").is_none(), "{v}");
+    }
+
+    /// The exact shape the rjw.15 build wrote: no `sessionSettings` key.
+    #[test]
+    fn rjw15_state_loads_without_session_settings() {
+        let fx = Fixture::new();
+        let path = fx.write(
+            "terminals.json",
+            r#"{
+  "version": 1,
+  "terminals": [
+    {
+      "terminal": "6f1c1f2e-8a4e-4b7c-9d2a-1b2c3d4e5f60",
+      "spec": {"agent": "claude", "sessionId": "5b0c9f1e-0000-4000-8000-000000000001",
+        "cwd": "/w", "shellMode": "claude", "shellCommand": null, "shellId": null,
+        "fullscreenRendering": null, "forceSyncOutput": null, "skipPermissions": true},
+      "meta": {"title": "T"},
+      "cols": 120, "rows": 40, "createdAtMs": 1764990000000,
+      "leader": {"pid": 4242, "startTime": 123, "groups": [{"pid": 4242, "startTime": 123}]},
+      "promptIdFloor": 7
+    }
+  ]
+}"#,
+        );
+        let l = load(&path).unwrap();
+        assert!(l.moved_aside.is_none());
+        assert_eq!(l.terminals.len(), 1);
+        assert_eq!(l.terminals[0].spec.skip_permissions, Some(true));
+        assert_eq!(l.terminals[0].spec.startup_parameters, None);
+        assert_eq!(l.session_settings, None);
+    }
+
+    #[test]
+    fn bad_session_settings_entry_is_skipped_and_terminals_kept() {
+        let fx = Fixture::new();
+        let t = r#""terminals":[{"terminal":"6f1c1f2e-8a4e-4b7c-9d2a-1b2c3d4e5f60",
+            "spec":{"cwd":"/w"},"cols":80,"rows":24,"createdAtMs":3}]"#;
+        let path = fx.write(
+            "terminals.json",
+            format!(
+                r#"{{"version":1,{t},"sessionSettings":[{{"agent":7}},
+                {{"agent":"codex","sessionId":"s","cwd":"/w","startupParameters":["-m o3"]}}]}}"#
+            ),
+        );
+        let l = load(&path).unwrap();
+        assert!(l.moved_aside.is_none());
+        assert_eq!(l.terminals.len(), 1);
+        let s = l.session_settings.unwrap();
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].startup_parameters, vec!["-m o3".to_string()]);
+        let path = fx.write(
+            "terminals2.json",
+            format!(r#"{{"version":1,{t},"sessionSettings":7}}"#),
+        );
+        let l = load(&path).unwrap();
+        assert_eq!(l.terminals.len(), 1);
+        assert_eq!(l.session_settings, Some(vec![]));
+    }
+
+    /// The Daemon writes the key also when empty, so a later start knows the file is not an
+    /// rjw.15 one (A12); `prepare` without settings writes none.
+    #[test]
+    fn empty_session_settings_written_as_key() {
+        let fx = Fixture::new();
+        let path = fx.dir.path().join("terminals.json");
+        save_atomic_with(&path, &[entry("/a")], Some(&[])).unwrap();
+        assert!(fs::read_to_string(&path)
+            .unwrap()
+            .contains("\"sessionSettings\": []"));
+        assert_eq!(load(&path).unwrap().session_settings, Some(vec![]));
+        save_atomic(&path, &[entry("/a")]).unwrap();
+        assert!(!fs::read_to_string(&path)
+            .unwrap()
+            .contains("sessionSettings"));
+        assert_eq!(load(&path).unwrap().session_settings, None);
     }
 }

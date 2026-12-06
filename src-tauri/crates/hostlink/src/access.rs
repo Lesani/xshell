@@ -134,10 +134,11 @@ impl HostAccess {
     pub fn term_relaunch(
         &self,
         terminal: Uuid,
-        skip: bool,
+        skip: Option<bool>,
+        startup_parameters: Option<Vec<String>>,
         w: Box<dyn FnOnce(Result<Option<u32>, HostError>) + Send>,
     ) {
-        delegate!(self, term_relaunch, terminal, skip, w)
+        delegate!(self, term_relaunch, terminal, skip, startup_parameters, w)
     }
     pub fn upgrade(&self, w: Waiter) {
         delegate!(self, upgrade, w)

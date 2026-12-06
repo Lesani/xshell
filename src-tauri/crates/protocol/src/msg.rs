@@ -130,13 +130,19 @@ pub enum ClientMsg {
         #[serde(default)]
         meta: Option<Map<String, Value>>,
     },
-    /// End the Terminal's process and start it again under the same UUID with
-    /// `skipPermissions` changed, resuming its session. Gated on the `term.relaunch`
-    /// capability.
+    /// End the Terminal's process (if it still runs) and start it again under the same UUID
+    /// with its settings changed, resuming its session. Gated on the `term.relaunch`
+    /// capability. Each setting is optional: absent keeps the Terminal's value, present
+    /// replaces it (`startupParameters: []` clears them). A request with neither is refused
+    /// by the Daemon. A Terminal whose process ended by itself may be relaunched too.
     #[serde(rename = "term.relaunch", rename_all = "camelCase")]
     TermRelaunch {
         terminal: Uuid,
-        skip_permissions: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skip_permissions: Option<bool>,
+        /// Startup Parameters (Lesani/xshell#141), see [`crate::startup_params`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        startup_parameters: Option<Vec<String>>,
     },
     #[serde(rename = "daemon.upgrade")]
     DaemonUpgrade,
@@ -741,6 +747,11 @@ pub struct OpenReply {
     /// `adoptExisting`).
     #[serde(default)]
     pub existed: bool,
+    /// The state file holding the new Terminal was put in place but could not be confirmed
+    /// durable (Startup Parameters slice, review finding 8): the Terminal runs and is listed,
+    /// and a restart may or may not bring it back. Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub save_uncertain: bool,
 }
 
 /// Why [`submit_text`] refused a reply.
@@ -1149,6 +1160,10 @@ const CLIENT_TYPES: &[&str] = &[
 
 /// The longest `firstMessage` a `term.open` may carry, in bytes of UTF-8.
 pub const FIRST_MESSAGE_MAX_BYTES: usize = 16 * 1024;
+
+pub use crate::startup_params::{
+    STARTUP_PARAMETERS_MAX, STARTUP_PARAMETER_MAX_BYTES, STARTUP_PARAMETER_REFUSED,
+};
 
 /// `term.open`'s spec: a launch spec plus the client-chosen UUID, initial size and opaque
 /// display metadata (title, projectName, createdAt…).
@@ -1646,7 +1661,8 @@ mod tests {
             OpenReply {
                 pid: Some(7),
                 terminal: None,
-                existed: false
+                existed: false,
+                save_uncertain: false
             }
         );
         let id = Uuid::new_v4();
@@ -1654,6 +1670,7 @@ mod tests {
             pid: None,
             terminal: Some(id),
             existed: true,
+            save_uncertain: false,
         };
         let v = serde_json::to_value(&full).unwrap();
         assert_eq!(v, json!({"pid":null,"terminal":id,"existed":true}));
@@ -1715,7 +1732,8 @@ mod tests {
         let id = Uuid::new_v4();
         let msg = ClientMsg::TermRelaunch {
             terminal: id,
-            skip_permissions: true,
+            skip_permissions: Some(true),
+            startup_parameters: None,
         };
         let b = body(encode_msg(&msg, Some(4)).unwrap());
         assert_eq!(
@@ -1726,14 +1744,109 @@ mod tests {
     }
 
     #[test]
-    fn term_relaunch_missing_field_invalid_keeps_id() {
+    fn term_relaunch_startup_parameters_golden() {
+        let id = Uuid::new_v4();
+        let msg = ClientMsg::TermRelaunch {
+            terminal: id,
+            skip_permissions: Some(false),
+            startup_parameters: Some(vec!["--model opus".into(), "--effort high".into()]),
+        };
+        let b = body(encode_msg(&msg, Some(5)).unwrap());
+        assert_eq!(
+            String::from_utf8(b.clone()).unwrap(),
+            format!(
+                r#"{{"id":5,"t":"term.relaunch","terminal":"{id}","skipPermissions":false,"startupParameters":["--model opus","--effort high"]}}"#
+            )
+        );
+        assert_eq!(decode_inbound(&b).unwrap(), Inbound { id: Some(5), msg });
+        // `[]` clears: it decodes as an empty list, not as absent.
+        let raw = json!({"t":"term.relaunch","id":6,"terminal":id,"startupParameters":[]});
+        let inb = decode_inbound(raw.to_string().as_bytes()).unwrap();
+        assert_eq!(
+            inb.msg,
+            ClientMsg::TermRelaunch {
+                terminal: id,
+                skip_permissions: None,
+                startup_parameters: Some(vec![]),
+            }
+        );
+        // Parameters only: no `skipPermissions` key is written.
+        let only = ClientMsg::TermRelaunch {
+            terminal: id,
+            skip_permissions: None,
+            startup_parameters: Some(vec!["--a".into()]),
+        };
+        let b = body(encode_msg(&only, None).unwrap());
+        assert!(!String::from_utf8_lossy(&b).contains("skipPermissions"));
+    }
+
+    /// Both settings are optional on the wire (A18): a request with neither decodes, and
+    /// the Daemon refuses it. A wrong type is still invalid and keeps its id.
+    #[test]
+    fn term_relaunch_fields_optional_and_typed() {
         let id = Uuid::new_v4();
         let raw = json!({"t":"term.relaunch","id":5,"terminal":id});
+        let inb = decode_inbound(raw.to_string().as_bytes()).unwrap();
+        assert_eq!(
+            inb.msg,
+            ClientMsg::TermRelaunch {
+                terminal: id,
+                skip_permissions: None,
+                startup_parameters: None,
+            }
+        );
+        let raw = json!({"t":"term.relaunch","id":5,"terminal":id,"startupParameters":"--a"});
         let e = decode_inbound(raw.to_string().as_bytes()).unwrap_err();
         assert!(
             matches!(&e, DecodeError::Invalid { id: Some(5), t, .. } if t == "term.relaunch"),
             "{e:?}"
         );
+    }
+
+    #[test]
+    fn open_spec_startup_parameters_flattened() {
+        let id = Uuid::new_v4();
+        let mut spec = OpenSpec {
+            terminal: id,
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&spec).unwrap();
+        assert!(v.get("startupParameters").is_none());
+        spec.launch.startup_parameters = Some(vec!["--model opus".into()]);
+        let v = serde_json::to_value(&spec).unwrap();
+        assert_eq!(v["startupParameters"], json!(["--model opus"]));
+        assert_eq!(serde_json::from_value::<OpenSpec>(v).unwrap(), spec);
+    }
+
+    #[test]
+    fn terminals_roundtrip_startup_parameters() {
+        let list = ServerMsg::Terminals {
+            list: vec![TerminalInfo {
+                completion_attention: None,
+                terminal: Uuid::new_v4(),
+                spec: LaunchSpec {
+                    session_id: Some("s".into()),
+                    skip_permissions: Some(true),
+                    startup_parameters: Some(vec!["--model opus".into(), "--effort high".into()]),
+                    ..Default::default()
+                },
+                meta: Map::new(),
+                created_at_ms: 5,
+                pid: Some(9),
+                exit_code: None,
+                agent_status: None,
+                status_at_ms: None,
+                last_line: None,
+                permission_prompt: None,
+            }],
+        };
+        let b = body(encode_msg(&list, None).unwrap());
+        assert!(String::from_utf8_lossy(&b).contains(
+            r#""skipPermissions":true,"startupParameters":["--model opus","--effort high"]"#
+        ));
+        assert_eq!(decode_server(&b).unwrap(), list);
     }
 
     #[test]

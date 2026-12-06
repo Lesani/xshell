@@ -290,7 +290,8 @@ fn relaunch_after_first_message_has_no_message() {
         .mob
         .request(&ClientMsg::TermRelaunch {
             terminal: t,
-            skip_permissions: true,
+            skip_permissions: Some(true),
+            startup_parameters: None,
         })
         .unwrap();
     assert_eq!(r["relaunched"], json!(true));

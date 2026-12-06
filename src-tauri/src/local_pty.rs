@@ -26,7 +26,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 use xshell_core::agent_status::{AgentHooks, AgentStatus, Tracker};
-use xshell_core::launch::{relaunch_spec, CommandPlan, LaunchSpec, TerminalHooks};
+use xshell_core::launch::{relaunch_spec, CommandPlan, LaunchSpec, RelaunchChange, TerminalHooks};
 use xshell_core::terminal::replay::RESET;
 use xshell_core::terminal::OVERFLOW_NOTICE;
 
@@ -424,7 +424,7 @@ impl LocalPtys {
             }
             st.spec.session_id = session_id;
             st.spec.agent = agent;
-            let next = relaunch_spec(&st.spec, skip)?;
+            let next = relaunch_spec(&st.spec, &RelaunchChange::skip(skip))?;
             if st.spec.skip_permissions.unwrap_or(false) == skip {
                 return Ok(false);
             }

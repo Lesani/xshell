@@ -409,6 +409,7 @@ export class RemoteTerminals {
       e.opening = call;
       try {
         const r = await call;
+        if (r?.saveUncertain) console.warn("term.open: the Terminal runs, but its save is not confirmed durable");
         const owner = r?.existed ? r.terminal : null;
         if (owner && owner !== e.uuid) {
           // Nothing runs under this UUID (hostlink dropped its attachment): the Tab gives way.
@@ -715,17 +716,32 @@ export function writeTerminal(tab: Tab, data: string, handledCompletionId?: stri
   writeTerminalInput(captureTerminalInput(tab, handledCompletionId), data);
 }
 
-// Restarts the agent with skipPermissions set to `value`, resuming its session; the Tab keeps
-// its output channels and sees a reset, then the new process. A local Terminal resumes the
-// Tab's current session (linked or switched after the start); a remote one the Daemon's.
-// Resolves once the new process runs.
-export async function relaunchTerminal(tab: Tab, value: boolean): Promise<void> {
+// What a Relaunch changes. Each setting that is absent keeps the Terminal's value (B7): the
+// skip-permissions button sends only `skipPermissions`, the Startup Parameters popover only
+// `startupParameters`. No stale value of the other setting is ever sent.
+export interface RelaunchChange {
+  skipPermissions?: boolean;
+  startupParameters?: string[];
+}
+
+// Restarts the agent with the change applied, resuming its session; the Tab keeps its output
+// channels and sees a reset, then the new process. A local Terminal resumes the Tab's current
+// session (linked or switched after the start); a remote one the Daemon's. Resolves once the
+// new process runs.
+export async function relaunchTerminal(tab: Tab, change: RelaunchChange): Promise<void> {
   const h = daemonHost(tab);
   if (h) {
     if (tab.terminal && remoteTerminals.inputBlocked(tab.terminal, h)) throw new Error("Terminal identity is changing");
-    await invoke("host_term_relaunch", { host: h, terminal: tab.terminal, skipPermissions: value });
+    await invoke("host_term_relaunch", {
+      host: h, terminal: tab.terminal,
+      ...(change.skipPermissions !== undefined ? { skipPermissions: change.skipPermissions } : {}),
+      ...(change.startupParameters ? { startupParameters: change.startupParameters } : {}),
+    });
   } else {
-    await invoke("relaunch_terminal", { id: tab.id, skipPermissions: value, sessionId: tab.sessionId || null, agent: tab.agent || null });
+    // The in-process PTY is reached only in tests (XSHELL_LOCAL_DAEMON=0): it has no
+    // Startup Parameters, and the UI never offers them there.
+    if (change.startupParameters) throw new Error("Startup Parameters need a Daemon");
+    await invoke("relaunch_terminal", { id: tab.id, skipPermissions: !!change.skipPermissions, sessionId: tab.sessionId || null, agent: tab.agent || null });
   }
 }
 

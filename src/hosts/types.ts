@@ -111,6 +111,9 @@ export interface LaunchSpec {
   fullscreenRendering?: boolean | null;
   forceSyncOutput?: boolean | null;
   skipPermissions?: boolean | null;
+  // Startup Parameters (#141): the texts as the user typed them, trimmed. Absent or empty
+  // means none. The Daemon splits them into argv words.
+  startupParameters?: string[] | null;
 }
 
 // What an agent Terminal is doing, as its agent's hooks report it (Rust `AgentStatus`).
@@ -166,6 +169,9 @@ export interface OpenResult {
   pid: number | null;
   terminal?: string | null;
   existed?: boolean;
+  // Opened and listed, but the Daemon could not confirm the save durable (#141 A13). Not a
+  // failure: the Desktop only logs it.
+  saveUncertain?: boolean;
 }
 
 // The Daemon's refusals of a `term.open` whose agent session another Terminal runs
