@@ -370,7 +370,7 @@ export const S = {
   "tab.params.popover.body": "Choose how {agent} starts. Applying changes relaunches {agent} and resumes this conversation.",
   "tab.params.popover.empty": "No startup parameters yet.",
   "tab.params.popover.inputLabel": "New startup parameter",
-  "tab.params.popover.inputPlaceholder": "--model opus",
+  "tab.params.popover.inputPlaceholder": "--chrome",
   "tab.params.popover.add": "Add",
   "tab.params.popover.remove": "Remove {param} from the list",
   "tab.params.popover.held": "A session still uses this parameter.",
