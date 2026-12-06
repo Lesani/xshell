@@ -81,8 +81,12 @@ To bind a **Tab** to a live **Terminal** and replay the output it has not yet sh
 _Avoid_: resume (reserved for an agent CLI reopening a session in a new process)
 
 **Relaunch**:
-To end a **Terminal**'s process and start an updated launch spec in its place (same **Terminal**, same **Tabs**), resuming the agent's session; used to turn an agent's skip-permissions flag on or off.
+To end a **Terminal**'s process and start an updated launch spec in its place (same **Terminal**, same **Tabs**), resuming the agent's session; used to turn an agent's skip-permissions flag on or off and to change its **Startup Parameters**.
 _Avoid_: restart. A **Daemon** starting its **Terminals** again after its own restart restores them; that is not a Relaunch
+
+**Startup Parameter**:
+Text the user adds to an agent's command line, written as the parameter itself (`--model opus`), with no separate name. Startup Parameters and the skip-permissions flag belong to the agent session and are kept with it on its **Host**: every start of that session uses them, after a restart, an update or reopening it from the history. Changes are collected (tick offered ones, type new ones) and applied together by one Relaunch. A **Desktop** and a **Mobile** each keep, per agent, the list of every Startup Parameter it has seen on a session and offers them; an entry can be removed from the list only while no session holds it.
+_Avoid_: flag, option, argument (for the user-facing concept); launch prefix (a command the agent runs under, set by the **Host**)
 
 ### Relay and pairing
 
@@ -151,7 +155,7 @@ A **Desktop**'s personal arrangement of pinned **Projects** into folders, with t
 - A **Daemon** serves exactly one **Host** and accepts any number of **Desktops**; a **Host** runs at most one **Daemon** per user, shared by **Desktops** of any version
 - A **Desktop** reaches a **Daemon** through its **Ring**'s **Relay**; a **Daemon** dials out only to that **Relay**, never to a **Desktop**. The **Ring** is the only way machines meet: adding a machine always means **Pairing** it. SSH **Hosts** from earlier versions keep working as a per-**Desktop** extra and get no further work (amended 2026-11-27, #115: a saved SSH **Host** can be paired into the **Ring** from its row; the **Desktop** runs `xshelld pair` there over SSH and approves the **Device Code** itself; amended 2026-11-28, #119: the **Host** then leaves that **Desktop**'s SSH list and continues as its **Ring** machine, with its **Tabs**, pinned **Projects** and their settings, once the **Relay** reports it online and its **Daemon** starts by itself after a restart, without a login; otherwise it stays an SSH **Host** and its row says why)
 - A **Host** appears on a **Mobile** while its **Daemon** is connected to the **Relay**; a **Mobile** never installs or starts a **Daemon**
-- A **Mobile** interacts fully with agent **Terminals** (open, type, approve, Relaunch with skip-permissions) but never acts on a **Host** itself: no shell **Terminals** (which it is never even told about), file browsing or git operations from the **Mobile**; git and files are the agent's job. Each **Daemon** enforces this from the **Mobile**'s role in the **Roster**; changing skip-permissions from a **Mobile** needs a fresh biometric confirmation
+- A **Mobile** interacts fully with agent **Terminals** (open, type, approve, Relaunch with skip-permissions and **Startup Parameters**) but never acts on a **Host** itself: no shell **Terminals** (which it is never even told about), file browsing or git operations from the **Mobile**; git and files are the agent's job. Each **Daemon** enforces this from the **Mobile**'s role in the **Roster**; changing skip-permissions or **Startup Parameters** from a **Mobile** needs a fresh biometric confirmation
 - A **Mobile** is woken when an **Agent Status** becomes needs you or finished, each switchable in settings; the **Daemon** decides and seals the payload, so the **Relay** learns only that some device should be woken
 - A **Daemon** streams raw **Terminal** output to a **Mobile** only while that **Terminal**'s **Terminal View** is on screen; the **Chat View** receives session updates, never screen redraws. That stream is at most 1 frame per second, rising to 10 per second for 3 seconds after the **Mobile** sends input
 - A **Relay** asks the **Push Gateway** to wake a **Mobile** only when no **Mobile** of its **Ring** is in the foreground; the **Push Gateway** never sees **Terminal** content
@@ -208,6 +212,7 @@ A **Desktop**'s personal arrangement of pinned **Projects** into folders, with t
 - A **Host** runs an agent session in at most one live **Terminal**: resuming a session that a **Terminal** runs, or is relaunching, is that **Terminal**
 - Several **Desktops** may show the same **Terminal** at once; all may type into it, and its size follows whichever **Desktop** last interacted with it
 - A **Mobile** only claims a **Terminal**'s size when typing into its **Terminal View**; viewing, and replying from the **Chat View**, never resize it. When a **Mobile** that holds the size leaves, the size returns to the **Desktop** that last held it
+- An agent **Terminal** that starts again comes back where the user left it: in the agent session, and at the point of it, that was on screen before, whatever the user did inside the agent since the **Terminal** started (a new chat, a resume, a fork) and whatever caused the start (a **Daemon** restart or update, a **Desktop** update, a Relaunch). This holds for every agent; the user never has to resume by hand
 - A **Daemon** that restarts relaunches its **Terminals**, resuming each agent's session; on Windows the **Local Host**'s come back this way when the **Desktop** starts its **GUI-bound Daemon** again
 - Devices of different versions keep working together: a **Terminal** can always be seen, interacted with and remotely updated; a feature one side lacks is not offered or answers with a message. A **Desktop** can update any machine of its **Ring** to the latest release: that machine's **Daemon** and, where one is installed, its **Desktop**, open or closed
 
