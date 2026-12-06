@@ -1,17 +1,22 @@
 import assert from "node:assert/strict";
-import { SourceTextModule, SyntheticModule, createContext } from "node:vm";
+import { SourceTextModule, SyntheticModule, createContext, runInContext } from "node:vm";
 import { readFile, writeFile, mkdtemp, chmod, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
 import { spawn as realSpawn } from "node:child_process";
+import * as realFs from "node:fs";
+import * as realCrypto from "node:crypto";
+import * as realPath from "node:path";
 
 const bytes = await readFile(new URL("../../src-tauri/crates/core/src/pi_status.js", import.meta.url), "utf8");
 const flush = async () => { for (let i = 0; i < 15; i++) await Promise.resolve(); };
 async function harness({ version = "1.4.0", real = false, exe = "/helper 'path;&", extraEnv = {} } = {}) {
   const handlers = new Map(), calls = [], warnings = [], children = [], timers = new Map();
   let now = 0, next = 1, idle = true, outcomes = [], throwsIdle = false;
-  const ctx = { isIdle() { if (throwsIdle) throw new Error("invalidated"); return idle; }, ui: { notify: (...args) => warnings.push(args) } };
+  // The session Pi is in, as Pi's read-only session manager names it.
+  const sessionManager = { getSessionId: () => "sess-1", getSessionDir: () => "/sessions/--proj--" };
+  const ctx = { isIdle() { if (throwsIdle) throw new Error("invalidated"); return idle; }, ui: { notify: (...args) => warnings.push(args) }, sessionManager };
   function spawn(exe, args, options) {
     const call = { exe, args, options }; calls.push(call);
     if (real) {
@@ -28,13 +33,16 @@ async function harness({ version = "1.4.0", real = false, exe = "/helper 'path;&
   }
   const env = { XSHELL_EVENT_EXE: exe, XSHELL_EVENT_SOCKET: "/private/socket", XSHELL_TERMINAL_ID: "uuid.7", ...extraEnv };
   const context = createContext({
-    process: { env },
+    process: { env, cwd: () => process.cwd() },
+    Buffer,
     setTimeout: real ? setTimeout : (fn, delay) => { const id = next++; timers.set(id, { fn, at: now + delay }); return id; },
     clearTimeout: real ? clearTimeout : id => timers.delete(id),
   });
   const module = new SourceTextModule(bytes, { context });
+  // Real Node modules, except the child transport, which is faked (or real on request).
+  const modules = { "node:child_process": { spawn }, "node:fs": realFs, "node:crypto": realCrypto, "node:path": realPath };
   await module.link(name => {
-    const values = name === "node:child_process" ? { spawn } : { VERSION: version };
+    const values = modules[name] ?? { VERSION: version };
     return new SyntheticModule(Object.keys(values), function () { for (const [k, v] of Object.entries(values)) this.setExport(k, v); }, { context });
   });
   await module.evaluate();
@@ -49,7 +57,9 @@ async function harness({ version = "1.4.0", real = false, exe = "/helper 'path;&
     }
     now = end; await flush();
   }
-  return { handlers, calls, warnings, children, timers, env, ctx, emit, tick,
+  // The random id of this "Pi process": the extension keeps it on the context's globalThis.
+  const incarnation = () => runInContext(`globalThis[Symbol.for("xshell.pi-status")]?.incarnation`, context);
+  return { handlers, calls, warnings, children, timers, env, ctx, emit, tick, incarnation,
     idle: value => { idle = value; }, outcomes: (...values) => { outcomes = values; }, invalidate: () => { throwsIdle = true; },
     statuses: () => calls.map(c => c.args.at(-1)) };
 }
@@ -65,7 +75,7 @@ if (scenario === "compatibility") {
   }
   const missing = await harness({ extraEnv: { XSHELL_EVENT_EXE: "" } }); assert.equal(missing.handlers.size, 0);
 } else if (scenario === "lifecycle") {
-  const h = await harness(); await h.emit("session_start");
+  const h = await harness(); await h.emit("session_start", { reason: "startup" });
   h.idle(false); await h.emit("before_agent_start");
   for (const event of ["agent_start", "agent_end", "agent_start", "agent_end", "turn_end", "tool_execution_start", "message_update", "input", "ui_prompt_start"]) await h.emit(event);
   await h.tick(1000); assert.deepEqual(h.statuses(), ["finished", "working"]);
@@ -74,7 +84,10 @@ if (scenario === "compatibility") {
   assert.deepEqual(h.statuses(), ["finished", "working", "finished"]); assert.equal(h.timers.size, 0);
   await h.emit("agent_settled"); assert.equal(h.calls.length, 3);
   const call = h.calls[1]; assert.equal(call.exe, "/helper 'path;&");
-  assert.deepEqual(Array.from(call.args), ["event", "--strict", "-", "working"]);
+  // Every report names the session, the Pi process and its order, and why Pi entered it.
+  assert.match(h.incarnation(), /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+  assert.deepEqual(Array.from(call.args), ["event", "--strict", "--session", "sess-1", "--incarnation", h.incarnation(), "--seq", "1", "--reason", "startup", "-", "working"]);
+  assert.deepEqual(Array.from(h.calls[0].args), ["event", "--strict", "--session", "sess-1", "--incarnation", h.incarnation(), "--seq", "1", "--reason", "startup", "-", "finished"]);
   assert.equal(call.options.shell, false); assert.equal(call.options.stdio, "ignore");
   h.env.XSHELL_TERMINAL_ID = "mutated"; assert.equal(call.options.env.XSHELL_TERMINAL_ID, "uuid.7");
   await h.emit("session_shutdown"); assert.equal(h.timers.size, 0);
