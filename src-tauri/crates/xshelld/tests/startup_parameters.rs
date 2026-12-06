@@ -1,12 +1,20 @@
-#![cfg(unix)]
 //! Startup Parameters (Lesani/xshell#141): the entries reach the agent's argv after the
 //! arguments xshell sets, are stored per agent session, survive restarts, follow a
-//! Relaunch, and a refusal names the entry. The fake agents (see `shared_fake_agents`) log
-//! their argv; an `agent.sh` in the working directory makes them exit on a word.
+//! Relaunch, and a refusal names the entry. The fake agents log their argv; a file in the
+//! working directory makes them exit on a word ([`exit_on`]).
+//!
+//! The suite runs on Unix and on Windows against an in-process Daemon. [`port`] gives both
+//! the same harness: on Unix the `common` one with its `sh` fakes, on Windows the `win` one
+//! (a named pipe, a GUI-bound Daemon that starts Terminals through `xshelld job-exec`) with
+//! npm-installed fakes, because Windows starts an agent with parameters only as an `.exe`
+//! or an npm package (`xshell_core::direct_exec`). A test that is Unix only says why.
 
+#[cfg(unix)]
 mod common;
+#[cfg(windows)]
+mod win;
 
-use common::*;
+use port::*;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
@@ -17,11 +25,444 @@ use xshell_core::terminal::replay::RESET;
 use xshell_core::terminal::state::{save_atomic, save_atomic_with, PersistedTerminal};
 use xshell_protocol::msg::{ClientMsg, ServerMsg, TerminalInfo};
 use xshell_protocol::startup_params::{Refusal, RefusalCode};
-use xshelld::server::{Config, Role, ServerHandle};
+use xshelld::server::{Config, ServerHandle};
 
 const SID: &str = "11111111-2222-3333-4444-555555555555";
 const SID_B: &str = "bbbbbbbb-2222-3333-4444-555555555555";
 const SKIP: &str = "--dangerously-skip-permissions";
+
+/// The Unix harness (`common`) under the names both platforms use.
+#[cfg(unix)]
+mod port {
+    use super::common;
+    pub use common::{
+        claude_spec, find, make_jsonl, open_msg, start, Client, Fake, FakeReaper, TestHome, T,
+    };
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use xshell_core::launch::LaunchSpec;
+    use xshell_protocol::msg::{ClientMsg, TerminalInfo};
+    use xshelld::server::{Role, ServerHandle};
+
+    /// A Desktop connection after its hello, and the Terminals listed to it.
+    pub fn connect(h: &TestHome) -> (Client, Vec<TerminalInfo>) {
+        let mut c = Client::connect(&h.paths().socket);
+        let (_, list) = c.hello(common::range(1, 1));
+        (c, list)
+    }
+
+    /// A Mobile connection served in this process, after its hello.
+    pub fn mobile(srv: &ServerHandle) -> Client {
+        Client::in_process(srv, Role::Mobile)
+    }
+
+    /// Send `msg` as a request without waiting for its answer; its request id.
+    pub fn send_req(c: &mut Client, msg: &ClientMsg) -> u64 {
+        let id = c.request_id();
+        c.send(msg, Some(id));
+        id
+    }
+
+    pub fn alive(pid: u32) -> bool {
+        common::alive(pid as i32)
+    }
+
+    /// End `pid` at once, as a crash would.
+    pub fn kill(pid: u32) {
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    }
+
+    /// The pid of the first fake agent `fake` logged: the process that ignores the hangup
+    /// (here also the Terminal's own process).
+    pub fn first_agent_pid(fake: &Fake) -> u32 {
+        fake.pids()[0] as u32
+    }
+
+    /// The fakes started in `cwd` exit at once when their argv holds `word`.
+    pub fn exit_on(cwd: &Path, word: &str) {
+        fs::write(
+            cwd.join("agent.sh"),
+            format!("case \" $* \" in *\" {word} \"*) exit 2;; esac\n"),
+        )
+        .unwrap();
+    }
+
+    /// Undo [`exit_on`].
+    pub fn exit_on_nothing(cwd: &Path) {
+        fs::remove_file(cwd.join("agent.sh")).unwrap();
+    }
+
+    /// A raw Terminal whose program exits at once with code 3.
+    pub fn quits_spec(h: &TestHome, cwd: &Path) -> LaunchSpec {
+        common::raw_spec(cwd, &h.script("quits", "exit 3"))
+    }
+
+    /// While it lives the Daemon cannot save its state file: the state directory is
+    /// read-only, so the temporary file next to it cannot be created.
+    pub struct SavesBlocked(PathBuf);
+
+    pub fn block_saves(h: &TestHome) -> SavesBlocked {
+        let dir = h.paths().state.parent().unwrap().to_path_buf();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+        SavesBlocked(dir)
+    }
+
+    impl Drop for SavesBlocked {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+}
+
+/// The same harness on Windows, over `win`.
+#[cfg(windows)]
+mod port {
+    use super::win;
+    use serde_json::Value;
+    use std::fs;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+    use uuid::Uuid;
+    pub use win::{alive, find, open_msg, Client, T};
+    use xshell_core::claude::encode_project_name;
+    use xshell_core::launch::LaunchSpec;
+    use xshell_protocol::msg::{ClientMsg, TerminalInfo};
+    use xshelld::paths::Paths;
+    use xshelld::server::{Config, GuiBound, Role, Server, ServerHandle};
+
+    pub struct TestHome(win::TestHome);
+
+    impl Default for TestHome {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl TestHome {
+        pub fn new() -> Self {
+            no_release_server();
+            TestHome(win::TestHome::new())
+        }
+
+        pub fn home(&self) -> PathBuf {
+            self.0.home()
+        }
+
+        pub fn paths(&self) -> Paths {
+            xshelld::paths::resolve(&self.home(), None, Some(&self.0.pipe))
+        }
+
+        pub fn project(&self, name: &str) -> PathBuf {
+            self.0.project(name)
+        }
+
+        pub fn state_json(&self) -> Value {
+            match fs::read(self.paths().state) {
+                Ok(b) => serde_json::from_slice(&b).unwrap(),
+                Err(_) => Value::Null,
+            }
+        }
+
+        pub fn state_ids(&self) -> Vec<Uuid> {
+            self.0.state_ids()
+        }
+    }
+
+    /// A local URL nothing listens on.
+    fn closed_get_url() -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// No Daemon of this test process reaches the real release server (as `common` does).
+    fn no_release_server() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| std::env::set_var("XSHELL_GET_URL", closed_get_url()));
+    }
+
+    /// An in-process Daemon as the Desktop runs it on Windows: GUI-bound, its Terminals
+    /// started through the real `xshelld job-exec`.
+    pub fn start(h: &TestHome, tweak: impl FnOnce(&mut Config)) -> ServerHandle {
+        let mut c = Config::new(h.home(), h.paths());
+        c.gui_bound = Some(GuiBound {
+            parent_pid: std::process::id(),
+        });
+        c.job_launcher = Some(win::bin().into());
+        c.event_exe = Some(win::bin().into());
+        c.kill_grace = Duration::from_millis(300);
+        c.write_stall_timeout = Duration::from_secs(1);
+        c.resize_persist_delay = Duration::from_millis(200);
+        c.get_base = closed_get_url();
+        tweak(&mut c);
+        Server::start(c).expect("server starts")
+    }
+
+    /// A Desktop connection after its hello, and the Terminals listed to it.
+    pub fn connect(h: &TestHome) -> (Client, Vec<TerminalInfo>) {
+        let mut c = Client::connect(&h.0.pipe);
+        let (_, list) = c.hello();
+        (c, list)
+    }
+
+    /// A Mobile connection served in this process, after its hello.
+    pub fn mobile(srv: &ServerHandle) -> Client {
+        let s = srv.connect_in_process(Role::Mobile).unwrap();
+        let mut c = Client::from_io(s.clone(), s);
+        c.hello();
+        c
+    }
+
+    /// Send `msg` as a request without waiting for its answer; its request id.
+    pub fn send_req(c: &mut Client, msg: &ClientMsg) -> u64 {
+        c.send_req(msg)
+    }
+
+    /// End `pid` at once, as a crash would.
+    pub fn kill(pid: u32) {
+        win::kill_pid(pid);
+    }
+
+    /// The pid of the first fake agent `fake` logged: the process that ignores the hangup
+    /// (node; the Terminal's own process is its `job-exec` launcher, which a console close
+    /// ends at once).
+    pub fn first_agent_pid(fake: &Fake) -> u32 {
+        fake.pids()[0]
+    }
+
+    pub fn claude_spec(cwd: &Path, session: Option<&str>) -> LaunchSpec {
+        LaunchSpec {
+            agent: Some("claude".into()),
+            shell_mode: Some("claude".into()),
+            session_id: session.map(str::to_string),
+            cwd: cwd.to_string_lossy().into_owned(),
+            ..Default::default()
+        }
+    }
+
+    pub fn make_jsonl(h: &TestHome, cwd: &Path, sid: &str) {
+        let dir = h
+            .home()
+            .join(".claude/projects")
+            .join(encode_project_name(&cwd.to_string_lossy()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(format!("{sid}.jsonl")), "{}\n").unwrap();
+    }
+
+    /// What every fake agent runs: it logs into its working directory as the `sh` fakes of
+    /// `common` do (argv as NUL-terminated fields behind their count, then a pid), prints
+    /// `pid <pid> size <rows> <cols> args <argv>.`, exits with 2 if its argv holds the word in
+    /// `./agent-exit-on`, and else idles, ignoring the console's close as a stubborn agent
+    /// would. The pid it prints is its parent's: with parameters xshell starts node directly
+    /// under `xshelld job-exec`, and that launcher's pid is the Terminal's.
+    const FAKE_JS: &str = r#"const fs = require('fs');
+const argv = process.argv.slice(2);
+fs.appendFileSync('argv.log', [String(argv.length), ...argv].map((a) => a + '\0').join(''));
+fs.appendFileSync('pids.log', process.pid + '\n');
+console.log(`pid ${process.ppid} size ${process.stdout.rows} ${process.stdout.columns} args ${argv.join(' ')}.`);
+let word = '';
+try { word = fs.readFileSync('agent-exit-on', 'utf8').trim(); } catch (e) {}
+if (word && argv.includes(word)) process.exit(2);
+process.on('SIGHUP', () => {});
+setInterval(() => {}, 1 << 30);
+"#;
+
+    /// The cmd-shim npm writes for a package's bin, running `rel` (relative to the shim's
+    /// directory) with node: npm `cmd-shim` output apart from the script path.
+    fn npm_shim(rel: &str) -> String {
+        format!(
+            "@ECHO off\r\n\
+             GOTO start\r\n\
+             :find_dp0\r\n\
+             SET dp0=%~dp0\r\n\
+             EXIT /b\r\n\
+             :start\r\n\
+             SETLOCAL\r\n\
+             CALL :find_dp0\r\n\
+             \r\n\
+             IF EXIST \"%dp0%\\node.exe\" (\r\n\
+             \x20 SET \"_prog=%dp0%\\node.exe\"\r\n\
+             ) ELSE (\r\n\
+             \x20 SET \"_prog=node\"\r\n\
+             \x20 SET PATHEXT=%PATHEXT:;.JS;=;%\r\n\
+             )\r\n\
+             \r\n\
+             endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\{rel}\" %*\r\n"
+        )
+    }
+
+    /// Fake `claude`, `codex` and `pi` as npm installs them (a cmd-shim and its script under
+    /// `node_modules`), in one directory put in front of this process's `PATH` once: the
+    /// Terminals of an in-process Daemon inherit it. node.exe comes from `PATH`.
+    fn shared_fake_agents() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let bin = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fake-npm-agents");
+            for (name, rel) in [
+                ("claude", r"node_modules\@anthropic-ai\claude-code\cli.js"),
+                ("codex", r"node_modules\@openai\codex\bin\codex.js"),
+                (
+                    "pi",
+                    r"node_modules\@mariozechner\pi-coding-agent\dist\cli.js",
+                ),
+            ] {
+                let js = bin.join(rel);
+                fs::create_dir_all(js.parent().unwrap()).unwrap();
+                fs::write(&js, FAKE_JS).unwrap();
+                fs::write(bin.join(format!("{name}.cmd")), npm_shim(rel)).unwrap();
+            }
+            let path = format!(
+                "{};{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            std::env::set_var("PATH", path);
+        });
+    }
+
+    /// The logs of the fake agents launched in a working directory.
+    pub struct Fake {
+        pub argv_log: PathBuf,
+        pub pids_log: PathBuf,
+    }
+
+    impl Fake {
+        pub fn in_dir(cwd: &Path) -> Fake {
+            shared_fake_agents();
+            Fake {
+                argv_log: cwd.join("argv.log"),
+                pids_log: cwd.join("pids.log"),
+            }
+        }
+
+        /// argv blocks, one per launch, without the Agent Status hook arguments xshell adds
+        /// (`--settings <file>` for Claude, `-c <override>` for Codex). Everything from a
+        /// `--` on (a first message) is kept as given.
+        pub fn launches(&self) -> Vec<Vec<String>> {
+            self.raw_launches()
+                .into_iter()
+                .map(|argv| {
+                    let mut out = vec![];
+                    let mut it = argv.into_iter();
+                    while let Some(a) = it.next() {
+                        if a == "--" {
+                            out.push(a);
+                            out.extend(it.by_ref());
+                        } else if a == "--settings" || a == "-c" {
+                            it.next();
+                        } else {
+                            out.push(a);
+                        }
+                    }
+                    out
+                })
+                .collect()
+        }
+
+        /// argv blocks, one per launch, as the agent got them. A record still being written
+        /// is left out.
+        pub fn raw_launches(&self) -> Vec<Vec<String>> {
+            let bytes = fs::read(&self.argv_log).unwrap_or_default();
+            let done = bytes.iter().rposition(|b| *b == 0).map_or(0, |i| i + 1);
+            let s = String::from_utf8_lossy(&bytes[..done]);
+            let mut fields: Vec<&str> = s.split('\0').collect();
+            fields.pop(); // after the last NUL
+            let mut out = vec![];
+            let mut it = fields.into_iter();
+            while let Some(n) = it.next().and_then(|n| n.parse::<usize>().ok()) {
+                let argv: Vec<String> = it.by_ref().take(n).map(str::to_string).collect();
+                if argv.len() < n {
+                    break;
+                }
+                out.push(argv);
+            }
+            out
+        }
+
+        pub fn wait_launches(&self, n: usize) -> Vec<Vec<String>> {
+            let deadline = Instant::now() + T;
+            loop {
+                let l = self.launches();
+                if l.len() >= n || Instant::now() >= deadline {
+                    return l;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        pub fn wait_pids(&self, n: usize) -> Vec<u32> {
+            let deadline = Instant::now() + T;
+            loop {
+                let p = self.pids();
+                if p.len() >= n || Instant::now() >= deadline {
+                    assert!(p.len() >= n, "only {} fake agent(s) started", p.len());
+                    return p;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        /// The fakes' own pids (node's), one per launch.
+        pub fn pids(&self) -> Vec<u32> {
+            fs::read_to_string(&self.pids_log)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| l.trim().parse().ok())
+                .collect()
+        }
+    }
+
+    /// Kills every fake agent ever launched, whatever happens in the test.
+    pub struct FakeReaper(pub PathBuf);
+
+    impl Drop for FakeReaper {
+        fn drop(&mut self) {
+            for l in fs::read_to_string(&self.0).unwrap_or_default().lines() {
+                if let Ok(p) = l.trim().parse::<u32>() {
+                    win::kill_pid(p);
+                }
+            }
+        }
+    }
+
+    /// The fakes started in `cwd` exit at once when their argv holds `word`.
+    pub fn exit_on(cwd: &Path, word: &str) {
+        fs::write(cwd.join("agent-exit-on"), word).unwrap();
+    }
+
+    /// Undo [`exit_on`].
+    pub fn exit_on_nothing(cwd: &Path) {
+        fs::remove_file(cwd.join("agent-exit-on")).unwrap();
+    }
+
+    /// A raw Terminal whose program exits at once with code 3.
+    pub fn quits_spec(h: &TestHome, cwd: &Path) -> LaunchSpec {
+        LaunchSpec {
+            cwd: cwd.to_string_lossy().into_owned(),
+            shell_mode: Some("raw".into()),
+            shell_command: Some(h.0.script("quits", "exit 3").to_string_lossy().into_owned()),
+            ..Default::default()
+        }
+    }
+
+    /// While it lives the Daemon cannot save its state file: the file is held open without
+    /// sharing, so nothing can be renamed over it (a directory's read-only attribute does
+    /// not stop that on Windows).
+    pub struct SavesBlocked(#[allow(dead_code)] fs::File);
+
+    pub fn block_saves(h: &TestHome) -> SavesBlocked {
+        SavesBlocked(
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(h.paths().state)
+                .expect("the state file"),
+        )
+    }
+}
 
 struct Env {
     c: Client,
@@ -40,8 +481,7 @@ fn env_in(h: TestHome, tweak: impl FnOnce(&mut Config)) -> Env {
     let cwd = h.project("app");
     let fake = Fake::in_dir(&cwd);
     let srv = start(&h, tweak);
-    let mut c = Client::connect(&h.paths().socket);
-    c.hello(range(1, 1));
+    let (c, _) = connect(&h);
     Env {
         c,
         srv,
@@ -110,9 +550,14 @@ impl Env {
         self.fake.launches().last().cloned().expect("a launch")
     }
 
+    /// The pid the Daemon reports for `t` (on Windows its `job-exec` launcher's; the fake
+    /// agent's own pid is `first_agent_pid`).
+    fn pid(&self, t: Uuid) -> u32 {
+        self.info(t).pid.expect("a running Terminal")
+    }
+
     fn info(&self, t: Uuid) -> TerminalInfo {
-        let mut c = Client::connect(&self.h.paths().socket);
-        let (_, list) = c.hello(range(1, 1));
+        let list = connect(&self.h).1;
         list.into_iter().find(|i| i.terminal == t).expect("listed")
     }
 
@@ -142,18 +587,17 @@ impl Env {
         assert!(self.srv.wait_timeout(T).is_some());
         self.srv = start(&self.h, tweak);
         self.fake.wait_pids(n + restored);
-        self.c = Client::connect(&self.h.paths().socket);
-        self.c.hello(range(1, 1));
+        self.c = connect(&self.h).0;
     }
 
     /// The fakes in this Project exit at once when their argv holds `word`.
     fn exit_on(&self, word: &str) {
-        fs::write(
-            self.cwd.join("agent.sh"),
-            format!("case \" $* \" in *\" {word} \"*) exit 2;; esac\n"),
-        )
-        .unwrap();
+        exit_on(&self.cwd, word);
     }
+}
+
+fn res_pid(v: &Value) -> u32 {
+    v["pid"].as_u64().expect("pid") as u32
 }
 
 fn refusal(e: &str) -> Refusal {
@@ -235,8 +679,7 @@ fn open_refuses_managed_parameter_naming_entry() {
 
 impl Env {
     fn info_list(&self) -> Vec<TerminalInfo> {
-        let mut c = Client::connect(&self.h.paths().socket);
-        c.hello(range(1, 1)).1
+        connect(&self.h).1
     }
 }
 
@@ -259,8 +702,15 @@ fn secret_is_refused_without_echo() {
 }
 
 /// A9: a launch through a wrapping shell is refused; a launch prefix is not (on Unix).
+///
+/// Unix only: the rule itself differs. On Windows a launch prefix is refused as well (it
+/// would cross `cmd.exe`), and the wrapping shells are `cmd.exe` and PowerShell; that rule
+/// has its own test, `startup_parameters_refused_for_wrapped_agent_on_windows` in
+/// `tests/windows.rs`.
+#[cfg(unix)]
 #[test]
 fn wrapped_refused_prefix_allowed_on_unix() {
+    use common::sh_spec;
     let mut e = env(|_| {});
     let wrapped = LaunchSpec {
         shell_command: Some("/bin/sh".into()),
@@ -382,7 +832,7 @@ fn relaunch_with_neither_field_refused() {
 fn relaunch_refused_parameter_leaves_process() {
     let mut e = env(|_| {});
     let (t, _) = e.open(with(e.claude(Some(SID)), false, &["--model opus"]));
-    let pid = e.fake.pids()[0];
+    let (pid, agent) = (e.pid(t), first_agent_pid(&e.fake));
     let err =
         e.c.request(&relaunch_msg(
             t,
@@ -395,7 +845,8 @@ fn relaunch_refused_parameter_leaves_process() {
         (r.code, r.entry.as_str()),
         (RefusalCode::Managed, "--session-id x")
     );
-    assert!(alive(pid));
+    // Two witnesses: the process the Daemon reports and the one the fake logged itself.
+    assert!(alive(pid) && alive(agent));
     assert_eq!(e.fake.launches().len(), 1);
     assert_eq!(
         e.info(t).spec.startup_parameters,
@@ -425,8 +876,7 @@ fn relaunch_interrupted_restores_with_parameters() {
     let mut e = env(|c| c.test_hook = Some(hook));
     make_jsonl(&e.h, &e.cwd, SID);
     let (t, _) = e.open(e.claude(Some(SID)));
-    let id = e.c.request_id();
-    e.c.send(&relaunch_msg(t, None, Some(&["--model opus"])), Some(id));
+    send_req(&mut e.c, &relaunch_msg(t, None, Some(&["--model opus"])));
     reached.recv_timeout(T).unwrap();
     assert_eq!(
         e.h.state_json()["terminals"][0]["spec"]["startupParameters"],
@@ -446,8 +896,7 @@ fn relaunch_interrupted_restores_with_parameters() {
     assert_eq!(e.last_argv(), ["--resume", SID, "--model", "opus"]);
     // Review finding 7: closed and opened again, the session has the settings the restored
     // Terminal ran with.
-    e.c = Client::connect(&e.h.paths().socket);
-    e.c.hello(range(1, 1));
+    e.c = connect(&e.h).0;
     e.close(t);
     let (_, argv) = e.open(e.claude(Some(SID)));
     assert_eq!(argv, ["--resume", SID, "--model", "opus"]);
@@ -623,15 +1072,14 @@ fn ended_terminal_relaunch_restarts_and_reattaches() {
         |m| matches!(m, ServerMsg::TermExit { terminal, .. } if *terminal == t),
     );
     // A second Desktop attaches after the exit.
-    let mut late = Client::connect(&e.h.paths().socket);
-    late.hello(range(1, 1));
+    let mut late = connect(&e.h).0;
     late.attach(t);
     late.expect_msg(
         "term.exit",
         |m| matches!(m, ServerMsg::TermExit { terminal, .. } if *terminal == t),
     );
     // And a Mobile.
-    let mut mob = Client::in_process(&e.srv, Role::Mobile);
+    let mut mob = mobile(&e.srv);
     mob.attach(t);
     mob.expect_msg(
         "term.exit",
@@ -643,7 +1091,7 @@ fn ended_terminal_relaunch_restarts_and_reattaches() {
         e.c.request(&relaunch_msg(t, None, Some(&["--model opus"])))
             .unwrap();
     assert_eq!(r["relaunched"], json!(true));
-    let pid = ok_pid(&r);
+    let pid = res_pid(&r);
     e.fake.wait_pids(n + 1);
     assert_eq!(e.last_argv(), ["--resume", SID, "--model", "opus"]);
     for c in [&mut e.c, &mut late, &mut mob] {
@@ -652,7 +1100,7 @@ fn ended_terminal_relaunch_restarts_and_reattaches() {
     }
     let info = e.info(t);
     assert_eq!(info.exit_code, None);
-    assert_eq!(info.pid, Some(pid as u32));
+    assert_eq!(info.pid, Some(pid));
     // The same settings start an ended Terminal again (no no-op for an ended one).
     e.exit_on("--effort");
     let r =
@@ -661,12 +1109,12 @@ fn ended_terminal_relaunch_restarts_and_reattaches() {
     assert_eq!(r["relaunched"], json!(true));
     // Wait on the list, not on a `term.exit`: the first exit may have reached this client
     // twice (broadcast, and again on its attach), so a stale one could match.
-    let second = ok_pid(&r) as u32;
+    let second = res_pid(&r);
     e.c.terminals_where(|l| {
         l.iter()
             .any(|i| i.terminal == t && i.pid == Some(second) && i.exit_code.is_some())
     });
-    fs::remove_file(e.cwd.join("agent.sh")).unwrap();
+    exit_on_nothing(&e.cwd);
     let r =
         e.c.request(&relaunch_msg(t, None, Some(&["--effort high"])))
             .unwrap();
@@ -687,8 +1135,7 @@ fn ended_terminal_relaunch_refused_while_session_runs() {
         meta: None,
     })
     .unwrap();
-    let pid = e.fake.pids()[0];
-    unsafe { libc::kill(pid, libc::SIGKILL) };
+    kill(e.pid(t));
     e.c.terminals_where(|l| l.iter().any(|i| i.terminal == t && i.exit_code.is_some()));
     let (_, _) = e.open(e.claude(Some(SID_B)));
     let n = e.fake.launches().len();
@@ -702,23 +1149,20 @@ fn ended_terminal_relaunch_refused_while_session_runs() {
 /// saved; the state directory fails only from the signal on.)
 #[test]
 fn relaunch_save_failure_is_reported() {
-    use std::os::unix::fs::PermissionsExt;
     let (reached, release, hook) = gate_hook(xshelld::server::TestPoint::Signalled);
     let mut e = env(|c| c.test_hook = Some(hook));
     make_jsonl(&e.h, &e.cwd, SID);
     let (t, _) = e.open(e.claude(Some(SID)));
-    let dir = e.h.paths().state.parent().unwrap().to_path_buf();
     let n = e.fake.pids().len();
-    let id = e.c.request_id();
-    e.c.send(&relaunch_msg(t, None, Some(&["--model opus"])), Some(id));
+    let id = send_req(&mut e.c, &relaunch_msg(t, None, Some(&["--model opus"])));
     reached.recv_timeout(T).unwrap();
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let blocked = block_saves(&e.h);
     release.send(()).unwrap();
     let m = e.c.expect_msg(
         "the relaunch reply",
         |m| matches!(m, ServerMsg::Res(r) if r.id == id),
     );
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    drop(blocked);
     let err = format!("{m:?}");
     assert!(err.contains("relaunched (pid "), "{err}");
     e.fake.wait_pids(n + 1);
@@ -729,16 +1173,14 @@ fn relaunch_save_failure_is_reported() {
 /// refused, and the Terminal stays listed.
 #[test]
 fn close_of_ended_terminal_refused_when_not_saved() {
-    use std::os::unix::fs::PermissionsExt;
     let mut e = env(|_| {});
-    let quits = e.h.script("quits", "exit 3");
     let t = Uuid::new_v4();
-    e.c.open(t, raw_spec(&e.cwd, &quits));
+    e.c.request(&open_msg(t, quits_spec(&e.h, &e.cwd)))
+        .expect("open");
     e.c.terminals_where(|l| l.iter().any(|i| i.terminal == t && i.exit_code.is_some()));
-    let dir = e.h.paths().state.parent().unwrap().to_path_buf();
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let blocked = block_saves(&e.h);
     let r = e.c.request(&ClientMsg::TermClose { terminal: t });
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    drop(blocked);
     assert!(r.is_err(), "{r:?}");
     assert!(e.info_list().iter().any(|i| i.terminal == t));
     e.close(t);
@@ -799,21 +1241,23 @@ fn close_refused_while_frozen() {
 fn accepted_close_survives_a_restart() {
     let mut e = env(|c| c.kill_grace = Duration::from_secs(3));
     let (t, _) = e.open(e.claude(Some(SID)));
-    let pid = e.fake.pids()[0];
+    let pid = first_agent_pid(&e.fake);
     e.c.request(&ClientMsg::TermClose { terminal: t }).unwrap();
     // The fake ignores the hangup: it still runs, and the state file names the intent.
     assert!(alive(pid));
     let st = e.h.state_json();
     assert_eq!(st["terminals"][0]["closing"], json!(true), "{st}");
     // A crash now: the next start finds the record with its intent.
+    // Limit: the shutdown below ends the process itself, so this does not show that the
+    // restart cleans up a process a real crash leaves running.
     let saved = fs::read(e.h.paths().state).unwrap();
     e.srv.stopper().shutdown();
     assert!(e.srv.wait_timeout(T).is_some());
     fs::write(e.h.paths().state, saved).unwrap();
     let n = e.fake.launches().len();
     e.srv = start(&e.h, |_| {});
-    e.c = Client::connect(&e.h.paths().socket);
-    let (_, list) = e.c.hello(range(1, 1));
+    let (c, list) = connect(&e.h);
+    e.c = c;
     assert!(list.is_empty(), "{list:?}");
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(
@@ -826,6 +1270,11 @@ fn accepted_close_survives_a_restart() {
 
 /// Review finding 8: an open whose save was put in place but not confirmed durable keeps the
 /// Terminal listed and says so; it is never reported as failed.
+///
+/// Unix only: "put in place but not confirmed durable" is a failed sync of the state
+/// directory after the rename. Windows has no directory sync, so a save there is never
+/// uncertain and `TestPoint::StateDirectorySync` is never reached.
+#[cfg(unix)]
 #[test]
 fn open_with_uncertain_save_stays_listed() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -948,12 +1397,10 @@ fn link_during_relaunch_stores_the_pending_settings_for_the_new_session() {
     make_jsonl(&e.h, &e.cwd, SID);
     make_jsonl(&e.h, &e.cwd, SID_B);
     let (t, _) = e.open(with(e.claude(Some(SID)), false, &["--model opus"]));
-    let id = e.c.request_id();
-    e.c.send(&relaunch_msg(t, None, Some(&["--effort high"])), Some(id));
+    send_req(&mut e.c, &relaunch_msg(t, None, Some(&["--effort high"])));
     reached.recv_timeout(T).unwrap();
     // A Desktop links the Terminal to B while the old process is being ended.
-    let mut d2 = Client::connect(&e.h.paths().socket);
-    d2.hello(range(1, 1));
+    let mut d2 = connect(&e.h).0;
     d2.request(&ClientMsg::TermUpdate {
         terminal: t,
         session_id: Some(SID_B.into()),
@@ -978,8 +1425,7 @@ fn link_during_relaunch_stores_the_pending_settings_for_the_new_session() {
     e.srv = start(&e.h, |_| {});
     e.fake.wait_pids(n + 1);
     assert_eq!(e.last_argv(), ["--resume", SID_B, "--effort", "high"]);
-    e.c = Client::connect(&e.h.paths().socket);
-    e.c.hello(range(1, 1));
+    e.c = connect(&e.h).0;
     e.close(t);
     let (_, argv) = e.open(e.claude(Some(SID_B)));
     assert_eq!(argv, ["--resume", SID_B, "--effort", "high"]);
@@ -989,22 +1435,21 @@ fn link_during_relaunch_stores_the_pending_settings_for_the_new_session() {
 /// signalled and nothing starts.
 #[test]
 fn relaunch_whose_intent_cannot_be_saved_fails_before_signalling() {
-    use std::os::unix::fs::PermissionsExt;
     let mut e = env(|_| {});
     make_jsonl(&e.h, &e.cwd, SID);
     let (t, _) = e.open(e.claude(Some(SID)));
-    let pid = e.fake.pids()[0];
-    let dir = e.h.paths().state.parent().unwrap().to_path_buf();
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let (pid, agent) = (e.pid(t), first_agent_pid(&e.fake));
+    let blocked = block_saves(&e.h);
     let err =
         e.c.request(&relaunch_msg(t, None, Some(&["--model opus"])))
             .unwrap_err();
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    drop(blocked);
     assert!(err.starts_with("cannot save the relaunch: "), "{err}");
     std::thread::sleep(Duration::from_millis(500));
-    assert!(alive(pid));
+    // Two witnesses: the process the Daemon reports and the one the fake logged itself.
+    assert!(alive(pid) && alive(agent));
     assert_eq!(e.fake.launches().len(), 1);
-    assert_eq!(e.info(t).pid, Some(pid as u32));
+    assert_eq!(e.info(t).pid, Some(pid));
     assert_eq!(e.info(t).spec.startup_parameters, None);
 }
 
@@ -1082,6 +1527,9 @@ fn unresolved_closed_record_stays_until_confirmed_gone() {
 
 /// Re-review finding 4: a Close whose save was put in place but not confirmed durable is a
 /// success: the process is signalled and the Close is in the state file.
+///
+/// Unix only, as `open_with_uncertain_save_stays_listed`: no directory sync on Windows.
+#[cfg(unix)]
 #[test]
 fn close_with_uncertain_save_succeeds() {
     use std::sync::atomic::{AtomicBool, Ordering};
