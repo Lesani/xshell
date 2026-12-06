@@ -22,7 +22,8 @@
         "center": true,
         "decorations": false,
         "transparent": false,
-        "dragDropEnabled": false
+        "dragDropEnabled": false,
+        "zoomHotkeysEnabled": false
       }
     ],
     "security": {

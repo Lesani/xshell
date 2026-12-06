@@ -31,7 +31,7 @@ vi.mock("@xterm/xterm", () => ({ Terminal: class {
   options = {}; unicode = { activeVersion: "" }; parser = { registerOscHandler: vi.fn() };
   cols = 80; rows = 24; dispose = vi.fn();
   constructor() { native.xterms++; }
-  open() {} loadAddon() {} focus() {} write() {} attachCustomKeyEventHandler() {}
+  open() {} loadAddon() {} focus() {} write() {} attachCustomKeyEventHandler() {} attachCustomWheelEventHandler() {}
 } }));
 vi.mock("@xterm/addon-fit", () => ({ FitAddon: class { fit() {} } }));
 vi.mock("@xterm/addon-web-links", () => ({ WebLinksAddon: class {} }));

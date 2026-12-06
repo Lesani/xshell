@@ -819,6 +819,231 @@ mod tls_provider_tests {
     }
 }
 
+/// A touch event as the pinch filter sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum TouchPhase {
+    Begin,
+    Update,
+    End,
+}
+
+/// A touch contact: the GDK device and the sequence on it (two seats may reuse an id).
+type TouchContact = (usize, usize);
+
+/// No touch event for this long and a new touch starts from a clean state: an end that went
+/// elsewhere (a grab, a removed device) never blocks one-finger input for longer.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const TOUCH_STALE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Keeps a touchscreen pinch from WebKitGTK's zoom gesture (#139). A touch sequence that
+/// begins while another one of the same device is down is a second finger: all its events
+/// are dropped. The gesture then never has two points, while taps, drags and one-finger
+/// scrolling pass. `reset` forgets everything (grab broken, unmap, focus out).
+#[derive(Default)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct TouchPinchFilter {
+    down: std::collections::HashSet<TouchContact>,
+    dropped: std::collections::HashSet<TouchContact>,
+    last: Option<std::time::Instant>,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl TouchPinchFilter {
+    /// Whether this event of touch contact `c` must be dropped.
+    fn drop_event(&mut self, phase: TouchPhase, c: TouchContact, now: std::time::Instant) -> bool {
+        let stale = self
+            .last
+            .is_none_or(|t| now.saturating_duration_since(t) >= TOUCH_STALE);
+        self.last = Some(now);
+        match phase {
+            TouchPhase::Begin => {
+                if stale {
+                    self.reset();
+                    self.last = Some(now);
+                }
+                let second = self.down.iter().any(|&(device, _)| device == c.0);
+                self.down.insert(c);
+                if second {
+                    self.dropped.insert(c);
+                }
+                second
+            }
+            TouchPhase::Update => self.dropped.contains(&c),
+            TouchPhase::End => {
+                self.down.remove(&c);
+                self.dropped.remove(&c)
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.down.clear();
+        self.dropped.clear();
+        self.last = None;
+    }
+}
+
+/// The page never zooms; only a Tab's font size does (#139, Z1). The config already keeps
+/// `zoomHotkeysEnabled` off: on Windows wry then sets WebView2's `IsZoomControlEnabled` and
+/// `IsPinchZoomEnabled` to false, and on Linux and macOS tauri injects no zoom-key script.
+/// What is left is the pinch, which each webview handles natively:
+/// - Linux: WebKitGTK has no setting for it, and CSS `touch-action` does not stop it. Its
+///   `GtkGestureZoom` on the webview (GTK 3, bubble phase) magnifies the page on
+///   `GDK_TOUCHPAD_PINCH` and on two touchscreen sequences. The webview's `event` signal
+///   runs before bubble-phase gestures; its handler drops every touchpad pinch and every
+///   second touch finger, so the gesture never sees a pinch.
+/// - macOS: WKWebView magnifies when `allowsMagnification` is set. Its default is off; it is
+///   set off here so that nothing else can turn it on unnoticed.
+fn disable_page_zoom(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    #[cfg(target_os = "linux")]
+    window.with_webview(|webview| {
+        use gtk::gdk::EventType;
+        use gtk::glib::translate::ToGlibPtr as _;
+        use gtk::prelude::WidgetExt as _;
+        let filter = std::rc::Rc::new(std::cell::RefCell::new(TouchPinchFilter::default()));
+        let view = webview.inner();
+        let f = filter.clone();
+        view.connect_event(move |_, event| {
+            let phase = match event.event_type() {
+                EventType::TouchpadPinch => return gtk::glib::Propagation::Stop,
+                // A grab ended: touch ends may have gone elsewhere.
+                EventType::GrabBroken => {
+                    f.borrow_mut().reset();
+                    return gtk::glib::Propagation::Proceed;
+                }
+                EventType::TouchBegin => TouchPhase::Begin,
+                EventType::TouchUpdate => TouchPhase::Update,
+                EventType::TouchEnd | EventType::TouchCancel => TouchPhase::End,
+                _ => return gtk::glib::Propagation::Proceed,
+            };
+            // GDK and GTK's gestures tell contacts apart by device and sequence pointer.
+            let device = event.device().map_or(0, |d| {
+                let raw: *mut gtk::gdk::ffi::GdkDevice = d.to_glib_none().0;
+                raw as usize
+            });
+            let seq = event.event_sequence().map_or(0, |s| {
+                let raw: *mut gtk::gdk::ffi::GdkEventSequence = s.to_glib_none().0;
+                raw as usize
+            });
+            let now = std::time::Instant::now();
+            if f.borrow_mut().drop_event(phase, (device, seq), now) {
+                gtk::glib::Propagation::Stop
+            } else {
+                gtk::glib::Propagation::Proceed
+            }
+        });
+        let f = filter.clone();
+        view.connect_unmap(move |_| f.borrow_mut().reset());
+        let f = filter;
+        view.connect_focus_out_event(move |_, _| {
+            f.borrow_mut().reset();
+            gtk::glib::Propagation::Proceed
+        });
+    })?;
+    #[cfg(target_os = "macos")]
+    window.with_webview(|webview| {
+        let view = webview.inner().cast::<objc2::runtime::AnyObject>();
+        if !view.is_null() {
+            // SAFETY: `inner()` is the live WKWebView of this window; the call runs on the
+            // main thread, where `with_webview` runs its closure.
+            unsafe {
+                let _: () = objc2::msg_send![&*view, setAllowsMagnification: false];
+            }
+        }
+    })?;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = window;
+    Ok(())
+}
+
+#[cfg(test)]
+mod touch_pinch_filter_tests {
+    use super::{TouchPhase::*, TouchPinchFilter, TOUCH_STALE};
+    use std::time::{Duration, Instant};
+
+    const A: usize = 1; // device A
+    const B: usize = 2; // device B
+
+    #[test]
+    fn one_finger_passes() {
+        let (mut f, t) = (TouchPinchFilter::default(), Instant::now());
+        assert!(!f.drop_event(Begin, (A, 1), t));
+        assert!(!f.drop_event(Update, (A, 1), t));
+        assert!(!f.drop_event(End, (A, 1), t));
+        assert!(!f.drop_event(Begin, (A, 2), t));
+        assert!(!f.drop_event(End, (A, 2), t));
+    }
+
+    #[test]
+    fn a_second_finger_is_dropped_until_it_lifts() {
+        let (mut f, t) = (TouchPinchFilter::default(), Instant::now());
+        assert!(!f.drop_event(Begin, (A, 1), t));
+        assert!(f.drop_event(Begin, (A, 2), t));
+        assert!(!f.drop_event(Update, (A, 1), t));
+        assert!(f.drop_event(Update, (A, 2), t));
+        assert!(f.drop_event(End, (A, 2), t));
+        assert!(!f.drop_event(Update, (A, 1), t));
+        assert!(!f.drop_event(End, (A, 1), t));
+    }
+
+    #[test]
+    fn the_second_finger_stays_dropped_after_the_first_lifts() {
+        let (mut f, t) = (TouchPinchFilter::default(), Instant::now());
+        f.drop_event(Begin, (A, 1), t);
+        assert!(f.drop_event(Begin, (A, 2), t));
+        assert!(!f.drop_event(End, (A, 1), t));
+        assert!(f.drop_event(Update, (A, 2), t));
+        assert!(f.drop_event(End, (A, 2), t));
+        assert!(!f.drop_event(Begin, (A, 3), t));
+    }
+
+    #[test]
+    fn devices_are_apart_even_with_the_same_sequence_id() {
+        let (mut f, t) = (TouchPinchFilter::default(), Instant::now());
+        assert!(!f.drop_event(Begin, (A, 1), t));
+        // Device B's first finger, same id: a first finger of its own.
+        assert!(!f.drop_event(Begin, (B, 1), t));
+        assert!(f.drop_event(Begin, (B, 2), t));
+        // B's contacts ending does not erase A's live one: A's next finger is still second.
+        assert!(!f.drop_event(End, (B, 1), t));
+        assert!(f.drop_event(End, (B, 2), t));
+        assert!(f.drop_event(Begin, (A, 2), t));
+    }
+
+    #[test]
+    fn a_lost_end_is_forgotten_after_a_quiet_spell() {
+        let (mut f, t) = (TouchPinchFilter::default(), Instant::now());
+        f.drop_event(Begin, (A, 1), t);
+        f.drop_event(Begin, (A, 2), t);
+        f.drop_event(End, (A, 1), t);
+        // (A, 2)'s end went elsewhere. Soon after, a new finger still counts as second ...
+        assert!(f.drop_event(Begin, (A, 3), t + Duration::from_millis(500)));
+        f.drop_event(End, (A, 3), t + Duration::from_millis(600));
+        // ... but after a quiet spell one-finger input passes again.
+        let later = t + Duration::from_millis(600) + TOUCH_STALE;
+        assert!(!f.drop_event(Begin, (A, 4), later));
+        assert!(!f.drop_event(Update, (A, 4), later));
+    }
+
+    #[test]
+    fn reset_forgets_everything() {
+        let (mut f, t) = (TouchPinchFilter::default(), Instant::now());
+        f.drop_event(Begin, (A, 1), t);
+        f.drop_event(Begin, (A, 2), t);
+        f.reset();
+        assert!(!f.drop_event(Begin, (A, 3), t));
+        assert!(!f.drop_event(Update, (A, 2), t));
+    }
+
+    #[test]
+    fn unknown_contacts_pass() {
+        let (mut f, t) = (TouchPinchFilter::default(), Instant::now());
+        assert!(!f.drop_event(Update, (A, 9), t));
+        assert!(!f.drop_event(End, (A, 9), t));
+    }
+}
+
 pub fn run() {
     install_tls_provider();
     xshell_core::files::cleanup_old_dropped_files(&ctx());
@@ -874,9 +1099,10 @@ pub fn run() {
                 .first()
                 .ok_or("tauri.conf.json defines no window")?
                 .clone();
-            tauri::WebviewWindowBuilder::from_config(app.handle(), &main)?
+            let window = tauri::WebviewWindowBuilder::from_config(app.handle(), &main)?
                 .enable_clipboard_access()
                 .build()?;
+            disable_page_zoom(&window)?;
             Ok(())
         })
         // A GUI Device Code dies when its window loses focus (#87, BINDING AMENDMENT 3:

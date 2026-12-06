@@ -28,7 +28,7 @@ vi.mock("./lib/fonts", () => ({ detectMonoFontFamily: () => "monospace", ensureM
 vi.mock("@xterm/xterm", () => ({ Terminal: class {
   options = {}; unicode = { activeVersion: "" }; parser = { registerOscHandler: vi.fn() };
   cols = 80; rows = 24; dispose = vi.fn();
-  open() {} loadAddon() {} focus() {} write(d: unknown) { native.written.push(typeof d === "string" ? d : ""); } attachCustomKeyEventHandler() {} onData() { return { dispose() {} }; } onResize() { return { dispose() {} }; }
+  open() {} loadAddon() {} focus() {} write(d: unknown) { native.written.push(typeof d === "string" ? d : ""); } attachCustomKeyEventHandler() {} attachCustomWheelEventHandler() {} onData() { return { dispose() {} }; } onResize() { return { dispose() {} }; }
 } }));
 vi.mock("@xterm/addon-fit", () => ({ FitAddon: class { fit() {} } }));
 vi.mock("@xterm/addon-web-links", () => ({ WebLinksAddon: class {} }));

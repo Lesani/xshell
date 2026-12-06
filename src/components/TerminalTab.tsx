@@ -35,6 +35,7 @@ import { AGENTS } from "../agents";
 import type { ThemeMode } from "./SettingsView";
 import { handlePiShiftEnter } from "./piInput";
 import { activateLink, oscLinkHandler } from "../lib/terminalLinks";
+import { isPinchWheel } from "../tabs/pageZoom";
 
 // window.open() is blocked/no-ops in the Tauri WebView2 host — every other external link in
 // the app (SettingsView) goes through this Rust-side command instead, which
@@ -511,13 +512,26 @@ export function TerminalTab({ tab, observedCompletionId, isActive, windowForegro
       return true;
     });
 
-    // Ctrl+wheel zoom — natural in editors/terminals.
-    const onWheel = (ev: WheelEvent) => {
-      if (!ev.ctrlKey) return;
+    // Ctrl+wheel zoom — natural in editors/terminals. xterm asks this handler before it
+    // scrolls, sends arrow keys (alternate screen) or a mouse report, so a Ctrl+wheel never
+    // reaches the program. A touchpad pinch that arrives as Ctrl+wheel with no Ctrl key down
+    // changes nothing (#139, Z3).
+    const zoomWheel = (ev: WheelEvent) => {
       ev.preventDefault();
-      applyFontSize(fontSizeRef.current + (ev.deltaY < 0 ? 1 : -1));
+      if (!isPinchWheel(ev)) applyFontSize(fontSizeRef.current + (ev.deltaY < 0 ? 1 : -1));
     };
-    containerRef.current.addEventListener("wheel", onWheel, { passive: false });
+    term.attachCustomWheelEventHandler((ev) => {
+      if (!ev.ctrlKey) return true;
+      zoomWheel(ev);
+      return false;
+    });
+    // The bands around a followed grid belong to the container, not to xterm: a Ctrl+wheel
+    // there zooms too. Inside xterm the handler above already did it; plain wheels pass.
+    const onContainerWheel = (ev: WheelEvent) => {
+      if (!ev.ctrlKey || (ev.target instanceof Node && term.element?.contains(ev.target))) return;
+      zoomWheel(ev);
+    };
+    containerRef.current.addEventListener("wheel", onContainerWheel, { passive: false });
 
     // Restore persisted zoom for this tab, then kick off fit + backend spawn.
     // Critical: wait until the container has non-zero, settled dimensions before fitting,
@@ -932,7 +946,7 @@ export function TerminalTab({ tab, observedCompletionId, isActive, windowForegro
       claimSizeRef.current = () => {};
       if (settleTimer) window.clearTimeout(settleTimer);
       containerEl?.removeEventListener("contextmenu", onContextMenu);
-      containerEl?.removeEventListener("wheel", onWheel);
+      containerEl?.removeEventListener("wheel", onContainerWheel);
       abort.abort();
       offReattach?.();
       offUsable?.();

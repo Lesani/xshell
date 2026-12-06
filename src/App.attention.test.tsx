@@ -26,6 +26,7 @@ vi.mock("@xterm/xterm", () => ({ Terminal: class {
   keyHandler?: (e: KeyboardEvent) => boolean;
   open(el: HTMLElement) { this.el = el; } loadAddon() {} focus() {} write() {}
   attachCustomKeyEventHandler(cb: (e: KeyboardEvent) => boolean) { this.keyHandler = cb; }
+  attachCustomWheelEventHandler() {}
   // Installed xterm synchronously emits its complete generated bracketed-paste frame.
   paste(text: string) { this.onInput?.(`\u001b[200~${text}\u001b[201~`); }
   onData(cb: (data: string) => void) { this.onInput = cb; return { dispose() {} }; }

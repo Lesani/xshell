@@ -29,7 +29,7 @@ vi.mock("@xterm/xterm", () => ({ Terminal: class {
   options = {}; unicode = { activeVersion: "" }; parser = { registerOscHandler: vi.fn() };
   cols = 80; rows = 24; dispose = vi.fn(); onInput?: (data: string) => void;
   constructor() { xterms.push(this); }
-  open() {} loadAddon() {} focus() {} write() {} attachCustomKeyEventHandler() {}
+  open() {} loadAddon() {} focus() {} write() {} attachCustomKeyEventHandler() {} attachCustomWheelEventHandler() {}
   onData(cb: (data: string) => void) { this.onInput = cb; return { dispose() {} }; }
   onResize() { return { dispose() {} }; }
 } }));
