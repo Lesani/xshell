@@ -110,16 +110,17 @@ describe("registry", () => {
     r._dispose();
   });
 
-  it("a Host on another build is usable (#49)", async () => {
+  it("a Host on another build is plain connected; an older backend's build-differs is read as connected (D21)", async () => {
     invoke.mockImplementation(async (cmd: string) => (cmd === "hosts_status" ? [] : cmd === "host_call" ? { installed: true } : undefined));
-    expect(isUsableStatus(status("build-differs"))).toBe(true);
+    expect(isUsableStatus(status("connected"))).toBe(true);
     expect(isUsableStatus(status("offline"))).toBe(false);
     const r = new HostRegistry();
     await r.init([cfg]);
     const w = r.waitUsable(H);
-    handlers["hosts:status"]({ payload: status("build-differs") });
+    handlers["hosts:status"]({ payload: { ...status("connected"), status: "build-differs", updateAction: "replace" } });
     await expect(w).resolves.toBeUndefined();
     expect(r.isUsable(H)).toBe(true);
+    expect(r.getStatus(H)).toMatchObject({ status: "connected", updateAction: null });
     r._dispose();
   });
 

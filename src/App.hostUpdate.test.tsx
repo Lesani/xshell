@@ -23,7 +23,6 @@ vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({ setAlwaysOnTop: async () => {} }),
 }));
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: async () => "1.5.0" }));
-vi.mock("@tauri-apps/plugin-updater", () => ({ check: async () => null }));
 vi.mock("@tauri-apps/plugin-store", () => ({ load: vi.fn() }));
 vi.mock("./components/TerminalTab", () => ({
   TerminalTab: () => null,
@@ -38,10 +37,10 @@ const projectB: ProjectInfo = { name: "ProjectB", path: "/projects/b", encoded_n
 const localProject: ProjectInfo = { name: "LocalProject", path: "/projects/local", encoded_name: "-projects-local", session_count: 0, last_active: "" };
 const localTab: Tab = { id: "local-tab", type: "terminal", title: "Local Terminal", sessionId: "local-session", projectPath: localProject.path, projectName: localProject.name };
 const eligibleStatus = (host: string): HostStatus => ({
-  host, status: "build-differs", phase: null, lastError: null, errorHint: null,
+  host, status: "upgrade-pending", phase: null, lastError: null, errorHint: null,
   daemonVersion: "1.5.0", desktopVersion: "1.5.0", protocol: 1,
   os: "linux", arch: "x86_64", incompatibleReason: null, nextRetryAt: null, sinceMs: 1,
-  configGeneration: 2, linkGeneration: 3, updateAction: "replace", updateUnavailable: null,
+  configGeneration: 2, linkGeneration: 3, updateAction: "update", updateUnavailable: null,
   daemonBuild: { commit: "3b9c9a89c10e", dirty: null, time: 1 },
   desktopBuild: { commit: "7ab4537a9baf", dirty: null, time: 2 },
 });
@@ -76,7 +75,7 @@ const order = () => rows().map(r => [hostA, hostB].find(h => r.getAttribute("dat
 function expectOffer(host: HostConfig) {
   const row = rowOf(host);
   expect.soft(row?.textContent ?? "", `${host.name} row in the Update Notice`).toContain(host.name);
-  expect.soft(row?.querySelector("[data-update-action]")?.textContent ?? "", `${host.name} replacement action`).toBe("Use this Desktop’s build");
+  expect.soft(row?.querySelector("[data-update-action]")?.textContent ?? "", `${host.name} update action`).toBe("Update");
 }
 it("shows one Update Notice for every eligible Remote Host on Home, Settings and every Tab, in configured order, without Desktop-owned machines", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -119,7 +118,7 @@ it("shows one Update Notice for every eligible Remote Host on Home, Settings and
       case "hosts_configure": return;
       case "hosts_status": return snapshots;
       case "app_build": return { version: "1.5.0", build: eligibleStatus(hostA.id).desktopBuild };
-      case "app_updates_enabled": return true;
+      case "desktop_update_state": return null; // no Desktop update on offer (as on an older backend)
       case "list_claude_projects": return [host === hostA.id ? projectA : host === hostB.id ? projectB : localProject];
       case "list_pi_projects":
       case "get_all_recent_sessions":
@@ -139,8 +138,8 @@ it("shows one Update Notice for every eligible Remote Host on Home, Settings and
   root = createRoot(container);
   await act(async () => { root!.render(<App />); });
   expect(container.querySelector(".app-loading-overlay")).toBeNull();
-  expect(registry.getStatus(hostA.id)?.updateAction).toBe("replace");
-  expect(registry.getStatus(hostB.id)?.updateAction).toBe("replace");
+  expect(registry.getStatus(hostA.id)?.updateAction).toBe("update");
+  expect(registry.getStatus(hostB.id)?.updateAction).toBe("update");
 
   // Global Home: no Host context, yet every eligible Remote Host is counted. Collapsed first.
   expect(container.querySelector(".host-update-banner")).toBeNull();
@@ -183,7 +182,7 @@ it("shows one Update Notice for every eligible Remote Host on Home, Settings and
 
   // A Desktop-owned machine has no Update button: it leaves the notice (the other remains,
   // now in the single form) and never opens a confirmation.
-  for (const status of ["build-differs", "incompatible", "reconnecting"] as const) {
+  for (const status of ["upgrade-pending", "incompatible", "reconnecting"] as const) {
     await act(async () => { registry.applyStatus({ ...eligibleStatus(hostA.id), status, updateUnavailable: "desktop-owned" }); });
     expect(rowOf(hostA)).toBeNull();
     expect(order()).toEqual([hostB.name]);
@@ -204,7 +203,7 @@ it("shows one Update Notice for every eligible Remote Host on Home, Settings and
   expect(hostsTab).toBeDefined();
   await act(async () => { hostsTab!.click(); });
   const row = [...container.querySelectorAll(".host-row")].find(r => r.textContent?.includes(hostA.name));
-  expect.soft(row?.textContent).toContain(`Update xshell on ${hostA.name}. xshell there manages terminals, so this update must be made on that machine.`);
+  expect.soft(row?.textContent).toContain(`${hostA.name} runs an older xshell that cannot be updated from here.`);
   expect.soft(row?.textContent).toContain("reconnected after the update");
   expect.soft(row?.textContent).not.toContain(legacyRefusal);
   expect.soft(row?.querySelector(".host-update-action button")).toBeNull();

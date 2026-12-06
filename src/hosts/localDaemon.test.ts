@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { StrictMode, createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { confirmAgainCount, controls, errorCode, initialState, trackMounted, localDaemonLine, otherBuildNote, persistentVisible, reduce, replaceConfirm, startsSwitch, startsUpgrade, switchConfirm, switchErrorText, upgradeConfirm, type Action, type State } from "./localDaemon";
+import { confirmAgainCount, controls, errorCode, initialState, trackMounted, localDaemonLine, otherBuildNote, persistentVisible, reduce, startsSwitch, startsUpgrade, switchConfirm, switchErrorText, upgradeConfirm, type Action, type State } from "./localDaemon";
 import type { BuildId } from "../buildId";
 import type { LocalPersistentInfo } from "./localHost";
 import { LocalDaemonSection, LocalDaemonView } from "../components/LocalDaemonSettings";
@@ -72,38 +72,15 @@ describe("localDaemon", () => {
     expect(localDaemonLine(status({ daemonBuild: null }), "gui-bound")).toBe("Terminal setup 1.5.0 (unknown build) · ends with xshell");
   });
 
-  it("replace (#49): offered for a Persistent Daemon of another build, through the upgrade phases", () => {
-    const differs = status({ status: "build-differs", daemonBuild: null, desktopBuild: ours });
-    expect(controls(initialState, on, differs, []).showReplace).toBe(true);
-    expect(controls(initialState, on, differs, []).showUpgrade).toBe(false);
-    expect(controls(initialState, off, differs, []).showReplace).toBe(false);
-    // A GUI-bound Daemon of another build: no action, only the note.
-    expect(controls(initialState, { ...on, running: "gui-bound" }, differs, []).showReplace).toBe(false);
-    expect(controls(initialState, on, status(), []).showReplace).toBe(false);
-    const asked = run([{ type: "replace", terminals: 2, build: "85ee920a1b2c" }]);
-    expect(asked.phase).toEqual({ kind: "confirm-upgrade", confirm: replaceConfirm(2, "85ee920a1b2c"), replace: true });
-    expect(reduce(asked, { type: "cancel" }).phase.kind).toBe("idle");
-    const up = reduce(asked, { type: "confirm" });
-    expect(up.phase).toEqual({ kind: "upgrading", replace: true });
-    expect(startsUpgrade(asked, up)).toBe(true);
-    const c = controls(up, on, differs, []);
-    expect(c.replaceBusy).toBe(true);
-    expect(c.upgradeBusy).toBe(false);
+  it("a same-version build difference offers no Replace: the Daemon is replaced automatically (D21)", () => {
+    const connected = status({ status: "connected", daemonBuild: other, desktopBuild: ours });
+    const c = controls(initialState, on, connected, []);
+    expect(c).not.toHaveProperty("showReplace");
     expect(c.showUpgrade).toBe(false);
-    expect(c.disabled).toBe(true);
-    expect(reduce(up, { type: "upgraded" }).phase.kind).toBe("idle");
-    expect(reduce(up, { type: "failed", error: "e" })).toEqual({ phase: { kind: "idle" }, error: "e" });
-    // The Host's replacement in progress keeps the button busy.
-    expect(controls(initialState, on, { ...differs, phase: "upgrading" }, []).replaceBusy).toBe(true);
-    // Busy elsewhere: ignored.
-    expect(reduce(up, { type: "replace", terminals: 0, build: "x" })).toBe(up);
-  });
-
-  it("replace confirmation names this computer and the build", () => {
-    const c = replaceConfirm(3, "85ee920a1b2c");
-    expect(c.title).toBe("Replace host setup?");
-    expect(c.body).toBe("Replacing xshell on this computer with build 85ee920a1b2c restarts all 3 terminals there, including those used by other Desktops. Agent sessions resume; shells start fresh in the same directory. Desktops on other builds will offer to switch back.");
-    expect(c.confirm).toBe("Replace");
+    // An older backend's "build-differs" is read as connected before it gets here; asked
+    // directly it offers nothing either.
+    expect(controls(initialState, on, status({ status: "build-differs" as never }), []).showUpgrade).toBe(false);
+    expect(() => reduce(initialState, { type: "replace" } as never)).not.toThrow();
   });
 
   it("another app's GUI-bound Daemon of another build: the quit note only", () => {
@@ -265,15 +242,12 @@ describe("LocalDaemonView", () => {
     expect(html).not.toContain("Switching…");
   });
 
-  it("build differs: the chip, the version (never a build hash) in the line, and Replace (#49)", () => {
-    const html = render(initialState, on, status({ status: "build-differs", daemonBuild: null, desktopBuild: ours }));
-    expect(html).toContain("Different build");
+  it("a build difference shows no chip and no Replace (D21)", () => {
+    const html = render(initialState, on, status({ status: "connected", daemonBuild: null, desktopBuild: ours }));
+    expect(html).not.toContain("Different build");
     expect(html).toContain("Terminal setup 1.5.0 · keeps running");
     expect(html).not.toContain("unknown build");
-    expect(html).toContain("Replace with Desktop’s build");
-    expect(html).not.toContain("Upgrade now");
-    const busy = render({ phase: { kind: "upgrading", replace: true }, error: null }, on, status({ status: "build-differs", daemonBuild: null, desktopBuild: ours }));
-    expect(busy).toContain("Replacing…");
+    expect(html).not.toContain("Replace with");
   });
 
   it("another app on another build: the note, no action", () => {
@@ -281,14 +255,6 @@ describe("LocalDaemonView", () => {
     expect(html).toContain("Another xshell app using 1.5.0 runs this computer’s terminals.");
     expect(html).not.toContain("000000000000");
     expect(html).not.toContain("Replace with");
-  });
-
-  it("C4: after a replacement that did not take, Replace stays offered", () => {
-    const c4 = "xshelld 1.5.0 (unknown build) is still running after replacement; expected 1.5.0 (85ee920a1b2c). Try Replace again. If this repeats, quit other xshell apps using this host.";
-    const st = status({ status: "build-differs", daemonBuild: null, desktopBuild: ours, lastError: c4 });
-    const html = render(run([{ type: "replace", terminals: 0, build: "85ee920a1b2c" }, { type: "confirm" }, { type: "upgraded" }]), on, st);
-    expect(html).toContain("Replace with Desktop’s build");
-    expect(html).not.toContain("Replacing…");
   });
 
   it("without persistence (Windows): no switch or Replace", () => {

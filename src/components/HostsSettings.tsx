@@ -209,8 +209,8 @@ function HostRow({ host, onEdit, onRemove, now, ring, onAddedToRing, stays }: { 
   const [test, setTest] = useState<TestState>({ busy: false, text: null, ok: false });
   const [details, setDetails] = useState(false);
   const hint = hintText(status?.errorHint, host.sshTarget);
-  // A usable Host still shows why an upgrade or a replacement did not take (it can be retried).
-  const showError = !!status?.lastError && status.errorHint !== "update-failed" && (!usable || status.status === "build-differs" || status.status === "upgrade-pending");
+  // A usable Host still shows why an upgrade did not take (it can be retried).
+  const showError = !!status?.lastError && status.errorHint !== "update-failed" && (!usable || status.status === "upgrade-pending");
   const firstLine = status?.lastError?.split("\n").find(l => l.trim()) ?? "";
 
   const testNow = async () => {
@@ -244,7 +244,7 @@ function HostRow({ host, onEdit, onRemove, now, ring, onAddedToRing, stays }: { 
 
       <div className="host-row-info">
         {status?.daemonVersion && <span>{status.daemonBuild === undefined ? fmt("hosts.row.daemonVersion", { v: status.daemonVersion }) : fmt("hosts.row.daemonVersionBuild", { v: status.daemonVersion, build: buildText(status.daemonBuild) })}</span>}
-        {status?.desktopVersion && <span>{fmt("hosts.row.desktopVersion", { v: status.desktopVersion })}</span>}
+        {status?.installedDesktopVersion && status.installedDesktopVersion !== status.daemonVersion && <span>{fmt("hosts.row.desktopVersion", { version: status.installedDesktopVersion })}</span>}
         {live && <span>{fmt("hosts.row.terminals", { n: live.length })}</span>}
       </div>
 

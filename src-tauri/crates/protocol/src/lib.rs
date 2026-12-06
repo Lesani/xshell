@@ -49,6 +49,8 @@ pub const CAPABILITIES: &[&str] = &[
     cap::DAEMON_DESKTOP_OWNED,
     cap::DAEMON_STAGE,
     cap::DAEMON_UPDATE_LATEST,
+    cap::DAEMON_UPDATE_CHANNEL,
+    cap::DAEMON_UPDATE_MACHINE,
     cap::TERM_RELAUNCH,
     cap::LAUNCH_PREFIX,
     cap::AGENT_STATUS,
@@ -131,6 +133,29 @@ pub mod cap {
     /// `daemon.stage-commit`; a `daemon.upgrade-selected` follows. Offered exactly where
     /// [`DAEMON_STAGE`] is.
     pub const DAEMON_UPDATE_LATEST: &str = "daemon.update-latest";
+    /// Signed updates and Release Channels (ADR-0022): `daemon.update-latest` takes a
+    /// `channel` and installs only builds whose signature verifies with the built-in key;
+    /// `daemon.stage-begin` must carry the build's `signature`. A Desktop offers a Host with
+    /// it the newest build of the channel the Desktop follows, a Host without it the stable
+    /// release only (and sends no channel). Offered exactly where [`DAEMON_STAGE`] is.
+    pub const DAEMON_UPDATE_CHANNEL: &str = "daemon.update-channel";
+    /// Machine update (Lesani/xshell#136, Linux): the Daemon also replaces the Desktop
+    /// AppImage installed beside it. `daemon.desktop-register` (the machine's own Desktop, over
+    /// the local socket only), `daemon.update-latest` with `machine`, `daemon.stage-begin` with
+    /// `artefact: "desktop"`, `daemon.upgrade-selected` with `desktop`/`channel`,
+    /// `daemon.desktop-apply`, `Hello.desktop`, and the notices `daemon.desktop` and
+    /// `desktop.restart`. Offered exactly where [`DAEMON_STAGE`] is; a Desktop lists it when it
+    /// understands those notices.
+    ///
+    /// Windows (Lesani/xshell#137): a GUI-bound Daemon its owning Desktop started with
+    /// `--owner-updates` offers it with `daemon.desktop-owned` and `daemon.update-channel`
+    /// but without `daemon.stage`: the machine is updated by that Desktop's installer. A
+    /// requester listing this capability sends `daemon.update-latest` (answered with an
+    /// `owner` [`crate::msg::UpdateLatest`]), or stages artefact `windows-installer`, then
+    /// `daemon.update-commit`; the Daemon hands each step to its owner (`desktop.update`,
+    /// `desktop.update-commit`, answered by `desktop.update-result`). `Hello.desktop` is the
+    /// installed app version (the Daemon's own there).
+    pub const DAEMON_UPDATE_MACHINE: &str = "daemon.update-machine";
     /// `term.relaunch`.
     pub const TERM_RELAUNCH: &str = "term.relaunch";
     /// Launch prefixes in `term.open`.
@@ -243,6 +268,18 @@ mod tests {
     fn capabilities_include_daemon_update_latest() {
         assert!(CAPABILITIES.contains(&cap::DAEMON_UPDATE_LATEST));
         assert_eq!(cap::DAEMON_UPDATE_LATEST, "daemon.update-latest");
+    }
+
+    #[test]
+    fn capabilities_include_daemon_update_channel() {
+        assert!(CAPABILITIES.contains(&cap::DAEMON_UPDATE_CHANNEL));
+        assert_eq!(cap::DAEMON_UPDATE_CHANNEL, "daemon.update-channel");
+    }
+
+    #[test]
+    fn capabilities_include_daemon_update_machine() {
+        assert!(CAPABILITIES.contains(&cap::DAEMON_UPDATE_MACHINE));
+        assert_eq!(cap::DAEMON_UPDATE_MACHINE, "daemon.update-machine");
     }
 
     #[test]

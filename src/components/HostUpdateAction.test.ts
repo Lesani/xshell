@@ -6,16 +6,16 @@ vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) })
 import { invoke } from "@tauri-apps/api/core";
 import { registry } from "../hosts/registry";
 import { hostUpdates } from "../hosts/hostUpdate";
-import { HostUpdateAction, resultLine, updateAllBody, updateErrorText } from "./HostUpdateAction";
+import { HostUpdateAction, HostUpdateConfirmation, resultLine, updateAllText, updateAllBody, updateErrorText } from "./HostUpdateAction";
 import type { HostStatus } from "../hosts/types";
 const host = { id: "h_aaaaaaaa", name: "Windows fixture", sshTarget: "test" };
-const status: HostStatus = { host: host.id, status: "build-differs", phase: null, lastError: null, errorHint: null, daemonVersion: "1.5.0", desktopVersion: "1.5.0", protocol: 1, os: "windows", arch: "x86_64", incompatibleReason: null, nextRetryAt: null, sinceMs: 1, updateAction: "replace" };
+const status: HostStatus = { host: host.id, status: "upgrade-pending", phase: null, lastError: null, errorHint: null, daemonVersion: "1.5.0", desktopVersion: "1.5.0", protocol: 1, os: "windows", arch: "x86_64", incompatibleReason: null, nextRetryAt: null, sinceMs: 1, updateAction: "update" };
 const render = (patch: Partial<HostStatus> = {}) => renderToStaticMarkup(createElement(HostUpdateAction, { host, status: { ...status, ...patch }, description: true }));
 describe("shared Host update action", () => {
-  it("describes a build difference without build hashes, not assumed age", () => {
-    expect(render()).toContain("Windows fixture: Update available");
+  it("describes an offer without build hashes, never as a build to use", () => {
+    expect(render()).toContain("Windows fixture is running xshell 1.5.0");
     expect(render({ daemonBuild: { commit: "42c9be9636a9", dirty: null, time: 1 }, desktopBuild: { commit: "81badb2ccf31", dirty: null, time: 2 } })).not.toMatch(/42c9be|81badb/);
-    expect(render()).toContain("Use this Desktop’s build");
+    expect(render()).not.toContain("Use this Desktop’s build");
   });
   it("shows backend preparation, waiting and failure rather than treating an invocation as completion", () => {
     expect(render({ phase: "preparing" })).toContain("Sending update…");
@@ -28,7 +28,7 @@ describe("shared Host update action", () => {
     expect(render({ status: "offline", phase: null, lastError: "offline: deadline reached", errorHint: "update-failed" })).not.toContain("deadline reached");
   });
   it("has no operative update for an old Windows owner, even during reconnect", () => {
-    for (const kind of ["build-differs", "reconnecting"] as const) {
+    for (const kind of ["upgrade-pending", "reconnecting"] as const) {
       const html = render({ status: kind, updateUnavailable: "windows-owner" });
       expect(html).toContain("first update and reopen xshell");
       expect(html).not.toContain("<button");
@@ -80,7 +80,7 @@ describe("shared Host update action", () => {
 
 it("keeps the Ring limitation and Desktop-owner diagnosis independently visible with no build action", () => {
   const html = render({ routeUpdateUnavailable: "ring-update-unsupported", updateUnavailable: "desktop-owned", updateAction: null });
-  expect(html).toContain("xshell there manages terminals, so this update must be made on that machine.");
+  expect(html).toContain("runs an older xshell that cannot be updated from here. Run the PowerShell command below");
   expect(html).not.toContain("<button");
 });
 
@@ -94,7 +94,7 @@ it("shows the PowerShell command, never curl | sh, for a Windows machine that ca
   expect(vi.mocked(invoke)).toHaveBeenCalledWith("host_install_command", { os: "windows" });
   // A Windows machine on rjw.8 over the Ring: the Desktop-owned sentence, the command, no button.
   const owned = render({ os: "windows", routeUpdateUnavailable: "ring-update-unsupported", updateUnavailable: "desktop-owned", updateAction: null, status: "upgrade-pending" });
-  expect(owned).toContain("xshell there manages terminals, so this update must be made on that machine.");
+  expect(owned).toContain("runs an older xshell that cannot be updated from here. Run the PowerShell command below");
   expect(owned).toContain("irm https://get.xshell.sh/install.ps1 | iex");
   expect(owned).not.toContain("curl");
   expect(owned).not.toContain(">Update</button>");
@@ -104,7 +104,7 @@ it("shows the PowerShell command, never curl | sh, for a Windows machine that ca
   expect(render({ os: null, routeUpdateUnavailable: "ring-update-unsupported", updateUnavailable: null, updateAction: null, status: "upgrade-pending" })).toBe("");
   // A Desktop-owned Linux machine keeps its sentence alone, as before.
   const linux = render({ os: "linux", routeUpdateUnavailable: "ring-update-unsupported", updateUnavailable: "desktop-owned", updateAction: null, status: "upgrade-pending" });
-  expect(linux).toContain("xshell there manages terminals");
+  expect(linux).toContain("runs an older xshell");
   expect(linux).not.toContain("install.ps1");
   // A Windows machine that takes the update over the Ring: the ordinary Update button.
   const updatable = render({ os: "windows", routeUpdateUnavailable: null, updateUnavailable: null, updateAction: "update", status: "upgrade-pending", daemonVersion: "1.4.0" });
@@ -159,6 +159,11 @@ describe("an update from the latest release", () => {
     resolve();
     await pending;
   });
+  it("maps the app update failures to approved words naming the machine", () => {
+    expect(updateErrorText("box", "remote: update-desktop-bad: signature")).toBe("Couldn’t verify the xshell app update for box. Nothing was installed.");
+    expect(updateErrorText("box", "update-desktop-busy")).toBe("The xshell app on box is updating itself. This update was skipped. Try again shortly.");
+    expect(updateErrorText("box", "update-desktop-no-room: 88 MB")).toBe("The xshell app update is too large to send to box through this connection, or that machine has too little space. Nothing was installed.");
+  });
   it("maps the Host's download and verification failures to approved words only", () => {
     expect(updateErrorText("box", "remote: update-download-failed: dns error for get.example")).toBe("box couldn’t download the update. Check that machine’s internet connection, then try again.");
     expect(updateErrorText("box", "remote: update-verify-failed: sha256 mismatch")).toBe("Couldn’t verify the update on box. Nothing was installed.");
@@ -193,5 +198,43 @@ describe("result lines", () => {
     expect(resultLine({ host: xshell, outcome: "failed", error: "The update failed. xshell is back on version 1.4.0. Try again." }).named).toBe(true);
     expect(resultLine({ host: xshell, outcome: "ok", version: "1.7.0" })).toEqual({ text: "xshell: Updated to 1.7.0.", named: true });
     expect(resultLine({ host: xshell, outcome: "skipped", reason: "unsupported" }).named).toBe(true);
+  });
+});
+
+describe("Windows wording (slice 5)", () => {
+  const ownedWin = { os: "windows" as const, routeUpdateUnavailable: "ring-update-unsupported" as const, updateUnavailable: "desktop-owned" as const, updateAction: null, status: "connected" as const };
+  it("shows the command for every desktop-owned Windows machine, none for Linux", async () => {
+    vi.mocked(invoke).mockImplementation(async c => c === "host_install_command" ? "irm https://get.xshell.sh/install.ps1 | iex" : null);
+    const { fetchInstallCommand } = await import("./HostUpdateAction");
+    await fetchInstallCommand(invoke);
+    for (const v of ["1.4.0", "1.6.0"]) expect(render({ ...ownedWin, daemonVersion: v })).toContain("install.ps1");
+    expect(render({ ...ownedWin, os: "linux" })).not.toContain("install.ps1");
+  });
+  it("offers a capable Windows machine like any other", () => {
+    const html = render({ os: "windows", updateAction: "update", updateIncludesDesktop: true, updateUnavailable: null, status: "upgrade-pending" } as Partial<HostStatus>);
+    expect(html).toContain(">Update</button>");
+  });
+  it("maps update-owner-unavailable to its text", () => {
+    expect(updateErrorText("Box", "rpc: update-owner-unavailable")).toBe("The xshell app on Box is still starting and cannot take the update yet. Try again in a moment.");
+  });
+  it("appends the Windows note to Update all once, only with a Windows machine", () => {
+    const win = { ...status, os: "windows" as const }, lin = { ...status, os: "linux" as const };
+    const note = "On Windows machines, xshell restarts and all terminals end";
+    const both = updateAllText(3, [win, win, lin]);
+    expect(both.split(note).length - 1).toBe(1);
+    expect(updateAllText(2, [lin, undefined])).not.toContain(note);
+  });
+  let gen = 100;
+  const confirmText = (os: "windows" | "linux") => {
+    hostUpdates.cancel();
+    gen++;
+    registry.applyStatus({ ...status, configGeneration: gen, linkGeneration: gen, os, status: "connected", updateAction: "update", updateUnavailable: null } as HostStatus);
+    hostUpdates.ask(host, { ...status, os, status: "connected", updateAction: "update" } as HostStatus);
+    return renderToStaticMarkup(createElement(HostUpdateConfirmation));
+  };
+  it("uses the Windows confirmation only for a Windows machine", () => {
+    expect(confirmText("windows")).toContain("All terminals there end and reopen as new shells");
+    expect(confirmText("linux")).toContain("restart all running terminals");
+    hostUpdates.cancel();
   });
 });

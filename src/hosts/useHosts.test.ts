@@ -9,9 +9,8 @@ import type { RegistrySnapshot } from "./registry";
 import type { AvailableHost, HostStatus, Reachability } from "./types";
 
 describe("statusLabel", () => {
-  it("names every status, build differs included (#49)", () => {
+  it("names every status", () => {
     const label = (status: HostStatus["status"]) => statusLabel({ status } as HostStatus);
-    expect(label("build-differs")).toBe("Different build");
     expect(label("upgrade-pending")).toBe("Upgrade pending");
     expect(label("connected")).toBe("Connected");
     expect(statusLabel(undefined)).toBe("Reconnecting");
@@ -31,7 +30,7 @@ describe("isConnecting", () => {
     expect(isConnecting(snap([], {}), undefined)).toBe(false);
   });
 
-  it.each(["connected", "offline", "incompatible", "upgrade-pending", "build-differs"] as const)("is false for %s", status => {
+  it.each(["connected", "offline", "incompatible", "upgrade-pending"] as const)("is false for %s", status => {
     expect(isConnecting(snap([], { h_aaaaaaaa: status }), "h_aaaaaaaa")).toBe(false);
   });
 

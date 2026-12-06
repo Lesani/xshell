@@ -1130,6 +1130,7 @@ fn mobile_second_hello_keeps_role() {
         version: "t".into(),
         capabilities: vec![],
         build: None,
+        desktop: None,
     }));
     assert_eq!(r, Err("already said hello".into()));
     let shell = e.shell();

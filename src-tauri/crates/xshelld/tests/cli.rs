@@ -14,6 +14,9 @@ use xshell_protocol::msg::ClientMsg;
 
 #[test]
 fn version_is_machine_readable() {
+    // Other tests of this binary set the test key in this process (`isolate_home`); set it
+    // first, so the child and the expectation below read the same key.
+    common::get_stub::no_release_server();
     let out = Command::new(bin()).arg("--version").output().unwrap();
     assert!(out.status.success());
     let s = String::from_utf8(out.stdout).unwrap();
@@ -29,12 +32,16 @@ fn version_is_machine_readable() {
         v,
         json!({"name": "xshelld", "version": env!("CARGO_PKG_VERSION"),
                "protocol": {"min": 1, "max": 1},
-               "os": os, "arch": std::env::consts::ARCH, "build": build})
+               "os": os, "arch": std::env::consts::ARCH, "build": build,
+               "updateKey": xshell_release::key_id(&xshelld::update_key()).unwrap()})
     );
     assert!(
-        s.trim_end()
-            .ends_with(&format!(r#","build":{}}}"#, json!(build))),
-        "build is the last key: {s}"
+        s.trim_end().ends_with(&format!(
+            r#","build":{},"updateKey":"{}"}}"#,
+            json!(build),
+            xshell_release::key_id(&xshelld::update_key()).unwrap()
+        )),
+        "build, then updateKey, are the last keys: {s}"
     );
     // The binary carries exactly that stamp, findable without running it.
     let bytes = fs::read(bin()).unwrap();

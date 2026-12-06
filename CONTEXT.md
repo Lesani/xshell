@@ -23,14 +23,14 @@ The **Host** the **Desktop** runs on, served by that machine's **Daemon** over a
 Any **Host** other than the **Local Host**, reached through its **Daemon**.
 
 **Update Notice**:
-The message in the bottom-right corner of a **Desktop** that offers an update: one for this **Desktop**, one for all connected **Hosts** together. Dismissing it hides that offer until a newer version exists.
+The message in the bottom-right corner of a **Desktop** that offers an update: one for this **Desktop**, one for all connected **Hosts** together. Dismissing it hides that offer until a newer version exists. The **Desktop**'s own offer comes from its **Release Channel**: on Linux, Update replaces the installed AppImage with the newer signed one and restarts the **Desktop**; the new **Desktop** then replaces this computer's **Daemon**, so this computer's **Terminals** restart too (agent sessions resume, shells start fresh in their directory). Where the **Desktop** cannot replace itself (not an AppImage, a folder it cannot write, Windows and macOS for now), the notice says how to update by hand.
 _Avoid_: update bar, banner, toast
 
 **Release Channel**:
 The line of builds a **Desktop** follows: stable (releases) or dev (every published development build, and each release). Chosen per **Desktop**; a machine updated at a **Desktop**'s request moves to that **Desktop**'s channel, and a **Desktop** updated this way adopts it.
 
 **Host Status**:
-A **Desktop**'s view of whether it can reach a **Host**: connected, reconnecting, offline, upgrade pending, build differs (the **Daemon** runs this version from another build, or from an unknown one; usable, and the user may replace it with this **Desktop**'s build), xshell closed (its **Daemon** said goodbye to the **Relay** on a clean exit), unreachable (the **Relay** connection dropped without a goodbye), or needs update.
+A **Desktop**'s view of whether it can reach a **Host**: connected, reconnecting, offline, upgrade pending (the **Daemon** runs an older version than this **Desktop** offers; versions alone decide, builds of one version are never compared), xshell closed (its **Daemon** said goodbye to the **Relay** on a clean exit), unreachable (the **Relay** connection dropped without a goodbye), or needs update.
 
 **Daemon**:
 The headless `xshelld` process that serves one **Host**'s **Terminals** to any number of **Desktops**.

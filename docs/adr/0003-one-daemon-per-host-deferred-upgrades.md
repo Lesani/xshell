@@ -4,6 +4,8 @@ Desktops auto-install `xshelld` over SSH (VS Code-style), which would naturally 
 
 ## Note: builds of one version (#49)
 
+_Superseded (2026-12-05) by ADR-0022: every published build has its own version, so builds of one version are never compared; "build differs" and "Replace with this Desktop's build" are gone, and a Desktop offers an update only for an older version. The `selected` record and side-by-side install directories described below remain._
+
 The same applies between builds of one version: a Desktop whose build differs from the running Daemon's offers "Replace with this Desktop's build" and never switches by itself. Builds are installed side by side (`~/.xshell/server/<version>+<build>`). An upgrade or a replacement writes the Host-wide record `~/.xshell/server/selected`, naming the build to start, just before it asks the Daemon to exit; installing never writes it. `xshelld connect` (and a Persistent Local Daemon) starts that build when no Daemon runs, unless it is of an older version than the connector itself, so a newer version still takes over at the next natural restart. The one-Daemon lock and socket do not depend on the build. A connector from before #49 ignores the record; a Desktop that then still sees another build says so and lets the user replace again.
 
 ## Considered Options

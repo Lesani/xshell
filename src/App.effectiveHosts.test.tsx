@@ -15,7 +15,6 @@ vi.mock("@tauri-apps/api/core", async original => ({ ...await original<typeof im
 vi.mock("@tauri-apps/api/event", () => ({ listen: async (name: string, handler: (event: { payload: unknown }) => void) => { events.set(name, handler); return () => events.delete(name); } }));
 vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => ({ setAlwaysOnTop: async () => {} }) }));
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: async () => "1.5.0" }));
-vi.mock("@tauri-apps/plugin-updater", () => ({ check: async () => null }));
 vi.mock("@tauri-apps/plugin-store", () => ({ load: vi.fn() }));
 // Real App/Settings/Picker/navigation/history and registry; PTY/WebKit painting is not native E2E.
 vi.mock("./components/TerminalTab", () => ({ TerminalTab: () => null, DARK_TERM_BG: "#1c1c1b", LIGHT_TERM_BG: "#faf9f5" }));
@@ -27,7 +26,7 @@ it("actual App discovers/selects Ring history without saved SSH or Local Daemon;
   const project = { name: "RingProject", path: "/projects/ring", encoded_name: "-projects-ring", session_count: 1, last_active: "2026-11-12" };
   const session = { id: "historical", title: "Retained Ring history", project_name: project.name, project_path: project.path, timestamp: "2026-11-12", agent: "claude", message_count: 1, model: "fixture", daily_cost: {}, daily_tokens: {} } as SessionInfo;
   const terminal: TerminalInfo = { terminal: "retained-uuid", spec: { agent: "claude", cwd: project.path, sessionId: "active-session" }, meta: { title: "Retained Ring Terminal", projectName: project.name }, createdAtMs: 1, pid: 42, exitCode: null };
-  const status: HostStatus = { host: id, status: "build-differs", phase: null, lastError: null, errorHint: null, daemonVersion: "1.5.0", desktopVersion: "1.5.0", protocol: 1, os: null, arch: null, incompatibleReason: null, nextRetryAt: null, sinceMs: 1, configGeneration: 1, linkGeneration: 2, updateAction: null, routeUpdateUnavailable: "ring-update-unsupported", updateUnavailable: "desktop-owned" };
+  const status: HostStatus = { host: id, status: "connected", phase: null, lastError: null, errorHint: null, daemonVersion: "1.5.0", desktopVersion: "1.5.0", protocol: 1, os: null, arch: null, incompatibleReason: null, nextRetryAt: null, sinceMs: 1, configGeneration: 1, linkGeneration: 2, updateAction: null, routeUpdateUnavailable: "ring-update-unsupported", updateUnavailable: "desktop-owned" };
   const available: AvailableSnapshot = { sequence: 1, hosts: [{ id, aliases: [id], name: "Actual Ring Host", color: null, daemonKey: "key", activeRoute: "relay", routes: ["relay"], reachability: { kind: "online" } }] };
   const settings = new Map<string, unknown>([["hosts", []], ["project_paths", [key]], ["rate_limit_in_sidebar", false], ["rate_limit_in_sidebar_codex", false], ["context_tree_enabled", false]]);
   const stores = new Map<string, Map<string, unknown>>([["settings.json", settings]]);
@@ -53,7 +52,7 @@ it("actual App discovers/selects Ring history without saved SSH or Local Daemon;
       case "hosts_available": return { sequence: 0, hosts: [] };
       case "hosts_status": return snapshots;
       case "app_build": return { version: "1.5.0", build: null };
-      case "app_updates_enabled": return true;
+      case "desktop_update_state": return null; // no Desktop update on offer (as on an older backend)
       case "list_claude_projects": return host ? [project] : [];
       case "list_pi_projects": case "list_codex_projects": case "list_cursor_projects": case "list_opencode_projects": case "list_antigravity_projects": return [];
       case "get_all_recent_sessions": case "get_sessions": return host ? [session] : [];

@@ -29,6 +29,25 @@ pub const GET_BASE_DEFAULT: &str = "https://get.xshell.sh";
 /// point it at a local stub. Read in release builds too, since end-to-end runs use them.
 pub const GET_URL_ENV: &str = "XSHELL_GET_URL";
 
+/// Debug builds only: the environment variable whose value (a public key in the format of
+/// `xshell_release::PUBLIC_KEY`) replaces the built-in update key, so tests sign with a
+/// throwaway key the Daemons they start as processes accept. Release builds (every
+/// published one) ignore it; `--version` reports the key in use (`updateKey`).
+pub const TEST_UPDATE_KEY_ENV: &str = "XSHELL_TEST_UPDATE_PUBKEY";
+
+/// The public key this Daemon verifies update signatures with (ADR-0022):
+/// `xshell_release::PUBLIC_KEY`, or in a debug build [`TEST_UPDATE_KEY_ENV`] when set.
+pub fn update_key() -> String {
+    #[cfg(debug_assertions)]
+    if let Some(k) = std::env::var(TEST_UPDATE_KEY_ENV)
+        .ok()
+        .filter(|k| !k.is_empty())
+    {
+        return k;
+    }
+    xshell_release::PUBLIC_KEY.to_string()
+}
+
 /// The `xshelld` binary: returns the process exit code.
 pub fn main_entry() -> i32 {
     let cmd = match cli::parse(std::env::args_os().skip(1), &|k| std::env::var_os(k)) {
@@ -53,6 +72,7 @@ pub fn main_entry() -> i32 {
             dir,
             sha256,
             length,
+            signature,
         } => {
             let home = std::env::var_os("XSHELLD_HOME")
                 .map(PathBuf::from)
@@ -60,8 +80,15 @@ pub fn main_entry() -> i32 {
             let r = home
                 .ok_or_else(|| "cannot determine home".to_string())
                 .and_then(|h| {
-                    stage::stage(&h, &dir, &sha256, length, &mut std::io::stdin().lock())
-                        .map_err(|e| e.to_string())
+                    stage::stage(
+                        &h,
+                        &dir,
+                        &sha256,
+                        length,
+                        signature.as_deref(),
+                        &mut std::io::stdin().lock(),
+                    )
+                    .map_err(|e| e.to_string())
                 });
             return match r {
                 Ok(()) => 0,
@@ -252,6 +279,7 @@ pub fn main_entry() -> i32 {
     cfg.idle_timeout = opts.idle_timeout;
     cfg.gui_bound = gui_bound;
     cfg.supports_selected_restart = cfg!(windows) && opts.supports_selected_restart;
+    cfg.owner_updates = cfg!(windows) && opts.owner_updates;
     cfg.test_hook = test_hook();
     // Test hook (Windows): `XSHELLD_TEST_JOB_LAUNCHER=<path>` starts Terminals through that
     // launcher instead of this executable (a missing one makes every start fail).

@@ -23,7 +23,6 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => ({ setAlwaysOnTop: async () => {} }) }));
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: async () => "1.6.0" }));
-vi.mock("@tauri-apps/plugin-updater", () => ({ check: async () => null }));
 vi.mock("@tauri-apps/plugin-store", () => ({ load: vi.fn() }));
 vi.mock("./lib/fonts", () => ({ detectMonoFontFamily: () => "monospace", ensureMonoFontsLoaded: async () => {} }));
 vi.mock("@xterm/xterm", () => ({ Terminal: class {
@@ -161,7 +160,7 @@ async function mount(over: Partial<typeof world> = {}, waitMs = 5000) {
       case "probe_statusline_setup": return { stats_dir_present: false, stats_session_count: 0 };
       case "get_git_status": return { is_repo: false, files: [], branch: null };
       case "app_build": return { version: "1.6.0", build: null };
-      case "app_updates_enabled": return true;
+      case "desktop_update_state": return null; // no Desktop update on offer (as on an older backend)
       case "detect_session_branch": case "host_call": return null;
       default: return String(command).startsWith("local_") || String(command).startsWith("host_term") ? null : [];
     }

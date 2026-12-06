@@ -1,6 +1,7 @@
 //! Build identity in action (#49) against real Daemons in a temp home: installs keyed by
-//! build, the stamp check before an upload, and "Replace with this Desktop's build", for a
-//! Remote Host (over a local `sh` transport) and for the Local Host's Persistent Daemon.
+//! build, the stamp check before an upload, and (D21) that another build of the same
+//! version is never replaced, for a Remote Host (over a local `sh` transport) and for the
+//! Local Host's Persistent Daemon.
 //!
 //! A Daemon from before #49 is played by a copy of the workspace `xshelld` whose embedded
 //! stamp is corrupted: it then reports no build, exactly like one built before #49. Patching
@@ -163,6 +164,8 @@ impl Transport for Recording {
             )
         } else if remote.contains("uname") {
             "probe".into()
+        } else if remote.contains("xshelld.sig") {
+            "signature".into()
         } else if remote.contains("cat >") {
             "upload".into()
         } else if remote.ends_with(" connect'") {
@@ -215,6 +218,7 @@ impl BinarySource for Counting {
 struct Remote {
     d: Desk,
     events: Arc<Mutex<Vec<String>>>,
+    #[allow(dead_code)]
     legacy: Arc<Mutex<Option<String>>>,
     fetches: Arc<AtomicUsize>,
     old: Option<Old>,
@@ -366,174 +370,38 @@ fn stale_binary_is_refused_before_upload() {
         .exists());
 }
 
-/// Mario's case: a Daemon from before #49 (same version, no build in its hello) runs on the
-/// Host. It is "build differs"; Replace installs this build, selects it while the old Daemon
-/// still runs (C1), asks the old one to exit, and the Daemon that comes back is this build.
+/// D21: a Daemon of this version from another build (here one from before #49, no build in
+/// its hello) is simply connected: nothing is offered, an update request is refused, and
+/// the Daemon keeps running. Builds of one version are never compared (D17).
 #[test]
-fn replace_a_daemon_from_before_49() {
+fn same_version_other_build_is_not_replaced() {
     let Some(ours) = ours() else { return };
-    let mut r = Remote::start(b'z', true, Some(ours.clone()), bin().into());
+    let r = Remote::start(b'z', true, Some(ours.clone()), bin().into());
     let s =
         r.d.rec
-            .wait_status("build differs", |s| s.status == StatusKind::BuildDiffers);
+            .wait_status("connected", |s| s.status == StatusKind::Connected);
     assert_eq!(s.daemon_version.as_deref(), Some(VERSION));
     assert_eq!(s.daemon_build, None);
-    assert_eq!(s.desktop_build.as_ref(), Some(&ours));
+    assert_eq!(s.update_action, None);
     assert!(s.last_error.is_none());
     let old_pid = r.old.as_ref().unwrap().pid();
+    let e = upgrade(&r.d.host()).unwrap_err();
+    assert!(e.message.contains("does not need"), "{e:?}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(alive(old_pid));
     assert_eq!(daemon_pid(&r.home), Some(old_pid));
-    let dir = install_dir_name(VERSION, Some(&ours));
+    // Nothing was selected (the connection may have installed this build beside it, as on
+    // any connection; it is not started).
     assert!(!r.server().join("selected").exists());
-    let before = r.events().len();
-    let from = r.d.rec.count();
-    upgrade(&r.d.host()).unwrap();
-    let (_, s) = r.d.rec.wait_status_from(from, "replaced", |s| {
-        s.status == StatusKind::Connected && s.phase.is_none()
-    });
-    assert_eq!(s.daemon_build.as_ref(), Some(&ours));
-    assert!(s.last_error.is_none(), "{s:?}");
-    assert!(
-        r.old.as_mut().unwrap().wait_dead(),
-        "the old Daemon still runs"
-    );
-    assert_eq!(
-        std::fs::read_to_string(r.server().join("selected")).unwrap(),
-        format!("{dir}\n")
-    );
-    let new = daemon_pid(&r.home).unwrap();
-    assert_ne!(new, old_pid);
-    assert_eq!(exe_of(new), r.server().join(&dir).join("xshelld"));
-    // Installed (checked) first, then selected while the old Daemon still ran, then the
-    // reconnect.
-    let ev = r.events()[before..].to_vec();
-    let at = |e: &str| {
-        ev.iter()
-            .position(|x| x == e)
-            .unwrap_or_else(|| panic!("{e}: {ev:?}"))
-    };
-    assert!(
-        at("probe") < at("select (old Daemon alive: true)"),
-        "{ev:?}"
-    );
-    assert!(
-        at("select (old Daemon alive: true)") < at("connect"),
-        "{ev:?}"
-    );
-}
-
-/// C4: another Desktop's pre-#49 connector wins the restart and starts its own build again,
-/// ignoring `selected`. The Host stays "build differs" and says so; Replace can be repeated.
-#[test]
-fn legacy_connector_wins_the_restart() {
-    let Some(ours) = ours() else { return };
-    let mut r = Remote::start(b'z', true, Some(ours.clone()), bin().into());
-    r.d.rec
-        .wait_status("build differs", |s| s.status == StatusKind::BuildDiffers);
-    // Like `connect` before #49: start its own `serve` until one holds the lock, then
-    // bridge to it.
-    *r.legacy.lock().unwrap() = Some(format!(
-        r#"OLD='{old}'; d="$XDG_RUNTIME_DIR/xshell"; mine=" "; i=0
-while [ $i -lt 100 ]; do
-  i=$((i+1))
-  setsid "$OLD" serve </dev/null >/dev/null 2>&1 &
-  mine="$mine$! "
-  j=0
-  while [ $j -lt 20 ]; do
-    j=$((j+1))
-    cur=$(cat "$d/daemon.pid" 2>/dev/null)
-    case "$mine" in *" $cur "*) [ -n "$cur" ] && [ -S "$d/daemon.sock" ] && exec "$OLD" connect;; esac
-    sleep 0.05
-  done
-done
-exit 1"#,
-        old = r.old_bin.display()
-    ));
-    let from = r.d.rec.count();
-    upgrade(&r.d.host()).unwrap();
-    let (_, s) = r.d.rec.wait_status_from(from, "still different", |s| {
-        s.status == StatusKind::BuildDiffers && s.last_error.is_some()
-    });
-    assert!(r.old.as_mut().unwrap().wait_dead());
-    assert_eq!(s.daemon_build, None);
-    assert_eq!(
-        s.last_error.as_deref(),
-        Some(
-            format!(
-                "xshelld {VERSION} (unknown build) is still running after replacement; expected {VERSION} ({}). Try Replace again. If this repeats, quit other xshell apps using this host.",
-                ours.display()
-            )
-            .as_str()
-        )
-    );
-    let legacy_pid = daemon_pid(&r.home).unwrap();
-    assert_eq!(exe_of(legacy_pid), r.old_bin);
-    // The other Desktop is gone: Replace again works.
-    *r.legacy.lock().unwrap() = None;
-    let from = r.d.rec.count();
-    upgrade(&r.d.host()).unwrap();
-    let (_, s) = r.d.rec.wait_status_from(from, "replaced", |s| {
-        s.status == StatusKind::Connected && s.phase.is_none()
-    });
-    assert_eq!(s.daemon_build.as_ref(), Some(&ours));
-    assert!(s.last_error.is_none());
-    assert!(common::wait_dead(legacy_pid, Duration::from_secs(15)));
 }
 
 // ── Local Host (Persistent Daemon) ───────────────────────────────────────
 
-/// C1 for the Local Host: an old Persistent Daemon runs and this build's directory does not
-/// exist yet. Replace installs it, selects it, and the Daemon restarts from it.
+/// Amendment 12 for the Local Host: an old Persistent Daemon of this version from another
+/// build is connected and left alone; nothing is installed, selected or restarted.
 #[test]
-fn local_replace_installs_selects_and_restarts() {
+fn local_same_version_other_build_is_left_alone() {
     let Some(ours) = ours() else { return };
-    let home = TestHome::new();
-    let _guard = DaemonGuard::new(&home);
-    let old_bin = home
-        .home()
-        .join(".xshell/server")
-        .join(VERSION)
-        .join("xshelld");
-    patched_bin(&old_bin, b'z');
-    private_dirs(&home);
-    let mut old = Old::start(&home, &old_bin);
-    let a = LocalDesk::with(
-        &home,
-        LocalOpts {
-            persistent: true,
-            build: Some(ours.clone()),
-            ..Default::default()
-        },
-    );
-    let s = a
-        .rec
-        .wait_status("build differs", |s| s.status == StatusKind::BuildDiffers);
-    assert_eq!(s.daemon_build, None);
-    let dir = install_dir_name(VERSION, Some(&ours));
-    let server = home.home().join(".xshell/server");
-    assert!(!server.join(&dir).exists());
-    let from = a.rec.count();
-    upgrade(&a.host()).unwrap();
-    let (_, s) = a.rec.wait_status_from(from, "replaced", |s| {
-        s.status == StatusKind::Connected && s.phase.is_none()
-    });
-    assert_eq!(s.daemon_build.as_ref(), Some(&ours));
-    assert!(old.wait_dead());
-    assert_eq!(
-        std::fs::read_to_string(server.join("selected")).unwrap(),
-        format!("{dir}\n")
-    );
-    assert_eq!(
-        exe_of(daemon_pid(&home).unwrap()),
-        server.join(&dir).join("xshelld")
-    );
-}
-
-/// A stale sidecar refuses Replace before any Terminal is touched: the old Daemon keeps
-/// running and nothing is installed or selected.
-#[test]
-fn local_replace_refuses_a_stale_sidecar() {
-    let Some(ours) = ours() else { return };
-    let (digit, other) = other_build(&ours);
     let home = TestHome::new();
     let _guard = DaemonGuard::new(&home);
     let old_bin = home
@@ -544,35 +412,23 @@ fn local_replace_refuses_a_stale_sidecar() {
     patched_bin(&old_bin, b'z');
     private_dirs(&home);
     let old = Old::start(&home, &old_bin);
-    let t = tempfile::tempdir().unwrap();
-    let sidecar = t.path().join("xshelld");
-    patched_bin(&sidecar, digit);
     let a = LocalDesk::with(
         &home,
         LocalOpts {
             persistent: true,
             build: Some(ours.clone()),
-            bin: Some(sidecar.clone()),
             ..Default::default()
         },
     );
-    a.rec
-        .wait_status("build differs", |s| s.status == StatusKind::BuildDiffers);
+    let s = a
+        .rec
+        .wait_status("connected", |s| s.status == StatusKind::Connected);
+    assert_eq!(s.daemon_build, None);
+    assert_eq!(s.update_action, None);
     let e = upgrade(&a.host()).unwrap_err();
-    assert_eq!(
-        e.message,
-        format!(
-            "the bundled xshelld at {} reports {}; this Desktop expects {}; rebuild it: cargo build -p xshelld",
-            sidecar.display(),
-            other.display(),
-            ours.display()
-        )
-    );
-    let s = a.rec.wait_status("the reason", |s| s.last_error.is_some());
-    assert_eq!(s.status, StatusKind::BuildDiffers);
+    assert!(e.message.contains("does not need"), "{e:?}");
     std::thread::sleep(Duration::from_millis(300));
     assert!(alive(old.pid()));
-    assert_eq!(daemon_pid(&home), Some(old.pid()));
     let server = home.home().join(".xshell/server");
     assert!(!server.join("selected").exists());
     assert!(!server.join(install_dir_name(VERSION, Some(&ours))).exists());
@@ -623,10 +479,10 @@ fn local_switch_refuses_a_stale_sidecar_before_stopping() {
     assert_eq!(a.daemon.gui_pid(), None);
 }
 
-/// A Persistent Daemon of another build ("Different build") is usable: switching it off
+/// A Persistent Daemon of another build of this version is usable: switching it off
 /// hands its Terminals to a GUI-bound child of this build.
 #[test]
-fn local_switch_off_from_build_differs() {
+fn local_switch_off_from_another_build() {
     let Some(ours) = ours() else { return };
     let home = TestHome::new();
     let _guard = DaemonGuard::new(&home);
@@ -646,8 +502,9 @@ fn local_switch_off_from_build_differs() {
             ..Default::default()
         },
     );
-    a.rec
-        .wait_status("build differs", |s| s.status == StatusKind::BuildDiffers);
+    a.rec.wait_status("another build, connected", |s| {
+        s.status == StatusKind::Connected && s.daemon_build.is_none()
+    });
     a.daemon.switch(&a.host(), false, 0, SWITCH).unwrap();
     assert!(!a.daemon.persistent());
     assert!(old.wait_dead());

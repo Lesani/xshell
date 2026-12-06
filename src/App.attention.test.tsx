@@ -16,7 +16,6 @@ vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => ({
   onFocusChanged: async (cb: typeof native.changed) => { native.changed = cb; return () => { native.changed = null; }; },
 }) }));
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: async () => "1.5.0" }));
-vi.mock("@tauri-apps/plugin-updater", () => ({ check: async () => null }));
 vi.mock("@tauri-apps/plugin-store", () => ({ load: vi.fn() }));
 vi.mock("./lib/fonts", () => ({ detectMonoFontFamily: () => "monospace", ensureMonoFontsLoaded: async () => {} }));
 vi.mock("@xterm/xterm", () => ({ Terminal: class {
@@ -105,7 +104,7 @@ async function setup(panels: Record<string, unknown>, cachedIds = ["files", "git
       case "detect_session_branch": return null;
       case "probe_statusline_setup": return { stats_dir_present: false, stats_session_count: 0 };
       case "app_build": return { version: "1.5.0", build: { commit: null, dirty: null, time: null } };
-      case "app_updates_enabled": return true;
+      case "desktop_update_state": return null; // no Desktop update on offer (as on an older backend)
       default: unexpected.push(method); throw new Error(`Unexpected panel fixture IPC: ${String(method)}`);
     }
   });
@@ -316,7 +315,7 @@ it.each(["clipboard image", "image drop"])("delayed %s upload keeps the action f
 it("actual Host update confirmation keeps a covered completion unread and unsaved until close", async () => {
   await setup({}, ["a"]); await mount(); await publish([finished("a")]); await select("a"); await focus(true);
   expect(seen()[key("a")]).toBe(f);
-  await act(async () => { registry.applyStatus({ ...status(host.id), status: "build-differs", updateAction: "replace" }); });
+  await act(async () => { registry.applyStatus({ ...status(host.id), status: "upgrade-pending", updateAction: "update" }); });
   await click(container.querySelector<HTMLButtonElement>("[data-update-notices] [data-update-action]"));
   expect(container.querySelector(".settings-overlay .host-confirm-panel")).not.toBeNull();
   await act(async () => { registry.applyTerminals(host.id, [finished("a", g)]); });

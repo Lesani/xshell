@@ -7,17 +7,19 @@ import { HostsSettings } from "./HostsSettings";
 import { RingSettings } from "./RingSettings";
 import type { RingArrival } from "./RingMembers";
 import type { RingStayReason } from "../hosts/sshRing";
-import { C, fmtc } from "../ring/copy";
-import { Paintbrush, Terminal as TerminalIcon, Settings as SettingsIcon, RotateCcw, Sparkles, Info, ExternalLink, RefreshCw, CheckCircle2, ChevronRight, Download, AlertTriangle, Loader2, Bot, Server, Network } from "lucide-react";
+import { C } from "../ring/copy";
+import { Paintbrush, Terminal as TerminalIcon, Settings as SettingsIcon, RotateCcw, Sparkles, Info, CheckCircle2, ExternalLink, RefreshCw, ChevronRight, Download, Loader2, Bot, Server, Network } from "lucide-react";
 import { getAvailableShells } from "../shells";
 import { ShellIcon } from "./ShellIcon";
 import { AGENT_IDS, AGENTS, AgentIcon, type AgentId } from "../agents";
 import { useTooltip, ttProps } from "./Tooltip";
 import { DetailedSessionInfoWizard } from "./DetailedSessionInfoWizard";
 import { DARK_TERM_BG, LIGHT_TERM_BG } from "./TerminalTab";
-import type { UpdateInfo, ReleaseEntry } from "../hooks/useUpdateCheck";
-import { useInstaller } from "../hooks/useInstaller";
+import { useInstallCommand } from "./HostUpdateAction";
+import { CodeCopy } from "./CodeCopy";
+import { desktopConsequenceText, desktopErrorText, desktopManualNeedsCommand, desktopManualText, desktopRunningText, desktopUpdate, useDesktopUpdate } from "../hosts/desktopUpdate";
 import { renderMarkdown } from "../markdown";
+import { useReleaseChannel } from "../hosts/releaseChannel";
 import { versionWithBuild, type AppBuild } from "../buildId";
 
 export type ThemeMode = "dark" | "light";
@@ -81,7 +83,6 @@ interface SettingsViewProps {
   onSetShowTerminalHeaderStats: (enabled: boolean) => void;
   showProjectStatsChart: boolean;
   onSetShowProjectStatsChart: (enabled: boolean) => void;
-  updateInfo: UpdateInfo;
   // Settings is the active view (it stays mounted while hidden).
   visible?: boolean;
   // Settings → Ring → Set up your Ring (or Join again): opens the setup screen.
@@ -138,39 +139,76 @@ function AgentHeader({ icon, name, tagline, state, onRefresh, open, onToggle, tt
 }
 
 
-// Collapsible changelog row — version + date as the header, markdown-rendered notes when
-// expanded. The currently-installed version is marked so users can see at a glance which entry
-// they're running.
-function ChangelogRow({ entry, currentVersion }: { entry: ReleaseEntry; currentVersion: string }) {
-  const [open, setOpen] = useState(false);
-  const isCurrent = !!currentVersion && entry.version === currentVersion;
-  const dateLabel = entry.publishedAt ? new Date(entry.publishedAt).toLocaleDateString() : null;
-  return (
-    <div className={`settings-changelog-row ${open ? "is-open" : ""}`}>
-      <button className="settings-changelog-toggle" onClick={() => setOpen(o => !o)} aria-expanded={open}>
-        <ChevronRight size={12} className="settings-changelog-chevron" />
-        <span className="settings-changelog-version">v{entry.version}</span>
-        {isCurrent && <span className="settings-version-chip settings-version-chip-ok">Installed</span>}
-        {dateLabel && <span className="settings-changelog-date">{dateLabel}</span>}
-      </button>
-      {open && (
-        <div className="settings-changelog-body md-content">
-          {entry.notes.trim() ? renderMarkdown(entry.notes) : <span className="settings-version-muted">No release notes.</span>}
-          {entry.url && (
-            <button className="btn btn-ghost settings-changelog-link" onClick={() => invoke("open_url", { url: entry.url }).catch(() => {})}><ExternalLink size={11} /> View on GitHub</button>
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
-
 function Toggle({ checked, onChange, disabled }: { checked: boolean; onChange: (v: boolean) => void; disabled?: boolean }) {
   return (
     <label className={`settings-toggle ${disabled ? "settings-toggle-disabled" : ""}`}>
       <input type="checkbox" checked={checked && !disabled} onChange={(e) => onChange(e.target.checked)} disabled={disabled} />
       <span className="settings-toggle-slider" />
     </label>
+  );
+}
+
+// Which Release Channel this Desktop follows. Hidden when the backend cannot say. The backend
+// refuses a change while a Desktop update runs, so the selector waits for it.
+export function ReleaseChannelRow() {
+  const { channel, busy, error, set } = useReleaseChannel();
+  const desktop = useDesktopUpdate();
+  if (!channel) return null;
+  return (
+    <SettingRow title={fmt("update.channel.title")} description={fmt("update.channel.description")}>
+      <div className="settings-update-col">
+        <select className="settings-select" data-release-channel value={channel} disabled={busy || (!!desktop && desktop.phase !== "idle")} onChange={e => void set(e.target.value as "stable" | "dev")}>
+          <option value="stable">{fmt("update.channel.stable")}</option>
+          <option value="dev">{fmt("update.channel.dev")}</option>
+        </select>
+        {error && <div className="host-row-error" role="alert"><span className="host-row-error-text">{fmt("update.channel.saveFailed")}</span></div>}
+      </div>
+    </SettingRow>
+  );
+}
+
+function AboutInstallCommand() {
+  const command = useInstallCommand(true);
+  return command ? <CodeCopy text={command} /> : null;
+}
+
+// This Desktop's update: its state, "Check now", the Update action (also for a dismissed
+// version), the offered build's notes. Hidden when the backend has no Desktop update.
+export function DesktopUpdateRows({ releasePage }: { releasePage: string }) {
+  const state = useDesktopUpdate();
+  if (!state) return null;
+  const { available, phase, progress, error } = state;
+  const running = phase !== "idle";
+  const status = running ? desktopRunningText(phase, progress)
+    : error ? desktopErrorText(error)
+    : available ? fmt("update.desktop.available", { version: available.version })
+    : state.checking ? fmt("about.update.checking")
+    : state.lastCheckFailed ? fmt("about.update.unknown")
+    : fmt("about.update.current");
+  const canUpdate = !!available && state.canSelfUpdate;
+  return (
+    <>
+      <SettingRow title={fmt("about.update.title")} description={status}>
+        <div className="settings-update-col" data-desktop-update-row>
+          <div className="settings-version-row">
+            {!running && error && <button className="btn btn-primary settings-action-btn" data-desktop-update-retry onClick={() => void desktopUpdate.retry(state)}>{fmt("update.desktop.retry")}</button>}
+            {!running && !error && canUpdate && <button className="btn btn-primary settings-action-btn" data-desktop-update-action onClick={() => void desktopUpdate.install()}><Download size={11} /> {fmt("update.desktop.action")}</button>}
+            <button className="btn btn-ghost settings-action-btn" data-desktop-update-check disabled={running || state.checking} onClick={() => void desktopUpdate.check()}><RefreshCw size={11} /> {fmt("about.update.check")}</button>
+            <button className="btn btn-ghost settings-action-btn" data-releases-open onClick={() => invoke("open_url", { url: releasePage }).catch(() => {})}><ExternalLink size={11} /> {fmt("about.releases.open")}</button>
+          </div>
+          {running && progress !== null && <div className="upd-progress"><div className="upd-progress-bar" style={{ width: `${Math.round(Math.min(1, Math.max(0, progress)) * 100)}%` }} /></div>}
+          {!running && available && <div className="settings-row-desc" data-desktop-update-consequence>{canUpdate ? desktopConsequenceText() : desktopManualText(state.reason)}{!canUpdate && desktopManualNeedsCommand(state.reason) && <AboutInstallCommand />}</div>}
+        </div>
+      </SettingRow>
+      {available?.notes?.trim() && (
+        <div className="settings-row" data-update-notes>
+          <div className="settings-row-text">
+            <div className="settings-row-title">{fmt("about.update.notes")}</div>
+            <div className="md-content">{renderMarkdown(available.notes)}</div>
+          </div>
+        </div>
+      )}
+    </>
   );
 }
 
@@ -200,7 +238,7 @@ function Section({ title, description, children }: { title: string; description?
   );
 }
 
-export function SettingsView({ groupTabsByProject, onSetGroupTabsByProject, onSaveHosts, onRemoveHost, onHostAddedToRing, ringStays, ringArrival = null, onRingArrivalConsumed, theme, onSetTheme, defaultAgent, onSetDefaultAgent, gitLazyPolling, onSetGitLazyPolling, gitChangesTree, onSetGitChangesTree, fileExplorerOnStart, onSetFileExplorerOnStart, contextTreeEnabled, onSetContextTreeEnabled, terminalBgColor, onSetTerminalBgColor, defaultTerminalFontSize, onSetDefaultTerminalFontSize, alwaysOnTop, onSetAlwaysOnTop, defaultShell, onSetDefaultShell, fullscreenRendering, onSetFullscreenRendering, forceSyncOutput, onSetForceSyncOutput, webglRendering, onSetWebglRendering, terminalFontWeight, onSetTerminalFontWeight, eagerInitTabs, onSetEagerInitTabs, showRateLimitInSidebar, onSetShowRateLimitInSidebar, showSessionRowMetrics, onSetShowSessionRowMetrics, showSessionRowMetricsCodex, onSetShowSessionRowMetricsCodex, showSessionRowMetricsOpencode, onSetShowSessionRowMetricsOpencode, showRateLimitInSidebarCodex, onSetShowRateLimitInSidebarCodex, showTerminalHeaderStats, onSetShowTerminalHeaderStats, showProjectStatsChart, onSetShowProjectStatsChart, updateInfo, visible: settingsVisible = true, onOpenRingSetup = () => {} }: SettingsViewProps) {
+export function SettingsView({ groupTabsByProject, onSetGroupTabsByProject, onSaveHosts, onRemoveHost, onHostAddedToRing, ringStays, ringArrival = null, onRingArrivalConsumed, theme, onSetTheme, defaultAgent, onSetDefaultAgent, gitLazyPolling, onSetGitLazyPolling, gitChangesTree, onSetGitChangesTree, fileExplorerOnStart, onSetFileExplorerOnStart, contextTreeEnabled, onSetContextTreeEnabled, terminalBgColor, onSetTerminalBgColor, defaultTerminalFontSize, onSetDefaultTerminalFontSize, alwaysOnTop, onSetAlwaysOnTop, defaultShell, onSetDefaultShell, fullscreenRendering, onSetFullscreenRendering, forceSyncOutput, onSetForceSyncOutput, webglRendering, onSetWebglRendering, terminalFontWeight, onSetTerminalFontWeight, eagerInitTabs, onSetEagerInitTabs, showRateLimitInSidebar, onSetShowRateLimitInSidebar, showSessionRowMetrics, onSetShowSessionRowMetrics, showSessionRowMetricsCodex, onSetShowSessionRowMetricsCodex, showSessionRowMetricsOpencode, onSetShowSessionRowMetricsOpencode, showRateLimitInSidebarCodex, onSetShowRateLimitInSidebarCodex, showTerminalHeaderStats, onSetShowTerminalHeaderStats, showProjectStatsChart, onSetShowProjectStatsChart, visible: settingsVisible = true, onOpenRingSetup = () => {} }: SettingsViewProps) {
   const [active, setActive] = useState<Category>("appearance");
   // The arrival being presented on Ring; gone once shown, or when Ring is left or hidden.
   const [arrival, setArrival] = useState<RingArrival | null>(null);
@@ -228,7 +266,6 @@ export function SettingsView({ groupTabsByProject, onSetGroupTabsByProject, onSa
   // question on their own; expanding is for digging into an agent's settings.
   const [expandedAgents, setExpandedAgents] = useState<Record<AgentId, boolean>>(() => Object.fromEntries(AGENT_IDS.map(id => [id, false])) as Record<AgentId, boolean>);
   const toggleAgent = (id: AgentId) => setExpandedAgents(prev => ({ ...prev, [id]: !prev[id] }));
-  const installer = useInstaller(updateInfo.update);
   // This Desktop's build (Lesani/xshell#49); `undefined` until (unless) `app_build` answers.
   const [appBuild, setAppBuild] = useState<AppBuild | undefined>(undefined);
   useEffect(() => {
@@ -240,6 +277,7 @@ export function SettingsView({ groupTabsByProject, onSetGroupTabsByProject, onSa
   }, []);
   const shells = getAvailableShells();
   const { tt, Tooltip } = useTooltip();
+  const desktopState = useDesktopUpdate();
 
   useEffect(() => {
     let cancelled = false;
@@ -274,7 +312,7 @@ export function SettingsView({ groupTabsByProject, onSetGroupTabsByProject, onSa
               <Icon size={13} />
               <span>{label}</span>
               {/* Tells the user where the +1 on the Settings cog is coming from. */}
-              {id === "about" && updateInfo.updateAvailable && <span className="settings-nav-dot" title="Update available" />}
+              {id === "about" && desktopState?.available != null && <span className="settings-nav-dot" title={fmt("update.badge")} />}
               {/* Nudge new users toward the Claude Code hookup — drops once they've connected. */}
               {id === "agents" && !statslineConfigured && <span className="settings-nav-dot settings-nav-dot-recommended" title="Recommended setup" />}
             </div>
@@ -505,78 +543,13 @@ export function SettingsView({ groupTabsByProject, onSetGroupTabsByProject, onSa
 
           {active === "about" && (
             <>
-            <Section title="Version" description="xshell ships via GitHub Releases. The check below queries GitHub for the latest tagged release.">
+            <Section title={fmt("about.version.title")}>
               <SettingRow title="Installed version" description="The version and build running now. A +d. suffix identifies uncommitted source changes.">
-                <span className="settings-version-current">{updateInfo.currentVersion ? (appBuild ? versionWithBuild(updateInfo.currentVersion, appBuild.build) : updateInfo.currentVersion) : "—"}</span>
+                <span className="settings-version-current">{(desktopState?.current ?? appBuild?.version) ? (appBuild ? versionWithBuild((desktopState?.current ?? appBuild.version), appBuild.build) : desktopState?.current) : "—"}</span>
               </SettingRow>
-              {updateInfo.disabled ? (
-                // This build does not update itself (W7): say how to update by hand.
-                <SettingRow title="Update" description={fmtc("update.app.manual", { url: appBuild?.releasePage ?? DEFAULT_RELEASE_PAGE })}>
-                  <div className="settings-version-row" data-update-manual>
-                    <button className="btn btn-ghost settings-action-btn" onClick={() => invoke("open_url", { url: appBuild?.releasePage ?? DEFAULT_RELEASE_PAGE }).catch(() => {})}><ExternalLink size={11} /> Open releases</button>
-                  </div>
-                </SettingRow>
-              ) : (
-              <SettingRow title="Latest release" description={updateInfo.error ? `Couldn't reach GitHub: ${updateInfo.error}` : updateInfo.loading ? "Checking GitHub Releases…" : updateInfo.publishedAt ? `Published ${new Date(updateInfo.publishedAt).toLocaleDateString()}` : "Latest tagged release on GitHub."}>
-                <div className="settings-version-row">
-                  {updateInfo.loading ? (
-                    <span className="settings-version-muted">Checking…</span>
-                  ) : updateInfo.latestVersion ? (
-                    <>
-                      <span className="settings-version-current">{updateInfo.latestVersion}</span>
-                      {updateInfo.updateAvailable ? (
-                        <span className="settings-version-chip settings-version-chip-new">New</span>
-                      ) : (
-                        <span className="settings-version-chip settings-version-chip-ok"><CheckCircle2 size={10} /> Up to date</span>
-                      )}
-                    </>
-                  ) : (
-                    <span className="settings-version-muted">Unavailable</span>
-                  )}
-                  <button className="btn btn-ghost settings-action-btn" onClick={updateInfo.refresh} disabled={updateInfo.loading} {...ttProps(tt, "Re-check GitHub Releases")}><RefreshCw size={11} /> Refresh</button>
-                </div>
-              </SettingRow>
-              )}
-              {updateInfo.updateAvailable && (
-                <SettingRow title="Update" description="Download and install the new version in place. xshell restarts automatically when the install finishes.">
-                  <div className="settings-update-col">
-                    <div className="settings-version-row">
-                      <button className="btn btn-primary settings-action-btn" onClick={installer.run} disabled={installer.state !== "idle" || !updateInfo.update}>
-                        {installer.state === "downloading" ? <><Loader2 size={11} className="settings-spin" /> Downloading{installer.progress != null ? ` ${Math.round(installer.progress * 100)}%` : "…"}</> :
-                         installer.state === "installing"  ? <><Loader2 size={11} className="settings-spin" /> Installing…</> :
-                         installer.state === "restarting"  ? <><Loader2 size={11} className="settings-spin" /> Restarting…</> :
-                                                             <><Download size={11} /> Install update</>}
-                      </button>
-                      {updateInfo.releaseUrl && (
-                        <button className="btn btn-ghost settings-action-btn" onClick={() => invoke("open_url", { url: updateInfo.releaseUrl! }).catch(() => {})}><ExternalLink size={11} /> View release</button>
-                      )}
-                    </div>
-                    {installer.progress != null && installer.state !== "idle" && !installer.error && (
-                      <div className="upd-progress"><div className="upd-progress-bar" style={{ width: `${Math.round(installer.progress * 100)}%` }} /></div>
-                    )}
-                    {installer.error && (
-                      <div className="settings-install-error">
-                        <AlertTriangle size={12} />
-                        <span>{installer.error}</span>
-                        {updateInfo.releaseUrl && (
-                          <button className="btn btn-ghost settings-action-btn" onClick={() => invoke("open_url", { url: updateInfo.releaseUrl! }).catch(() => {})}><ExternalLink size={11} /> Open releases</button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                </SettingRow>
-              )}
+              <DesktopUpdateRows releasePage={appBuild?.releasePage ?? DEFAULT_RELEASE_PAGE} />
+              <ReleaseChannelRow />
             </Section>
-
-            {updateInfo.releases.length > 0 && (
-              <Section title="Changelog" description="Recent xshell releases pulled from GitHub. Click a version to expand its release notes.">
-                <div className="settings-changelog">
-                  {updateInfo.releases.map(r => (
-                    <ChangelogRow key={r.version} entry={r} currentVersion={updateInfo.currentVersion} />
-                  ))}
-                </div>
-              </Section>
-            )}
             </>
           )}
         </div>

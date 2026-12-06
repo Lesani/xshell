@@ -1,4 +1,5 @@
 import { exactUpdateConnected, updateAction, updateRunning, type AllRun, type HostUpdates, type UpdateAction, type UpdateHost, type UpdateSource } from "./hostUpdate";
+import { compareVersions } from "./semver";
 import { isVersionSkipped, type SkippedVersions } from "./skippedVersions";
 import type { HostId, HostStatus } from "./types";
 
@@ -90,4 +91,11 @@ export function pruneAcks(acks: Acks, notice: HostsNotice | null): Acks {
   const running = new Set(notice?.machines.filter(m => m.running).map(m => m.host.id) ?? []);
   if (!Object.keys(acks).some(id => running.has(id))) return acks;
   return Object.fromEntries(Object.entries(acks).filter(([id]) => !running.has(id)));
+}
+
+/// What a machine runs now, for "from X to Y": the older of its Daemon and its xshell app.
+export function fromVersion(status: HostStatus): string | null {
+  const d = status.daemonVersion, a = status.installedDesktopVersion;
+  if (d && a) return compareVersions(a, d) < 0 ? a : d;
+  return d || a || null;
 }

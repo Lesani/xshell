@@ -17,7 +17,7 @@ export function fetchInstallCommand(call: typeof invoke = invoke): Promise<strin
     .then(c => { installResolved = c; return c; }, e => { installCommand = null; throw e; });
 }
 
-function useInstallCommand(wanted: boolean): string | null {
+export function useInstallCommand(wanted: boolean): string | null {
   const [fetched, setFetched] = useState<string | null>(null);
   const command = fetched ?? installResolved;
   useEffect(() => {
@@ -56,6 +56,12 @@ export function updateAllBody(n: number): string {
   return n === 1 ? fmt("update.all.body.one") : fmt("update.all.body", { n });
 }
 
+// Confirmation body of one machine / the Windows note of Update all: Windows terminals end.
+const isWindows = (s: HostStatus | undefined) => s?.os === "windows";
+export function updateAllText(n: number, statuses: (HostStatus | undefined)[]): string {
+  return updateAllBody(n) + (statuses.some(isWindows) ? ` ${fmt("update.all.body.windowsNote")}` : "");
+}
+
 export function updateErrorText(name: string, error: string): string {
   return updateErrorLine(name, error).text;
 }
@@ -67,6 +73,11 @@ export function updateErrorLine(name: string, error: string): UpdateLine {
   // The Daemon's failure codes when it fetches a release itself.
   if (error.includes("update-download-failed")) return { text: fmt("update.downloadFailed", { name }), named: true };
   if (error.includes("update-verify-failed")) return { text: fmt("update.verifyFailed", { name }), named: true };
+  if (error.includes("update-owner-unavailable")) return { text: fmt("update.ownerUnavailable", { name }), named: true };
+  if (error.includes("update-desktop-changed")) return { text: fmt("update.desktopChanged", { name }), named: true };
+  if (error.includes("update-desktop-bad")) return { text: fmt("update.desktopBad", { name }), named: true };
+  if (error.includes("update-desktop-busy")) return { text: fmt("update.desktopBusy", { name }), named: true };
+  if (error.includes("update-desktop-no-room")) return { text: fmt("update.desktopNoRoom", { name }), named: true };
   if (/offline|unreachable|not connected/i.test(error)) return { text: fmt("update.offline", { name }), named: true };
   if (/\bbusy\b/i.test(error)) return { text: fmt("update.busy", { name }), named: true };
   return { text: fmt("update.notBack", { name }), named: true };
@@ -78,11 +89,10 @@ export function updateErrorLine(name: string, error: string): UpdateLine {
 function updateRow(id: string, status: HostStatus | undefined, state: ReturnType<typeof hostUpdates.getSnapshot>) {
   const action = status?.host === id ? updateAction(status) : null;
   const busy = updateRunning(status, state.invoking[id]);
-  const replace = (action ?? status?.updateAction) === "replace";
   const error = updateError(id, status, state);
   const unavailable = status?.updateUnavailable && (!!status.updateAction || !!status.routeUpdateUnavailable) ? status.updateUnavailable : null;
   const alias = status?.routeUpdateUnavailable === "identity-bound-alias";
-  return { action, busy, replace, error, unavailable, alias, visible: !!(action || busy || unavailable || alias || error) };
+  return { action, busy, error, unavailable, alias, visible: !!(action || busy || unavailable || alias || error) };
 }
 
 /// `HostUpdateAction` renders something for this machine.
@@ -92,20 +102,19 @@ export function hasUpdateRow(id: string, status: HostStatus | undefined, state: 
 
 export function HostUpdateAction({ host, status, description = false }: { host: UpdateHost; status: HostStatus | undefined; description?: boolean }) {
   const state = useSyncExternalStore(hostUpdates.subscribe, hostUpdates.getSnapshot, hostUpdates.getSnapshot);
-  const { action, busy, replace, error, unavailable, alias, visible } = updateRow(host.id, status, state);
+  const { action, busy, error, unavailable, alias, visible } = updateRow(host.id, status, state);
   const blocked = !!state.confirmation || !!(state.all && !state.all.done);
   // A running update may no longer offer itself; then its source is the one confirmed.
   const source = updateSource(status) ?? (busy ? state.sources[host.id] : null);
   if (!visible) return null;
   return <div className="host-update-action">
-    {/* Never a build hash: a different build is just "Update available". */}
     {description && !busy && status && (action || unavailable) && <span>{source === "release" ? fmt("update.release.older", { host: host.name, daemonVersion: status.daemonVersion ?? "", version: status.updateVersion ?? "" })
-      : replace ? `${host.name}: ${fmt("update.available")}` : fmt("hosts.update.older", { host: host.name, daemonVersion: status.daemonVersion ?? "", desktopVersion: status.desktopVersion })}</span>}
+      : fmt("hosts.update.older", { host: host.name, daemonVersion: status.daemonVersion ?? "", desktopVersion: status.desktopVersion })}</span>}
     {alias && <span>This identity-bound alias cannot update the Daemon. Use its configured SSH route.</span>}
     {unavailable ? unavailable === "desktop-owned" ? <DesktopOwned name={host.name} os={status?.os} /> : <span>{fmt("hosts.update.oldOwner", { host: host.name })}</span> : <>
       {/* With a description (Hosts settings) the progress line names its machine. */}
       {busy ? <span role="status">{description && `${host.name}: `}{fmt(progressKey(status, source))}</span>
-        : action && <button className="btn btn-ghost settings-action-btn" disabled={blocked} onClick={() => status && hostUpdates.ask(host, status)}>{fmt(error ? "update.retry" : replace ? "hosts.update.replace" : "update.action")}</button>}
+        : action && <button className="btn btn-ghost settings-action-btn" disabled={blocked} onClick={() => status && hostUpdates.ask(host, status)}>{fmt(error ? "update.retry" : "update.action")}</button>}
     </>}
     {error && <span className="host-row-error" role="alert">{updateErrorText(host.name, error)}</span>}
   </div>;
@@ -165,13 +174,13 @@ export function HostUpdateConfirmation() {
     // The list of machines stays visible beside the approved body.
     const names = all.queue.map(c => c.host.name).join(", ");
     return <ConfirmDialog title={fmt("update.all.title")}
-      body={`${updateAllBody(all.queue.length)} ${names}`}
+      body={`${updateAllText(all.queue.length, all.queue.map(c => snap.status[c.host.id]))} ${names}`}
       confirm={fmt("update.all.confirm")} cancel={fmt("update.all.cancel")} onConfirm={hostUpdates.confirmAll} onCancel={hostUpdates.cancelAll} />;
   }
   if (!confirmation) return null;
-  const { host, action } = confirmation;
+  const { host } = confirmation;
   const n = snap.live[host.id]?.length;
   return <ConfirmDialog title={fmt("hosts.update.confirmTitle", { host: host.name })}
-    body={fmt("hosts.update.confirmBody", { host: host.name }) + (n === undefined ? "" : ` ${fmt("hosts.row.terminals", { n })}`)}
-    confirm={fmt(action === "replace" ? "hosts.update.replace" : "update.action")} onConfirm={hostUpdates.confirm} onCancel={hostUpdates.cancel} />;
+    body={fmt(isWindows(snap.status[host.id]) ? "hosts.update.confirmBody.windows" : "hosts.update.confirmBody", { host: host.name }) + (n === undefined ? "" : ` ${fmt("hosts.row.terminals", { n })}`)}
+    confirm={fmt("update.action")} onConfirm={hostUpdates.confirm} onCancel={hostUpdates.cancel} />;
 }

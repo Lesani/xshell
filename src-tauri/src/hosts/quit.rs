@@ -642,14 +642,28 @@ pub fn close_requested(window: &tauri::Window, api: &tauri::CloseRequestApi) {
     }
 }
 
+/// The part of [`exit_requested`] decided before any window is looked at: `Some(prevent)`.
+/// A bypassed quit (the Desktop update's restart) goes through even with a prompt pending or
+/// a decision running, and shows nothing (a restart ignores `prevent_exit` anyway); otherwise
+/// a pending prompt holds the quit.
+fn exit_gate(q: &QuitState) -> Option<bool> {
+    if q.bypassed() {
+        return Some(false);
+    }
+    if q.pending().is_some() || q.deciding() {
+        return Some(true);
+    }
+    None
+}
+
 /// `RunEvent::ExitRequested` from an application quit (not the last window closing, which
 /// `close_requested` handled): the same decision (A7). Returns whether to prevent the exit.
 pub fn exit_requested(app: &AppHandle) -> bool {
     let Some(q) = app.try_state::<QuitState>() else {
         return false;
     };
-    if q.pending().is_some() || q.deciding() {
-        return true;
+    if let Some(prevent) = exit_gate(&q) {
+        return prevent;
     }
     let Some(label) = app.webview_windows().keys().next().cloned() else {
         return false;
@@ -1099,6 +1113,18 @@ mod tests {
         assert_eq!(decide(&inputs(&q)), CloseDecision::Ask(3));
         q.set_bypass();
         assert_eq!(decide(&inputs(&q)), CloseDecision::Close);
+    }
+
+    /// The Desktop update's restart: a pending prompt holds a quit, but never a bypassed
+    /// one.
+    #[test]
+    fn bypass_lets_the_restart_past_a_pending_prompt() {
+        let q = QuitState::new(None);
+        assert_eq!(exit_gate(&q), None);
+        q.begin("main", vec![Uuid::new_v4()], true).unwrap();
+        assert_eq!(exit_gate(&q), Some(true));
+        q.set_bypass();
+        assert_eq!(exit_gate(&q), Some(false));
     }
 
     /// A9: a second close while a prompt is pending begins no second prompt (and is not

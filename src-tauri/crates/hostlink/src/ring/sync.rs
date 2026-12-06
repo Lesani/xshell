@@ -878,6 +878,7 @@ mod tests {
                             version: VERSION.into(),
                             capabilities: caps,
                             build: None,
+                            desktop: None,
                         });
                         let list = ServerMsg::Terminals {
                             list: Vec::<TerminalInfo>::new(),

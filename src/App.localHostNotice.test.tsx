@@ -33,7 +33,6 @@ vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({ setAlwaysOnTop: async () => {} }),
 }));
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: async () => "1.5.0" }));
-vi.mock("@tauri-apps/plugin-updater", () => ({ check: async () => null }));
 vi.mock("@tauri-apps/plugin-store", () => ({ load: vi.fn() }));
 vi.mock("./components/TerminalTab", () => ({
   TerminalTab: () => null,
@@ -53,11 +52,11 @@ const localInfo = {
   daemon: { state: "ready", error: null, errorKind: null, log: "/fixture/xshelld.log" }, service: null,
 } as LocalHostInfo;
 const eligibleStatus = (host: string): HostStatus => ({
-  host, status: "build-differs", phase: null, lastError: null, errorHint: null,
-  daemonVersion: "1.5.0", desktopVersion: "1.5.0", protocol: 1,
+  host, status: "upgrade-pending", phase: null, lastError: null, errorHint: null,
+  daemonVersion: "1.4.0", desktopVersion: "1.5.0", protocol: 1,
   os: host === LOCAL_HOST ? null : "linux", arch: host === LOCAL_HOST ? null : "x86_64",
   incompatibleReason: null, nextRetryAt: null, sinceMs: 1,
-  configGeneration: 1, linkGeneration: 1, updateAction: "replace", updateUnavailable: null,
+  configGeneration: 1, linkGeneration: 1, updateAction: "update", updateUnavailable: null,
   daemonCapabilities: ["call", "term", "daemon.upgrade"],
   daemonBuild: { commit: "3b9c9a89c10e", dirty: null, time: 1793039087 },
   desktopBuild: { commit: "7ab4537a9baf", dirty: null, time: 1793311604 },
@@ -140,9 +139,9 @@ function expectLocalNotice(context: string, _description?: string) {
 function expectRemoteNotice(host: HostConfig) {
   expect(order()).toEqual([hostA.name, hostB.name]);
   expect(remoteRow(host)?.textContent).toContain(host.name);
-  expect(remoteRow(host)?.textContent).toContain("Update available");
+  expect(remoteRow(host)?.textContent).toContain("From 1.4.0 to 1.5.0");
   expect(notices()?.textContent).not.toMatch(/3b9c9a89c10e|7ab4537a9baf/);
-  expect(remoteRow(host)?.querySelector("[data-update-action]")?.textContent).toBe("Use this Desktop’s build");
+  expect(remoteRow(host)?.querySelector("[data-update-action]")?.textContent).toBe("Update");
   expect(notices()?.textContent).not.toContain("This computer");
   expect(notices()?.textContent).not.toContain(settingsHint);
 }
@@ -204,7 +203,7 @@ it("shows only text guidance for eligible native Local Daemon contexts while the
       case "hosts_configure": return;
       case "hosts_status": return snapshots;
       case "app_build": return { version: "1.5.0", build: eligibleStatus(LOCAL_HOST).desktopBuild };
-      case "app_updates_enabled": return true;
+      case "desktop_update_state": return null; // no Desktop update on offer (as on an older backend)
       case "list_claude_projects": return [host === hostA.id ? projectA : host === hostB.id ? projectB : localProject];
       case "list_pi_projects":
       case "get_all_recent_sessions":
@@ -274,12 +273,14 @@ it("shows only text guidance for eligible native Local Daemon contexts while the
   await clickText(".settings-nav-item", "Hosts");
   const localSection = [...container.querySelectorAll(".settings-section")].find(section => section.querySelector(".settings-section-title")?.textContent === "This computer");
   expect(localSection, "existing This computer Settings section").toBeDefined();
-  expect(localSection!.textContent).toContain("Terminal setup 1.5.0 · keeps running");
+  expect(localSection!.textContent).toContain("Terminal setup 1.4.0 · keeps running");
   expect(localSection!.textContent).not.toMatch(/3b9c9a89c10e|7ab4537a9baf/);
-  expect(localSection!.textContent).toContain("Different build");
-  const replace = [...localSection!.querySelectorAll("button")].find(button => button.textContent?.trim() === "Replace with Desktop’s build");
-  expect(replace, "existing Settings replacement control").toBeDefined();
-  expect(replace!.disabled).toBe(false);
+  // D21: no chip and no Replace for a same-version build difference; the Desktop replaces it itself.
+  await localStatus({ status: "connected", updateAction: null });
+  const settled = [...container.querySelectorAll(".settings-section")].find(section => section.querySelector(".settings-section-title")?.textContent === "This computer")!;
+  expect(settled.textContent).toContain("Terminal setup 1.4.0 · keeps running");
+  expect(settled.textContent).not.toContain("Different build");
+  expect([...settled.querySelectorAll("button")].some(button => /Replace/.test(button.textContent ?? ""))).toBe(false);
   expectRemoteNotice(hostA);
 
   await click(".ds-home");

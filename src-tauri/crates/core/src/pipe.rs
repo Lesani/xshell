@@ -97,9 +97,9 @@ mod win {
         OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
     };
     use windows_sys::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeServerProcessId, WaitNamedPipeW,
-        PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
-        PIPE_WAIT,
+        ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId,
+        GetNamedPipeServerProcessId, WaitNamedPipeW, PIPE_READMODE_BYTE,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
     use windows_sys::Win32::System::Threading::{
         CreateEventW, GetCurrentProcess, OpenProcessToken, WaitForSingleObject, INFINITE,
@@ -393,6 +393,19 @@ mod win {
                 .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
             let mut pid = 0u32;
             if unsafe { GetNamedPipeServerProcessId(raw(h), &mut pid) } == 0 {
+                return Err(last_error());
+            }
+            Ok(pid)
+        }
+
+        /// The pid of the client process of this pipe (the server end's view).
+        pub fn client_process_id(&self) -> io::Result<u32> {
+            let g = self.0.handle.read().unwrap();
+            let h = g
+                .as_ref()
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
+            let mut pid = 0u32;
+            if unsafe { GetNamedPipeClientProcessId(raw(h), &mut pid) } == 0 {
                 return Err(last_error());
             }
             Ok(pid)

@@ -368,7 +368,7 @@ export class RemoteTerminals {
           // (or explicit saved/local) authority, never the representative saved h_ alias.
           const snapshot = snapshots.find(s => s.status.host === registry.resolveAlias(e.host));
           const status = registry.getStatus(e.host);
-          if (!snapshot || (status && (status.configGeneration !== snapshot.status.configGeneration || status.linkGeneration !== snapshot.status.linkGeneration)) || !["connected", "upgrade-pending", "build-differs"].includes(snapshot.status.status) || snapshot.terminals === null) {
+          if (!snapshot || (status && (status.configGeneration !== snapshot.status.configGeneration || status.linkGeneration !== snapshot.status.linkGeneration)) || !["connected", "upgrade-pending"].includes(snapshot.status.status) || snapshot.terminals === null) {
             throw new RetryableStartError({ code: "offline", message: "Terminal list is not current" });
           }
           if (!snapshot.terminals.some(t => t.terminal === e.uuid)) return null;

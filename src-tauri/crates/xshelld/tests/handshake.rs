@@ -61,6 +61,7 @@ fn hello_no_overlap_rejected() {
             version: "future".into(),
             capabilities: vec![],
             build: None,
+            desktop: None,
         }),
         None,
     );
@@ -100,6 +101,7 @@ fn hello_uses_configured_range() {
             version: "old".into(),
             capabilities: vec![],
             build: None,
+            desktop: None,
         }),
         None,
     );

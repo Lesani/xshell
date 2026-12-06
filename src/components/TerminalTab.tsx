@@ -37,7 +37,7 @@ import { handlePiShiftEnter } from "./piInput";
 import { activateLink, oscLinkHandler } from "../lib/terminalLinks";
 
 // window.open() is blocked/no-ops in the Tauri WebView2 host — every other external link in
-// the app (SettingsView, UpdateDialog) goes through this Rust-side command instead, which
+// the app (SettingsView) goes through this Rust-side command instead, which
 // opens the OS's default browser.
 const openLink = (url: string) => {
   invoke("open_url", { url }).catch(() => {});

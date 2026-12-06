@@ -38,11 +38,14 @@ pub enum Command {
         dir: String,
         sha256: String,
         length: u64,
+        /// The build's `.sig` (base64 text, as `tauri signer sign` writes it): verified and
+        /// kept beside the staged build (amendment 14). Older Desktops send none.
+        signature: Option<String>,
     },
     Maintenance(crate::maintenance::Cleanup),
     /// Hidden `upgrade-watch …`: the watchdog of an update trial (`crate::upgrade`).
     UpgradeWatch(Vec<OsString>),
-    /// `self-install [--select] [--switch] [--home DIR]`: what `install.sh` runs with the
+    /// `self-install [--select [--signature FILE]] [--switch] [--home DIR]`: what `install.sh` runs with the
     /// verified download (`crate::upgrade::self_install_main`).
     SelfInstall(Vec<OsString>),
     /// `service install|uninstall|status|run|ensure [--home DIR] [--json] [--mechanism M]`:
@@ -122,6 +125,9 @@ pub struct Opts {
     /// `serve --gui-bound`: run for the xshell app on this machine (ADR-0005) and end with it.
     pub gui_bound: bool,
     pub supports_selected_restart: bool,
+    /// `--owner-updates` (Windows, slice 5): the Desktop starting this Daemon is the
+    /// registered installation and updates the machine itself.
+    pub owner_updates: bool,
     /// `--parent-pid`: the app's pid. Required with `--gui-bound`, refused otherwise.
     pub parent_pid: Option<u32>,
     /// `serve --interactive-env`: take the PATH of an interactive login shell, as a GUI-bound
@@ -153,7 +159,7 @@ commands:
   pair        print eight Device Code words to add this computer to a Ring; with xshell
               installed, keep the app open (required on Windows); without it, Unix pairs
               the standalone Host
-  self-install [--select] [--switch] [--home DIR]
+  self-install [--select [--signature FILE]] [--switch] [--home DIR]
               Linux and macOS: install this binary as the selected build (--select) and
               move a running Daemon onto it (--switch); what install.sh runs
   maintenance cleanup-installs --home ABS [--reference-home ABS]... [--keep DIR]...
@@ -197,14 +203,21 @@ pair exit codes:
 pub fn version_json() -> String {
     // Written by hand to keep this exact key order (serde_json sorts object keys).
     format!(
-        r#"{{"name":"xshelld","version":{},"protocol":{{"min":{},"max":{}}},"os":{},"arch":{},"build":{}}}"#,
+        r#"{{"name":"xshelld","version":{},"protocol":{{"min":{},"max":{}}},"os":{},"arch":{},"build":{},"updateKey":{}}}"#,
         serde_json::Value::from(env!("CARGO_PKG_VERSION")),
         xshell_protocol::PROTOCOL_MIN,
         xshell_protocol::PROTOCOL_MAX,
         serde_json::Value::from(uname_os()),
         serde_json::Value::from(std::env::consts::ARCH),
         serde_json::to_string(&*crate::build_id::BUILD).expect("a BuildId serializes"),
+        serde_json::Value::from(update_key_id()),
     )
+}
+
+/// The key id of [`crate::update_key`] (publish scripts refuse a build whose id is not the
+/// release key's); `"invalid"` for an unusable key.
+fn update_key_id() -> String {
+    xshell_release::key_id(&crate::update_key()).unwrap_or_else(|_| "invalid".into())
 }
 
 pub(crate) fn uname_os() -> &'static str {
@@ -238,9 +251,10 @@ pub fn parse(
         "--help" | "-h" | "help" => return Ok(Command::Help),
         "stage-build" => {
             let values: Vec<_> = args.collect();
-            if values.len() != 3 {
+            if values.len() != 3 && values.len() != 4 {
                 return Err(
-                    "usage: xshelld stage-build <install-dir> <sha256> <decoded-length>".into(),
+                    "usage: xshelld stage-build <install-dir> <sha256> <decoded-length> [<signature>]"
+                        .into(),
                 );
             }
             return Ok(Command::StageBuild {
@@ -250,6 +264,7 @@ pub fn parse(
                     .to_str()
                     .and_then(|s| s.parse().ok())
                     .ok_or("invalid decoded length")?,
+                signature: values.get(3).map(|v| v.to_string_lossy().into_owned()),
             });
         }
         "maintenance" => return crate::maintenance::parse(args).map(Command::Maintenance),
@@ -284,6 +299,7 @@ pub fn parse(
             "--supports-selected-restart" if inline.is_none() && cmd == "serve" => {
                 opts.supports_selected_restart = true
             }
+            "--owner-updates" if inline.is_none() && cmd == "serve" => opts.owner_updates = true,
             "--interactive-env" if inline.is_none() => opts.interactive_env = true,
             "--job" => {
                 let v = value()?;
@@ -321,6 +337,12 @@ pub fn parse(
     }
     if opts.job.is_some() && !(cmd == "serve" && opts.gui_bound) {
         return Err("--job is an option of serve --gui-bound only".into());
+    }
+    if opts.owner_updates && !opts.gui_bound {
+        return Err("--owner-updates requires serve --gui-bound".into());
+    }
+    if opts.owner_updates && !cfg!(windows) {
+        return Err("--owner-updates is a Windows option".into());
     }
     if opts.supports_selected_restart && !opts.gui_bound {
         return Err("--supports-selected-restart requires serve --gui-bound".into());
@@ -583,6 +605,41 @@ mod tests {
         }
     }
 
+    /// Slice 5: `--owner-updates` belongs to `serve --gui-bound`, on Windows only.
+    #[test]
+    fn owner_updates_flag_rules() {
+        let gui = [
+            "serve",
+            "--gui-bound",
+            "--parent-pid",
+            "9",
+            "--owner-updates",
+        ];
+        let r = run(&gui, &[]);
+        if cfg!(windows) {
+            let Command::Serve(o) = r.unwrap() else {
+                panic!()
+            };
+            assert!(o.owner_updates);
+        } else {
+            assert!(r.unwrap_err().contains("Windows"));
+        }
+        for args in [
+            &["serve", "--owner-updates"][..],
+            &["connect", "--owner-updates"],
+            &["pair", "--owner-updates"],
+            &[
+                "serve",
+                "--gui-bound",
+                "--parent-pid",
+                "9",
+                "--owner-updates=1",
+            ],
+        ] {
+            assert!(run(args, &[]).is_err(), "{args:?}");
+        }
+    }
+
     #[test]
     fn selected_restart_flag_is_explicit_serve_readiness() {
         let Command::Serve(o) = run(
@@ -611,7 +668,21 @@ mod tests {
             Command::StageBuild {
                 dir: "1.5.0+85ee920a1b2c".into(),
                 sha256: "hash".into(),
-                length: 12
+                length: 12,
+                signature: None,
+            }
+        );
+        assert_eq!(
+            run(
+                &["stage-build", "1.5.0+85ee920a1b2c", "hash", "12", "c2ln"],
+                &[]
+            )
+            .unwrap(),
+            Command::StageBuild {
+                dir: "1.5.0+85ee920a1b2c".into(),
+                sha256: "hash".into(),
+                length: 12,
+                signature: Some("c2ln".into()),
             }
         );
     }
@@ -826,10 +897,11 @@ mod tests {
         assert_eq!(
             version_json(),
             format!(
-                r#"{{"name":"xshelld","version":"{}","protocol":{{"min":1,"max":1}},"os":"{}","arch":"{}","build":{build}}}"#,
+                r#"{{"name":"xshelld","version":"{}","protocol":{{"min":1,"max":1}},"os":"{}","arch":"{}","build":{build},"updateKey":"{}"}}"#,
                 env!("CARGO_PKG_VERSION"),
                 uname_os(),
-                std::env::consts::ARCH
+                std::env::consts::ARCH,
+                update_key_id()
             )
         );
         let v: serde_json::Value = serde_json::from_str(&version_json()).unwrap();
@@ -837,8 +909,14 @@ mod tests {
             v,
             serde_json::json!({"name":"xshelld","version":env!("CARGO_PKG_VERSION"),
                 "protocol":{"min":1,"max":1},"os":uname_os(),"arch":std::env::consts::ARCH,
-                "build":*crate::build_id::BUILD})
+                "build":*crate::build_id::BUILD,"updateKey":update_key_id()})
         );
+        // Without an override the id is the release key's (the publish scripts check it).
+        if std::env::var_os(crate::TEST_UPDATE_KEY_ENV).is_none()
+            && option_env!("XSHELL_UPDATE_PUBKEY").is_none()
+        {
+            assert_eq!(update_key_id(), "6D91C005DD1BF0E2");
+        }
         // Older Desktops read only these keys; `build` must not disturb them.
         let old = xshell_hostlink::install::parse_version_json(&version_json()).unwrap();
         assert_eq!(old.version, env!("CARGO_PKG_VERSION"));

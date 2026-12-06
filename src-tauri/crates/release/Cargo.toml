@@ -1,0 +1,31 @@
+[package]
+name = "xshell-release"
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Signed xshell releases: the update public key, signature verification, Release Channels and release asset names. Linked by the Daemon and the Desktop."
+
+[features]
+# A signer in the format of `tauri signer sign`, for tests and the `sign` example only. Never
+# enabled by a normal dependency: only dev-dependencies turn it on.
+test-sign = ["dep:ed25519-dalek", "dep:blake2", "dep:getrandom"]
+
+[dependencies]
+# What tauri-plugin-updater verifies with (already locked through it); no dependencies.
+minisign-verify = "=0.3.0"
+base64 = "=0.22.1"
+semver = { workspace = true }
+serde_json = { workspace = true }
+ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["std", "zeroize", "fast"], optional = true }
+blake2 = { version = "=0.10.6", optional = true }
+getrandom = { version = "=0.2.17", optional = true }
+
+[dev-dependencies]
+
+[[example]]
+name = "verify"
+
+[[example]]
+name = "sign"
+required-features = ["test-sign"]

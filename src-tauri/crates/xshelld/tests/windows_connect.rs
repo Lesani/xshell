@@ -379,6 +379,7 @@ fn connect_blocked_stdout_times_out_without_ending_daemon() {
         version: "test".into(),
         capabilities: vec!["term".into()],
         build: None,
+        desktop: None,
     });
     input
         .write_all(&xshell_protocol::msg::encode_msg(&hello, None).unwrap())

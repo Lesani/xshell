@@ -10,14 +10,12 @@ import type { HostId, HostStatus } from "./types";
 export const SKIPPED_VERSIONS_SETTING = "update_skipped_versions";
 
 /// What the offered update would install, as a key; `null` when nothing is offered. A
-/// release is its version. This Desktop's build is its version and build, and whether it
-/// updates or replaces: replacing the build of a version is another target than updating to
-/// that version.
+/// release is its version. This Desktop's build is its version and build. Keys stored by an
+/// older version (`desktop:replace:…`) are never produced again, so they never match.
 export function updateTargetKey(status: HostStatus | undefined): string | null {
-  const action = updateAction(status);
-  if (!status || !action) return null;
+  if (!status || !updateAction(status)) return null;
   if (updateSource(status) === "release") return `release:${status.updateVersion ?? status.desktopVersion}`;
-  return `desktop:${action}:${status.desktopVersion}${status.desktopBuild ? `:${formatBuild(status.desktopBuild)}` : ""}`;
+  return `desktop:update:${status.desktopVersion}${status.desktopBuild ? `:${formatBuild(status.desktopBuild)}` : ""}`;
 }
 
 /// By machine row id: the target skipped there.

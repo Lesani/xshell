@@ -12,7 +12,6 @@ vi.mock("@tauri-apps/api/core", async original => ({ ...await original<typeof im
 vi.mock("@tauri-apps/api/event", () => ({ listen: async (name: string, handler: (event: { payload: unknown }) => void) => { events.set(name, handler); return () => events.delete(name); } }));
 vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => ({ setAlwaysOnTop: async () => {} }) }));
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: async () => "1.5.0" }));
-vi.mock("@tauri-apps/plugin-updater", () => ({ check: async () => null }));
 vi.mock("@tauri-apps/plugin-store", () => ({ load: vi.fn() }));
 // Real App/Settings/Picker/navigation/history and registry; PTY/WebKit painting is not native E2E.
 vi.mock("./components/TerminalTab", () => ({ TerminalTab: () => null, DARK_TERM_BG: "#1c1c1b", LIGHT_TERM_BG: "#faf9f5" }));
@@ -31,7 +30,7 @@ async function setup(startRingOnly = false, localAlias = false, pinSaved = false
   const session = (title: string) => ({ id: title, title, project_name: "K1-Claude", project_path: "/projects/K1-Claude", timestamp: "2026-11-12", agent: "claude", message_count: 1, model: "fixture", daily_tokens: {}, daily_cost: {} } as SessionInfo);
   let generation = 1, identity = "K1", failure = "none", representative = startRingOnly ? R : localAlias ? "local" : H;
   const descriptor = () => ({ id: representative, aliases: representative === R ? [R] : [representative, identity === "K1" ? R : `r_${"b".repeat(64)}`], name: identity, color: null, daemonKey: identity, activeRoute: representative === R ? "relay" : localAlias ? "local" : "ssh", routes: representative === R ? ["relay"] : localAlias ? ["local", "relay"] : ["ssh", "relay"], reachability: { kind: "online" } });
-  const status = (): HostStatus => ({ host: representative, status: "build-differs", phase: null, lastError: null, errorHint: null, daemonVersion: "1.5.0", desktopVersion: "1.5.0", protocol: 1, os: "linux", arch: "x86_64", incompatibleReason: null, nextRetryAt: null, sinceMs: 1, configGeneration: generation, linkGeneration: generation, updateAction: "replace" });
+  const status = (): HostStatus => ({ host: representative, status: "upgrade-pending", phase: null, lastError: null, errorHint: null, daemonVersion: "1.5.0", desktopVersion: "1.5.0", protocol: 1, os: "linux", arch: "x86_64", incompatibleReason: null, nextRetryAt: null, sinceMs: 1, configGeneration: generation, linkGeneration: generation, updateAction: "update" });
   const settings = new Map<string, unknown>([["hosts", startRingOnly || localAlias ? [] : [{ id: H, name: "Saved", sshTarget: "saved" }]], ["project_paths", pinSaved ? [`host:${H}:/projects/K1-Claude`, `host:${H}:/projects/K1-Pi`] : [`host:${R}:/projects/K1-Claude`]], ["rate_limit_in_sidebar", false], ["rate_limit_in_sidebar_codex", false], ["context_tree_enabled", false], ["default_agent", "ask"]]);
   const stores = new Map<string, Map<string, unknown>>([["settings.json", settings]]);
   vi.mocked(load).mockImplementation(async file => { const data = stores.get(file) ?? new Map(); stores.set(file, data); return { get: async (key: string) => data.get(key) ?? null, set: async (key: string, value: unknown) => { data.set(key, value); }, save: async () => {} } as unknown as Awaited<ReturnType<typeof load>>; });
@@ -80,7 +79,7 @@ async function setup(startRingOnly = false, localAlias = false, pinSaved = false
 // `R` the Project or Tab holds never names the update target.
 async function expectRowUpdate(f: Awaited<ReturnType<typeof setup>>) {
   const button = f.container.querySelector("[data-update-notices] [data-update-action]");
-  expect(button?.textContent).toBe("Use this Desktop’s build");
+  expect(button?.textContent).toBe("Update");
   expect(vi.mocked(invoke).mock.calls.some(([command]) => command === "host_upgrade")).toBe(false);
   await f.click("[data-update-notices] [data-update-action]");
   expect(f.container.querySelector(".host-confirm-panel")).not.toBeNull();
@@ -97,7 +96,7 @@ it("mixed r/h history Open retains original operational Ring identity and its Up
   await f.click(`[data-drop-path='host:${R}:/projects/K1-Claude']`);
   await expectRowUpdate(f);
   await f.click('[aria-label="Settings"]'); await f.click(".settings-nav-item", "Hosts");
-  expect(Array.from(f.container.querySelectorAll(".host-row button")).some(b => b.textContent?.includes("Use this Desktop"))).toBe(true);
+  expect(Array.from(f.container.querySelectorAll(".host-row button")).some(b => b.textContent?.includes("Update"))).toBe(true);
 });
 
 it.each([false, true])("alias agent observation offers Claude without replacing operational r host (Local=%s)", async local => {
@@ -130,5 +129,5 @@ it("a requested Ring alias shows the row's own update in the Update Notice and c
   await f.click(`[data-drop-path='host:${R}:/projects/K1-Claude']`);
   await expectRowUpdate(f);
   await f.click('[aria-label="Settings"]'); await f.click(".settings-nav-item", "Hosts");
-  expect(Array.from(f.container.querySelectorAll(".host-row button")).some(b => b.textContent?.includes("Use this Desktop"))).toBe(true);
+  expect(Array.from(f.container.querySelectorAll(".host-row button")).some(b => b.textContent?.includes("Update"))).toBe(true);
 });

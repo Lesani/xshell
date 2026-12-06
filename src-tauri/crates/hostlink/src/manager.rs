@@ -33,13 +33,43 @@ pub trait Observer: Send + Sync {
     /// that Terminal. Unchecked: the implementation checks it before it opens anything.
     /// Called on the link's reader thread, outside every Host lock; must not block.
     fn open_url(&self, _host: &str, _terminal: uuid::Uuid, _url: &str) {}
+    /// This machine's own Daemon (the Local Host link, which registered this Desktop's
+    /// AppImage) says a machine update replaced that AppImage and was accepted: store
+    /// `channel` when given, then restart into the new file, but only when the file really
+    /// changed since this process started (slice 4). Never called for another Host's link.
+    /// Called on the link's reader thread, outside every Host lock; must not block.
+    fn desktop_restart(&self, _channel: Option<crate::release::Channel>) {}
+    /// This machine's own Daemon says a machine update chose `channel` for this Desktop
+    /// (the answer to its registration): follow it. Same rules as
+    /// [`Observer::desktop_restart`].
+    fn adopt_channel(&self, _channel: crate::release::Channel) {}
+    /// This machine's own Daemon (the Local Host link; never a Ring or SSH link) hands this
+    /// Desktop an owner update (slice 5, Windows): prepare it, or install what was prepared.
+    /// `answer` sends the `desktop.update-result` on that link. Called on the link's reader
+    /// thread, outside every Host lock; must not block (work goes to a thread of its own).
+    fn owner_update(&self, _push: crate::link::OwnerPush, _answer: OwnerAnswer) {}
 }
+
+/// What the owning Desktop sends back for an owner update (slice 5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnerReply {
+    /// The preparation's result (`desktop.update-result`).
+    Result {
+        op: uuid::Uuid,
+        outcome: xshell_protocol::msg::OwnerOutcome,
+    },
+    /// The commit was taken; the installer starts now (`desktop.update-ack`, amendment 12).
+    Ack { op: uuid::Uuid },
+}
+
+/// Sends an owner update's reply to the Daemon that asked (slice 5).
+pub type OwnerAnswer = std::sync::Arc<dyn Fn(OwnerReply) + Send + Sync>;
 
 #[derive(Clone)]
 pub struct ManagerConfig {
     pub desktop_version: String,
     /// This Desktop's build (#49); `None` when unknown. It keys the install directory, is
-    /// sent in the Desktop's hello, and decides "build differs".
+    /// sent in the Desktop's hello, and the build an update must come back on.
     pub desktop_build: Option<xshell_protocol::build::BuildId>,
     pub ours: ProtocolRange,
     pub transports: Arc<dyn TransportFactory>,
@@ -63,10 +93,20 @@ pub struct ManagerConfig {
     pub(crate) action_targets: crate::action_targets::ActionTargets,
     pub(crate) user_observer: Arc<dyn Observer>,
     pub(crate) output_bytes: Arc<std::sync::atomic::AtomicUsize>,
-    /// The latest xshell release this run learned from the release server (D3); `None`
-    /// until one is known. Shared by every clone of this configuration (the Relay Hosts'
-    /// too), so one [`Manager::set_latest_release`] reaches them all.
-    pub(crate) latest_release: Arc<Mutex<Option<semver::Version>>>,
+    /// The latest releases this run learned from the release server (D3) and the Release
+    /// Channel this Desktop follows. Shared by every clone of this configuration (the Relay
+    /// Hosts' too), so one [`Manager::set_latest_releases`] reaches them all.
+    pub(crate) latest_releases: Arc<Mutex<crate::release::LatestReleases>>,
+    /// Where release builds are downloaded for a Ring Host that cannot reach the release
+    /// server (D13), and asked which machine types a dev build has.
+    pub releases: Arc<dyn crate::release::ReleaseSource>,
+    /// The public key release builds must be signed with (`xshell_release::PUBLIC_KEY`).
+    pub update_key: String,
+    /// Which machine types a dev build has a build for (the offer is per machine type).
+    pub(crate) build_targets: Arc<crate::release::BuildTargets>,
+    /// The AppImage this Desktop runs from (Linux), registered with this machine's own
+    /// Daemon on the Local Host link (slice 4); `None` when it runs from anything else.
+    pub desktop_install: Option<crate::desktop_reg::DesktopInstall>,
 }
 
 impl ManagerConfig {
@@ -95,13 +135,22 @@ impl ManagerConfig {
             link_limits: LinkLimits::default(),
             replay_budget: Default::default(),
             output_bytes: Default::default(),
-            latest_release: Default::default(),
+            latest_releases: Default::default(),
+            releases: Arc::new(crate::release::NoReleases),
+            update_key: xshell_release::PUBLIC_KEY.to_string(),
+            build_targets: Default::default(),
+            desktop_install: None,
         }
     }
 
-    /// The latest release this run knows of.
-    pub(crate) fn latest(&self) -> Option<semver::Version> {
-        self.latest_release.lock().unwrap().clone()
+    /// The latest releases this run knows of, and the followed channel.
+    pub(crate) fn latest_releases(&self) -> crate::release::LatestReleases {
+        self.latest_releases.lock().unwrap().clone()
+    }
+
+    /// Whether release `version` has a build for `triple` (`None` while that is asked).
+    pub(crate) fn has_build(&self, version: &semver::Version, triple: &str) -> Option<bool> {
+        self.build_targets.lookup(&self.releases, version, triple)
     }
 
     /// The directory this Desktop's Daemon build is installed in under `~/.xshell/server`.
@@ -191,7 +240,8 @@ impl Manager {
         // A cloned configuration must not share another Manager's public action tokens, nor
         // its latest release.
         cfg.action_targets = Default::default();
-        cfg.latest_release = Default::default();
+        cfg.latest_releases = Default::default();
+        cfg.build_targets = Default::default();
         cfg.user_observer = cfg.observer.clone();
         cfg.observer = Arc::new(crate::action_targets::PublicObserver {
             targets: cfg.action_targets.clone(),
@@ -224,12 +274,83 @@ impl Manager {
     /// Every refresh, also with an unchanged value, ends the withdrawal a "current" answer
     /// made (so it lasts at most one refresh period): the Host is asked again next time.
     pub fn set_latest_release(&self, v: semver::Version) {
+        self.update_latest(|l| l.stable = Some(v));
+    }
+
+    /// Record what the release server answered; `None` (not asked, or no answer) keeps the
+    /// last value known.
+    pub fn set_latest_releases(
+        &self,
+        stable: Option<semver::Version>,
+        dev: Option<semver::Version>,
+    ) {
+        self.update_latest(|l| {
+            if stable.is_some() {
+                l.stable = stable;
+            }
+            if dev.is_some() {
+                l.dev = dev;
+            }
+        });
+    }
+
+    /// What `channel`'s `latest.json` announces for the Linux xshell app (slice 4), after a
+    /// successful read: `None` when it lists no AppImage. A failed read changes nothing.
+    pub fn set_latest_desktop(
+        &self,
+        channel: crate::release::Channel,
+        release: Option<xshell_release::LatestDesktop>,
+    ) {
+        self.update_latest(|l| match channel {
+            crate::release::Channel::Stable => l.desktop_stable = release,
+            crate::release::Channel::Dev => l.desktop_dev = release,
+        });
+    }
+
+    /// The Windows installer `channel`'s `latest.json` announces (slice 5).
+    pub fn set_latest_windows(
+        &self,
+        channel: crate::release::Channel,
+        release: Option<xshell_release::LatestDesktop>,
+    ) {
+        self.update_latest(|l| match channel {
+            crate::release::Channel::Stable => l.windows_stable = release,
+            crate::release::Channel::Dev => l.windows_dev = release,
+        });
+    }
+
+    /// Follow `channel` from now on (D18): every Relay Host's offer is worked out again.
+    pub fn set_release_channel(&self, channel: crate::release::Channel) {
+        self.update_latest(|l| {
+            if l.channel != channel {
+                l.channel = channel;
+                if channel == crate::release::Channel::Stable {
+                    l.dev = None;
+                    l.desktop_dev = None;
+                }
+            }
+        });
+    }
+
+    /// The Release Channel this Desktop follows.
+    pub fn release_channel(&self) -> crate::release::Channel {
+        self.mc.latest_releases().channel
+    }
+
+    /// The latest releases this run knows of.
+    pub fn latest_releases(&self) -> crate::release::LatestReleases {
+        self.mc.latest_releases()
+    }
+
+    fn update_latest(&self, edit: impl FnOnce(&mut crate::release::LatestReleases)) {
         let changed = {
-            let mut cur = self.mc.latest_release.lock().unwrap();
-            let changed = cur.as_ref() != Some(&v);
-            *cur = Some(v);
-            changed
+            let mut cur = self.mc.latest_releases.lock().unwrap();
+            let before = cur.clone();
+            edit(&mut cur);
+            *cur != before
         };
+        // Every refresh asks again which machine types a dev build has.
+        self.mc.build_targets.clear();
         let mut handles: Vec<Arc<HostHandle>> = self.hosts.lock().unwrap().clone();
         handles.extend(self.local.lock().unwrap().clone());
         handles.extend(self.relay.lock().unwrap().iter().cloned());
@@ -238,9 +359,9 @@ impl Manager {
         }
     }
 
-    /// The latest xshell release this run knows of.
+    /// The latest stable release this run knows of.
     pub fn latest_release(&self) -> Option<semver::Version> {
-        self.mc.latest()
+        self.mc.latest_releases().stable
     }
 
     pub(crate) fn replay_budget(&self) -> crate::attachments::ReplayBudget {
@@ -344,6 +465,7 @@ impl Manager {
             return;
         }
         let h = Arc::new(HostHandle::new(cfg, self.mc.clone(), self.next_gen()));
+        h.sh.local_host.store(true, Ordering::SeqCst);
         h.start();
         *local = Some(h);
         drop(local);
@@ -1115,11 +1237,37 @@ pub(crate) mod tests {
         );
     }
 
+    /// Slice 4, amendment 8: the public observer passes a restart and a channel to adopt
+    /// on (the Local Host's link uses it); the Relay owner's observer never does, so a Ring
+    /// Host's link cannot restart this Desktop even if it got past the link's own check.
+    #[test]
+    fn restart_and_adopt_pass_the_public_observer_but_never_the_relay_owner() {
+        use crate::release::Channel;
+        let rec = Recorder::new();
+        let public = Arc::new(crate::action_targets::PublicObserver {
+            targets: Default::default(),
+            inner: rec.clone(),
+        });
+        let owner = super::OwnerRelayObserver(public.clone());
+        owner.desktop_restart(Some(Channel::Dev));
+        owner.adopt_channel(Channel::Dev);
+        assert!(rec.restarts.lock().unwrap().is_empty());
+        assert!(rec.adopted.lock().unwrap().is_empty());
+        public.desktop_restart(Some(Channel::Dev));
+        public.adopt_channel(Channel::Stable);
+        assert_eq!(*rec.restarts.lock().unwrap(), vec![Some(Channel::Dev)]);
+        assert_eq!(*rec.adopted.lock().unwrap(), vec![Channel::Stable]);
+    }
+
     #[derive(Default)]
     pub struct Recorder {
         pub st: Mutex<Vec<HostStatus>>,
         pub lists: Mutex<Vec<(String, Vec<TerminalInfo>)>>,
         pub urls: Mutex<Vec<(String, uuid::Uuid, String)>>,
+        /// `desktop_restart` calls (slice 4).
+        pub restarts: Mutex<Vec<Option<crate::release::Channel>>>,
+        /// `adopt_channel` calls (slice 4).
+        pub adopted: Mutex<Vec<crate::release::Channel>>,
         cv: Condvar,
     }
 
@@ -1145,6 +1293,14 @@ pub(crate) mod tests {
     }
 
     impl Observer for Recorder {
+        fn desktop_restart(&self, channel: Option<crate::release::Channel>) {
+            self.restarts.lock().unwrap().push(channel);
+            self.cv.notify_all();
+        }
+        fn adopt_channel(&self, channel: crate::release::Channel) {
+            self.adopted.lock().unwrap().push(channel);
+            self.cv.notify_all();
+        }
         fn open_url(&self, host: &str, terminal: uuid::Uuid, url: &str) {
             self.urls
                 .lock()
@@ -1537,14 +1693,14 @@ pub(crate) mod tests {
         assert!(!m.test(&test_host("h_cccccccc", "c")).ok);
     }
 
-    /// A Daemon command Host is offered Replace (a build of this version other than ours) and
-    /// Upgrade now (an older version) like a managed one (#55).
+    /// A Daemon command Host is offered an update (an older version) like a managed one
+    /// (#55); another build of this version is just connected (D21).
     #[cfg(unix)]
     #[test]
-    fn daemon_command_host_is_offered_replace_and_upgrade() {
+    fn daemon_command_host_is_offered_an_update_only_when_older() {
         use crate::link::testpeer::{hello_frame, terminals_frame};
         for (daemon, want) in [
-            ("1.5.0", StatusKind::BuildDiffers),
+            ("1.5.0", StatusKind::Connected),
             ("1.4.0", StatusKind::UpgradePending),
         ] {
             let dir = tempfile::tempdir().unwrap();
@@ -1566,13 +1722,18 @@ pub(crate) mod tests {
             m.configure(vec![h]).unwrap();
             let s = rec.wait_status(|s| s.status == want);
             assert_eq!(s.daemon_version.as_deref(), Some(daemon));
+            assert_eq!(
+                s.update_action.is_some(),
+                want == StatusKind::UpgradePending,
+                "{daemon}"
+            );
             m.shutdown();
         }
     }
 
     /// The latest release is for Ring Hosts that update themselves from it: a configured Host
-    /// whose Daemon offers `daemon.update-latest` keeps this Desktop's build as its update, and
-    /// a new latest value emits no new status for it (nor for the Local Host).
+    /// whose Daemon offers `daemon.update-latest` keeps this Desktop's version as its update,
+    /// and a new latest value emits no new status for it (nor for the Local Host).
     #[cfg(unix)]
     #[test]
     fn set_latest_release_leaves_configured_hosts_alone() {
@@ -1583,12 +1744,13 @@ pub(crate) mod tests {
         let frames = dir.path().join("frames");
         let mut b = msg_frame(&ServerMsg::Hello(Hello {
             protocol: xshell_protocol::msg::ProtocolRange { min: 1, max: 1 },
-            version: "1.5.0".into(),
+            version: "1.4.0".into(),
             capabilities: vec![
                 xshell_protocol::cap::DAEMON_STAGE.into(),
                 xshell_protocol::cap::DAEMON_UPDATE_LATEST.into(),
             ],
             build: None,
+            desktop: None,
         }));
         b.extend(terminals_frame(vec![]));
         std::fs::write(&frames, b).unwrap();
@@ -1623,7 +1785,7 @@ pub(crate) mod tests {
         let mut h = test_host("h_dddddddd", "d");
         h.daemon_command = Some("xd".into());
         m.configure(vec![h]).unwrap();
-        let s = rec.wait_status(|s| s.status == StatusKind::BuildDiffers);
+        let s = rec.wait_status(|s| s.status == StatusKind::UpgradePending);
         assert_eq!(
             (
                 s.update_action,
@@ -1631,7 +1793,7 @@ pub(crate) mod tests {
                 s.update_source
             ),
             (
-                Some(UpdateAction::Replace),
+                Some(UpdateAction::Update),
                 Some("1.5.0"),
                 Some(UpdateSource::Desktop)
             )
@@ -1643,7 +1805,7 @@ pub(crate) mod tests {
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(rec.statuses().len(), before, "{:#?}", rec.statuses());
         let now = m.host("h_dddddddd").unwrap().status();
-        assert_eq!(now.status, StatusKind::BuildDiffers);
+        assert_eq!(now.status, StatusKind::UpgradePending);
         assert_eq!(now.update_source, Some(UpdateSource::Desktop));
         m.shutdown();
     }
@@ -1667,6 +1829,7 @@ pub(crate) mod tests {
                 version: "1.5.0".into(),
                 capabilities: vec![],
                 build,
+                desktop: None,
             }));
             b.extend(terminals_frame(vec![]));
             let p = dir.path().join(name);
@@ -1740,13 +1903,15 @@ pub(crate) mod tests {
         );
         // The selection goes away: the next connection uses the command itself.
         std::fs::write(&selected, "@@XSHELL-SELECTED@@\n").unwrap();
-        rec.wait_status(|s| s.status == StatusKind::BuildDiffers);
+        rec.wait_status(|s| s.status == StatusKind::Connected && s.daemon_build.is_none());
         assert!(sent.lock().unwrap().iter().any(|c| c == "xd connect"));
         m.shutdown();
     }
 
-    /// A simulated Windows transport, but the real supervisor/Hello adoption, public
-    /// action, staging and selected RPC. No Windows machine or service is contacted.
+    /// A simulated Windows transport, but the real supervisor/Hello adoption and public
+    /// action. Slice 5, amendment 1: a Windows Daemon without owner updates is Desktop-owned
+    /// with or without selected restart, and an update stages and selects nothing (its
+    /// Desktop needs one manual installer run). No Windows machine is contacted.
     #[cfg(unix)]
     #[test]
     fn desktop_owned_windows_selected_capability_preserves_update_authority() {
@@ -1767,9 +1932,10 @@ pub(crate) mod tests {
             }
             let mut frames = msg_frame(&ServerMsg::Hello(Hello {
                 protocol: xshell_protocol::PROTOCOL,
-                version: "1.5.0".into(),
+                version: "1.4.0".into(),
                 capabilities: caps,
                 build: None,
+                desktop: None,
             }));
             frames.extend(terminals_frame(vec![]));
             let hello = encode_msg(
@@ -1781,6 +1947,7 @@ pub(crate) mod tests {
                         .map(|s| s.to_string())
                         .collect(),
                     build: Some(build.clone()),
+                    desktop: None,
                 }),
                 None,
             )
@@ -1789,6 +1956,8 @@ pub(crate) mod tests {
                 &ClientMsg::DaemonUpgradeSelected {
                     version: "1.5.0".into(),
                     build: build.clone(),
+                    channel: None,
+                    desktop: None,
                 },
                 Some(1),
             )
@@ -1854,12 +2023,12 @@ pub(crate) mod tests {
             let mut config = test_host("h_aaaaaaaa", "windows-target");
             config.daemon_command = Some("native".into());
             manager.configure(vec![config]).unwrap();
-            let status = rec.wait_status(|s| s.status == StatusKind::BuildDiffers);
+            let status = rec.wait_status(|s| s.status == StatusKind::UpgradePending);
             assert_eq!(status.daemon_build, None, "explicit unknown-build fixture");
-            assert_eq!(status.update_action, Some(UpdateAction::Replace));
+            assert_eq!(status.update_action, Some(UpdateAction::Update));
             assert_eq!(
                 status.update_unavailable,
-                (!selected).then_some(UpdateUnavailable::WindowsOwner)
+                Some(UpdateUnavailable::DesktopOwned)
             );
             let before = commands.lock().unwrap().len();
             let (tx, rx) = std::sync::mpsc::channel();
@@ -1870,23 +2039,16 @@ pub(crate) mod tests {
                     tx.send(r).unwrap();
                 }));
             let result = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            if selected {
-                result.unwrap();
-                let bytes = std::fs::read(&received).unwrap();
-                assert_eq!(&bytes[hello.len()..], selected_request);
-                assert_eq!(
-                    std::fs::read_to_string(&staged).unwrap(),
-                    "UEUgZml4dHVyZSBAQFhTSEVMTC1CVUlMRC1WMTo4NWVlOTIwYTFiMmM6N0BA"
-                );
-                assert!(commands
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|c| c.starts_with("native stage-build ")));
-            } else {
-                assert_eq!(result.unwrap_err().code, crate::HostErrorCode::Offline);
-                assert_eq!(commands.lock().unwrap().len(), before);
-            }
+            assert_eq!(result.unwrap_err().code, crate::HostErrorCode::Invalid);
+            assert_eq!(commands.lock().unwrap().len(), before);
+            assert!(!staged.exists(), "nothing staged (selected={selected})");
+            let bytes = std::fs::read(&received).unwrap_or_default();
+            assert!(
+                !bytes
+                    .windows(selected_request.len())
+                    .any(|w| w == selected_request.as_slice()),
+                "no selected restart requested"
+            );
             assert!(!commands
                 .lock()
                 .unwrap()
@@ -2325,6 +2487,7 @@ pub(crate) mod tests {
             version: "1.5.0".into(),
             capabilities: vec![],
             build: Some(build.clone()),
+            desktop: None,
         }));
         bytes.extend(terminals_frame(vec![]));
         bytes
@@ -2474,6 +2637,154 @@ pub(crate) mod tests {
         test_host(crate::LOCAL_HOST_ID, "sock")
     }
 
+    /// A Daemon with `daemon.update-machine` that reports an installed xshell app, records
+    /// each `daemon.desktop-register`, answers it with a channel to adopt, then pushes
+    /// `desktop.restart`. Right after its greeting it pushes a forged `desktop.restart` that
+    /// no registration preceded.
+    /// `(path, version, channel)` of each registration a peer received.
+    #[cfg(unix)]
+    type Registrations = Arc<Mutex<Vec<(String, String, String)>>>;
+
+    #[cfg(unix)]
+    fn registering_peer() -> (SocketPeer, Registrations) {
+        use crate::link::testpeer::{msg_frame, res_frame, terminals_frame};
+        use std::io::Write;
+        use xshell_protocol::frame::{read_frame, Frame, MAX_FRAME_LEN};
+        use xshell_protocol::msg::{decode_inbound, ClientMsg, Hello, ProtocolRange, ServerMsg};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.sock");
+        let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let registered: Registrations = Arc::default();
+        let (n, reg) = (accepts.clone(), registered.clone());
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { return };
+                n.fetch_add(1, Ordering::SeqCst);
+                let mut b = msg_frame(&ServerMsg::Hello(Hello {
+                    protocol: ProtocolRange { min: 1, max: 1 },
+                    version: "1.5.0".into(),
+                    capabilities: vec![xshell_protocol::cap::DAEMON_UPDATE_MACHINE.into()],
+                    build: None,
+                    desktop: Some("1.4.0".into()),
+                }));
+                b.extend(terminals_frame(vec![]));
+                b.extend(msg_frame(&ServerMsg::DesktopRestart {
+                    channel: Some("stable".into()),
+                }));
+                let _ = s.write_all(&b);
+                let reg = reg.clone();
+                std::thread::spawn(move || {
+                    while let Ok(Some(Frame::Json(bytes))) = read_frame(&mut s, MAX_FRAME_LEN) {
+                        let Ok(r) = decode_inbound(&bytes) else {
+                            continue;
+                        };
+                        if let ClientMsg::DaemonDesktopRegister {
+                            path,
+                            version,
+                            channel,
+                        } = r.msg
+                        {
+                            reg.lock().unwrap().push((path, version, channel));
+                            let mut b = res_frame(
+                                r.id.unwrap(),
+                                Ok(serde_json::json!({"adoptChannel": "dev", "restart": false})),
+                            );
+                            b.extend(msg_frame(&ServerMsg::DesktopRestart {
+                                channel: Some("dev".into()),
+                            }));
+                            let _ = s.write_all(&b);
+                        }
+                    }
+                });
+            }
+        });
+        (
+            SocketPeer {
+                path,
+                accepts,
+                _dir: dir,
+            },
+            registered,
+        )
+    }
+
+    #[cfg(unix)]
+    fn app_manager(peer: &SocketPeer, rec: Arc<Recorder>) -> Manager {
+        let mut mc = test_config(rec);
+        mc.transports = Arc::new(DirectFactory {
+            path: peer.path.clone(),
+            sent: Default::default(),
+        });
+        mc.desktop_install = Some(installed_app());
+        Manager::new(mc)
+    }
+
+    #[cfg(unix)]
+    fn installed_app() -> crate::desktop_reg::DesktopInstall {
+        crate::desktop_reg::DesktopInstall {
+            path: "/home/u/.xshell/bin/xshell.AppImage".into(),
+            version: "1.5.0".into(),
+            file: (1, 2),
+        }
+    }
+
+    #[cfg(unix)]
+    fn wait_for(what: &str, f: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !f() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Slice 4, amendment 8: on the Local Host link this Desktop registers its AppImage, is
+    /// told the channel to adopt, and hears `desktop.restart` only after its registration
+    /// was accepted on that link; the forged push before it is ignored. The installed app's
+    /// version from the hello reaches the status.
+    #[cfg(unix)]
+    #[test]
+    fn local_host_registers_the_app_and_hears_only_its_own_restart() {
+        use crate::release::Channel;
+        let (peer, registered) = registering_peer();
+        let rec = Recorder::new();
+        let m = app_manager(&peer, rec.clone());
+        m.set_local(local_host());
+        let st = rec.wait_status(|s| s.host == "local" && s.usable());
+        assert_eq!(st.installed_desktop_version.as_deref(), Some("1.4.0"));
+        wait_for("a restart", || !rec.restarts.lock().unwrap().is_empty());
+        assert_eq!(
+            *registered.lock().unwrap(),
+            vec![(
+                "/home/u/.xshell/bin/xshell.AppImage".to_string(),
+                "1.5.0".to_string(),
+                "stable".to_string()
+            )]
+        );
+        assert_eq!(*rec.adopted.lock().unwrap(), vec![Channel::Dev]);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(*rec.restarts.lock().unwrap(), vec![Some(Channel::Dev)]);
+        m.shutdown();
+    }
+
+    /// Amendment 8: another Host's link (here a configured route to the same kind of
+    /// Daemon) never registers this Desktop, and its `desktop.restart` is ignored.
+    #[cfg(unix)]
+    #[test]
+    fn another_hosts_link_never_registers_or_restarts_this_desktop() {
+        let (peer, registered) = registering_peer();
+        let rec = Recorder::new();
+        let m = app_manager(&peer, rec.clone());
+        m.configure(vec![test_host("h_aaaaaaaa", "sock")]).unwrap();
+        let st = rec.wait_status(|s| s.host == "h_aaaaaaaa" && s.usable());
+        assert_eq!(st.installed_desktop_version.as_deref(), Some("1.4.0"));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(registered.lock().unwrap().is_empty());
+        assert!(rec.restarts.lock().unwrap().is_empty());
+        assert!(rec.adopted.lock().unwrap().is_empty());
+        m.shutdown();
+    }
+
     /// The Local Host is outside the configured list: `configure` neither lists nor stops it.
     #[cfg(unix)]
     #[test]
@@ -2560,7 +2871,12 @@ pub(crate) mod tests {
         std::thread::spawn(move || {
             for s in l.incoming() {
                 let Ok(mut s) = s else { return };
-                let _ = s.write_all(&greeting(1, 1));
+                let _ = s.write_all(&{
+                    use crate::link::testpeer::{hello_frame, terminals_frame};
+                    let mut b = hello_frame(1, 1, "1.4.0");
+                    b.extend(terminals_frame(vec![]));
+                    b
+                });
                 let ev = ev.clone();
                 std::thread::spawn(move || {
                     let mut seen = Vec::new();
@@ -2663,17 +2979,17 @@ pub(crate) mod tests {
         m
     }
 
-    /// Replace selects this Desktop's build before it asks the Daemon to exit (C1). When the
-    /// Daemon that comes back still runs another build (another Desktop's connector won the
-    /// restart), the Host stays "build differs" with the reason, and Replace can be repeated
-    /// (C4).
+    /// An update selects this Desktop's build before it asks the Daemon to exit (C1). When
+    /// the Daemon that comes back still runs the older version (another Desktop's connector
+    /// won the restart), the Host stays outdated with the reason, and the update can be
+    /// repeated (C4).
     #[cfg(unix)]
     #[test]
-    fn replace_selects_first_and_reports_a_lost_race() {
+    fn update_selects_first_and_reports_a_lost_race() {
         let peer = replace_peer();
         let rec = Recorder::new();
         let m = replace_manager(&peer, rec.clone());
-        let s = rec.wait_status(|s| s.status == StatusKind::BuildDiffers);
+        let s = rec.wait_status(|s| s.status == StatusKind::UpgradePending);
         assert!(s.usable());
         assert_eq!(s.daemon_build, None);
         assert!(s.last_error.is_none());
@@ -2685,7 +3001,7 @@ pub(crate) mod tests {
         let after = loop {
             let got = rec.statuses()[from..]
                 .iter()
-                .find(|s| s.status == StatusKind::BuildDiffers && s.last_error.is_some())
+                .find(|s| s.status == StatusKind::UpgradePending && s.last_error.is_some())
                 .cloned();
             if let Some(s) = got {
                 break s;
@@ -2699,7 +3015,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             after.last_error.as_deref(),
-            Some("xshelld 1.5.0 (unknown build) is still running after replacement; expected 1.5.0 (85ee920a1b2c). Try Replace again. If this repeats, quit other xshell apps using this host.")
+            Some("xshelld 1.4.0 is still running after the upgrade to 1.5.0")
         );
         assert_eq!(after.phase, None);
         // Retryable.
@@ -2710,8 +3026,8 @@ pub(crate) mod tests {
         m.shutdown();
     }
 
-    /// A refused selection (a stale bundled xshelld, say) ends Replace before the Daemon is
-    /// asked to exit, and the reason shows on the still usable Host.
+    /// A refused selection (a stale bundled xshelld, say) ends the update before the Daemon
+    /// is asked to exit, and the reason shows on the still usable Host.
     #[cfg(unix)]
     #[test]
     fn refused_selection_stops_nothing() {
@@ -2719,7 +3035,7 @@ pub(crate) mod tests {
         *peer.select.lock().unwrap() = Err("the bundled xshelld is stale".into());
         let rec = Recorder::new();
         let m = replace_manager(&peer, rec.clone());
-        rec.wait_status(|s| s.status == StatusKind::BuildDiffers);
+        rec.wait_status(|s| s.status == StatusKind::UpgradePending);
         let (w, rx) = crate::link::testpeer::slot();
         m.host("h_aaaaaaaa").unwrap().upgrade(w);
         let e = rx
@@ -2729,11 +3045,332 @@ pub(crate) mod tests {
         assert_eq!(e.message, "the bundled xshelld is stale");
         let s =
             rec.wait_status(|s| s.last_error.as_deref() == Some("the bundled xshelld is stale"));
-        assert_eq!(s.status, StatusKind::BuildDiffers, "{:#?}", rec.statuses());
+        assert_eq!(
+            s.status,
+            StatusKind::UpgradePending,
+            "{:#?}",
+            rec.statuses()
+        );
         assert_eq!(s.phase, None);
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(*peer.events.lock().unwrap(), ["select 1.5.0+85ee920a1b2c"]);
         m.shutdown();
+    }
+    /// A `daemon.desktop` that arrives before the link is adopted (here: before the first
+    /// list; over the Relay also during the platform probe) is not overwritten by the
+    /// value the hello carried.
+    #[cfg(unix)]
+    #[test]
+    fn installed_app_pushed_before_adoption_is_kept() {
+        use crate::link::testpeer::{msg_frame, terminals_frame};
+        use xshell_protocol::msg::{Hello, ProtocolRange, ServerMsg};
+        let mut greeting = msg_frame(&ServerMsg::Hello(Hello {
+            protocol: ProtocolRange { min: 1, max: 1 },
+            version: "1.5.0".into(),
+            capabilities: vec![xshell_protocol::cap::DAEMON_UPDATE_MACHINE.into()],
+            build: None,
+            desktop: None,
+        }));
+        greeting.extend(msg_frame(&ServerMsg::DaemonDesktop {
+            version: Some("1.4.0".into()),
+        }));
+        greeting.extend(terminals_frame(vec![]));
+        let peer = socket_peer(greeting, false);
+        let rec = Recorder::new();
+        let (m, _) = direct_manager(&peer, rec.clone());
+        m.configure(vec![test_host("h_aaaaaaaa", "sock")]).unwrap();
+        let s = rec.wait_status(|s| s.usable());
+        assert_eq!(s.installed_desktop_version.as_deref(), Some("1.4.0"));
+        m.shutdown();
+    }
+
+    /// Slice 5: how the scripted owner Daemon answers `daemon.update-latest`.
+    #[cfg(unix)]
+    #[derive(Clone, Copy, PartialEq)]
+    enum OwnerMode {
+        Ready,
+        Unreachable,
+        NoBuild,
+    }
+
+    /// A Windows Daemon whose owning Desktop updates the machine (slice 5), version 1.5.0
+    /// until a `daemon.update-commit` arrives; then it hangs up and greets as 1.6.0. Every
+    /// request is recorded.
+    #[cfg(unix)]
+    fn owner_peer(
+        mode: OwnerMode,
+    ) -> (SocketPeer, Arc<Mutex<Vec<xshell_protocol::msg::ClientMsg>>>) {
+        use crate::link::testpeer::{msg_frame, res_frame, terminals_frame};
+        use std::io::Write;
+        use xshell_protocol::frame::{read_frame, Frame, MAX_FRAME_LEN};
+        use xshell_protocol::msg::{decode_inbound, ClientMsg, Hello, ProtocolRange, ServerMsg};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.sock");
+        let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let log: Arc<Mutex<Vec<ClientMsg>>> = Arc::default();
+        let updated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (n, log2) = (accepts.clone(), log.clone());
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { return };
+                n.fetch_add(1, Ordering::SeqCst);
+                let version = if updated.load(Ordering::SeqCst) {
+                    "1.6.0"
+                } else {
+                    "1.5.0"
+                };
+                let mut b = msg_frame(&ServerMsg::Hello(Hello {
+                    protocol: ProtocolRange { min: 1, max: 1 },
+                    version: version.into(),
+                    capabilities: vec![
+                        xshell_protocol::cap::DAEMON_DESKTOP_OWNED.into(),
+                        xshell_protocol::cap::DAEMON_UPDATE_MACHINE.into(),
+                        xshell_protocol::cap::DAEMON_UPDATE_CHANNEL.into(),
+                    ],
+                    build: None,
+                    desktop: Some(version.into()),
+                }));
+                b.extend(terminals_frame(vec![]));
+                let _ = s.write_all(&b);
+                let (log, updated) = (log2.clone(), updated.clone());
+                std::thread::spawn(move || {
+                    let op = uuid::Uuid::new_v4();
+                    while let Ok(Some(Frame::Json(bytes))) = read_frame(&mut s, MAX_FRAME_LEN) {
+                        let Ok(r) = decode_inbound(&bytes) else {
+                            continue;
+                        };
+                        log.lock().unwrap().push(r.msg.clone());
+                        let Some(id) = r.id else { continue };
+                        let answer = match &r.msg {
+                            ClientMsg::DaemonUpdateLatest { .. } => match mode {
+                                OwnerMode::Ready => Ok(serde_json::json!({
+                                    "current": false, "version": "1.6.0", "owner": true, "op": op})),
+                                OwnerMode::Unreachable => {
+                                    Err(xshell_protocol::msg::UPDATE_LATEST_UNREACHABLE.to_string())
+                                }
+                                OwnerMode::NoBuild => {
+                                    Err(xshell_protocol::msg::UPDATE_LATEST_NO_BUILD.to_string())
+                                }
+                            },
+                            ClientMsg::DaemonUpdateInfo => Ok(serde_json::json!({
+                                "target": "x86_64-pc-windows-msvc", "maxBytes": 1 << 26,
+                                "maxChunk": 1 << 20, "desktopMaxBytes": 1 << 28})),
+                            ClientMsg::DaemonStageBegin { .. } => {
+                                Ok(serde_json::json!({"stage": op, "installed": false}))
+                            }
+                            ClientMsg::DaemonStageChunk { offset, data, .. } => {
+                                use base64::Engine;
+                                let len = base64::engine::general_purpose::STANDARD
+                                    .decode(data)
+                                    .unwrap()
+                                    .len() as u64;
+                                Ok(serde_json::json!({"received": offset + len}))
+                            }
+                            ClientMsg::DaemonStageCommit { .. } => Ok(serde_json::json!({
+                                "dir": "1.6.0", "owner": true, "op": op})),
+                            ClientMsg::DaemonUpdateCommit { .. } => Ok(serde_json::Value::Null),
+                            _ => Ok(serde_json::Value::Null),
+                        };
+                        let commit = matches!(r.msg, ClientMsg::DaemonUpdateCommit { .. });
+                        let _ = s.write_all(&res_frame(id, answer));
+                        if commit {
+                            // The owning Desktop installs and exits: the Daemon goes too.
+                            updated.store(true, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(50));
+                            let _ = s.shutdown(std::net::Shutdown::Both);
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (
+            SocketPeer {
+                path,
+                accepts,
+                _dir: dir,
+            },
+            log,
+        )
+    }
+
+    /// The installer the scripted release server serves, signed for 1.6.0 with `key`.
+    #[cfg(unix)]
+    struct InstallerSource {
+        bytes: Vec<u8>,
+        signature: String,
+        fetched: std::sync::atomic::AtomicUsize,
+    }
+
+    #[cfg(unix)]
+    impl crate::release::ReleaseSource for InstallerSource {
+        fn fetch(
+            &self,
+            _: &semver::Version,
+            _: &str,
+            _: &crate::CancelToken,
+        ) -> Result<crate::release::ReleaseDownload, crate::release::ReleaseFetchError> {
+            Err(crate::release::ReleaseFetchError::Failed(
+                "no Daemon builds".into(),
+            ))
+        }
+        fn has_build(&self, _: &semver::Version, _: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn fetch_desktop(
+            &self,
+            _release: &xshell_release::LatestDesktop,
+            _cancel: &crate::CancelToken,
+        ) -> Result<crate::release::DesktopDownload, crate::release::ReleaseFetchError> {
+            self.fetched.fetch_add(1, Ordering::SeqCst);
+            Ok(crate::release::DesktopDownload {
+                bytes: self.bytes.clone(),
+                signature: self.signature.clone(),
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    fn owner_manager(
+        peer: &SocketPeer,
+        rec: Arc<Recorder>,
+        tampered: bool,
+    ) -> (Manager, Arc<InstallerSource>) {
+        let key = xshell_release::test_sign::keygen();
+        let bytes = b"MZ\x90\0installer 1.6.0".to_vec();
+        let signature = key.sign_with_comment(
+            &bytes,
+            "timestamp:1\tfile:xshell-windows-x86_64-setup.exe\tversion:1.6.0",
+        );
+        let mut served = bytes.clone();
+        if tampered {
+            *served.last_mut().unwrap() ^= 1;
+        }
+        let source = Arc::new(InstallerSource {
+            bytes: served,
+            signature,
+            fetched: Default::default(),
+        });
+        let mut mc = test_config(rec);
+        mc.transports = Arc::new(DirectFactory {
+            path: peer.path.clone(),
+            sent: Default::default(),
+        });
+        mc.update_key = key.public_b64();
+        mc.releases = source.clone();
+        let m = Manager::new(mc);
+        m.set_release_channel(crate::release::Channel::Dev);
+        // The dev manifest lists no Windows installer: the stable one is offered on dev.
+        m.set_latest_windows(
+            crate::release::Channel::Stable,
+            Some(xshell_release::LatestDesktop {
+                version: semver::Version::parse("1.6.0").unwrap(),
+                url: "http://127.0.0.1:9/setup.exe".into(),
+                signature: "unused".into(),
+            }),
+        );
+        (m, source)
+    }
+
+    #[cfg(unix)]
+    fn upgrade_now(host: &crate::HostHandle) -> Result<serde_json::Value, crate::HostError> {
+        let (waiter, reply) = crate::link::testpeer::slot();
+        host.upgrade(waiter);
+        reply.recv_timeout(Duration::from_secs(10)).unwrap()
+    }
+
+    /// Slice 5: an owner machine is offered its channel's installer (with the app), asked
+    /// once, committed with the operation and version it answered, and done when it is back
+    /// on that version (no build is known or compared).
+    #[cfg(unix)]
+    #[test]
+    fn owner_machine_update_commits_and_settles_on_the_version() {
+        use xshell_protocol::msg::ClientMsg;
+        let (peer, log) = owner_peer(OwnerMode::Ready);
+        let rec = Recorder::new();
+        let (m, source) = owner_manager(&peer, rec.clone(), false);
+        m.configure(vec![test_host("h_aaaaaaaa", "sock")]).unwrap();
+        let s = rec.wait_status(|s| s.usable() && s.update_version.is_some());
+        assert_eq!(s.update_version.as_deref(), Some("1.6.0"));
+        assert!(s.update_includes_desktop);
+        assert_eq!(s.update_unavailable, None);
+        let host = m.host("h_aaaaaaaa").unwrap();
+        upgrade_now(&host).unwrap();
+        rec.wait_status(|s| s.daemon_version.as_deref() == Some("1.6.0") && s.phase.is_none());
+        assert_update_completed(&host);
+        assert_eq!(host.sh.lock().status.last_error, None);
+        let log = log.lock().unwrap().clone();
+        let latest: Vec<_> = log
+            .iter()
+            .filter_map(|m| match m {
+                ClientMsg::DaemonUpdateLatest { channel, machine } => {
+                    Some((channel.clone(), *machine))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(latest, vec![(Some("dev".to_string()), true)]);
+        assert!(log.iter().any(|m| matches!(m,
+            ClientMsg::DaemonUpdateCommit { version, .. } if version == "1.6.0")));
+        assert!(!log
+            .iter()
+            .any(|m| matches!(m, ClientMsg::DaemonStageBegin { .. })));
+        assert_eq!(source.fetched.load(Ordering::SeqCst), 0);
+        m.shutdown();
+    }
+
+    /// D13 on Windows: the machine cannot reach the release server; this Desktop downloads
+    /// the installer, verifies it and stages it (`windows-installer`, with the channel), then
+    /// commits the operation the stage answered.
+    #[cfg(unix)]
+    #[test]
+    fn owner_machine_unreachable_gets_the_installer_from_here() {
+        use xshell_protocol::msg::{ClientMsg, StageArtefact};
+        let (peer, log) = owner_peer(OwnerMode::Unreachable);
+        let rec = Recorder::new();
+        let (m, source) = owner_manager(&peer, rec.clone(), false);
+        m.configure(vec![test_host("h_aaaaaaaa", "sock")]).unwrap();
+        rec.wait_status(|s| s.usable() && s.update_version.is_some());
+        let host = m.host("h_aaaaaaaa").unwrap();
+        upgrade_now(&host).unwrap();
+        rec.wait_status(|s| s.daemon_version.as_deref() == Some("1.6.0") && s.phase.is_none());
+        assert_eq!(source.fetched.load(Ordering::SeqCst), 1);
+        let log = log.lock().unwrap().clone();
+        assert!(log.iter().any(|m| matches!(m, ClientMsg::DaemonStageBegin {
+            artefact: Some(StageArtefact::WindowsInstaller), channel: Some(c), version, .. }
+            if c == "dev" && version == "1.6.0")));
+        assert!(log
+            .iter()
+            .any(|m| matches!(m, ClientMsg::DaemonUpdateCommit { .. })));
+        m.shutdown();
+    }
+
+    /// A tampered installer is never sent; "no build" fetches nothing.
+    #[cfg(unix)]
+    #[test]
+    fn owner_machine_failures_send_nothing() {
+        use xshell_protocol::msg::ClientMsg;
+        for (mode, tampered, fetched, text) in [
+            (OwnerMode::Unreachable, true, 1, "Couldn’t verify"),
+            (OwnerMode::NoBuild, false, 0, "cannot update this type"),
+        ] {
+            let (peer, log) = owner_peer(mode);
+            let rec = Recorder::new();
+            let (m, source) = owner_manager(&peer, rec.clone(), tampered);
+            m.configure(vec![test_host("h_aaaaaaaa", "sock")]).unwrap();
+            rec.wait_status(|s| s.usable() && s.update_version.is_some());
+            let host = m.host("h_aaaaaaaa").unwrap();
+            let e = upgrade_now(&host).unwrap_err();
+            assert!(e.message.contains(text), "{}", e.message);
+            assert_eq!(source.fetched.load(Ordering::SeqCst), fetched);
+            let log = log.lock().unwrap().clone();
+            assert!(!log.iter().any(|m| matches!(
+                m,
+                ClientMsg::DaemonStageBegin { .. } | ClientMsg::DaemonUpdateCommit { .. }
+            )));
+            m.shutdown();
+        }
     }
 }
 

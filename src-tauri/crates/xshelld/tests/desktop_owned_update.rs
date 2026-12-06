@@ -98,7 +98,9 @@ fn check_update_policy(incompatible: bool, ownership: Ownership, check_diagnosis
         Arc::new(NoBinary(fetches.clone())),
         rec.clone(),
     );
-    // Explicitly eligible, differing metadata: no dependence on the worktree's build stamp.
+    // Explicitly eligible: a newer Desktop version (D21: builds are never compared), and
+    // differing metadata, so nothing depends on the worktree's build stamp.
+    cfg.desktop_version = "99.0.0".into();
     cfg.desktop_build = Some(BuildId {
         commit: "abcdef0123456789".into(),
         dirty: None,
@@ -113,7 +115,7 @@ fn check_update_policy(incompatible: bool, ownership: Ownership, check_diagnosis
             == if incompatible {
                 StatusKind::Incompatible
             } else {
-                StatusKind::BuildDiffers
+                StatusKind::UpgradePending
             }
     });
     assert_eq!(status.daemon_version.as_deref(), Some(VERSION));

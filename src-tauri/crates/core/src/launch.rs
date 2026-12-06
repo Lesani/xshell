@@ -38,10 +38,18 @@ impl CommandPlan {
     }
 }
 
+/// The variables the AppImage runtime sets for the app it starts, inherited by its children.
+pub const APPIMAGE_ENV: [&str; 3] = ["APPIMAGE", "APPDIR", "OWD"];
+
 /// Drops the hook variables this process may have inherited (xshell started from a Terminal
 /// of another xshell): a Terminal without hooks would otherwise report to the outer one. A
-/// hooked plan sets its own in `env`.
+/// hooked plan sets its own in `env`. Also drops the AppImage runtime's variables
+/// ([`APPIMAGE_ENV`]): a Terminal is not the xshell app, and a program in it must never look
+/// like it (slice 4: the Daemon recognises this machine's xshell app by `APPIMAGE`).
 pub fn clear_inherited_hooks(cmd: &mut CommandBuilder) {
+    for k in APPIMAGE_ENV {
+        cmd.env_remove(k);
+    }
     cmd.env_remove(TERMINAL_ID_ENV);
     cmd.env_remove(EVENT_SOCKET_ENV);
     cmd.env_remove(EVENT_EXE_ENV);
@@ -639,9 +647,15 @@ mod tests {
         let mut cmd = CommandBuilder::new("sh");
         cmd.env(TERMINAL_ID_ENV, "outer.1");
         cmd.env(EVENT_SOCKET_ENV, "/outer.sock");
+        for k in APPIMAGE_ENV {
+            cmd.env(k, "/home/u/xshell.AppImage");
+        }
         clear_inherited_hooks(&mut cmd);
         assert_eq!(cmd.get_env(TERMINAL_ID_ENV), None);
         assert_eq!(cmd.get_env(EVENT_SOCKET_ENV), None);
+        for k in APPIMAGE_ENV {
+            assert_eq!(cmd.get_env(k), None, "{k}");
+        }
 
         let plan = |env| CommandPlan {
             program: "sh".into(),

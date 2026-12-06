@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { ArrowUpCircle, RefreshCcw } from "lucide-react";
+import { ArrowUpCircle } from "lucide-react";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { fmt } from "../hosts/strings";
 import { LOCAL_HOST, type LocalHostInfo, type LocalPersistentInfo } from "../hosts/localHost";
@@ -76,7 +76,7 @@ export function LocalDaemonView({ persistent, keep = false, status, live, state,
   // This computer is never shown with build hashes: versions only.
   const line = localDaemonLine(status ? { ...status, daemonBuild: undefined } : status, persistent.running);
   const n = live?.length ?? 0;
-  const pending = status?.status === "upgrade-pending" || status?.status === "build-differs" || status?.status === "incompatible";
+  const pending = status?.status === "upgrade-pending" || status?.status === "incompatible";
   const other = otherBuildNote(status, persistent.running) ? fmt("local.daemon.otherBuild", { build: status?.daemonVersion ?? "" }) : null;
   // The backend's diagnostic is not shown (no raw backend text); it goes to the debug console.
   const backendError = statusErrorText(status, state.error);
@@ -97,16 +97,11 @@ export function LocalDaemonView({ persistent, keep = false, status, live, state,
           </div>
         )}
         {other && <div className="host-row-note host-row-warn">{other}</div>}
-        {(c.showUpgrade || c.showReplace) && (
+        {c.showUpgrade && (
           <div className="host-row-actions">
             {c.showUpgrade && (
               <button className="btn btn-ghost settings-action-btn" disabled={c.upgradeDisabled} onClick={() => dispatch({ type: "upgrade", terminals: n })}>
                 <ArrowUpCircle size={11} /> {c.upgradeBusy ? fmt("hosts.row.upgrading") : fmt("hosts.row.upgrade")}
-              </button>
-            )}
-            {c.showReplace && (
-              <button className="btn btn-ghost settings-action-btn" disabled={c.upgradeDisabled} onClick={() => dispatch({ type: "replace", terminals: n, build: status?.desktopVersion ?? "" })}>
-                <RefreshCcw size={11} /> {c.replaceBusy ? fmt("hosts.row.replacing") : fmt("hosts.row.replaceBuild")}
               </button>
             )}
           </div>
@@ -147,7 +142,7 @@ export function LocalDaemonSettings() {
 
   const dispatch = useCallback((a: Action) => {
     const prev = stateRef.current;
-    if ((a.type === "upgrade" || a.type === "replace") && prev.phase.kind === "idle") {
+    if (a.type === "upgrade" && prev.phase.kind === "idle") {
       if (!status) return;
       confirmedTarget.current = updateTarget(status);
     }

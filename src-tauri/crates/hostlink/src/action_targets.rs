@@ -260,12 +260,67 @@ impl crate::Observer for PublicObserver {
     fn open_url(&self, host: &str, terminal: uuid::Uuid, url: &str) {
         self.inner.open_url(host, terminal, url);
     }
+    fn desktop_restart(&self, channel: Option<crate::release::Channel>) {
+        self.inner.desktop_restart(channel);
+    }
+    fn adopt_channel(&self, channel: crate::release::Channel) {
+        self.inner.adopt_channel(channel);
+    }
+    // Slice 5: without it the trait's no-op default swallowed every owner update the Local
+    // Host's Daemon pushed, and the requester waited for the Daemon's 10-minute timeout.
+    fn owner_update(&self, push: crate::link::OwnerPush, answer: crate::manager::OwnerAnswer) {
+        self.inner.owner_update(push, answer);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ring::hosts::Reachability;
+
+    /// An owner update the Daemon pushes reaches the Desktop's observer, and its answer
+    /// goes back.
+    #[test]
+    fn public_observer_forwards_owner_updates() {
+        use std::sync::Mutex;
+        #[derive(Default)]
+        struct Seen(Mutex<Vec<String>>);
+        impl crate::Observer for Seen {
+            fn status(&self, _: &HostStatus) {}
+            fn terminals(&self, _: &str, _: &[xshell_protocol::msg::TerminalInfo]) {}
+            fn owner_update(
+                &self,
+                push: crate::link::OwnerPush,
+                answer: crate::manager::OwnerAnswer,
+            ) {
+                self.0.lock().unwrap().push(format!("{push:?}"));
+                answer(crate::manager::OwnerReply::Ack {
+                    op: uuid::Uuid::nil(),
+                });
+            }
+        }
+        let seen = Arc::new(Seen::default());
+        let public = PublicObserver {
+            targets: ActionTargets::default(),
+            inner: seen.clone(),
+        };
+        let answered = Arc::new(Mutex::new(0));
+        let a2 = answered.clone();
+        let answer: crate::manager::OwnerAnswer = Arc::new(move |_| *a2.lock().unwrap() += 1);
+        crate::Observer::owner_update(
+            &public,
+            crate::link::OwnerPush::Commit {
+                op: uuid::Uuid::nil(),
+            },
+            answer,
+        );
+        assert_eq!(
+            seen.0.lock().unwrap().len(),
+            1,
+            "the push reaches the Desktop"
+        );
+        assert_eq!(*answered.lock().unwrap(), 1, "and its answer goes back");
+    }
     fn row(key: SignKey) -> AvailableHost {
         AvailableHost {
             id: "local".into(),

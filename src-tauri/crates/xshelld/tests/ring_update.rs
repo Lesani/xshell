@@ -6,7 +6,7 @@
 //! runs.
 mod common;
 use base64::Engine;
-use common::get_stub::{GetStub, Route};
+use common::get_stub::{sign, GetStub, Route};
 use common::*;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -145,6 +145,9 @@ fn begin(c: &mut Client, build: &BuildId, bytes: &[u8]) -> Result<Value, String>
         build: build.clone(),
         sha256: sha(bytes),
         length: bytes.len() as u64,
+        signature: Some(sign(bytes)),
+        artefact: None,
+        channel: None,
     })
 }
 
@@ -216,7 +219,12 @@ fn gui_bound_daemon_reports_its_target_but_refuses_staging() {
         .capabilities
         .iter()
         .any(|c| c == "daemon.update-latest"));
-    let refused = c.request(&ClientMsg::DaemonUpdateLatest).unwrap_err();
+    let refused = c
+        .request(&ClientMsg::DaemonUpdateLatest {
+            channel: None,
+            machine: false,
+        })
+        .unwrap_err();
     assert!(
         refused.contains("cannot be updated over its link"),
         "{refused}"
@@ -233,6 +241,9 @@ fn gui_bound_daemon_reports_its_target_but_refuses_staging() {
             build,
             sha256: "0".repeat(64),
             length: 1,
+            signature: Some(sign(b"x")),
+            artefact: None,
+            channel: None,
         })
         .unwrap_err();
     assert!(
@@ -351,6 +362,9 @@ fn stage_wrong_sha_refused() {
             build: build.clone(),
             sha256: "00".repeat(32),
             length: bytes.len() as u64,
+            signature: Some(sign(b"x")),
+            artefact: None,
+            channel: None,
         })
         .unwrap(),
     );
@@ -371,6 +385,9 @@ fn stage_wrong_sha_refused() {
                 build: build.clone(),
                 sha256: bad,
                 length: 1,
+                signature: Some(sign(b"x")),
+                artefact: None,
+                channel: None,
             })
             .is_err());
     }
@@ -389,6 +406,9 @@ fn stage_limits() {
                 build: build.clone(),
                 sha256: sha(&bytes),
                 length,
+                signature: Some(sign(b"x")),
+                artefact: None,
+                channel: None,
             })
             .unwrap_err();
         assert!(e.contains("invalid staging length"), "{length}: {e}");
@@ -400,6 +420,9 @@ fn stage_limits() {
             build: build.clone(),
             sha256: sha(&bytes),
             length: bytes.len() as u64,
+            signature: Some(sign(&bytes)),
+            artefact: None,
+            channel: None,
         })
         .unwrap_err();
     assert!(e.contains("older"), "{e}");
@@ -592,6 +615,9 @@ fn mobile_cannot_stage_or_select() {
             build: build.clone(),
             sha256: sha(&bytes),
             length: bytes.len() as u64,
+            signature: Some(sign(&bytes)),
+            artefact: None,
+            channel: None,
         },
         ClientMsg::DaemonStageChunk {
             stage: id,
@@ -603,9 +629,14 @@ fn mobile_cannot_stage_or_select() {
         ClientMsg::DaemonUpgradeSelected {
             version: VERSION.into(),
             build: build.clone(),
+            channel: None,
+            desktop: None,
         },
         ClientMsg::DaemonUpgrade,
-        ClientMsg::DaemonUpdateLatest,
+        ClientMsg::DaemonUpdateLatest {
+            channel: None,
+            machine: false,
+        },
     ] {
         let e = m.request(&msg).unwrap_err();
         assert!(e.starts_with("forbidden for mobile"), "{msg:?}: {e}");
@@ -630,7 +661,12 @@ fn daemon_without_capability_refuses_staging() {
         .any(|c| c == "daemon.update-latest"));
     let (bytes, build) = patched_bytes("0123456789ab");
     assert!(begin(&mut c, &build, &bytes).is_err());
-    assert!(c.request(&ClientMsg::DaemonUpdateLatest).is_err());
+    assert!(c
+        .request(&ClientMsg::DaemonUpdateLatest {
+            channel: None,
+            machine: false,
+        })
+        .is_err());
     let info = c.request(&ClientMsg::DaemonUpdateInfo).unwrap();
     assert!(info["target"].as_str().is_some_and(|t| !t.is_empty()));
     // Hiding only `daemon.update-latest` refuses it and leaves staging offered. The stub
@@ -650,7 +686,12 @@ fn daemon_without_capability_refuses_staging() {
         .capabilities
         .iter()
         .any(|c| c == "daemon.update-latest"));
-    let e = c.request(&ClientMsg::DaemonUpdateLatest).unwrap_err();
+    let e = c
+        .request(&ClientMsg::DaemonUpdateLatest {
+            channel: None,
+            machine: false,
+        })
+        .unwrap_err();
     assert!(e.contains("cannot update itself"), "{e}");
     assert!(stub.hits().is_empty(), "{:?}", stub.hits());
 }
@@ -689,7 +730,10 @@ fn start_with_stub(h: &TestHome, stub: &GetStub) -> ServerHandle {
 }
 
 fn update_latest(c: &mut Client) -> Result<Value, String> {
-    c.request(&ClientMsg::DaemonUpdateLatest)
+    c.request(&ClientMsg::DaemonUpdateLatest {
+        channel: None,
+        machine: false,
+    })
 }
 
 fn assert_prefix(e: &str, prefix: &str) {
@@ -738,7 +782,18 @@ fn update_latest_installs_newer_release() {
     let asset = GetStub::asset(NEXT, triple());
     assert_eq!(
         stub.hits(),
-        vec!["/latest".to_string(), format!("{asset}.sha256"), asset]
+        vec![
+            "/latest".to_string(),
+            format!("{asset}.sha256"),
+            format!("{asset}.sig"),
+            asset
+        ]
+    );
+    // The signature is kept beside the installed build.
+    let kept = fs::read_to_string(root(&h).join(&dir).join("xshelld.sig")).unwrap();
+    assert_eq!(
+        xshell_release::verify(&common::get_stub::test_public_key(), &script, &kept),
+        Ok(())
     );
 }
 
@@ -990,7 +1045,13 @@ fn update_latest_and_stage_are_exclusive() {
     let mut a = Client::in_process_within(&srv, Role::Desktop, WAIT);
     let mut b = Client::in_process_within(&srv, Role::Desktop, WAIT);
     let rid = a.request_id();
-    a.send(&ClientMsg::DaemonUpdateLatest, Some(rid));
+    a.send(
+        &ClientMsg::DaemonUpdateLatest {
+            channel: None,
+            machine: false,
+        },
+        Some(rid),
+    );
     stub.wait_hits(&asset, 1, WAIT);
     let (bytes, other) = patched_bytes("aaaaaaaaaaaa");
     assert_eq!(begin(&mut b, &other, &bytes).unwrap_err(), STAGE_BUSY);
@@ -1029,7 +1090,13 @@ fn update_latest_does_not_block_reader() {
     let srv = start_with_stub(&h, &stub);
     let mut c = Client::in_process_within(&srv, Role::Desktop, WAIT);
     let rid = c.request_id();
-    c.send(&ClientMsg::DaemonUpdateLatest, Some(rid));
+    c.send(
+        &ClientMsg::DaemonUpdateLatest {
+            channel: None,
+            machine: false,
+        },
+        Some(rid),
+    );
     stub.wait_hits("/latest", 1, WAIT);
     let t = Instant::now();
     let info = c.request(&ClientMsg::DaemonUpdateInfo).unwrap();
@@ -1075,7 +1142,13 @@ fn update_latest_requester_gone_publishes_nothing() {
     });
     let mut c = Client::in_process_within(&srv, Role::Desktop, WAIT);
     let rid = c.request_id();
-    c.send(&ClientMsg::DaemonUpdateLatest, Some(rid));
+    c.send(
+        &ClientMsg::DaemonUpdateLatest {
+            channel: None,
+            machine: false,
+        },
+        Some(rid),
+    );
     {
         let mut p = paused.0.lock().unwrap();
         while !*p {
@@ -1124,7 +1197,13 @@ fn update_latest_dir_cleanup_stays_inside_the_slot() {
     let mut a = Client::in_process_within(&srv, Role::Desktop, WAIT);
     let mut b = Client::in_process_within(&srv, Role::Desktop, WAIT);
     let rid = a.request_id();
-    a.send(&ClientMsg::DaemonUpdateLatest, Some(rid));
+    a.send(
+        &ClientMsg::DaemonUpdateLatest {
+            channel: None,
+            machine: false,
+        },
+        Some(rid),
+    );
     {
         let mut p = paused.0.lock().unwrap();
         while !*p {
@@ -1142,6 +1221,9 @@ fn update_latest_dir_cleanup_stays_inside_the_slot() {
             build: build.clone(),
             sha256: sha(&script),
             length: script.len() as u64,
+            signature: Some(sign(&script)),
+            artefact: None,
+            channel: None,
         })
         .unwrap_err();
     assert_eq!(e, STAGE_BUSY);
@@ -1220,6 +1302,8 @@ fn upgrade_selected_refused_while_a_trial_is_open() {
         .request(&ClientMsg::DaemonUpgradeSelected {
             version: VERSION.into(),
             build,
+            channel: None,
+            desktop: None,
         })
         .unwrap_err();
     assert_eq!(e, xshell_protocol::msg::UPDATE_ON_TRIAL);
@@ -1250,6 +1334,9 @@ fn update_latest_existing_other_bytes_refused() {
             build: build.clone(),
             sha256: sha(&there),
             length: there.len() as u64,
+            signature: Some(sign(&there)),
+            artefact: None,
+            channel: None,
         })
         .unwrap();
     let id = stage_id(&b);
@@ -1520,6 +1607,8 @@ fn local_socket_update_reexecs_same_pid_and_restores_terminals() {
         c.request(&ClientMsg::DaemonUpgradeSelected {
             version: VERSION.into(),
             build: build.clone(),
+            channel: None,
+            desktop: None,
         }),
         Ok(json!(null))
     );
@@ -1580,6 +1669,8 @@ fn reexec_failure_falls_back_and_reports() {
         c.request(&ClientMsg::DaemonUpgradeSelected {
             version: VERSION.into(),
             build: build.clone(),
+            channel: None,
+            desktop: None,
         }),
         Ok(json!(null))
     );
@@ -1618,6 +1709,8 @@ fn successor_failing_a_restore_rolls_back_with_all_terminals() {
     c.request(&ClientMsg::DaemonUpgradeSelected {
         version: VERSION.into(),
         build,
+        channel: None,
+        desktop: None,
     })
     .unwrap();
     m.wait_trial_closed();
@@ -1653,6 +1746,8 @@ fn successor_that_never_serves_rolls_back() {
     c.request(&ClientMsg::DaemonUpgradeSelected {
         version: VERSION.into(),
         build,
+        channel: None,
+        desktop: None,
     })
     .unwrap();
     m.wait_trial_closed();
@@ -1679,6 +1774,8 @@ fn successor_crashing_after_start_rolls_back() {
     c.request(&ClientMsg::DaemonUpgradeSelected {
         version: VERSION.into(),
         build,
+        channel: None,
+        desktop: None,
     })
     .unwrap();
     // It does come up first.
@@ -1724,6 +1821,8 @@ fn successor_ignoring_sigterm_is_killed_and_rolled_back() {
     c.request(&ClientMsg::DaemonUpgradeSelected {
         version: VERSION.into(),
         build,
+        channel: None,
+        desktop: None,
     })
     .unwrap();
     m.wait_trial_closed();
@@ -1771,6 +1870,8 @@ fn reexec_failure_under_restart_loop_rolls_back() {
     c.request(&ClientMsg::DaemonUpgradeSelected {
         version: VERSION.into(),
         build,
+        channel: None,
+        desktop: None,
     })
     .unwrap();
     m.wait_trial_closed();
@@ -1829,6 +1930,8 @@ fn upgrade_selected_refusals_touch_nothing() {
         .request(&ClientMsg::DaemonUpgradeSelected {
             version: VERSION.into(),
             build: build.clone(),
+            channel: None,
+            desktop: None,
         })
         .unwrap_err();
     assert!(e.contains("not installed"), "{e}");
@@ -1848,6 +1951,8 @@ fn upgrade_selected_refusals_touch_nothing() {
         .request(&ClientMsg::DaemonUpgradeSelected {
             version: VERSION.into(),
             build: build.clone(),
+            channel: None,
+            desktop: None,
         })
         .unwrap_err();
     assert!(e.contains("identity differs"), "{e}");
@@ -1869,6 +1974,8 @@ fn stop_during_trial_rolls_back_and_starts_nothing() {
     c.request(&ClientMsg::DaemonUpgradeSelected {
         version: VERSION.into(),
         build,
+        channel: None,
+        desktop: None,
     })
     .unwrap();
     drop(m.client_of(&dir));
@@ -1963,19 +2070,17 @@ fn stage_never_replaces_running_or_selected_build() {
     let h = TestHome::new();
     let srv = start(&h, |_| {});
     let mut c = Client::in_process_within(&srv, Role::Desktop, WAIT);
+    // Amendment 15: other bytes for the running or the selected build are refused (not
+    // answered "installed"), and nothing there changes.
     let other = b"not the running build".to_vec();
-    assert_eq!(
-        begin(&mut c, &own_build(), &other).unwrap(),
-        json!({"installed": true})
-    );
+    let e = begin(&mut c, &own_build(), &other).unwrap_err();
+    assert!(e.contains("not replaced"), "{e}");
     let (bytes, build) = patched_bytes("0123456789ab");
     let dir = install_dir_name(VERSION, Some(&build));
     xshell_hostlink::install::install_local_bytes(&bytes, &h.home(), &dir).unwrap();
     xshell_core::server::write_selected(&h.home(), &dir).unwrap();
-    assert_eq!(
-        begin(&mut c, &build, &other).unwrap(),
-        json!({"installed": true})
-    );
+    let e = begin(&mut c, &build, &other).unwrap_err();
+    assert!(e.contains("not replaced"), "{e}");
     assert_eq!(
         fs::read(root(&h).join(&dir).join("xshelld")).unwrap(),
         bytes
@@ -2077,6 +2182,8 @@ fn select_sync_failure_restores_previous_selection() {
         .request(&ClientMsg::DaemonUpgradeSelected {
             version: VERSION.into(),
             build,
+            channel: None,
+            desktop: None,
         })
         .unwrap_err();
     assert!(e.contains("cannot prepare the update"), "{e}");
@@ -2105,6 +2212,8 @@ fn select_sync_failure_keeps_recovery_record() {
         .request(&ClientMsg::DaemonUpgradeSelected {
             version: VERSION.into(),
             build,
+            channel: None,
+            desktop: None,
         })
         .is_err());
     // The restore was written but not confirmed durable either: the record stays.
@@ -2179,6 +2288,8 @@ fn direct_serve_waits_while_a_trial_runs() {
     c.request(&ClientMsg::DaemonUpgradeSelected {
         version: VERSION.into(),
         build,
+        channel: None,
+        desktop: None,
     })
     .unwrap();
     drop(m.client_of(&dir));
@@ -2235,6 +2346,8 @@ fn rollback_waits_until_a_dead_successors_lock_is_free() {
     c.request(&ClientMsg::DaemonUpgradeSelected {
         version: VERSION.into(),
         build,
+        channel: None,
+        desktop: None,
     })
     .unwrap();
     // Ready never comes: after 1.5 s the watchdog stops the successor; its child keeps
@@ -2270,6 +2383,8 @@ fn unreadable_or_corrupt_state_during_trial_rolls_back() {
         c.request(&ClientMsg::DaemonUpgradeSelected {
             version: VERSION.into(),
             build,
+            channel: None,
+            desktop: None,
         })
         .unwrap();
         m.wait_trial_closed();
@@ -2322,6 +2437,8 @@ fn self_install_never_selects_beside_a_running_daemon_or_trial() {
     c.request(&ClientMsg::DaemonUpgradeSelected {
         version: VERSION.into(),
         build,
+        channel: None,
+        desktop: None,
     })
     .unwrap();
     drop(m.client_of(&dir));
@@ -2356,6 +2473,7 @@ fn try_hello(
             version: "test".into(),
             capabilities: vec!["call".into(), "term".into()],
             build: None,
+            desktop: None,
         }),
         None,
     );
@@ -2372,4 +2490,610 @@ fn try_hello(
         }
         _ => None,
     }
+}
+
+// ---- signatures and Release Channels (ADR-0022, slice 2) ----
+
+fn begin_signed(
+    c: &mut Client,
+    build: &BuildId,
+    bytes: &[u8],
+    signature: Option<String>,
+) -> Result<Value, String> {
+    c.request(&ClientMsg::DaemonStageBegin {
+        version: VERSION.into(),
+        build: build.clone(),
+        sha256: sha(bytes),
+        length: bytes.len() as u64,
+        signature,
+        artefact: None,
+        channel: None,
+    })
+}
+
+/// Send all of `bytes` to stage `id` and commit.
+fn send_and_commit(c: &mut Client, id: Uuid, bytes: &[u8]) -> Result<Value, String> {
+    for (i, piece) in bytes.chunks(1024 * 1024).enumerate() {
+        chunk(c, id, (i * 1024 * 1024) as u64, piece)?;
+    }
+    c.request(&ClientMsg::DaemonStageCommit { stage: id })
+}
+
+fn kept_signature_verifies(h: &TestHome, dir: &str, bytes: &[u8]) {
+    let kept = fs::read_to_string(root(h).join(dir).join("xshelld.sig")).unwrap();
+    assert_eq!(
+        xshell_release::verify(&common::get_stub::test_public_key(), bytes, &kept),
+        Ok(())
+    );
+}
+
+/// A stage without a signature is refused at once; one with a foreign-key, tampered or
+/// malformed signature is refused at commit with its part file and the directory it
+/// created removed; a good one installs and keeps its signature; the "already installed"
+/// shortcut checks the signature too.
+#[test]
+fn stage_requires_a_valid_signature() {
+    let h = TestHome::new();
+    let srv = start(&h, |_| {});
+    let mut c = Client::in_process_within(&srv, Role::Desktop, WAIT);
+    let (bytes, build) = patched_bytes("0123456789ab");
+    let dir = install_dir_name(VERSION, Some(&build));
+    for none in [None, Some(String::new())] {
+        let e = begin_signed(&mut c, &build, &bytes, none).unwrap_err();
+        assert_eq!(e, xshell_protocol::msg::STAGE_UNSIGNED);
+        assert!(!srv.stage_active());
+        assert!(!root(&h).join(&dir).exists());
+    }
+    let foreign = xshell_release::test_sign::keygen();
+    let mut tampered = bytes.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 1;
+    for (what, sig) in [
+        ("foreign key", foreign.sign(&bytes, "xshelld")),
+        ("other bytes", sign(&tampered)),
+        ("malformed", "bm90IGEgc2lnbmF0dXJl".to_string()),
+    ] {
+        let id = stage_id(&begin_signed(&mut c, &build, &bytes, Some(sig)).unwrap());
+        let e = send_and_commit(&mut c, id, &bytes).unwrap_err();
+        assert!(e.contains("sign"), "{what}: {e}");
+        wait_until("part file removed", || part_files(&h).is_empty());
+        wait_until("directory removed", || !root(&h).join(&dir).exists());
+        assert!(!srv.stage_active(), "{what}");
+    }
+    assert_eq!(stage(&mut c, &build, &bytes).unwrap(), dir);
+    kept_signature_verifies(&h, &dir, &bytes);
+    // Installed already: a bad signature is still refused, a good one answers `installed`.
+    let e = begin_signed(
+        &mut c,
+        &build,
+        &bytes,
+        Some(foreign.sign(&bytes, "xshelld")),
+    )
+    .unwrap_err();
+    assert!(e.contains("another key"), "{e}");
+    let r = begin_signed(&mut c, &build, &bytes, Some(sign(&bytes))).unwrap();
+    assert_eq!(r, json!({"installed": true}));
+    assert_eq!(selected(&h), None);
+}
+
+/// `daemon.update-latest` installs nothing without a valid signature: no `.sig` is "not
+/// signed", a foreign key, a tampered build (with a matching checksum file) or a malformed
+/// signature fail verification; the build itself is not even downloaded without a `.sig`.
+#[test]
+fn update_latest_requires_a_valid_signature() {
+    use xshell_protocol::msg::{UPDATE_LATEST_BAD_BUILD, UPDATE_LATEST_UNSIGNED};
+    let stub = GetStub::start();
+    let build = release_build();
+    let script = stamped_script_v(&build, NEXT, "exit 3");
+    let asset = GetStub::asset(NEXT, triple());
+    let h = TestHome::new();
+    let srv = start_with_stub(&h, &stub);
+    let mut c = Client::in_process_within(&srv, Role::Desktop, WAIT);
+
+    stub.body("/latest", format!("{NEXT}\n"));
+    stub.unsigned_build(NEXT, triple(), &script, None);
+    let e = update_latest(&mut c).unwrap_err();
+    assert_prefix(&e, UPDATE_LATEST_UNSIGNED);
+    assert_prefix(&e, UPDATE_LATEST_BAD_BUILD);
+    assert_eq!(stub.count(&asset), 0, "{:?}", stub.hits());
+    nothing_installed(&h, &build);
+
+    let foreign = xshell_release::test_sign::keygen();
+    let mut tampered = script.clone();
+    tampered.extend_from_slice(b"# tampered\n");
+    for (what, bytes, sig) in [
+        (
+            "foreign key",
+            script.clone(),
+            foreign.sign(&script, "xshelld"),
+        ),
+        ("tampered", tampered.clone(), sign(&script)),
+        ("malformed", script.clone(), "%%%".to_string()),
+    ] {
+        stub.unsigned_build(NEXT, triple(), &bytes, None);
+        stub.body(&format!("{asset}.sig"), sig);
+        let e = update_latest(&mut c).unwrap_err();
+        assert_prefix(&e, UPDATE_LATEST_BAD_BUILD);
+        assert!(e.contains("sign"), "{what}: {e}");
+        nothing_installed(&h, &build);
+        assert!(
+            !root(&h).join(install_dir_name(NEXT, Some(&build))).exists(),
+            "{what}"
+        );
+    }
+    stub.release(NEXT, triple(), &script, None);
+    let r = update_latest(&mut c).unwrap();
+    kept_signature_verifies(&h, r["dir"].as_str().unwrap(), &script);
+    assert!(!srv.stage_active());
+}
+
+const STABLE_NEXT: &str = "99.0.0-rjw.1";
+const DEV_NEXT: &str = "99.0.0-rjw.1.dev.2612051045";
+
+fn update_latest_on(c: &mut Client, channel: Option<&str>) -> Result<Value, String> {
+    c.request(&ClientMsg::DaemonUpdateLatest {
+        channel: channel.map(String::from),
+        machine: false,
+    })
+}
+
+/// No channel and `stable` follow `/latest`, `dev` follows `/dev/latest`; an unknown name is
+/// refused before anything is asked.
+#[test]
+fn update_latest_follows_the_named_channel() {
+    let stub = GetStub::start();
+    let build = release_build();
+    let dev_build = BuildId {
+        commit: "0123456789ac".into(),
+        ..own_build()
+    };
+    let stable_script = stamped_script_v(&build, STABLE_NEXT, "exit 3");
+    let dev_script = stamped_script_v(&dev_build, DEV_NEXT, "exit 3");
+    stub.release(STABLE_NEXT, triple(), &stable_script, None);
+    stub.build(DEV_NEXT, triple(), &dev_script, None);
+    stub.body("/dev/latest", format!("{DEV_NEXT}\n"));
+    for (channel, want) in [
+        (None, STABLE_NEXT),
+        (Some("stable"), STABLE_NEXT),
+        (Some("dev"), DEV_NEXT),
+    ] {
+        let h = TestHome::new();
+        let srv = start_with_stub(&h, &stub);
+        let mut c = Client::in_process_within(&srv, Role::Desktop, WAIT);
+        let r = update_latest_on(&mut c, channel).unwrap();
+        assert_eq!(r["version"], json!(want), "{channel:?}");
+        assert_eq!(r["current"], json!(false));
+    }
+    let before = stub.hits().len();
+    let h = TestHome::new();
+    let srv = start_with_stub(&h, &stub);
+    let mut c = Client::in_process_within(&srv, Role::Desktop, WAIT);
+    let e = update_latest_on(&mut c, Some("canary")).unwrap_err();
+    assert!(e.contains("unknown release channel"), "{e}");
+    assert_eq!(stub.hits().len(), before, "nothing was asked");
+    assert!(!srv.stage_active());
+}
+
+/// Amendment 10: on stable a signed dev build is refused (nothing downloaded); a signed
+/// build that reports another version, or another machine type, installs nothing.
+#[test]
+fn update_latest_checks_channel_version_and_target_itself() {
+    use xshell_protocol::msg::UPDATE_LATEST_BAD_BUILD;
+    let stub = GetStub::start();
+    let build = release_build();
+    let h = TestHome::new();
+    let srv = start_with_stub(&h, &stub);
+    let mut c = Client::in_process_within(&srv, Role::Desktop, WAIT);
+
+    stub.release(
+        DEV_NEXT,
+        triple(),
+        &stamped_script_v(&build, DEV_NEXT, "exit 3"),
+        None,
+    );
+    let e = update_latest_on(&mut c, Some("stable")).unwrap_err();
+    assert_prefix(&e, UPDATE_LATEST_BAD_BUILD);
+    assert!(
+        stub.hits().iter().all(|p| p == "/latest"),
+        "{:?}",
+        stub.hits()
+    );
+
+    // Signed, but it reports another version than the one it was fetched as.
+    stub.release(
+        NEXT,
+        triple(),
+        &stamped_script_v(&build, STABLE_NEXT, "exit 3"),
+        None,
+    );
+    let e = update_latest_on(&mut c, None).unwrap_err();
+    assert!(e.contains("another version"), "{e}");
+    nothing_installed(&h, &build);
+
+    // Signed and of the right version, but for another machine type.
+    let v = json!({"name":"xshelld","version":NEXT,"protocol":{"min":1,"max":1},"os":"Linux","arch":"riscv64","build":build});
+    let other_target = format!(
+        "#!/bin/sh\n# @@XSHELL-BUILD-V1:{}:{}@@\ncase \"$1\" in --version) echo '{v}'; exit 0;; esac\nexit 3\n",
+        build.display(),
+        build.time
+    )
+    .into_bytes();
+    stub.release(NEXT, triple(), &other_target, None);
+    let e = update_latest_on(&mut c, None).unwrap_err();
+    assert_prefix(&e, UPDATE_LATEST_BAD_BUILD);
+    assert!(e.contains("not this machine"), "{e}");
+    nothing_installed(&h, &build);
+    assert!(!srv.stage_active());
+}
+
+/// Amendment 9: `daemon.upgrade-selected` from a Desktop over the Relay selects only an
+/// installed build whose kept signature verifies: an unsigned install (as an rjw.14 Daemon
+/// or a person left it) and a foreign signature are refused, nothing is selected; with a
+/// valid signature the same request is accepted.
+#[test]
+fn relay_selection_requires_a_kept_signature() {
+    let s = common::ring::setup();
+    // A newer version (amendment 16: from outside nothing of this version is selected).
+    let build = release_build();
+    let bytes = stamped_script_v(&build, NEXT, "exit 3");
+    let dir = install_dir_name(NEXT, Some(&build));
+    let (path, _) = xshell_hostlink::install::ensure_server_dir_created(&s.h.home(), &dir).unwrap();
+    let file = path.join("xshelld");
+    fs::write(&file, &bytes).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
+    let peer = common::ring::Peer::new(&s.r, &s.ring.chain, &s.desk2);
+    let mut c = peer.client(&s.daemon);
+    let select = ClientMsg::DaemonUpgradeSelected {
+        version: NEXT.into(),
+        build: build.clone(),
+        channel: None,
+        desktop: None,
+    };
+    let e = c.request(&select).unwrap_err();
+    assert!(e.contains("no signature"), "{e}");
+    let foreign = xshell_release::test_sign::keygen();
+    fs::write(path.join("xshelld.sig"), foreign.sign(&bytes, "xshelld")).unwrap();
+    let e = c.request(&select).unwrap_err();
+    assert!(e.contains("does not verify"), "{e}");
+    assert_eq!(selected(&s.h), None);
+    // Another build of this version, even signed: not newer, refused (amendment 16).
+    let (same, same_build) = patched_bytes("0123456789ac");
+    let same_dir = install_dir_name(VERSION, Some(&same_build));
+    let (same_path, _) =
+        xshell_hostlink::install::ensure_server_dir_created(&s.h.home(), &same_dir).unwrap();
+    fs::write(same_path.join("xshelld"), &same).unwrap();
+    fs::set_permissions(same_path.join("xshelld"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(same_path.join("xshelld.sig"), sign(&same)).unwrap();
+    let e = c
+        .request(&ClientMsg::DaemonUpgradeSelected {
+            version: VERSION.into(),
+            build: same_build,
+            channel: None,
+            desktop: None,
+        })
+        .unwrap_err();
+    assert!(e.contains("not newer"), "{e}");
+    assert_eq!(selected(&s.h), None);
+    fs::write(path.join("xshelld.sig"), sign(&bytes)).unwrap();
+    assert_eq!(c.request(&select), Ok(json!(null)));
+    assert_eq!(selected(&s.h).as_deref(), Some(dir.as_str()));
+}
+
+/// A client through the real SSH bridge: `xshelld connect` of this machine, its stdio as the
+/// link (as a remote Desktop's SSH session would carry it).
+fn bridged_client(m: &Machine) -> (Client, Child) {
+    let mut c = m.command(&m.installed(&own_dir()));
+    c.arg("connect")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    let mut child = spawn_retrying(&mut c).unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let mut client = Client::from_io(stdout, stdin);
+    client.timeout = WAIT;
+    client.hello(range(1, 1));
+    (client, child)
+}
+
+/// Amendment 14 and 16 through the real bridge: a connection from `xshelld connect` is
+/// treated like a Relay peer. Staging another build of this version is refused (only a
+/// strictly newer one from outside); selecting an installed build without a kept signature
+/// is refused, by `daemon.upgrade-selected` and by a plain `daemon.upgrade` that would start
+/// a `selected` record naming it; a signed newer build stages fine. The same requests over
+/// this machine's own (unbridged) connection are not refused for those reasons.
+#[test]
+fn bridged_connection_is_treated_like_the_relay() {
+    let mut m = Machine::new(&[]);
+    let pid = m.serve();
+    let (mut b, mut bridge) = bridged_client(&m);
+    // Another build of this version: refused from outside.
+    let (bytes, build) = patched_bytes("0123456789ab");
+    let e = begin(&mut b, &build, &bytes).unwrap_err();
+    assert!(e.contains("not newer"), "{e}");
+    // An unsigned newer build installed by hand (or by an older Desktop).
+    let newer = BuildId {
+        commit: "0123456789ac".into(),
+        ..own_build()
+    };
+    let script = stamped_script_v(&newer, NEXT, "exit 3");
+    let dir = install_dir_name(NEXT, Some(&newer));
+    let (path, _) = xshell_hostlink::install::ensure_server_dir_created(&m.h.home(), &dir).unwrap();
+    fs::write(path.join("xshelld"), &script).unwrap();
+    fs::set_permissions(path.join("xshelld"), fs::Permissions::from_mode(0o700)).unwrap();
+    let select = ClientMsg::DaemonUpgradeSelected {
+        version: NEXT.into(),
+        build: newer.clone(),
+        channel: None,
+        desktop: None,
+    };
+    let e = b.request(&select).unwrap_err();
+    assert!(e.contains("no signature"), "{e}");
+    // A plain upgrade into a `selected` record naming it: refused too, nothing restarts.
+    fs::write(root(&m.h).join("selected"), format!("{dir}\n")).unwrap();
+    fs::set_permissions(
+        root(&m.h).join("selected"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let e = b.request(&ClientMsg::DaemonUpgrade).unwrap_err();
+    assert!(e.contains("no signature"), "{e}");
+    assert!(alive(pid));
+    fs::remove_file(root(&m.h).join("selected")).unwrap();
+    // A signed newer build stages through the bridge and keeps its signature.
+    let signed_build = BuildId {
+        commit: "0123456789ad".into(),
+        ..own_build()
+    };
+    let signed = stamped_script_v(&signed_build, NEXT, "exit 3");
+    let r = b
+        .request(&ClientMsg::DaemonStageBegin {
+            version: NEXT.into(),
+            build: signed_build.clone(),
+            sha256: sha(&signed),
+            length: signed.len() as u64,
+            signature: Some(sign(&signed)),
+            artefact: None,
+            channel: None,
+        })
+        .unwrap();
+    let id = stage_id(&r);
+    chunk(&mut b, id, 0, &signed).unwrap();
+    let dir2 = b
+        .request(&ClientMsg::DaemonStageCommit { stage: id })
+        .unwrap();
+    let dir2 = dir2["dir"].as_str().unwrap().to_string();
+    assert!(m.installed(&dir2).with_file_name("xshelld.sig").exists());
+    drop(b);
+    let _ = bridge.kill();
+    let _ = bridge.wait();
+    // This machine's own connection (this test process, not an `xshelld`): the same
+    // version from another build is accepted for staging.
+    let (mut own, _, _) = m.client_of(&own_dir());
+    let r = begin(&mut own, &build, &bytes).unwrap();
+    assert!(
+        r["stage"].is_string() || r["installed"] == json!(true),
+        "{r}"
+    );
+    assert!(alive(pid));
+}
+
+/// Amendment 15: the staging shortcut for the running or selected build answers
+/// "installed" only for exactly those bytes with a valid signature; other bytes, a
+/// malformed signature, or a `selected` record naming a missing build are refused, and
+/// nothing in those directories changes.
+#[test]
+fn staging_shortcut_for_protected_builds_verifies() {
+    let h = TestHome::new();
+    let srv = start(&h, |_| {});
+    let mut c = Client::in_process_within(&srv, Role::Desktop, WAIT);
+    // The running build's own directory, installed (as a Desktop installs it).
+    let own = own_dir();
+    let running = fs::read(stripped()).unwrap();
+    xshell_hostlink::install::install_local(stripped(), &h.home(), &own).unwrap();
+    let ob = own_build();
+    // Other bytes announced for the running build: refused, the file stays.
+    let other = b"other bytes".to_vec();
+    let e = begin_signed(&mut c, &ob, &other, Some(sign(&other))).unwrap_err();
+    assert!(e.contains("not replaced"), "{e}");
+    assert_eq!(
+        fs::read(root(&h).join(&own).join("xshelld")).unwrap(),
+        running
+    );
+    // Its exact bytes with a malformed signature: refused.
+    let e = begin_signed(&mut c, &ob, &running, Some("bm9wZQ==".into())).unwrap_err();
+    assert!(e.contains("sign"), "{e}");
+    // Exact bytes, valid signature: installed.
+    let r = begin_signed(&mut c, &ob, &running, Some(sign(&running))).unwrap();
+    assert_eq!(r, json!({"installed": true}));
+    // A `selected` record naming a build that is not there: refused, not "installed".
+    let (bytes, build) = patched_bytes("0123456789ab");
+    let dir = install_dir_name(VERSION, Some(&build));
+    fs::write(root(&h).join("selected"), format!("{dir}\n")).unwrap();
+    let e = begin_signed(&mut c, &build, &bytes, Some(sign(&bytes))).unwrap_err();
+    assert!(e.contains("not replaced"), "{e}");
+    assert!(!root(&h).join(&dir).join("xshelld").exists());
+    assert!(!srv.stage_active());
+}
+
+// ---- the machine update: the Desktop goes with the trial (slice 4, real processes) ----
+
+const OLD_APP: &str = "1.0.0";
+const NEW_APP: &str = "9.0.0";
+
+/// The machine's AppImage (created after the Daemon started its home) and its registered
+/// Desktop.
+fn machine_desktop(m: &Machine) -> PathBuf {
+    let apps = m.h.home().join("Applications");
+    fs::create_dir_all(&apps).unwrap();
+    fs::set_permissions(&apps, fs::Permissions::from_mode(0o755)).unwrap();
+    let app = apps.join("xshell.AppImage");
+    fs::write(&app, fake_appimage("old")).unwrap();
+    fs::set_permissions(&app, fs::Permissions::from_mode(0o755)).unwrap();
+    app
+}
+
+fn desktop_proxy(m: &Machine, app: &Path) -> DesktopProxy {
+    DesktopProxy::connect(
+        &m.socket(),
+        app,
+        &["call", "term", xshell_protocol::cap::DAEMON_UPDATE_MACHINE],
+    )
+}
+
+fn register_app(p: &mut DesktopProxy, app: &Path, version: &str) -> Value {
+    p.c.request(&ClientMsg::DaemonDesktopRegister {
+        path: app.display().to_string(),
+        version: version.into(),
+        channel: "stable".into(),
+    })
+    .unwrap()
+}
+
+/// Stage `NEW_APP` as the Desktop artefact.
+fn stage_app(c: &mut Client) -> Vec<u8> {
+    let app = fake_appimage("new");
+    let begun = c
+        .request(&ClientMsg::DaemonStageBegin {
+            version: NEW_APP.into(),
+            build: own_build(),
+            sha256: sha(&app),
+            length: app.len() as u64,
+            signature: Some(sign_appimage(&app, NEW_APP)),
+            artefact: Some(xshell_protocol::msg::StageArtefact::Desktop),
+            channel: None,
+        })
+        .unwrap();
+    let stage = stage_id(&begun);
+    chunk(c, stage, 0, &app).unwrap();
+    assert_eq!(
+        c.request(&ClientMsg::DaemonStageCommit { stage }),
+        Ok(json!({"dir": NEW_APP}))
+    );
+    app
+}
+
+fn sibling(app: &Path, s: &str) -> PathBuf {
+    PathBuf::from(format!("{}{s}", app.display()))
+}
+
+/// 5, 6: the Desktop is swapped in with the trial and reported at once (also by the build on
+/// trial); `.prev`, the channel and `desktop.restart` wait for acceptance.
+#[test]
+fn machine_update_trial_accepted_restarts_the_desktop() {
+    use std::os::unix::fs::MetadataExt;
+    let mut m = Machine::new(&[("XSHELLD_TEST_TRIAL_SETTLE_MS", "1500")]);
+    m.serve();
+    let app = machine_desktop(&m);
+    let (mut c, _, _) = m.client_of(&own_dir());
+    let mut d = desktop_proxy(&m, &app);
+    assert_eq!(
+        register_app(&mut d, &app, OLD_APP),
+        json!({"restart": false})
+    );
+    let (bytes, build) = patched_bytes("0123456789ab");
+    let dir = stage(&mut c, &build, &bytes).unwrap();
+    let new = stage_app(&mut c);
+    let orig = fs::metadata(&app).unwrap().ino();
+    assert_eq!(
+        c.request(&ClientMsg::DaemonUpgradeSelected {
+            version: VERSION.into(),
+            build: build.clone(),
+            desktop: Some(NEW_APP.into()),
+            channel: Some("dev".into()),
+        }),
+        Ok(json!(null))
+    );
+    // Swapped before the trial: the original inode is `.prev`, the record is open.
+    assert_eq!(fs::read(&app).unwrap(), new);
+    assert_eq!(fs::metadata(sibling(&app, ".prev")).unwrap().ino(), orig);
+    // The build on trial reports the new Desktop already.
+    let (_t, hello, _) = m.client_of(&dir);
+    assert_eq!(hello.desktop.as_deref(), Some(NEW_APP));
+    assert!(m.trial_open() || !xshell_hostlink::desktop_install::machine_update_open(&m.h.home()));
+    // The Desktop reconnects and registers again (hostlink does on link-up).
+    let mut d2 = desktop_proxy(&m, &app);
+    assert_eq!(
+        register_app(&mut d2, &app, OLD_APP),
+        json!({"restart": false})
+    );
+    m.wait_trial_closed();
+    assert_eq!(
+        d2.c.expect_msg("desktop.restart", |m| matches!(
+            m,
+            xshell_protocol::msg::ServerMsg::DesktopRestart { .. }
+        )),
+        xshell_protocol::msg::ServerMsg::DesktopRestart {
+            channel: Some("dev".into())
+        }
+    );
+    wait_until("finished", || {
+        !xshell_hostlink::desktop_install::machine_update_open(&m.h.home())
+    });
+    assert!(!sibling(&app, ".prev").exists());
+    // Amendment 11: the two-line marker, bound to the new bytes.
+    assert_eq!(
+        fs::read_to_string(sibling(&app, ".version")).unwrap(),
+        xshell_hostlink::desktop_install::marker_text(
+            &semver::Version::parse(NEW_APP).unwrap(),
+            &sha(&new)
+        )
+    );
+    let reg = xshell_hostlink::desktop_install::registration(&m.h.home()).unwrap();
+    assert_eq!(reg.adopt_channel.as_deref(), Some("dev"));
+    assert!(m.failure().is_none());
+}
+
+/// 7: the build on trial crashes: the original AppImage (its inode) and the old version are
+/// back, no restart is asked for, and the failure is reported.
+#[test]
+fn machine_update_rollback_restores_the_desktop() {
+    use std::os::unix::fs::MetadataExt;
+    let (bytes, build) = patched_bytes("0123456789ab");
+    let dir = install_dir_name(VERSION, Some(&build));
+    let crash = format!("{dir}:300");
+    let mut m = Machine::new(&[
+        ("XSHELLD_TEST_TRIAL_CRASH", &crash),
+        ("XSHELLD_TEST_TRIAL_SETTLE_MS", "4000"),
+    ]);
+    m.serve();
+    let app = machine_desktop(&m);
+    let (mut c, _, _) = m.client_of(&own_dir());
+    let mut d = desktop_proxy(&m, &app);
+    register_app(&mut d, &app, OLD_APP);
+    stage(&mut c, &build, &bytes).unwrap();
+    stage_app(&mut c);
+    let orig = fs::metadata(&app).unwrap().ino();
+    c.request(&ClientMsg::DaemonUpgradeSelected {
+        version: VERSION.into(),
+        build,
+        desktop: Some(NEW_APP.into()),
+        channel: Some("dev".into()),
+    })
+    .unwrap();
+    let (_t, hello, _) = m.client_of(&dir);
+    assert_eq!(hello.desktop.as_deref(), Some(NEW_APP));
+    let mut d2 = desktop_proxy(&m, &app);
+    register_app(&mut d2, &app, OLD_APP);
+    m.wait_trial_closed();
+    assert!(m.failure().is_some());
+    assert_eq!(fs::metadata(&app).unwrap().ino(), orig);
+    assert_eq!(fs::read(&app).unwrap(), fake_appimage("old"));
+    assert!(!sibling(&app, ".prev").exists());
+    // There was no marker before: the one the swap wrote is gone again (amendment 11).
+    assert!(!sibling(&app, ".version").exists());
+    assert!(!xshell_hostlink::desktop_install::machine_update_open(
+        &m.h.home()
+    ));
+    // The previous build serves again and reports the old Desktop.
+    let (_c, hello, _) = m.client_of(&own_dir());
+    assert_eq!(hello.desktop.as_deref(), Some(OLD_APP));
+    assert!(d2
+        .c
+        .try_msg(Duration::from_millis(500), |m| matches!(
+            m,
+            xshell_protocol::msg::ServerMsg::DesktopRestart { .. }
+        ))
+        .is_none());
+    let reg = xshell_hostlink::desktop_install::registration(&m.h.home()).unwrap();
+    assert_eq!(reg.adopt_channel, None);
 }

@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/core", "crates/protocol", "crates/xshelld", "crates/hostlink", "crates/buildinfo", "crates/pairing-access"]
+members = [".", "crates/release", "crates/core", "crates/protocol", "crates/xshelld", "crates/hostlink", "crates/buildinfo", "crates/pairing-access"]
 # Vendored, patched crates (see each one's XSHELL-PATCH.md): not workspace members.
 exclude = ["vendor"]
 resolver = "2"
@@ -29,18 +29,19 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [build-dependencies]
 sha2 = "=0.10.9"
 xshell-protocol = { path = "crates/protocol", default-features = false }
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "2.7", features = [] }
 xshell-buildinfo = { path = "crates/buildinfo" }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2.12", features = [] }
 tauri-plugin-dialog = "2"
 tauri-plugin-store = "2"
 # Without its default `rustls-tls` feature, which enables rustls's `ring` provider and
 # installs it when none is set: its requests use the aws-lc-rs provider that `run` installs
 # (reqwest's rustls comes from `reqwest` below).
-tauri-plugin-updater = { version = "2", default-features = false, features = ["zip"] }
-tauri-plugin-process = "2"
+# 2.14 for `requireSignedVersion` (tauri.conf.json): the signature binds the build to the
+# version `latest.json` announces. Used only from Rust (`desktop_update`), never the webview.
+tauri-plugin-updater = { version = "~2.14.1", default-features = false, features = ["zip"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 portable-pty = { workspace = true }
@@ -49,6 +50,7 @@ xshell-core = { path = "crates/core" }
 xshell-protocol = { path = "crates/protocol" }
 xshell-hostlink = { path = "crates/hostlink" }
 xshell-pairing-access = { path = "crates/pairing-access" }
+xshell-release = { path = "crates/release" }
 dirs = { workspace = true }
 # Load-bearing for the updater too: tauri-plugin-updater above has no TLS feature of its own,
 # so its reqwest gets rustls only from this line's `rustls-no-provider` (feature unification).
@@ -83,10 +85,11 @@ libc = { workspace = true }
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
-tauri = { version = "2", features = ["test"] }
+tauri = { version = "2.12", features = ["test"] }
 tempfile = "3"
 # Already in the tree (xshell-protocol, xshell-core): a fake Host's chunks in tests.
 base64 = "=0.22.1"
+xshell-release = { path = "crates/release", features = ["test-sign"] }
 
 # Dev profile: fast incremental rebuilds, light optimization for deps
 # The ConPTY input pipe for replies' writes that must not block (Lesani/xshell#40).

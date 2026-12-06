@@ -39,8 +39,31 @@ pub trait LinkEvents: Send + Sync {
     fn open_url(&self, _terminal: Uuid, _url: String) {}
     /// A `term.size` (only from a Daemon with `term.size.desktop`, to a Desktop that asked).
     fn term_size(&self, _terminal: Uuid, _cols: u16, _rows: u16) {}
+    /// `daemon.desktop`: the version of the xshell app installed on the Host changed
+    /// (slice 4); `None`: none any more.
+    fn desktop_version(&self, _version: Option<String>) {}
+    /// `desktop.restart`: the Host says a machine update replaced this Desktop's AppImage.
+    /// Not yet checked: the receiver acts on it only from this machine's own Daemon.
+    fn desktop_restart(&self, _channel: Option<String>) {}
+    /// `desktop.update` / `desktop.update-commit` (slice 5): the Daemon this Desktop runs
+    /// hands it an owner update. Not yet checked: the receiver acts on it only on its Local
+    /// Host link.
+    fn owner_update(&self, _push: OwnerPush) {}
     /// Exactly once, when the stream ends or breaks.
     fn closed(&self, why: String);
+}
+
+/// An owner-update push from the Daemon (slice 5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnerPush {
+    /// Prepare operation `op` for `channel` (with `staged`: verify that installer).
+    Prepare {
+        op: Uuid,
+        channel: String,
+        staged: Option<xshell_protocol::msg::StagedInstaller>,
+    },
+    /// Install what `op` prepared.
+    Commit { op: Uuid },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -141,11 +164,16 @@ fn what(msg: &ClientMsg) -> &'static str {
         ClientMsg::DaemonUpgrade => "daemon.upgrade",
         ClientMsg::DaemonUpgradeSelected { .. } => "daemon.upgrade-selected",
         ClientMsg::DaemonUpdateInfo => "daemon.update-info",
+        ClientMsg::DaemonUpdateCommit { .. } => "daemon.update-commit",
+        ClientMsg::DesktopUpdateResult { .. } => "desktop.update-result",
+        ClientMsg::DesktopUpdateAck { .. } => "desktop.update-ack",
         ClientMsg::DaemonStageBegin { .. } => "daemon.stage-begin",
         ClientMsg::DaemonStageChunk { .. } => "daemon.stage-chunk",
         ClientMsg::DaemonStageCommit { .. } => "daemon.stage-commit",
         ClientMsg::DaemonStageAbort { .. } => "daemon.stage-abort",
-        ClientMsg::DaemonUpdateLatest => "daemon.update-latest",
+        ClientMsg::DaemonUpdateLatest { .. } => "daemon.update-latest",
+        ClientMsg::DaemonDesktopRegister { .. } => "daemon.desktop-register",
+        ClientMsg::DaemonDesktopApply { .. } => "daemon.desktop-apply",
         ClientMsg::TermEvent { .. } => "term.event",
         ClientMsg::TermOpenUrl { .. } => "term.open-url",
         ClientMsg::RingIdentity => "ring.identity",
@@ -221,6 +249,7 @@ impl Link {
             version: version.into(),
             capabilities: CAPABILITIES.iter().map(|s| s.to_string()).collect(),
             build,
+            desktop: None,
         });
         let frame = encode_msg(&hello, None).map_err(|e| LinkError::Failed(e.to_string()))?;
         link.enqueue(frame)
@@ -562,6 +591,20 @@ impl Link {
                 Ok(ServerMsg::Terminals { list }) => ev.terminals(list),
                 Ok(ServerMsg::TermExit { terminal, code }) => ev.term_exit(terminal, code),
                 Ok(ServerMsg::TermOpenUrl { terminal, url }) => ev.open_url(terminal, url),
+                Ok(ServerMsg::DaemonDesktop { version }) => ev.desktop_version(version),
+                Ok(ServerMsg::DesktopRestart { channel }) => ev.desktop_restart(channel),
+                Ok(ServerMsg::DesktopUpdate {
+                    op,
+                    channel,
+                    staged,
+                }) => ev.owner_update(OwnerPush::Prepare {
+                    op,
+                    channel,
+                    staged,
+                }),
+                Ok(ServerMsg::DesktopUpdateCommit { op }) => {
+                    ev.owner_update(OwnerPush::Commit { op })
+                }
                 Ok(ServerMsg::Error { message, .. }) => {
                     *self.remote_error.lock().unwrap() = Some(message);
                 }
@@ -633,6 +676,7 @@ pub(crate) mod testpeer {
                 version: version.into(),
                 capabilities: vec![],
                 build: None,
+                desktop: None,
             }),
             None,
         )

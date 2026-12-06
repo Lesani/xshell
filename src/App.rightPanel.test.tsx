@@ -12,7 +12,6 @@ vi.mock("@tauri-apps/api/core", async original => ({ ...await original<typeof im
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
 vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => ({ setAlwaysOnTop: async () => {} }) }));
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: async () => "1.5.0" }));
-vi.mock("@tauri-apps/plugin-updater", () => ({ check: async () => null }));
 vi.mock("@tauri-apps/plugin-store", () => ({ load: vi.fn() }));
 vi.mock("./lib/fonts", () => ({ detectMonoFontFamily: () => "monospace", ensureMonoFontsLoaded: async () => {} }));
 vi.mock("@xterm/xterm", () => ({ Terminal: class {
@@ -94,7 +93,7 @@ async function setup(panels: Record<string, unknown>, cachedIds = ["files", "git
       case "detect_session_branch": return null;
       case "probe_statusline_setup": return { stats_dir_present: false, stats_session_count: 0 };
       case "app_build": return { version: "1.5.0", build: { commit: null, dirty: null, time: null } };
-      case "app_updates_enabled": return true;
+      case "desktop_update_state": return null; // no Desktop update on offer (as on an older backend)
       default: unexpected.push(method); throw new Error(`Unexpected panel fixture IPC: ${String(method)}`);
     }
   });

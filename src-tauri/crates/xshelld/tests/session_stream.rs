@@ -1152,6 +1152,7 @@ fn backpressure_defers_not_drops() {
         version: "t".into(),
         capabilities: vec![],
         build: None,
+        desktop: None,
     });
     w.write_all(&encode_msg(&hello, None).unwrap()).unwrap();
     let sub = ClientMsg::SessionSubscribe {

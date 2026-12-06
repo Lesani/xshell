@@ -1164,6 +1164,7 @@ fn native_staging_is_immutable_private_and_never_selects_or_starts() {
         &dir,
         &hash,
         different.len() as u64,
+        None,
         &mut base64_text(&different).as_bytes()
     )
     .is_err());
@@ -1173,6 +1174,7 @@ fn native_staging_is_immutable_private_and_never_selects_or_starts() {
         "../escape",
         &hash,
         different.len() as u64,
+        None,
         &mut base64_text(&different).as_bytes()
     )
     .is_err());
@@ -1194,6 +1196,7 @@ fn native_staging_is_immutable_private_and_never_selects_or_starts() {
         &dir,
         &format!("{:x}", Sha256::digest(&bytes)),
         bytes.len() as u64,
+        None,
         &mut base64_text(&bytes).as_bytes()
     )
     .is_err());
@@ -1239,6 +1242,8 @@ fn selected_update_owner_restart_restores_uuid_and_preserves_quit() {
     let request = ClientMsg::DaemonUpgradeSelected {
         version: env!("CARGO_PKG_VERSION").into(),
         build: build.clone(),
+        channel: None,
+        desktop: None,
     };
     // A failed selection does not freeze or stop the current Terminals.
     let record = xshell_core::server::server_root(&h.home()).join("selected");
@@ -1298,6 +1303,7 @@ fn native_selected_record_validation_and_valid_older_bundle_fallback() {
         &dir,
         &format!("{:x}", Sha256::digest(&bytes)),
         bytes.len() as u64,
+        None,
         &mut base64_text(&bytes).as_bytes(),
     )
     .unwrap();
@@ -1338,6 +1344,7 @@ fn a5_selected_record_yields((bytes, build): (Vec<u8>, xshell_protocol::build::B
         &other,
         &format!("{:x}", Sha256::digest(&bytes)),
         bytes.len() as u64,
+        None,
         &mut base64_text(&bytes).as_bytes(),
     )
     .unwrap();
@@ -1412,6 +1419,8 @@ fn selected_update_worker_refusal_and_concurrent_busy_are_before_stop() {
     let request = ClientMsg::DaemonUpgradeSelected {
         version: env!("CARGO_PKG_VERSION").into(),
         build,
+        channel: None,
+        desktop: None,
     };
     assert!(c.request(&request).unwrap_err().contains("worker"));
     let selected = xshell_core::server::server_root(&h.home()).join("selected");

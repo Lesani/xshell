@@ -15,6 +15,7 @@ pub mod direct_exec;
 pub mod dispatch;
 pub mod files;
 pub mod git;
+pub mod installation;
 #[cfg(windows)]
 pub mod job;
 pub mod last_line;

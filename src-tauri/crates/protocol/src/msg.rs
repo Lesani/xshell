@@ -31,6 +31,12 @@ pub struct Hello {
     /// a peer before #49. Not sent when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<BuildId>,
+    /// A Daemon's hello only (capability `daemon.update-machine`): the version of the Desktop
+    /// AppImage registered on this machine and still valid there (`installedDesktopVersion`
+    /// in a Host's status). Never its path. Absent when none, from a Desktop and from older
+    /// Daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop: Option<String>,
 }
 
 /// A Desktop → Host message. `id` lives on the envelope: when present the Host answers with
@@ -135,8 +141,22 @@ pub enum ClientMsg {
     #[serde(rename = "daemon.upgrade")]
     DaemonUpgrade,
     /// Exact installed target; only owners advertising selected restart accept this.
+    ///
+    /// With `desktop` (capability `daemon.update-machine`) the Desktop build prepared for
+    /// that version (by `daemon.update-latest` with `machine`, or a `daemon.stage-*` of
+    /// artefact `desktop`) is installed together with this Daemon build: it replaces the
+    /// registered AppImage before the trial and is put back when the trial rolls back.
+    /// `channel` is the Release Channel the machine's Desktop adopts once the trial is
+    /// accepted. Older senders omit both.
     #[serde(rename = "daemon.upgrade-selected")]
-    DaemonUpgradeSelected { version: String, build: BuildId },
+    DaemonUpgradeSelected {
+        version: String,
+        build: BuildId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        desktop: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel: Option<String>,
+    },
     /// What this Daemon needs to receive an update over its link (capability
     /// `daemon.stage`): answered with [`UpdateInfo`]. Desktop only.
     #[serde(rename = "daemon.update-info")]
@@ -151,6 +171,25 @@ pub enum ClientMsg {
         build: BuildId,
         sha256: String,
         length: u64,
+        /// The build's `.sig` (base64 of the minisign signature text, as `tauri signer sign`
+        /// writes it; ADR-0022). A Daemon that requires signatures refuses a stage without
+        /// one ([`STAGE_UNSIGNED`]) and checks it over the bytes at commit. Older senders
+        /// omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<String>,
+        /// What is sent (capability `daemon.update-machine`): absent for a Daemon build,
+        /// [`StageArtefact::Desktop`] for the Desktop AppImage of `version` (at most
+        /// [`STAGE_DESKTOP_MAX_BYTES`]; `build` is ignored; the signature is required and its
+        /// trusted comment must name `version`). A Desktop build is accepted only when it is
+        /// strictly newer than the Desktop registered on this machine, and is never executed;
+        /// its commit prepares it beside the AppImage ([`StageCommitted::dir`] is then the
+        /// version). It shares the one stage slot.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        artefact: Option<StageArtefact>,
+        /// [`StageArtefact::WindowsInstaller`] only: the Release Channel the machine's
+        /// Desktop adopts once this installer has installed (D19); absent means stable.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel: Option<String>,
     },
     /// The next piece of a stage: `data` is base64 of at most [`STAGE_MAX_CHUNK`] bytes and
     /// `offset` must equal the bytes received so far. Answered with [`StageReceived`]. A
@@ -173,8 +212,62 @@ pub enum ClientMsg {
     /// verify it and install it (capability `daemon.update-latest`): answered with
     /// [`UpdateLatest`]. Shares the one-at-a-time slot with `daemon.stage-*` ([`STAGE_BUSY`]).
     /// Never selects or starts anything; a `daemon.upgrade-selected` follows. Desktop only.
+    ///
+    /// `channel` names the Release Channel to follow (`"stable"`, `"dev"`; capability
+    /// `daemon.update-channel`); absent means stable (older Desktops). An unknown name is
+    /// refused.
+    ///
+    /// `machine` (capability `daemon.update-machine`): also prepare the channel's Desktop
+    /// AppImage (from its `latest.json`) for the Desktop registered on this machine, before
+    /// the Daemon build; [`UpdateLatest::desktop`] names it. Nothing is replaced until a
+    /// `daemon.upgrade-selected` with `desktop` or a `daemon.desktop-apply` follows.
     #[serde(rename = "daemon.update-latest")]
-    DaemonUpdateLatest,
+    DaemonUpdateLatest {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        machine: bool,
+    },
+    /// The machine's own Desktop registers the AppImage it runs from (capability
+    /// `daemon.update-machine`): `path` (its `APPIMAGE`), the `version` it runs and the
+    /// Release `channel` it follows. Sent by hostlink on the Local Host link only; the
+    /// Daemon accepts it only from a local process of its own user whose environment holds
+    /// `APPIMAGE=<path>`, and only for a valid AppImage. The last registration wins.
+    /// Answered with [`DesktopRegistered`].
+    #[serde(rename = "daemon.desktop-register")]
+    DaemonDesktopRegister {
+        path: String,
+        version: String,
+        channel: String,
+    },
+    /// Replace the registered Desktop with the build prepared for `version`, without a
+    /// Daemon update (this Daemon is current; capability `daemon.update-machine`); the Desktop
+    /// is then told to restart ([`ServerMsg::DesktopRestart`]) and adopts `channel`.
+    /// Answers `null`. Desktop only.
+    #[serde(rename = "daemon.desktop-apply")]
+    DaemonDesktopApply {
+        version: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel: Option<String>,
+    },
+    /// Install the Windows Desktop build prepared by owner update `op` (slice 5: an
+    /// [`UpdateLatest`] or [`StageCommitted`] with `owner`), which must be `version`. Only the
+    /// connection that prepared `op`, and only once; the Daemon checks the requester again,
+    /// freezes, answers `null`, then tells its owning Desktop to install
+    /// ([`ServerMsg::DesktopUpdateCommit`]). The machine's xshell then restarts: the
+    /// requester waits for a link whose hello names `version`. Desktop only.
+    #[serde(rename = "daemon.update-commit")]
+    DaemonUpdateCommit { op: Uuid, version: String },
+    /// The owning Desktop's answer to [`ServerMsg::DesktopUpdate`] `op` (slice 5). Accepted
+    /// only from the connection the Daemon identified as its owner (`--owner-updates`: the
+    /// pipe client is the process that started it), and only for the open operation.
+    #[serde(rename = "desktop.update-result")]
+    DesktopUpdateResult { op: Uuid, outcome: OwnerOutcome },
+    /// The owning Desktop took [`ServerMsg::DesktopUpdateCommit`] `op` and starts the
+    /// installer now (slice 5, amendment 12). Without it within the Daemon's wait, or when
+    /// that connection closes first, the Daemon ends the operation and thaws.
+    #[serde(rename = "desktop.update-ack")]
+    DesktopUpdateAck { op: Uuid },
     /// An agent hook reporting the Agent Status of the Terminal it runs in. Sent by the hook
     /// client on the Host itself (`xshelld event`, or the Desktop executable for Local Host
     /// Terminals), never by a Desktop's UI. `run` names the Terminal's process (a Relaunch
@@ -321,6 +414,101 @@ pub enum ClientMsg {
 
 /// The largest build a `daemon.stage-begin` may announce.
 pub const STAGE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// The largest Desktop AppImage a `daemon.stage-begin` of artefact `desktop` may announce,
+/// and the largest one `daemon.update-latest` with `machine` downloads.
+pub const STAGE_DESKTOP_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+/// What a `daemon.stage-begin` sends (capability `daemon.update-machine`).
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StageArtefact {
+    /// The Desktop AppImage.
+    #[serde(rename = "desktop")]
+    Desktop,
+    /// The Windows Desktop installer (`xshell-windows-x86_64-setup.exe`, slice 5), for a
+    /// Daemon run by its owning Desktop with `--owner-updates`. At most
+    /// [`STAGE_DESKTOP_MAX_BYTES`]; `build` is ignored; the signature is required and its
+    /// trusted comment must name `version`, which must be newer than the installed Desktop.
+    /// Its commit hands the verified file to the owning Desktop and answers
+    /// [`StageCommitted`] with `owner` and `op` once that Desktop is ready to install it.
+    #[serde(rename = "windows-installer")]
+    WindowsInstaller,
+}
+
+/// What the owning Windows Desktop answers to [`ServerMsg::DesktopUpdate`] (slice 5).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum OwnerOutcome {
+    /// Nothing newer than `version`, the installed Desktop, on the channel.
+    Current { version: String },
+    /// The installer of `version` is downloaded (or the staged one read) and verified; the
+    /// Desktop holds it until [`ServerMsg::DesktopUpdateCommit`] or the operation ends.
+    Ready { version: String },
+    /// The release server could not be reached.
+    Unreachable,
+    /// The channel's `latest.json` lists no Windows installer.
+    NoBuild,
+    /// The installer failed verification (signature, signed version, not newer).
+    Bad {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+    /// Another window of this machine is updating xshell (the update lock is held).
+    Busy,
+    /// Anything else (this copy is not the registered installation, a disk error).
+    Failed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+}
+
+/// A verified installer the Daemon hands to its owning Desktop ([`ServerMsg::DesktopUpdate`]).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct StagedInstaller {
+    /// The private file in `%USERPROFILE%\.xshell\server\desktop-staged\<version>\`.
+    pub path: String,
+    pub version: String,
+    /// Its signature (as in `latest.json`): the Desktop verifies the file again.
+    pub signature: String,
+}
+
+/// Prefix of the refusal of an owner update (slice 5) while the owning Desktop is not
+/// connected to its Daemon yet (it is starting, or it was closed): nothing was changed.
+pub const OWNER_UPDATE_UNAVAILABLE: &str =
+    "update-owner-unavailable: the xshell app on this machine cannot take the update yet";
+/// The refusal of `daemon.update-commit` (and of a stage of an owner update) naming an
+/// operation that is not this connection's open one, or another version: nothing was
+/// changed.
+pub const OWNER_UPDATE_UNKNOWN: &str = "unknown or expired update operation";
+/// How long the Daemon waits for its owning Desktop's [`ClientMsg::DesktopUpdateResult`];
+/// the download of the installer is part of it.
+pub const OWNER_UPDATE_WAIT_SECS: u64 = 600;
+/// How long the owning Desktop has for its preparation: inside the Daemon's wait, so a
+/// result never arrives for an operation the Daemon gave up (amendment 14).
+pub const OWNER_PREPARE_SECS: u64 = OWNER_UPDATE_WAIT_SECS - 30;
+/// How long the Daemon waits for [`ClientMsg::DesktopUpdateAck`] after the commit.
+pub const OWNER_ACK_WAIT_SECS: u64 = 20;
+
+/// The refusal of a machine update while the Desktop on that machine updates itself (it
+/// holds `~/.xshell/desktop.lock`): nothing was changed.
+pub const UPDATE_DESKTOP_BUSY: &str = "the xshell app on this machine is updating itself";
+/// Prefix of a refusal: the Desktop build (downloaded or sent) failed a check (size,
+/// checksum, signature, the version in its signature, the AppImage format). Nothing was
+/// installed.
+pub const UPDATE_DESKTOP_BAD_BUILD: &str = "the xshell app build failed verification";
+/// Prefix of a refusal: the Desktop build is larger than [`STAGE_DESKTOP_MAX_BYTES`] or this
+/// machine has too little space for it. Nothing was installed.
+pub const UPDATE_DESKTOP_NO_ROOM: &str = "the xshell app build does not fit on this machine";
+/// The refusal of a Desktop update when no valid Desktop is registered on this machine (or
+/// the registered one changed): nothing was installed.
+pub const UPDATE_DESKTOP_NONE: &str = "no xshell app is registered on this machine";
+/// The refusal of a Desktop update for a version that is not newer than the installed
+/// Desktop, or of `daemon.upgrade-selected`/`daemon.desktop-apply` naming a Desktop version
+/// that was not prepared.
+pub const UPDATE_DESKTOP_NOT_NEWER: &str = "the xshell app on this machine is not older";
+/// The refusal of `daemon.desktop-register` that does not come from the machine's own
+/// Desktop process running that AppImage, or names something that is not one.
+pub const DESKTOP_REGISTER_REFUSED: &str = "not this machine's xshell app";
 /// The most bytes one `daemon.stage-chunk` carries (decoded).
 pub const STAGE_MAX_CHUNK: u64 = 1024 * 1024;
 /// The refusal of a `daemon.stage-begin` while another connection sends a build.
@@ -340,6 +528,15 @@ pub const UPDATE_LATEST_NO_BUILD: &str = "the latest xshell release has no build
 /// size, build stamp or reported version). Nothing was installed.
 pub const UPDATE_LATEST_BAD_BUILD: &str = "the downloaded xshell build failed verification";
 
+/// Prefix of a `daemon.update-latest` refusal: the release has no signature for this
+/// machine's build (no `.sig`). A [`UPDATE_LATEST_BAD_BUILD`] refusal: nothing was installed.
+pub const UPDATE_LATEST_UNSIGNED: &str =
+    "the downloaded xshell build failed verification: it is not signed";
+/// The refusal of a `daemon.stage-begin` without a signature: this Daemon installs signed
+/// builds only (ADR-0022).
+pub const STAGE_UNSIGNED: &str =
+    "the build sent is not signed; this machine installs signed builds only";
+
 /// The answer to `daemon.update-info`.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -349,6 +546,10 @@ pub struct UpdateInfo {
     pub target: String,
     pub max_bytes: u64,
     pub max_chunk: u64,
+    /// The largest Desktop AppImage a stage may carry ([`STAGE_DESKTOP_MAX_BYTES`]), from a
+    /// Daemon with `daemon.update-machine`; absent from older ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_max_bytes: Option<u64>,
     /// The last update that was rolled back, for 24 hours.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_failure: Option<UpdateFailure>,
@@ -392,6 +593,12 @@ pub struct StageReceived {
 pub struct StageCommitted {
     /// The install directory the build is now in.
     pub dir: String,
+    /// A [`StageArtefact::WindowsInstaller`] (slice 5): the owning Desktop holds the
+    /// verified installer; `op` names the operation a `daemon.update-commit` installs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owner: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op: Option<Uuid>,
 }
 
 /// The answer to `daemon.update-latest`.
@@ -408,6 +615,35 @@ pub struct UpdateLatest {
     /// The install directory the release is now in (absent when `current`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dir: Option<String>,
+    /// With `machine`: the version of the Desktop build prepared for the registered Desktop
+    /// (absent when its Desktop is current, none is registered, or the channel has no
+    /// AppImage for this machine). Also present with `current`: then a
+    /// `daemon.desktop-apply` installs it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop: Option<String>,
+    /// From a Daemon run by its owning Windows Desktop (slice 5): the Desktop prepared the
+    /// installer of `version` (verified and held); `op` names the operation a
+    /// `daemon.update-commit` installs. `build` and `dir` are absent: the machine is
+    /// expected back on `version` alone. With `current` nothing was prepared and `op` is
+    /// absent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owner: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op: Option<Uuid>,
+}
+
+/// The answer to `daemon.desktop-register`.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopRegistered {
+    /// The Release Channel a machine update chose for this Desktop: adopt it. Answered to
+    /// every registration until one reports this channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adopt_channel: Option<String>,
+    /// The AppImage was replaced by a machine update since this Desktop started (the file
+    /// now differs from the one it runs): restart into it. Sent once per installed file.
+    #[serde(default)]
+    pub restart: bool,
 }
 
 /// The most files one `term.submit` carries.
@@ -873,6 +1109,11 @@ const CLIENT_TYPES: &[&str] = &[
     "daemon.stage-commit",
     "daemon.stage-abort",
     "daemon.update-latest",
+    "daemon.desktop-register",
+    "daemon.desktop-apply",
+    "daemon.update-commit",
+    "desktop.update-result",
+    "desktop.update-ack",
     "term.event",
     "term.open-url",
     "ring.identity",
@@ -1010,6 +1251,39 @@ pub enum ServerMsg {
     /// the URL again ([`crate::link::checked_url`]) before it opens it.
     #[serde(rename = "term.open-url")]
     TermOpenUrl { terminal: Uuid, url: String },
+    /// The version of the Desktop installed on this machine changed (registration, a machine
+    /// update, a rollback); `None` when none is registered any more. Sent to Desktop
+    /// connections whose hello lists `daemon.update-machine`, never to a Mobile.
+    #[serde(rename = "daemon.desktop")]
+    DaemonDesktop {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<String>,
+    },
+    /// A machine update replaced the AppImage this Desktop registered and the update was
+    /// accepted: restart into it, and adopt `channel` when present. Sent only to the
+    /// connection that registered that AppImage (on the local socket), once per installed
+    /// file; never after a rollback. The Desktop also checks that its file changed.
+    #[serde(rename = "desktop.restart")]
+    DesktopRestart {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel: Option<String>,
+    },
+    /// Prepare owner update `op` (slice 5): check `channel`'s `latest.json` and download and
+    /// verify the newer Windows installer, or, with `staged`, verify the installer a Desktop
+    /// elsewhere sent. Answered with [`ClientMsg::DesktopUpdateResult`]. Sent only to the
+    /// connection of the owning Desktop (`--owner-updates`), never over the Relay or SSH;
+    /// that Desktop acts on it only on its Local Host link.
+    #[serde(rename = "desktop.update")]
+    DesktopUpdate {
+        op: Uuid,
+        channel: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        staged: Option<StagedInstaller>,
+    },
+    /// Install what owner update `op` prepared (slice 5): the owning Desktop records the
+    /// pending update, runs the installer and exits; the installer restarts xshell.
+    #[serde(rename = "desktop.update-commit")]
+    DesktopUpdateCommit { op: Uuid },
     #[serde(rename = "session.append")]
     SessionAppend {
         terminal: Uuid,
@@ -1034,6 +1308,10 @@ const SERVER_TYPES: &[&str] = &[
     "session.append",
     "term.size",
     "term.open-url",
+    "daemon.desktop",
+    "desktop.restart",
+    "desktop.update",
+    "desktop.update-commit",
 ];
 
 /// `{"t":"res","id":7,"ok":<any>}` or `{"t":"res","id":7,"err":"…"}`.
@@ -1203,6 +1481,7 @@ mod tests {
             version: "x".into(),
             capabilities: vec!["call".into()],
             build: None,
+            desktop: None,
         });
         let b = body(encode_msg(&h, None).unwrap());
         assert_eq!(
@@ -1228,6 +1507,7 @@ mod tests {
                 dirty: None,
                 time: 1760000000,
             }),
+            desktop: None,
         });
         let b = body(encode_msg(&h, None).unwrap());
         assert_eq!(
@@ -1512,6 +1792,8 @@ mod tests {
                 dirty: None,
                 time: 7,
             },
+            channel: None,
+            desktop: None,
         };
         let bytes = body(encode_msg(&msg, Some(9)).unwrap());
         assert_eq!(decode_inbound(&bytes).unwrap().msg, msg);
@@ -1543,8 +1825,23 @@ mod tests {
                     build: build.clone(),
                     sha256: "ab".repeat(32),
                     length: 5,
+                    signature: None,
+                    artefact: None,
+                    channel: None,
                 },
                 json!({"t":"daemon.stage-begin","version":"1.6.0","build":build,"sha256":"ab".repeat(32),"length":5}),
+            ),
+            (
+                ClientMsg::DaemonStageBegin {
+                    version: "1.6.0".into(),
+                    build: build.clone(),
+                    sha256: "ab".repeat(32),
+                    length: 5,
+                    signature: Some("c2ln".into()),
+                    artefact: None,
+                    channel: None,
+                },
+                json!({"t":"daemon.stage-begin","version":"1.6.0","build":build,"sha256":"ab".repeat(32),"length":5,"signature":"c2ln"}),
             ),
             (
                 ClientMsg::DaemonStageChunk {
@@ -1563,8 +1860,18 @@ mod tests {
                 json!({"t":"daemon.stage-abort","stage":stage}),
             ),
             (
-                ClientMsg::DaemonUpdateLatest,
+                ClientMsg::DaemonUpdateLatest {
+                    channel: None,
+                    machine: false,
+                },
                 json!({"t":"daemon.update-latest"}),
+            ),
+            (
+                ClientMsg::DaemonUpdateLatest {
+                    channel: Some("dev".into()),
+                    machine: false,
+                },
+                json!({"t":"daemon.update-latest","channel":"dev"}),
             ),
         ];
         for (msg, wire) in cases {
@@ -1573,6 +1880,17 @@ mod tests {
             let inb = decode_inbound(&bytes).unwrap();
             assert_eq!((inb.id, inb.msg), (Some(4), msg));
         }
+        // What an older Desktop sends still parses: no channel, no signature.
+        assert_eq!(
+            decode_inbound(br#"{"t":"daemon.update-latest","id":1}"#)
+                .unwrap()
+                .msg,
+            ClientMsg::DaemonUpdateLatest {
+                channel: None,
+                machine: false,
+            }
+        );
+        assert!(UPDATE_LATEST_UNSIGNED.starts_with(UPDATE_LATEST_BAD_BUILD));
         let info = UpdateInfo {
             target: "x86_64-unknown-linux-musl".into(),
             max_bytes: STAGE_MAX_BYTES,
@@ -1583,6 +1901,7 @@ mod tests {
                 reason: "did not start".into(),
                 at_ms: 9,
             }),
+            desktop_max_bytes: None,
         };
         assert_eq!(
             serde_json::to_value(&info).unwrap(),
@@ -1602,7 +1921,12 @@ mod tests {
             json!({"received":2})
         );
         assert_eq!(
-            serde_json::to_value(StageCommitted { dir: "d".into() }).unwrap(),
+            serde_json::to_value(StageCommitted {
+                dir: "d".into(),
+                owner: false,
+                op: None
+            })
+            .unwrap(),
             json!({"dir":"d"})
         );
         let current = UpdateLatest {
@@ -1610,6 +1934,9 @@ mod tests {
             version: "1.6.0-rjw.4".into(),
             build: None,
             dir: None,
+            desktop: None,
+            owner: false,
+            op: None,
         };
         let current_wire = json!({"current":true,"version":"1.6.0-rjw.4"});
         assert_eq!(serde_json::to_value(&current).unwrap(), current_wire);
@@ -1622,6 +1949,9 @@ mod tests {
             version: "1.6.0-rjw.5".into(),
             build: Some(build.clone()),
             dir: Some("1.6.0-rjw.5+85ee920a1b2c".into()),
+            desktop: None,
+            owner: false,
+            op: None,
         };
         let installed_wire = json!({"current":false,"version":"1.6.0-rjw.5","build":build,
             "dir":"1.6.0-rjw.5+85ee920a1b2c"});
@@ -1880,6 +2210,7 @@ mod tests {
             version: "1.6.0".into(),
             capabilities: vec!["term".into(), crate::cap::TERM_SIZE_DESKTOP.into()],
             build: None,
+            desktop: None,
         });
         let b = body(encode_msg(&h, None).unwrap());
         assert_eq!(
@@ -2879,5 +3210,351 @@ mod open_url_tests {
             typed::<ServerMsg>(v, t, id, OLD_SERVER_TYPES),
             Err(DecodeError::UnknownType { .. })
         ));
+    }
+}
+
+/// Slice 4 (Lesani/xshell#136): the machine update's wire forms, with and without each new
+/// field; what older peers send still parses.
+#[cfg(test)]
+mod machine_update_wire_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn build() -> BuildId {
+        BuildId {
+            commit: "85ee920a1b2c".into(),
+            dirty: None,
+            time: 7,
+        }
+    }
+
+    fn client(msg: ClientMsg, wire: Value) {
+        assert_eq!(serde_json::to_value(&msg).unwrap(), wire);
+        let mut with_id = wire.clone();
+        with_id["id"] = json!(5);
+        let inb = decode_inbound(with_id.to_string().as_bytes()).unwrap();
+        assert_eq!((inb.id, inb.msg), (Some(5), msg));
+    }
+
+    fn server(msg: ServerMsg, wire: Value) {
+        assert_eq!(serde_json::to_value(&msg).unwrap(), wire);
+        assert_eq!(decode_server(wire.to_string().as_bytes()).unwrap(), msg);
+    }
+
+    #[test]
+    fn client_messages() {
+        client(
+            ClientMsg::DaemonDesktopRegister {
+                path: "/home/u/Applications/xshell.AppImage".into(),
+                version: "1.6.0".into(),
+                channel: "dev".into(),
+            },
+            json!({"t":"daemon.desktop-register","path":"/home/u/Applications/xshell.AppImage",
+                "version":"1.6.0","channel":"dev"}),
+        );
+        client(
+            ClientMsg::DaemonDesktopApply {
+                version: "1.7.0".into(),
+                channel: Some("stable".into()),
+            },
+            json!({"t":"daemon.desktop-apply","version":"1.7.0","channel":"stable"}),
+        );
+        client(
+            ClientMsg::DaemonDesktopApply {
+                version: "1.7.0".into(),
+                channel: None,
+            },
+            json!({"t":"daemon.desktop-apply","version":"1.7.0"}),
+        );
+        client(
+            ClientMsg::DaemonUpdateLatest {
+                channel: Some("dev".into()),
+                machine: true,
+            },
+            json!({"t":"daemon.update-latest","channel":"dev","machine":true}),
+        );
+        client(
+            ClientMsg::DaemonUpdateLatest {
+                channel: None,
+                machine: false,
+            },
+            json!({"t":"daemon.update-latest"}),
+        );
+        client(
+            ClientMsg::DaemonUpgradeSelected {
+                version: "1.7.0".into(),
+                build: build(),
+                desktop: Some("1.7.0".into()),
+                channel: Some("dev".into()),
+            },
+            json!({"t":"daemon.upgrade-selected","version":"1.7.0","build":build(),
+                "desktop":"1.7.0","channel":"dev"}),
+        );
+        client(
+            ClientMsg::DaemonUpgradeSelected {
+                version: "1.7.0".into(),
+                build: build(),
+                desktop: None,
+                channel: None,
+            },
+            json!({"t":"daemon.upgrade-selected","version":"1.7.0","build":build()}),
+        );
+        client(
+            ClientMsg::DaemonStageBegin {
+                version: "1.7.0".into(),
+                build: build(),
+                sha256: "ab".repeat(32),
+                length: 9,
+                signature: Some("c2ln".into()),
+                artefact: Some(StageArtefact::Desktop),
+                channel: None,
+            },
+            json!({"t":"daemon.stage-begin","version":"1.7.0","build":build(),
+                "sha256":"ab".repeat(32),"length":9,"signature":"c2ln","artefact":"desktop"}),
+        );
+        // An unknown artefact is refused, never taken for a Daemon build.
+        assert!(decode_inbound(
+            json!({"t":"daemon.stage-begin","version":"1","build":build(),"sha256":"ab",
+                "length":1,"artefact":"mobile"})
+            .to_string()
+            .as_bytes()
+        )
+        .is_err());
+        // Registration fields are all required.
+        assert!(
+            decode_inbound(br#"{"t":"daemon.desktop-register","path":"/x","version":"1"}"#)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn server_messages_and_answers() {
+        server(
+            ServerMsg::DaemonDesktop {
+                version: Some("1.7.0".into()),
+            },
+            json!({"t":"daemon.desktop","version":"1.7.0"}),
+        );
+        server(
+            ServerMsg::DaemonDesktop { version: None },
+            json!({"t":"daemon.desktop"}),
+        );
+        server(
+            ServerMsg::DesktopRestart {
+                channel: Some("dev".into()),
+            },
+            json!({"t":"desktop.restart","channel":"dev"}),
+        );
+        server(
+            ServerMsg::DesktopRestart { channel: None },
+            json!({"t":"desktop.restart"}),
+        );
+        let r = DesktopRegistered {
+            adopt_channel: Some("dev".into()),
+            restart: true,
+        };
+        let w = json!({"adoptChannel":"dev","restart":true});
+        assert_eq!(serde_json::to_value(&r).unwrap(), w);
+        assert_eq!(serde_json::from_value::<DesktopRegistered>(w).unwrap(), r);
+        assert_eq!(
+            serde_json::to_value(DesktopRegistered::default()).unwrap(),
+            json!({"restart":false})
+        );
+        assert_eq!(
+            serde_json::from_value::<DesktopRegistered>(json!({})).unwrap(),
+            DesktopRegistered::default()
+        );
+        let latest = UpdateLatest {
+            current: true,
+            version: "1.7.0".into(),
+            build: None,
+            dir: None,
+            desktop: Some("1.7.0".into()),
+            owner: false,
+            op: None,
+        };
+        let w = json!({"current":true,"version":"1.7.0","desktop":"1.7.0"});
+        assert_eq!(serde_json::to_value(&latest).unwrap(), w);
+        assert_eq!(serde_json::from_value::<UpdateLatest>(w).unwrap(), latest);
+        let info = UpdateInfo {
+            target: "x86_64-unknown-linux-musl".into(),
+            max_bytes: STAGE_MAX_BYTES,
+            max_chunk: STAGE_MAX_CHUNK,
+            desktop_max_bytes: Some(STAGE_DESKTOP_MAX_BYTES),
+            last_failure: None,
+        };
+        let w = json!({"target":"x86_64-unknown-linux-musl","maxBytes":STAGE_MAX_BYTES,
+            "maxChunk":STAGE_MAX_CHUNK,"desktopMaxBytes":STAGE_DESKTOP_MAX_BYTES});
+        assert_eq!(serde_json::to_value(&info).unwrap(), w);
+        assert_eq!(serde_json::from_value::<UpdateInfo>(w).unwrap(), info);
+        assert_eq!(STAGE_DESKTOP_MAX_BYTES, 256 * 1024 * 1024);
+    }
+
+    #[test]
+    fn hello_desktop_is_additive() {
+        let h = Hello {
+            protocol: crate::PROTOCOL,
+            version: "1.7.0".into(),
+            capabilities: vec![crate::cap::DAEMON_UPDATE_MACHINE.into()],
+            build: None,
+            desktop: Some("1.7.0".into()),
+        };
+        let w = serde_json::to_value(ServerMsg::Hello(h.clone())).unwrap();
+        assert_eq!(w["desktop"], json!("1.7.0"));
+        assert_eq!(
+            decode_server(w.to_string().as_bytes()).unwrap(),
+            ServerMsg::Hello(h)
+        );
+        // An old hello (no desktop) parses; a hello without one sends none.
+        let old =
+            json!({"t":"hello","protocol":crate::PROTOCOL,"version":"1.5.0","capabilities":[]});
+        let ServerMsg::Hello(o) = decode_server(old.to_string().as_bytes()).unwrap() else {
+            panic!()
+        };
+        assert_eq!(o.desktop, None);
+        assert!(serde_json::to_value(&o).unwrap().get("desktop").is_none());
+    }
+
+    /// Older messages (no machine fields) still parse, with the defaults.
+    #[test]
+    fn old_messages_still_parse() {
+        let sel = decode_inbound(
+            json!({"t":"daemon.upgrade-selected","version":"1.5.0","build":build()})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap()
+        .msg;
+        assert!(matches!(
+            sel,
+            ClientMsg::DaemonUpgradeSelected {
+                desktop: None,
+                channel: None,
+                ..
+            }
+        ));
+        let begin = decode_inbound(
+            json!({"t":"daemon.stage-begin","version":"1.5.0","build":build(),
+                "sha256":"ab","length":1})
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap()
+        .msg;
+        assert!(matches!(
+            begin,
+            ClientMsg::DaemonStageBegin { artefact: None, .. }
+        ));
+        let info: UpdateInfo =
+            serde_json::from_value(json!({"target":"t","maxBytes":1,"maxChunk":1})).unwrap();
+        assert_eq!(info.desktop_max_bytes, None);
+        let latest: UpdateLatest =
+            serde_json::from_value(json!({"current":false,"version":"1"})).unwrap();
+        assert_eq!(latest.desktop, None);
+    }
+
+    /// Slice 5: the owner-update wire, and that older forms still parse.
+    #[test]
+    fn owner_update_wire() {
+        let op = Uuid::parse_str("6f1c1f0e-0000-4000-8000-000000000001").unwrap();
+        let commit = ClientMsg::DaemonUpdateCommit {
+            op,
+            version: "1.7.0".into(),
+        };
+        let w = serde_json::to_value(&commit).unwrap();
+        assert_eq!(
+            w,
+            json!({"t":"daemon.update-commit","op":op,"version":"1.7.0"})
+        );
+        assert_eq!(serde_json::from_value::<ClientMsg>(w).unwrap(), commit);
+        for (outcome, wire) in [
+            (
+                OwnerOutcome::Ready {
+                    version: "1.7.0".into(),
+                },
+                json!({"kind":"ready","version":"1.7.0"}),
+            ),
+            (
+                OwnerOutcome::Current {
+                    version: "1.6.0".into(),
+                },
+                json!({"kind":"current","version":"1.6.0"}),
+            ),
+            (OwnerOutcome::Unreachable, json!({"kind":"unreachable"})),
+            (OwnerOutcome::NoBuild, json!({"kind":"no-build"})),
+            (OwnerOutcome::Busy, json!({"kind":"busy"})),
+            (OwnerOutcome::Bad { detail: None }, json!({"kind":"bad"})),
+            (
+                OwnerOutcome::Failed {
+                    detail: Some("x".into()),
+                },
+                json!({"kind":"failed","detail":"x"}),
+            ),
+        ] {
+            let m = ClientMsg::DesktopUpdateResult {
+                op,
+                outcome: outcome.clone(),
+            };
+            let v = serde_json::to_value(&m).unwrap();
+            assert_eq!(
+                v,
+                json!({"t":"desktop.update-result","op":op,"outcome":wire})
+            );
+            assert_eq!(serde_json::from_value::<ClientMsg>(v).unwrap(), m);
+        }
+        let push = ServerMsg::DesktopUpdate {
+            op,
+            channel: "dev".into(),
+            staged: Some(StagedInstaller {
+                path: "C:/x/setup.exe".into(),
+                version: "1.7.0".into(),
+                signature: "c2ln".into(),
+            }),
+        };
+        let v = serde_json::to_value(&push).unwrap();
+        assert_eq!(
+            v,
+            json!({"t":"desktop.update","op":op,"channel":"dev",
+                   "staged":{"path":"C:/x/setup.exe","version":"1.7.0","signature":"c2ln"}})
+        );
+        assert_eq!(serde_json::from_value::<ServerMsg>(v).unwrap(), push);
+        let v = serde_json::to_value(ServerMsg::DesktopUpdateCommit { op }).unwrap();
+        assert_eq!(v, json!({"t":"desktop.update-commit","op":op}));
+        assert!(SERVER_TYPES.contains(&"desktop.update"));
+        assert!(CLIENT_TYPES.contains(&"daemon.update-commit"));
+        // The answers: absent fields from older Daemons, and the owner form.
+        let latest: UpdateLatest =
+            serde_json::from_value(json!({"current":false,"version":"1.7.0"})).unwrap();
+        assert!(!latest.owner && latest.op.is_none());
+        let owner = UpdateLatest {
+            current: false,
+            version: "1.7.0".into(),
+            build: None,
+            dir: None,
+            desktop: None,
+            owner: true,
+            op: Some(op),
+        };
+        let v = serde_json::to_value(&owner).unwrap();
+        assert_eq!(
+            v,
+            json!({"current":false,"version":"1.7.0","owner":true,"op":op})
+        );
+        let c: StageCommitted =
+            serde_json::from_value(json!({"dir":"1.7.0","owner":true,"op":op})).unwrap();
+        assert_eq!(c.op, Some(op));
+        let begin: ClientMsg = serde_json::from_value(json!({"t":"daemon.stage-begin",
+            "version":"1.7.0","build":{"commit":"000000000000","time":0},"sha256":"ab",
+            "length":1,"signature":"c2ln","artefact":"windows-installer","channel":"dev"}))
+        .unwrap();
+        assert!(matches!(
+            begin,
+            ClientMsg::DaemonStageBegin {
+                artefact: Some(StageArtefact::WindowsInstaller),
+                channel: Some(_),
+                ..
+            }
+        ));
+        assert!(OWNER_UPDATE_UNAVAILABLE.starts_with("update-owner-unavailable"));
     }
 }

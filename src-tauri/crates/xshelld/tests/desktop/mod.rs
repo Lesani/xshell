@@ -119,10 +119,7 @@ impl Observer for Recorder {
 }
 
 pub fn usable(s: &HostStatus) -> bool {
-    matches!(
-        s.status,
-        StatusKind::Connected | StatusKind::UpgradePending | StatusKind::BuildDiffers
-    )
+    matches!(s.status, StatusKind::Connected | StatusKind::UpgradePending)
 }
 
 // ── Sinks ─────────────────────────────────────────────────────────────────
@@ -264,11 +261,31 @@ pub fn local_factory(h: &TestHome) -> Arc<dyn TransportFactory> {
     })))
 }
 
+/// A build source whose builds come signed with this test process's throwaway key, as a
+/// saved SSH route's signed release builds do (amendment 14): the Daemons the tests start
+/// accept a switch to them through the SSH bridge.
+pub struct Signed(pub Arc<dyn BinarySource>);
+
+impl BinarySource for Signed {
+    fn fetch(
+        &self,
+        want: &xshell_hostlink::Wanted,
+        cancel: &CancelToken,
+    ) -> Result<xshell_hostlink::Fetched, String> {
+        let mut f = self.0.fetch(want, cancel)?;
+        if f.signature.is_none() {
+            f.signature = Some(crate::common::get_stub::sign(&f.bytes));
+        }
+        Ok(f)
+    }
+}
+
 pub fn manager_config(
     transports: Arc<dyn TransportFactory>,
     binaries: Arc<dyn BinarySource>,
     rec: Arc<Recorder>,
 ) -> ManagerConfig {
+    let binaries: Arc<dyn BinarySource> = Arc::new(Signed(binaries));
     let mut c = ManagerConfig::new(VERSION, transports, binaries, rec);
     c.backoff_unit = Duration::from_millis(100);
     c.hello_timeout = Duration::from_secs(15);

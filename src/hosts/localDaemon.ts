@@ -22,10 +22,10 @@ export function effectivePersistent(info: LocalHostInfo): LocalPersistentInfo {
   return p.supported ? p : { ...p, enabled: false, running: p.running ?? "gui-bound" };
 }
 
-// A backend error to show beside the section's own: why an upgrade or a replacement did not
+// A backend error to show beside the section's own: why an upgrade did not
 // take while the Local Host stays usable (C4). Null when absent or already shown.
 export function statusErrorText(status: HostStatus | undefined, shown: string | null): string | null {
-  if (status?.status !== "upgrade-pending" && status?.status !== "build-differs") return null;
+  if (status?.status !== "upgrade-pending") return null;
   const e = status.lastError?.trim();
   if (!e || (shown && shown.includes(e))) return null;
   return e;
@@ -53,11 +53,6 @@ export function switchConfirm(target: boolean, n: number): Confirm | null {
 
 export function upgradeConfirm(n: number): Confirm {
   return { title: fmt("hosts.upgrade.confirmTitle"), body: fmt("hosts.upgrade.confirmBody", { host: "this computer", n }), confirm: fmt("hosts.upgrade.confirm") };
-}
-
-// "Replace with Desktop's build" (#49): this Desktop's build replaces the running one.
-export function replaceConfirm(n: number, build: string): Confirm {
-  return { title: fmt("hosts.replace.confirmTitle"), body: fmt("hosts.replace.confirmBody", { host: "this computer", build, n }), confirm: fmt("hosts.replace.confirm") };
 }
 
 // `local_daemon_set_persistent` rejects with `other-app`, `timeout`, `confirm-again:<n>` (the
@@ -103,9 +98,8 @@ export type Phase =
   | { kind: "idle" }
   | { kind: "confirm-switch"; target: boolean; terminals: number; confirm: Confirm }
   | { kind: "switching"; target: boolean; terminals: number }
-  // `replace`: "Replace with Desktop's build" (#49), which runs the same upgrade.
-  | { kind: "confirm-upgrade"; confirm: Confirm; replace?: true }
-  | { kind: "upgrading"; replace?: true };
+  | { kind: "confirm-upgrade"; confirm: Confirm }
+  | { kind: "upgrading" };
 
 export interface State {
   phase: Phase;
@@ -121,7 +115,6 @@ export type Action =
   // The backend found more Terminals than were confirmed: ask again with that count.
   | { type: "confirm-again"; terminals: number }
   | { type: "upgrade"; terminals: number }
-  | { type: "replace"; terminals: number; build: string }
   | { type: "upgraded" };
 
 export const initialState: State = { phase: { kind: "idle" }, error: null };
@@ -140,7 +133,7 @@ export function reduce(s: State, a: Action): State {
     }
     case "confirm":
       if (s.phase.kind === "confirm-switch") return { ...s, phase: { kind: "switching", target: s.phase.target, terminals: s.phase.terminals } };
-      if (s.phase.kind === "confirm-upgrade") return { ...s, phase: s.phase.replace ? { kind: "upgrading", replace: true } : { kind: "upgrading" } };
+      if (s.phase.kind === "confirm-upgrade") return { ...s, phase: { kind: "upgrading" } };
       return s;
     case "cancel":
       return s.phase.kind === "confirm-switch" || s.phase.kind === "confirm-upgrade" ? { ...s, phase: { kind: "idle" } } : s;
@@ -151,9 +144,6 @@ export function reduce(s: State, a: Action): State {
     case "upgrade":
       if (s.phase.kind !== "idle") return s;
       return { error: null, phase: { kind: "confirm-upgrade", confirm: upgradeConfirm(a.terminals) } };
-    case "replace":
-      if (s.phase.kind !== "idle") return s;
-      return { error: null, phase: { kind: "confirm-upgrade", confirm: replaceConfirm(a.terminals, a.build), replace: true } };
     case "upgraded":
       return s.phase.kind === "upgrading" ? { ...s, phase: { kind: "idle" } } : s;
   }
@@ -175,10 +165,6 @@ export interface Controls {
   showUpgrade: boolean;
   upgradeDisabled: boolean;
   upgradeBusy: boolean;
-  // "Replace with Desktop's build" (#49): a Persistent Daemon of another build. Disabled
-  // like Upgrade.
-  showReplace: boolean;
-  replaceBusy: boolean;
 }
 
 export function controls(s: State, p: LocalPersistentInfo, status: HostStatus | undefined, live: TerminalInfo[] | null | undefined): Controls {
@@ -187,13 +173,8 @@ export function controls(s: State, p: LocalPersistentInfo, status: HostStatus | 
   // reported usable, so it is the current one's. The backend checks it again anyway.
   const unknown = live == null || !isUsableStatus(status);
   const busy = s.phase.kind !== "idle";
-  const replacing = s.phase.kind === "upgrading" && !!s.phase.replace;
-  const differs = status?.status === "build-differs";
-  const upgradeBusy = (s.phase.kind === "upgrading" && !replacing) || (hostUpgrading && !replacing && !differs);
-  const replaceBusy = replacing || (hostUpgrading && differs);
+  const upgradeBusy = s.phase.kind === "upgrading" || hostUpgrading;
   const canUpgrade = p.enabled && (status?.status === "upgrade-pending" || (status?.status === "incompatible" && status.incompatibleReason === "daemon-older"));
-  // A GUI-bound Daemon of another build belongs to another xshell app: only the note.
-  const canReplace = p.enabled && differs && p.running === "persistent";
   return {
     checked: p.enabled,
     disabled: busy || unknown || hostUpgrading,
@@ -201,8 +182,6 @@ export function controls(s: State, p: LocalPersistentInfo, status: HostStatus | 
     showUpgrade: canUpgrade || upgradeBusy,
     upgradeDisabled: busy || hostUpgrading,
     upgradeBusy,
-    showReplace: canReplace || replaceBusy,
-    replaceBusy,
   };
 }
 

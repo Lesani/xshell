@@ -22,7 +22,7 @@ beforeEach(() => {
 });
 
 describe("LocalDaemonSettings confirmed update invocation", () => {
-  for (const action of [{ type: "upgrade", terminals: 2 }, { type: "replace", terminals: 2, build: "85ee920a1b2c" }] satisfies Action[]) {
+  for (const action of [{ type: "upgrade", terminals: 2 }] satisfies Action[]) {
     it(`supplies the captured target for ${action.type}, not the status at confirmation time`, () => {
       const settings = LocalDaemonSettings();
       const dispatch = settings.props.dispatch as (action: Action) => void;

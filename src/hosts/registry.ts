@@ -27,8 +27,18 @@ export function resolveHostAlias(snap: RegistrySnapshot, id: HostId): HostId {
   return snap.available.find(h => h.id === id || h.aliases.includes(id))?.id ?? id;
 }
 
+/// A status from an older backend process may say "build-differs" (now plain connected) or
+/// offer a "replace" (no such action any more). Read them as connected / nothing offered.
+export function normalizeStatus(s: HostStatus): HostStatus {
+  const kind = (s.status as string) === "build-differs";
+  const replace = (s.updateAction as string | null | undefined) === "replace";
+  if (!kind && !replace) return s;
+  const { updateSource: _source, updateVersion: _version, ...rest } = s;
+  return { ...(replace ? rest : s), ...(kind ? { status: "connected" as const } : {}), ...(replace ? { updateAction: null } : {}) };
+}
+
 export const isUsableStatus = (s: HostStatus | undefined): boolean =>
-  !!s && (s.status === "connected" || s.status === "upgrade-pending" || s.status === "build-differs");
+  !!s && (s.status === "connected" || s.status === "upgrade-pending");
 
 // A Ring machine reached through the Relay that the Relay reports as not there: its link is
 // retried, but nothing is expected to answer. It is offline, not connecting.
@@ -229,7 +239,7 @@ export class HostRegistry {
       const h = s.status.host;
       if (!this.isAvailable(h) || this.resolveAlias(h) !== h || (s.status.configGeneration ?? 0) < (this.minimumGeneration[h] ?? 0)) continue;
       // Each field independently: skip it only if a newer event of that kind was applied.
-      if ((this.statusSeq[h] ?? 0) === (seqBefore.status[h] ?? 0)) { status[h] = s.status; this.awaitingRetarget.delete(h); changed = true; }
+      if ((this.statusSeq[h] ?? 0) === (seqBefore.status[h] ?? 0)) { status[h] = normalizeStatus(s.status); this.awaitingRetarget.delete(h); changed = true; }
       if ((this.liveSeq[h] ?? 0) === (seqBefore.live[h] ?? 0) && (s.terminals !== null || !(h in live))) { live[h] = s.terminals; changed = true; }
     }
     if (!changed) return;
@@ -237,7 +247,8 @@ export class HostRegistry {
     for (const s of snaps) this.afterStatus(prevStatus[s.status.host], status[s.status.host]);
   }
 
-  applyStatus(s: HostStatus) {
+  applyStatus(raw: HostStatus) {
+    const s = normalizeStatus(raw);
     const h = s.host;
     if ((s.configGeneration ?? 0) < (this.minimumGeneration[h] ?? 0)) return;
     if (!this.isAvailable(h)) {

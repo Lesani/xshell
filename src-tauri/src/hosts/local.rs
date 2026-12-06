@@ -166,34 +166,30 @@ pub fn error_kind(error: Option<&str>) -> Option<&'static str> {
         .map(|_| "older-desktop")
 }
 
-/// Whether the Local Host's Daemon is an older or other build that this Desktop moves the
-/// machine off by itself (Unix, ADR-0017): a Daemon of another build of this version
-/// (`build-differs`), of an older version (`upgrade-pending`, or incompatible as older). Its
-/// running Terminals are restored by the new Daemon, as on any update. Not while an update
-/// already runs.
-pub fn auto_replace_wanted(
-    st: &xshell_hostlink::HostStatus,
-    own_version: &str,
-    own_build: Option<&xshell_protocol::build::BuildId>,
-) -> bool {
+/// Whether the Local Host's Daemon is older than this Desktop, which then moves the machine
+/// off it by itself (Unix, ADR-0017): `upgrade-pending`, or incompatible as older, and in
+/// either case a strictly older version (semver precedence). Builds of one version are never
+/// compared (D17, D21, amendment 12): every published build has its own version. Its running
+/// Terminals are restored by the new Daemon, as on any update. Not while an update already
+/// runs.
+pub fn auto_replace_wanted(st: &xshell_hostlink::HostStatus, own_version: &str) -> bool {
     use xshell_hostlink::StatusKind;
     if st.host != xshell_hostlink::LOCAL_HOST_ID || st.phase.is_some() {
         return false;
     }
-    let other = match st.status {
-        StatusKind::BuildDiffers | StatusKind::UpgradePending => true,
+    let older_kind = match st.status {
+        StatusKind::UpgradePending => true,
         StatusKind::Incompatible => matches!(
             st.incompatible_reason,
             Some(xshell_hostlink::status::IncompatibleReason::DaemonOlder)
         ),
         _ => false,
     };
-    let same = st.daemon_version.as_deref() == Some(own_version)
-        && match (&st.daemon_build, own_build) {
-            (Some(d), Some(o)) => d.same(o),
-            _ => false,
-        };
-    other && !same
+    older_kind
+        && st
+            .daemon_version
+            .as_deref()
+            .is_some_and(|d| xshell_hostlink::version::update_eligible(own_version, d))
 }
 
 /// The `settings.json` key of the quit prompt's setting.
@@ -249,6 +245,10 @@ pub trait SettingStore: Send + Sync {
     /// Set and write to disk now. On error the cache is put back, so nothing reports a
     /// value that is not on disk.
     fn set_saved(&self, key: &str, value: Value) -> Result<(), String>;
+    /// Remove and write to disk now; on error the cache is put back.
+    fn delete_saved(&self, key: &str) -> Result<(), String> {
+        Err(format!("{key} cannot be removed from this store"))
+    }
 }
 
 /// [`SettingStore`] over a [`RawStore`]: tracks the last durable value apart from the cache,
@@ -291,6 +291,25 @@ impl<S: RawStore> SettingStore for CommitStore<S> {
                     Some(v) => self.raw.set(key, v),
                     None => self.raw.delete(key),
                 }
+                Err(e)
+            }
+        }
+    }
+
+    fn delete_saved(&self, key: &str) -> Result<(), String> {
+        let mut d = self.durable.lock().unwrap();
+        let Some(before) = self.raw.get(key) else {
+            d.insert(key.into(), None);
+            return Ok(());
+        };
+        self.raw.delete(key);
+        match self.raw.save() {
+            Ok(()) => {
+                d.insert(key.into(), None);
+                Ok(())
+            }
+            Err(e) => {
+                self.raw.set(key, before);
                 Err(e)
             }
         }
@@ -689,8 +708,10 @@ mod tests {
         );
     }
 
+    /// Amendment 12: only a strictly older version is replaced; another build of the same
+    /// version is left alone.
     #[test]
-    fn auto_replace_only_for_an_older_or_other_local_build() {
+    fn auto_replace_only_for_an_older_local_version() {
         use xshell_hostlink::{HostStatus, StatusKind};
         let own = xshell_protocol::build::BuildId {
             commit: "81badb2ccf31".into(),
@@ -703,36 +724,31 @@ mod tests {
             time: 1,
         };
         let mut st = HostStatus::initial("local", "1.5.0", Some(own.clone()), 1);
-        st.daemon_version = Some("1.5.0".into());
         st.daemon_build = Some(old.clone());
-        st.set_kind(StatusKind::BuildDiffers);
-        assert!(auto_replace_wanted(&st, "1.5.0", Some(&own)));
         st.set_kind(StatusKind::UpgradePending);
         st.daemon_version = Some("1.4.0".into());
-        assert!(auto_replace_wanted(&st, "1.5.0", Some(&own)));
+        assert!(auto_replace_wanted(&st, "1.5.0"));
         st.set_kind(StatusKind::Incompatible);
         st.incompatible_reason = Some(xshell_hostlink::status::IncompatibleReason::DaemonOlder);
-        assert!(auto_replace_wanted(&st, "1.5.0", Some(&own)));
+        assert!(auto_replace_wanted(&st, "1.5.0"));
         st.incompatible_reason = Some(xshell_hostlink::status::IncompatibleReason::DaemonNewer);
-        assert!(
-            !auto_replace_wanted(&st, "1.5.0", Some(&own)),
-            "a newer Daemon is left"
-        );
-        // Our own build, an update already running, a connected Daemon, another Host: no.
-        st.set_kind(StatusKind::BuildDiffers);
-        st.daemon_version = Some("1.5.0".into());
-        st.daemon_build = Some(own.clone());
-        assert!(!auto_replace_wanted(&st, "1.5.0", Some(&own)));
-        st.daemon_build = Some(old.clone());
-        st.phase = Some(xshell_hostlink::Phase::Preparing);
-        assert!(!auto_replace_wanted(&st, "1.5.0", Some(&own)));
-        st.phase = None;
+        assert!(!auto_replace_wanted(&st, "1.5.0"), "a newer Daemon is left");
+        // Another build of this version (formerly "build differs"): left alone.
         st.set_kind(StatusKind::Connected);
-        assert!(!auto_replace_wanted(&st, "1.5.0", Some(&own)));
-        let mut remote = HostStatus::initial("h1", "1.5.0", Some(own.clone()), 1);
+        st.daemon_version = Some("1.5.0".into());
+        assert!(!auto_replace_wanted(&st, "1.5.0"));
+        st.set_kind(StatusKind::UpgradePending);
+        assert!(!auto_replace_wanted(&st, "1.5.0"), "same version");
+        // An update already running, another Host: no.
+        st.daemon_version = Some("1.4.0".into());
+        st.phase = Some(xshell_hostlink::Phase::Preparing);
+        assert!(!auto_replace_wanted(&st, "1.5.0"));
+        st.phase = None;
+        let mut remote = HostStatus::initial("h1", "1.5.0", Some(own), 1);
+        remote.daemon_version = Some("1.4.0".into());
         remote.daemon_build = Some(old);
-        remote.set_kind(StatusKind::BuildDiffers);
-        assert!(!auto_replace_wanted(&remote, "1.5.0", Some(&own)));
+        remote.set_kind(StatusKind::UpgradePending);
+        assert!(!auto_replace_wanted(&remote, "1.5.0"));
     }
 
     #[test]
@@ -853,6 +869,22 @@ mod tests {
         fn on(&self) -> bool {
             read_persistent(Some(&self.store))
         }
+    }
+
+    /// A delete is written at once; a failed save puts the value back.
+    #[test]
+    fn delete_saved_writes_or_restores() {
+        let f = Fake::with(Some(Value::Bool(true)));
+        f.fail(true);
+        assert!(f.delete_saved(PERSISTENT_KEY).is_err());
+        assert_eq!(f.cache(), Some(Value::Bool(true)));
+        assert!(f.on());
+        f.fail(false);
+        f.delete_saved(PERSISTENT_KEY).unwrap();
+        assert_eq!((f.cache(), f.disk()), (None, None));
+        assert!(!f.on());
+        // Deleting what is not there is not an error.
+        f.delete_saved(PERSISTENT_KEY).unwrap();
     }
 
     /// The startup read: only a stored `true` turns it on.

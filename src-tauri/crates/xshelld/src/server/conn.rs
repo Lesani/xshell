@@ -42,8 +42,15 @@ pub(crate) fn reply(ob: &Outbox, id: Option<u64>, r: Result<Value, String>) {
 /// restarted into the selected build by its owning Desktop, when that Desktop says it can
 /// (`--supports-selected-restart`, #102; rjw.9 D2). Nowhere else.
 fn updates_over_link(cfg: &super::Config) -> bool {
-    (cfg!(windows) && cfg.gui_bound.is_some() && cfg.supports_selected_restart)
+    (cfg!(windows) && cfg.gui_bound.is_some() && cfg.supports_selected_restart && !owner_mode(cfg))
         || (cfg!(target_os = "linux") && cfg.gui_bound.is_none())
+}
+
+/// Slice 5: this GUI-bound Daemon's owning Desktop updates the machine itself
+/// (`--owner-updates`, Windows): owner updates instead of staging and selected restart.
+/// Not on the CLI elsewhere; in-process tests set it on any platform.
+pub(super) fn owner_mode(cfg: &super::Config) -> bool {
+    cfg.owner_updates && cfg.gui_bound.is_some()
 }
 
 /// Whether `hello` offers capability `c`: not hidden by a test, and Chat View replies
@@ -55,6 +62,19 @@ pub(super) fn offered(cfg: &super::Config, c: &str) -> bool {
         // Offered exactly where staging is: hiding `daemon.stage` hides both.
         xshell_protocol::cap::DAEMON_UPDATE_LATEST => {
             !offered(cfg, xshell_protocol::cap::DAEMON_STAGE)
+        }
+        // Slice 5: an owner-update Daemon takes a channel too.
+        xshell_protocol::cap::DAEMON_UPDATE_CHANNEL => {
+            !offered(cfg, xshell_protocol::cap::DAEMON_STAGE) && !owner_mode(cfg)
+        }
+        // Slice 4: where staging is, on Linux only (the AppImage), and only for a target a
+        // Desktop build exists for (amendment 18: x86_64 today); slice 5: a Daemon whose
+        // owning Desktop updates the machine.
+        xshell_protocol::cap::DAEMON_UPDATE_MACHINE => {
+            (!cfg!(target_os = "linux")
+                || xshell_release::desktop_platform_keys(std::env::consts::ARCH).is_empty()
+                || !offered(cfg, xshell_protocol::cap::DAEMON_STAGE))
+                && !owner_mode(cfg)
         }
         "term.submit" => !cfg.submit,
         "term.submit-files" => !cfg.submit || !cfg.submit_files,
@@ -78,7 +98,12 @@ fn push_error(ob: &Outbox, code: &str, message: String) {
 /// is also the SSH bridge and is deliberately not evidence of GUI confirmation authority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Ingress {
+    /// The local socket from a process of this machine that is not the SSH bridge (this
+    /// machine's own Desktop).
     LocalOrSsh,
+    /// The local socket from `xshelld connect` (a remote Desktop over SSH) or from a process
+    /// that cannot be identified ([`super::peer`]): like a Relay peer for updates.
+    Bridged,
     Relay,
     InProcess,
 }
@@ -98,6 +123,8 @@ struct Conn {
     inflight: Arc<AtomicUsize>,
     /// Per Terminal: whether this connection's last input ended inside an escape sequence.
     carry: HashMap<Uuid, InputCarry>,
+    /// The peer process of a local, unbridged connection (pid, uid), read at accept.
+    cred: Option<super::desktop::Cred>,
 }
 
 pub(crate) fn handle(
@@ -107,6 +134,45 @@ pub(crate) fn handle(
     role: Role,
     peer: Option<Member>,
     ingress: Ingress,
+) {
+    let pid = client_pid(&sock, ingress);
+    handle_from(d, sock, id, role, peer, ingress, pid)
+}
+
+/// The process at the other end of a local connection (`SO_PEERCRED`; on Windows the named
+/// pipe's client process). `None` for the Relay, the SSH bridge and in-process connections.
+fn client_pid(sock: &Stream, ingress: Ingress) -> Option<u32> {
+    if ingress != Ingress::LocalOrSsh {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        sock.client_process_id().ok()
+    }
+    #[cfg(unix)]
+    {
+        super::peer::peer_cred(sock).and_then(|(p, _)| u32::try_from(p).ok())
+    }
+}
+
+/// Slice 5: whether a connection is the owning Desktop's: `--owner-updates`, a Desktop
+/// whose hello lists `daemon.update-machine`, from the process that started this Daemon.
+/// SSH bridges, hook clients (child processes) and other Desktop windows never match.
+pub(super) fn is_owner(cfg: &super::Config, role: Role, pid: Option<u32>, machine: bool) -> bool {
+    owner_mode(cfg)
+        && role == Role::Desktop
+        && machine
+        && pid.is_some_and(|p| cfg.gui_bound.as_ref().is_some_and(|g| g.parent_pid == p))
+}
+
+pub(crate) fn handle_from(
+    d: Arc<Daemon>,
+    sock: Stream,
+    id: ConnId,
+    role: Role,
+    peer: Option<Member>,
+    ingress: Ingress,
+    pid: Option<u32>,
 ) {
     if (ingress == Ingress::Relay) != peer.is_some() {
         return;
@@ -147,6 +213,12 @@ pub(crate) fn handle(
     {
         return;
     }
+    // Slice 5: the owning Desktop embeds this Daemon, so its version is the app's.
+    let hello_desktop = if owner_mode(&d.cfg) {
+        Some(env!("CARGO_PKG_VERSION").to_string())
+    } else {
+        super::desktop::hello_version(&d)
+    };
     if let Some(f) = frame(&ServerMsg::Hello(Hello {
         protocol: d.cfg.protocol,
         version: env!("CARGO_PKG_VERSION").into(),
@@ -156,6 +228,7 @@ pub(crate) fn handle(
             .map(|s| s.to_string())
             .collect(),
         build: crate::build_id::BUILD.clone(),
+        desktop: hello_desktop.clone(),
     })) {
         ob.push_control(f);
     }
@@ -205,6 +278,21 @@ pub(crate) fn handle(
             ob.close();
             return;
         }
+        let machine = theirs
+            .capabilities
+            .iter()
+            .any(|c| c == xshell_protocol::cap::DAEMON_UPDATE_MACHINE);
+        let owner = is_owner(&d.cfg, role, pid, machine);
+        if owner {
+            // The newest connection of the owning Desktop is the one told.
+            for p in reg.conns.values_mut() {
+                p.owner = false;
+            }
+            crate::log!(
+                "INFO",
+                "conn {id}: the owning xshell app (pid {pid:?}); owner updates go here"
+            );
+        }
         reg.conns.insert(
             id,
             super::registry::Peer {
@@ -214,6 +302,9 @@ pub(crate) fn handle(
                     .capabilities
                     .iter()
                     .any(|c| c == xshell_protocol::cap::TERM_OPEN_URL),
+                machine,
+                desktop_path: None,
+                owner,
             },
         );
         d.touch_idle(&mut reg);
@@ -222,6 +313,22 @@ pub(crate) fn handle(
         }
     }
 
+    // A registration between the hello above and this connection joining the registry
+    // reached neither: say the installed app's version now (a later change is broadcast).
+    if role == Role::Desktop
+        && !owner_mode(&d.cfg)
+        && theirs
+            .capabilities
+            .iter()
+            .any(|c| c == xshell_protocol::cap::DAEMON_UPDATE_MACHINE)
+    {
+        let now = super::desktop::hello_version(&d);
+        if now != hello_desktop {
+            if let Some(f) = frame(&ServerMsg::DaemonDesktop { version: now }) {
+                ob.push_control(f);
+            }
+        }
+    }
     let mut c = Conn {
         d: d.clone(),
         id,
@@ -232,6 +339,11 @@ pub(crate) fn handle(
         touched: HashSet::new(),
         inflight: Arc::new(AtomicUsize::new(0)),
         carry: HashMap::new(),
+        cred: if ingress == Ingress::LocalOrSsh {
+            super::peer::peer_cred(&sock)
+        } else {
+            None
+        },
     };
     // A clean EOF lets queued replies drain; a protocol error drops them.
     let mut clean = false;
@@ -285,6 +397,8 @@ pub(crate) fn handle(
     d.session_streams.drop_conn(id);
     // A build it was sending is removed with its part file.
     d.staging.drop_conn(id);
+    super::desktop::drop_conn(&d, id);
+    super::owner_update::drop_conn(&d, id);
     // What a person attended on it is attended no longer: pushes for it go out again.
     d.push.drop_conn(id);
     if clean {
@@ -343,6 +457,7 @@ impl Conn {
                 .as_ref()
                 .filter(|_| self.ingress == Ingress::Relay)
                 .map(|p| p.sign_key),
+            outside: matches!(self.ingress, Ingress::Relay | Ingress::Bridged),
         }
     }
 
@@ -356,6 +471,25 @@ impl Conn {
         } else {
             Ok(())
         }
+    }
+
+    /// Slice 5: owner-update requests come only from a Desktop that lists
+    /// `daemon.update-machine` (older ones get the Desktop-owned refusal), to a Daemon in
+    /// owner mode, while it is not upgrading or exiting.
+    fn refuse_owner(&self) -> Result<(), String> {
+        if !owner_mode(&self.d.cfg)
+            || !offered(&self.d.cfg, xshell_protocol::cap::DAEMON_UPDATE_MACHINE)
+        {
+            return Err("this xshelld cannot be updated over its link".into());
+        }
+        let reg = self.d.reg.lock().unwrap();
+        if !reg.conns.get(&self.id).is_some_and(|p| p.machine) {
+            return Err(UPGRADE_REFUSED.into());
+        }
+        if reg.frozen || self.d.exiting.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("xshelld is upgrading or shutting down".into());
+        }
+        Ok(())
     }
 
     /// Run `f` on the Terminal listed under `id`, if this connection's role may act on it,
@@ -798,22 +932,38 @@ impl Conn {
             }
             // xshell on this machine brings its own Daemon; one replaced from elsewhere
             // would only be started again in the old version.
-            ClientMsg::DaemonUpgradeSelected { version, build } => {
+            ClientMsg::DaemonUpgradeSelected {
+                version,
+                build,
+                desktop,
+                channel,
+            } => {
                 let result = (|| -> Result<std::sync::mpsc::Sender<()>, String> {
                     if !offered(&d.cfg, xshell_protocol::cap::DAEMON_UPGRADE_SELECTED) {
                         return Err(UPGRADE_REFUSED.into());
                     }
                     #[cfg(target_os = "linux")]
                     {
-                        selected_linux(&d, self.requester(), &version, &build)
+                        selected_linux(
+                            &d,
+                            self.requester(),
+                            &version,
+                            &build,
+                            desktop.as_deref(),
+                            channel.as_deref(),
+                        )
                     }
                     #[cfg(all(not(windows), not(target_os = "linux")))]
                     {
-                        let _ = (version, build);
+                        let _ = (version, build, desktop, channel);
                         Err(UPGRADE_REFUSED.into())
                     }
                     #[cfg(windows)]
                     {
+                        if desktop.is_some() {
+                            return Err("this machine does not update its xshell app".into());
+                        }
+                        let _ = channel;
                         // As on Linux (C8): a Relay requester must still be a Desktop of
                         // this Ring, before the installed build runs and again at commit.
                         let who = self.requester();
@@ -822,6 +972,11 @@ impl Conn {
                         let dir = xshell_protocol::build::install_dir_name(&version, Some(&build));
                         let file = xshell_core::server::windows_install(&d.cfg.home, &dir)
                             .map_err(|e| e.to_string())?;
+                        // Amendment 9: over the Relay only a build whose kept signature
+                        // verifies (the local socket, this machine's own Desktop, is exempt).
+                        if who.outside {
+                            super::staging::verify_installed(&d, &file)?;
+                        }
                         let identity = xshell_core::server::native_identity(&file)
                             .map_err(|e| e.to_string())?;
                         if identity.version != version || !identity.build.same(&build) {
@@ -830,14 +985,7 @@ impl Conn {
                         let current = semver::Version::parse(env!("CARGO_PKG_VERSION"))
                             .map_err(|e| e.to_string())?;
                         let target = semver::Version::parse(&version).map_err(|e| e.to_string())?;
-                        if target.cmp_precedence(&current).is_lt()
-                            || (target.cmp_precedence(&current).is_eq()
-                                && crate::build_id::BUILD
-                                    .as_ref()
-                                    .is_some_and(|b| b.same(&build)))
-                        {
-                            return Err("target is older or already running".into());
-                        }
+                        super::staging::check_target_version(who, &target, &current, &build)?;
                         super::staging::authorized(&d, who)?;
                         let mut reg = d.reg.lock().unwrap();
                         if reg.frozen || d.exiting.load(std::sync::atomic::Ordering::SeqCst) {
@@ -869,6 +1017,8 @@ impl Conn {
                 })();
                 match result {
                     Ok(tx) => {
+                        // The Desktop swapped with this trial is reported at once.
+                        super::desktop::announce(&d);
                         reply(&self.ob, id, Ok(Value::Null));
                         let _ = tx.send(());
                     }
@@ -946,15 +1096,101 @@ impl Conn {
             // round 6 D1), also one that cannot be updated over its link; staging itself
             // stays refused there (`refuse_frozen`).
             ClientMsg::DaemonUpdateInfo => reply(&self.ob, id, update_info(&d)),
+            ClientMsg::DaemonDesktopRegister {
+                path,
+                version,
+                channel,
+            } => {
+                super::desktop::register(
+                    &d,
+                    self.id,
+                    self.ingress == Ingress::LocalOrSsh && self.role == Role::Desktop,
+                    self.cred,
+                    &path,
+                    &version,
+                    &channel,
+                    |r| reply(&self.ob, id, r.map(|r| json!(r))),
+                );
+            }
+            ClientMsg::DaemonDesktopApply { version, channel } => {
+                let r = self.refuse_frozen().and_then(|()| {
+                    super::desktop::apply(&d, self.requester(), &version, channel.as_deref())
+                });
+                reply(&self.ob, id, r.map(|()| Value::Null))
+            }
+            // Slice 5: an installer for the owning Windows Desktop.
+            ClientMsg::DaemonStageBegin {
+                version,
+                sha256,
+                length,
+                signature,
+                artefact: Some(xshell_protocol::msg::StageArtefact::WindowsInstaller),
+                channel,
+                ..
+            } => {
+                let r = self.refuse_owner().and_then(|()| {
+                    d.staging.begin_installer(
+                        &d,
+                        self.requester(),
+                        &version,
+                        &sha256,
+                        length,
+                        signature.as_deref(),
+                        channel.as_deref(),
+                    )
+                });
+                reply(&self.ob, id, r)
+            }
+            ClientMsg::DaemonUpdateCommit { op, version } => {
+                let r = self
+                    .refuse_owner()
+                    .and_then(|()| super::owner_update::commit(&d, self.requester(), op, &version));
+                match r {
+                    Ok(push) => {
+                        reply(&self.ob, id, Ok(Value::Null));
+                        push.send();
+                    }
+                    Err(e) => reply(&self.ob, id, Err(e)),
+                }
+            }
+            ClientMsg::DesktopUpdateAck { op } => {
+                let r = super::owner_update::ack(&d, self.id, op);
+                reply(&self.ob, id, r.map(|()| Value::Null))
+            }
+            ClientMsg::DesktopUpdateResult { op, outcome } => {
+                let r = super::owner_update::result(&d, self.id, op, outcome);
+                reply(&self.ob, id, r.map(|()| Value::Null))
+            }
             ClientMsg::DaemonStageBegin {
                 version,
                 build,
                 sha256,
                 length,
+                signature,
+                artefact,
+                channel: _,
             } => {
-                let r = self.refuse_frozen().and_then(|()| {
-                    d.staging
-                        .begin(&d, self.requester(), &version, &build, &sha256, length)
+                let r = self.refuse_frozen().and_then(|()| match artefact {
+                    None => d.staging.begin(
+                        &d,
+                        self.requester(),
+                        &version,
+                        &build,
+                        &sha256,
+                        length,
+                        signature.as_deref(),
+                    ),
+                    Some(xshell_protocol::msg::StageArtefact::Desktop) => d.staging.begin_desktop(
+                        &d,
+                        self.requester(),
+                        &version,
+                        &sha256,
+                        length,
+                        signature.as_deref(),
+                    ),
+                    Some(xshell_protocol::msg::StageArtefact::WindowsInstaller) => {
+                        unreachable!("handled above")
+                    }
                 });
                 reply(&self.ob, id, r)
             }
@@ -965,7 +1201,10 @@ impl Conn {
             } => {
                 let ob = self.ob.clone();
                 let answer: super::staging::Reply = Box::new(move |r| reply(&ob, id, r));
-                match self.refuse_frozen() {
+                match self
+                    .refuse_frozen()
+                    .or_else(|e| self.refuse_owner().map_err(|_| e))
+                {
                     Err(e) => {
                         d.staging.abort(self.requester(), stage, Box::new(|_| {}));
                         answer(Err(e))
@@ -980,7 +1219,10 @@ impl Conn {
             ClientMsg::DaemonStageCommit { stage } => {
                 let ob = self.ob.clone();
                 let answer: super::staging::Reply = Box::new(move |r| reply(&ob, id, r));
-                match self.refuse_frozen() {
+                match self
+                    .refuse_frozen()
+                    .or_else(|e| self.refuse_owner().map_err(|_| e))
+                {
                     Err(e) => {
                         d.staging.abort(self.requester(), stage, Box::new(|_| {}));
                         answer(Err(e))
@@ -989,7 +1231,23 @@ impl Conn {
                 }
             }
             // Answered by a worker thread: the download never holds up this reader.
-            ClientMsg::DaemonUpdateLatest => {
+            ClientMsg::DaemonUpdateLatest { channel, machine } if owner_mode(&d.cfg) => {
+                let ob = self.ob.clone();
+                let answer: super::staging::Reply = Box::new(move |r| reply(&ob, id, r));
+                match self.refuse_owner() {
+                    Err(e) => answer(Err(e)),
+                    Ok(()) => {
+                        let _ = machine;
+                        super::owner_update::update_latest(
+                            &d,
+                            self.requester(),
+                            channel.as_deref(),
+                            answer,
+                        )
+                    }
+                }
+            }
+            ClientMsg::DaemonUpdateLatest { channel, machine } => {
                 let ob = self.ob.clone();
                 let answer: super::staging::Reply = Box::new(move |r| reply(&ob, id, r));
                 let allowed = self.refuse_frozen().and_then(|()| {
@@ -1001,7 +1259,13 @@ impl Conn {
                 });
                 match allowed {
                     Err(e) => answer(Err(e)),
-                    Ok(()) => d.staging.update_latest(&d, self.requester(), answer),
+                    Ok(()) => d.staging.update_latest(
+                        &d,
+                        self.requester(),
+                        channel.as_deref(),
+                        machine && super::desktop::offered(&d),
+                        answer,
+                    ),
                 }
             }
             ClientMsg::DaemonStageAbort { stage } => {
@@ -1017,6 +1281,8 @@ impl Conn {
                 // again, C2).
                 #[cfg(target_os = "linux")]
                 let ring = super::ring_connected(&d);
+                #[cfg(target_os = "linux")]
+                let who = self.requester();
                 // Off Linux nothing in it can fail; the closure stays for the Linux path.
                 #[cfg_attr(not(target_os = "linux"), allow(clippy::redundant_closure_call))]
                 let prepared = (|| -> Result<(), String> {
@@ -1031,7 +1297,15 @@ impl Conn {
                         #[cfg(target_os = "linux")]
                         if crate::upgrade::in_place() {
                             match selected_other_build(&d.cfg.home) {
-                                Some(target) => crate::upgrade::begin(&d.cfg.home, &target, ring)?,
+                                Some(target) => {
+                                    // Amendment 14: from outside (the SSH bridge) another
+                                    // build is started only when it is newer and its kept
+                                    // signature verifies, as `daemon.upgrade-selected`.
+                                    if who.outside {
+                                        selected_allowed_from_outside(&d, who, &target)?;
+                                    }
+                                    crate::upgrade::begin(&d.cfg.home, &target, ring, None)?
+                                }
                                 None => crate::upgrade::restart(&d.cfg.home),
                             }
                         }
@@ -1069,6 +1343,8 @@ fn update_info(d: &Daemon) -> Result<Value, String> {
         max_bytes: xshell_protocol::msg::STAGE_MAX_BYTES,
         max_chunk: xshell_protocol::msg::STAGE_MAX_CHUNK,
         last_failure,
+        desktop_max_bytes: super::desktop::offered(d)
+            .then_some(xshell_protocol::msg::STAGE_DESKTOP_MAX_BYTES),
     }))
 }
 
@@ -1084,6 +1360,28 @@ fn selected_other_build(home: &std::path::Path) -> Option<String> {
     .then_some(name)
 }
 
+/// A plain `daemon.upgrade` from outside that would start the `selected` build `dir`: that
+/// build must report a newer version and keep a signature that verifies (amendment 14).
+#[cfg(target_os = "linux")]
+fn selected_allowed_from_outside(
+    d: &Arc<Daemon>,
+    who: super::staging::Requester,
+    dir: &str,
+) -> Result<(), String> {
+    let root = xshell_core::server::server_root(&d.cfg.home);
+    let file = xshell_core::server::valid_install(&root, dir)
+        .ok_or_else(|| format!("{dir} is not installed"))?;
+    super::staging::verify_installed(d, &file)?;
+    let (v, b) = crate::stage::native_identity(&file).map_err(|e| e.to_string())?;
+    let b = b.ok_or("the selected build reports no build")?;
+    if xshell_protocol::build::install_dir_name(&v, Some(&b)) != dir {
+        return Err("the selected build reports another version or build".into());
+    }
+    let current = semver::Version::parse(env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string())?;
+    let target = semver::Version::parse(&v).map_err(|e| e.to_string())?;
+    super::staging::check_target_version(who, &target, &current, &b)
+}
+
 /// `daemon.upgrade-selected` on an always-on Linux Daemon (S4): the installed build must
 /// report exactly the requested identity and be newer or another build of this version;
 /// the requester is checked again (C8); then, under the registry lock, the records are
@@ -1095,16 +1393,43 @@ fn selected_linux(
     who: super::staging::Requester,
     version: &str,
     build: &xshell_protocol::build::BuildId,
+    desktop: Option<&str>,
+    channel: Option<&str>,
 ) -> Result<std::sync::mpsc::Sender<()>, String> {
     if d.cfg.gui_bound.is_some() || !crate::upgrade::in_place() {
         return Err(UPGRADE_REFUSED.into());
     }
+    // Slice 4: the Desktop build prepared for this machine goes with the trial.
+    let desktop = match desktop {
+        None => None,
+        Some(v) => {
+            if !super::desktop::offered(d) {
+                return Err("this xshelld does not update the xshell app".into());
+            }
+            let to = semver::Version::parse(v).map_err(|e| e.to_string())?;
+            // Amendment 16: both parts fit the channel (omitted: stable).
+            let daemon = semver::Version::parse(version).map_err(|e| e.to_string())?;
+            super::desktop::check_channel(channel, &[&daemon, &to])?;
+            if xshell_hostlink::desktop_install::prepared(&d.cfg.home).as_ref() != Some(&to) {
+                return Err(xshell_protocol::msg::UPDATE_DESKTOP_NOT_NEWER.into());
+            }
+            Some(crate::upgrade::DesktopPlan {
+                to,
+                channel: channel.map(str::to_string),
+            })
+        }
+    };
     let dir = xshell_protocol::build::install_dir_name(version, Some(build));
     let root = xshell_core::server::server_root(&d.cfg.home);
     let file = xshell_core::server::valid_install(&root, &dir)
         .ok_or_else(|| format!("{dir} is not installed"))?;
     // C8: before the installed build runs at all.
     super::staging::authorized(d, who)?;
+    // Amendment 9/14: from outside (the Relay, the SSH bridge) only a build whose kept
+    // signature verifies; this machine's own Desktop is exempt.
+    if who.outside {
+        super::staging::verify_installed(d, &file)?;
+    }
     // Refused at once while the previous update is on trial (`upgrade::begin` checks again
     // under the trial lock).
     if xshell_hostlink::trial::open(&d.cfg.home) {
@@ -1116,14 +1441,7 @@ fn selected_linux(
     }
     let current = semver::Version::parse(env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string())?;
     let target = semver::Version::parse(version).map_err(|e| e.to_string())?;
-    if target.cmp_precedence(&current).is_lt()
-        || (target.cmp_precedence(&current).is_eq()
-            && crate::build_id::BUILD
-                .as_ref()
-                .is_some_and(|b| b.same(build)))
-    {
-        return Err("target is older or already running".into());
-    }
+    super::staging::check_target_version(who, &target, &current, build)?;
     d.test_point(Uuid::nil(), TestPoint::UpgradeBeforeCommit);
     super::staging::authorized(d, who)?;
     let ring = super::ring_connected(d);
@@ -1146,7 +1464,7 @@ fn selected_linux(
         })
         .map_err(|e| e.to_string())?;
     d.try_persist(&reg)?;
-    crate::upgrade::begin(&d.cfg.home, &dir, ring)?;
+    crate::upgrade::begin(&d.cfg.home, &dir, ring, desktop.as_ref())?;
     reg.frozen = true;
     Ok(tx)
 }
@@ -1155,7 +1473,8 @@ fn selected_linux(
 mod tests {
     use super::offered;
     use xshell_protocol::cap::{
-        DAEMON_DESKTOP_OWNED, DAEMON_STAGE, DAEMON_UPDATE_LATEST, DAEMON_UPGRADE_SELECTED,
+        DAEMON_DESKTOP_OWNED, DAEMON_STAGE, DAEMON_UPDATE_CHANNEL, DAEMON_UPDATE_LATEST,
+        DAEMON_UPGRADE_SELECTED,
     };
 
     fn cfg(gui_bound: bool, selected_restart: bool) -> super::super::Config {
@@ -1182,7 +1501,12 @@ mod tests {
             (true, true, windows),
         ] {
             let c = cfg(gui, sr);
-            for cap in [DAEMON_STAGE, DAEMON_UPDATE_LATEST, DAEMON_UPGRADE_SELECTED] {
+            for cap in [
+                DAEMON_STAGE,
+                DAEMON_UPDATE_LATEST,
+                DAEMON_UPDATE_CHANNEL,
+                DAEMON_UPGRADE_SELECTED,
+            ] {
                 assert_eq!(offered(&c, cap), updates, "{cap} gui={gui} sr={sr}");
             }
             assert_eq!(offered(&c, DAEMON_DESKTOP_OWNED), gui, "gui={gui} sr={sr}");
@@ -1191,5 +1515,53 @@ mod tests {
         c.hide_capabilities = vec![DAEMON_STAGE.into()];
         assert!(!offered(&c, DAEMON_STAGE));
         assert!(!offered(&c, DAEMON_UPDATE_LATEST));
+        assert!(!offered(&c, DAEMON_UPDATE_CHANNEL));
+    }
+
+    /// Slice 5: a GUI-bound Daemon in owner mode offers machine updates and a channel, but
+    /// no staging, release download or selected restart (also when selected restart was
+    /// asked for); without GUI binding there is no owner mode. Hiding the machine
+    /// capability hides it. Only the Desktop of the starting process listing it is the owner.
+    #[test]
+    fn owner_mode_capabilities_and_owner_identity() {
+        use super::super::Role;
+        use xshell_protocol::cap::DAEMON_UPDATE_MACHINE;
+        for sr in [false, true] {
+            let mut c = cfg(true, sr);
+            c.owner_updates = true;
+            for cap in [
+                DAEMON_UPDATE_MACHINE,
+                DAEMON_UPDATE_CHANNEL,
+                DAEMON_DESKTOP_OWNED,
+            ] {
+                assert!(offered(&c, cap), "{cap} sr={sr}");
+            }
+            for cap in [DAEMON_STAGE, DAEMON_UPDATE_LATEST, DAEMON_UPGRADE_SELECTED] {
+                assert!(!offered(&c, cap), "{cap} sr={sr}");
+            }
+            assert!(super::is_owner(&c, Role::Desktop, Some(1), true));
+            assert!(
+                !super::is_owner(&c, Role::Desktop, Some(2), true),
+                "another process"
+            );
+            assert!(
+                !super::is_owner(&c, Role::Desktop, None, true),
+                "unknown process"
+            );
+            assert!(
+                !super::is_owner(&c, Role::Desktop, Some(1), false),
+                "no capability"
+            );
+            assert!(!super::is_owner(&c, Role::Mobile, Some(1), true));
+            c.hide_capabilities = vec![DAEMON_UPDATE_MACHINE.into()];
+            assert!(!offered(&c, DAEMON_UPDATE_MACHINE));
+        }
+        let mut c = cfg(false, false);
+        c.owner_updates = true;
+        assert!(!super::owner_mode(&c));
+        assert!(!super::is_owner(&c, Role::Desktop, Some(1), true));
+        let c = cfg(true, false);
+        assert!(!offered(&c, DAEMON_UPDATE_MACHINE), "without the flag");
+        assert!(!super::is_owner(&c, Role::Desktop, Some(1), true));
     }
 }

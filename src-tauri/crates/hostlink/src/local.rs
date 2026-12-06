@@ -236,6 +236,12 @@ pub fn wait_until_may_start(home: &Path) {
     if let Err(e) = crate::trial::settle(home) {
         eprintln!("xshell: {e}");
     }
+    // Slice 4 amendment 12: a machine update stopped between its swap and its trial.
+    if crate::desktop_install::reconcile_pre_trial(home)
+        == crate::desktop_install::Reconciled::Restored
+    {
+        eprintln!("xshell: an interrupted machine update was undone");
+    }
 }
 
 /// The recorded mode; `None` when there is no marker or it is unreadable.
@@ -291,6 +297,18 @@ pub type BlockerHook = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 pub const OLDER_DESKTOP: &str = "older-desktop: another xshell window of an older version runs this computer's terminals. Close the other xshell window first, then retry.";
 
 /// What [`LocalDaemon`] needs to know about this machine.
+/// The update flags of a Windows GUI-bound `serve` (slice 5): `--owner-updates` when this
+/// Desktop is the registered installation, nothing otherwise. The rjw.9 selected restart
+/// (`--supports-selected-restart`) is no longer asked for (amendment 1): a Daemon without
+/// owner updates shows the Desktop-owned row elsewhere.
+pub fn gui_bound_update_flags(owner_updates: bool) -> &'static [&'static str] {
+    if owner_updates {
+        &["--owner-updates"]
+    } else {
+        &[]
+    }
+}
+
 pub struct LocalDaemonConfig {
     /// The app's `xshelld` (the sidecar).
     pub bin: PathBuf,
@@ -329,6 +347,9 @@ pub struct LocalDaemon {
     child: Mutex<Option<Spawned>>,
     /// Shared, so a registration request in flight is cancelled by quitting too.
     quitting: Arc<AtomicBool>,
+    /// Windows (slice 5): this Desktop is the registered installation and updates the
+    /// machine itself; its GUI-bound Daemons start with `--owner-updates`.
+    owner_updates: AtomicBool,
     #[cfg(unix)]
     registration_child: Mutex<Option<std::sync::Weak<Mutex<Child>>>>,
     /// Runs once when nothing listens, before anything is spawned (the Desktop installs its
@@ -397,6 +418,7 @@ impl LocalDaemon {
             keeper: Mutex::new(tx),
             child: Mutex::new(None),
             quitting: Arc::new(AtomicBool::new(false)),
+            owner_updates: AtomicBool::new(false),
             #[cfg(unix)]
             registration_child: Mutex::new(None),
             prepare: Mutex::new(None),
@@ -1006,6 +1028,7 @@ impl LocalDaemon {
                 version: self.version.clone(),
                 capabilities: Vec::new(),
                 build: self.build.clone(),
+                desktop: None,
             }),
             None,
         )
@@ -1052,6 +1075,12 @@ impl LocalDaemon {
         *self.selected_ready_wait.lock().unwrap() = wait;
     }
 
+    /// Slice 5 (Windows): whether this Desktop is the registered installation, so the
+    /// Daemons it starts from now on hand machine updates to it (`--owner-updates`).
+    pub fn set_owner_updates(&self, on: bool) {
+        self.owner_updates.store(on, Ordering::SeqCst);
+    }
+
     /// Windows: the build a GUI-bound start runs. The `selected` record's build when it is
     /// honoured (`core::server::windows_spawn_target`), unless that build failed to start
     /// before; the app's own build otherwise, also when the record cannot be used (rjw.9 D4:
@@ -1092,6 +1121,9 @@ impl LocalDaemon {
             .arg("--parent-pid")
             .arg(std::process::id().to_string())
             .envs(self.env.iter().map(|(k, v)| (k, v)))
+            .env_remove("APPIMAGE")
+            .env_remove("APPDIR")
+            .env_remove("OWD")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -1103,11 +1135,13 @@ impl LocalDaemon {
         {
             /// `CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`.
             const FLAGS: u32 = 0x0000_0200 | 0x0800_0000;
-            cmd.arg("--supports-selected-restart")
-                .arg("--job")
-                .arg(&self.job.1)
-                .current_dir(&self.home)
-                .creation_flags(FLAGS);
+            cmd.args(gui_bound_update_flags(
+                self.owner_updates.load(Ordering::SeqCst),
+            ))
+            .arg("--job")
+            .arg(&self.job.1)
+            .current_dir(&self.home)
+            .creation_flags(FLAGS);
         }
         let (tx, rx) = mpsc::channel();
         self.keeper
@@ -1154,6 +1188,11 @@ impl LocalDaemon {
         cmd.arg("serve")
             .arg("--interactive-env")
             .envs(self.env.iter().map(|(k, v)| (k, v)))
+            // Not the xshell app: neither the Daemon nor its Terminals carry the AppImage
+            // runtime's variables (slice 4 registration).
+            .env_remove("APPIMAGE")
+            .env_remove("APPDIR")
+            .env_remove("OWD")
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
@@ -2941,5 +2980,19 @@ while True:\n    conns.append(s.accept()[0])\n";
         assert!(lock_held(&local_owner_path(&home)));
         owner.unlock().unwrap();
         assert_eq!(d.daemon.live_socket(), dir.path().join("s.sock"));
+    }
+}
+
+#[cfg(test)]
+mod update_flags_tests {
+    use super::gui_bound_update_flags;
+
+    /// Slice 5: only the registered installation asks for owner updates; selected restart
+    /// is never asked for any more.
+    #[test]
+    fn gui_bound_update_flags_follow_the_installation() {
+        assert_eq!(gui_bound_update_flags(true), &["--owner-updates"]);
+        assert!(gui_bound_update_flags(false).is_empty());
+        assert!(!gui_bound_update_flags(true).contains(&"--supports-selected-restart"));
     }
 }

@@ -1,16 +1,17 @@
 import { sameBuild } from "../buildId";
 import { fmt } from "./strings";
+import { compareVersions } from "./semver";
 import { invoke } from "@tauri-apps/api/core";
 import { registry } from "./registry";
 import type { HostConfig, HostStatus } from "./types";
 
-export type UpdateAction = "update" | "replace";
+export type UpdateAction = "update";
 
 // Semver/build eligibility comes from the backend, including incompatible Daemons. A
 // protocol-range direction is not a version ordering. Reconnect retains owner diagnosis.
 export function updateAction(status: HostStatus | undefined): UpdateAction | null {
-  if (!status || status.updateUnavailable || status.routeUpdateUnavailable || !["connected", "upgrade-pending", "build-differs", "incompatible"].includes(status.status)) return null;
-  return status.updateAction ?? null;
+  if (!status || status.updateUnavailable || status.routeUpdateUnavailable || !["connected", "upgrade-pending", "incompatible"].includes(status.status)) return null;
+  return status.updateAction === "update" ? "update" : null;
 }
 
 export type UpdateTarget = { configGeneration: number; linkGeneration: number; daemonVersion: string | null; daemonBuild: HostStatus["daemonBuild"] };
@@ -32,34 +33,40 @@ export function updateSource(status: HostStatus | undefined): UpdateSource | nul
   return status?.updateSource ?? (status?.updateAction ? "desktop" : null);
 }
 
-// `sent`: what a release update may bring back instead, when the Host cannot get the release
-// itself and is sent this Desktop's build: this Desktop's version and exact build. Only for
-// a Host that ran another version when the update was confirmed.
-type Expectation = { source: UpdateSource; expectedVersion: string; expectedBuild: HostStatus["desktopBuild"]; sent: { version: string; build: NonNullable<HostStatus["desktopBuild"]> } | null };
+// `expectsDaemon`: the Daemon is expected to change (its version is older than the target, or
+// its build is replaced). `expectsDesktop`: the update also replaces the xshell app there.
+type Expectation = { source: UpdateSource; expectedVersion: string; expectedBuild: HostStatus["desktopBuild"]; expectsDaemon: boolean; expectsDesktop: boolean };
 // What a confirmed update must bring back. A release is checked by version only: its build
 // is whatever the release holds, not this Desktop's.
 function expectation(status: HostStatus): Expectation {
   const source = updateSource(status) ?? "desktop";
-  const sent = source === "release" && status.desktopBuild && status.daemonVersion !== status.desktopVersion ? { version: status.desktopVersion, build: { ...status.desktopBuild } } : null;
-  return { source, expectedVersion: status.updateVersion ?? status.desktopVersion, expectedBuild: source === "desktop" && status.desktopBuild ? { ...status.desktopBuild } : null, sent };
+  const expectedVersion = status.updateVersion ?? status.desktopVersion;
+  const expectsDesktop = status.updateIncludesDesktop === true;
+  // A build sent by this Desktop always replaces the Daemon; a release only when it is newer.
+  // An update that expects neither part is read as a Daemon update (the older behaviour).
+  const expectsDaemon = !expectsDesktop || source === "desktop" || !status.daemonVersion || compareVersions(status.daemonVersion, expectedVersion) < 0;
+  return { source, expectedVersion, expectedBuild: source === "desktop" && status.desktopBuild ? { ...status.desktopBuild } : null, expectsDaemon, expectsDesktop };
 }
 
 type Confirmation = { host: Pick<HostConfig, "id" | "name">; action: UpdateAction; target: UpdateTarget } & Expectation;
 
-// This operation succeeded: usable, settled, on the expected version over a new link. A
-// further update may already be offered (a newer release learned meanwhile): still success.
-// A Host that could not get the release itself was sent this Desktop's build instead, and
-// is then on this Desktop's version.
+// This operation succeeded: usable, settled, the expected parts on the expected version (the
+// Daemon over a new link, the app as the machine reports it; an app-only update brings no new
+// link). The
+// expected version is what the update actually resolved to when the backend says so (a dev
+// offer may be sent as the stable release), else the offered one. A further update may
+// already be offered (a newer release learned meanwhile): still success.
 function arrived(s: HostStatus, c: Confirmation): boolean {
-  return ["connected", "upgrade-pending", "build-differs"].includes(s.status) && s.phase === null && !s.lastError && s.errorHint !== "update-failed"
-    && (s.linkGeneration ?? 0) > c.target.linkGeneration
-    && ((s.daemonVersion === c.expectedVersion && (c.source !== "desktop" || sameBuild(s.daemonBuild, c.expectedBuild)))
-      || (!!c.sent && s.daemonVersion === c.sent.version && sameBuild(s.daemonBuild, c.sent.build)));
+  return ["connected", "upgrade-pending"].includes(s.status) && s.phase === null && !s.lastError && s.errorHint !== "update-failed"
+    && (!c.expectsDaemon || ((s.linkGeneration ?? 0) > c.target.linkGeneration
+      && s.daemonVersion === (s.updateResolvedVersion ?? c.expectedVersion) && (c.source !== "desktop" || sameBuild(s.daemonBuild, c.expectedBuild))))
+    && (!c.expectsDesktop || s.installedDesktopVersion === (s.updateResolvedVersion ?? c.expectedVersion));
 }
 
 // The Host answered that it is already current: healthy, nothing offered, no restart.
 function alreadyCurrent(s: HostStatus, c: Confirmation): boolean {
-  return exactUpdateConnected(s) && s.daemonVersion !== c.expectedVersion && (s.linkGeneration ?? 0) <= c.target.linkGeneration;
+  return exactUpdateConnected(s) && (s.linkGeneration ?? 0) <= c.target.linkGeneration
+    && (c.expectsDaemon ? s.daemonVersion !== c.expectedVersion : c.expectsDesktop) && (!c.expectsDesktop || s.installedDesktopVersion !== c.expectedVersion);
 }
 
 type Invocation = { confirmation: Confirmation; succeeded: boolean };
@@ -92,7 +99,7 @@ export function skipReason(status: HostStatus | undefined): SkipReason | null {
   if (status.updateUnavailable === "desktop-owned") return "desktop";
   if (status.routeUpdateUnavailable === "ring-update-unsupported" || status.updateUnavailable) return "unsupported";
   if (status.phase === "upgrading" || status.phase === "preparing" || status.phase === "installing") return "busy";
-  if (!["connected", "upgrade-pending", "build-differs", "incompatible"].includes(status.status)) return "offline";
+  if (!["connected", "upgrade-pending", "incompatible"].includes(status.status)) return "offline";
   return updateAction(status) ? null : "current";
 }
 

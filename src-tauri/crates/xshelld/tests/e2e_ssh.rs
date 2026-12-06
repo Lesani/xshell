@@ -155,7 +155,8 @@ fn ssh_selected_updates_restore_uuid_with_exact_identity() {
             );
         }
     }
-    for older in [true, false] {
+    // Only an older version is updated (D21: another build of the same version is not).
+    for older in [true] {
         let home = ssh_run(&target, "mktemp -d /tmp/x77-ssh.XXXXXXXX")
             .trim()
             .to_string();
@@ -218,7 +219,7 @@ fn ssh_selected_updates_restore_uuid_with_exact_identity() {
             if older {
                 StatusKind::UpgradePending
             } else {
-                StatusKind::BuildDiffers
+                StatusKind::Connected
             }
         );
         let h = desk.host();

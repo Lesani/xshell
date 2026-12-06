@@ -939,6 +939,7 @@ fn exchange(
         version: env!("CARGO_PKG_VERSION").into(),
         capabilities: vec![],
         build: None,
+        desktop: None,
     });
     let mut out = encode_msg(&hello, None).map_err(|e| e.to_string())?;
     out.extend(encode_msg(&ev, Some(1)).map_err(|e| e.to_string())?);
@@ -1016,6 +1017,7 @@ pub fn serve_event_conn(
         version: version.into(),
         capabilities: vec!["agent.status".into()],
         build: None,
+        desktop: None,
     });
     let Ok(f) = encode_msg(&hello, None) else {
         return;
@@ -1748,6 +1750,7 @@ mod tests {
                 version: "x".into(),
                 capabilities: vec![],
                 build: None,
+                desktop: None,
             });
             let other = ServerMsg::Terminals { list: vec![] };
             if s.write_all(&encode_msg(&hello, None).unwrap()).is_err() {
@@ -1972,6 +1975,7 @@ mod tests {
                 version: "x".into(),
                 capabilities: vec![],
                 build: None,
+                desktop: None,
             });
             if s.write_all(&encode_msg(&hello, None).unwrap()).is_err() {
                 return;

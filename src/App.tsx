@@ -35,8 +35,7 @@ import { AGENT_IDS, AGENTS, type AgentId } from "./agents";
 import type { CodexProjectInfo, ProjectInfo, ProjectSettings, SessionFolder, SessionInfo, Tab, Group, LayoutNode, SidebarItem, SidebarFolder } from "./types";
 import { GroupView } from "./components/GroupView";
 import { countLeaves, collectLeafIds, insertLeaf, removeLeaf, setRatioAt, DropZone } from "./layout";
-import { useUpdateCheck } from "./hooks/useUpdateCheck";
-import { UpdateDialog } from "./components/UpdateDialog";
+import { useDesktopUpdate } from "./hosts/desktopUpdate";
 import { hostInvoke } from "./hosts/hostInvoke";
 import { loadProjectSessions } from "./hosts/projectSessions";
 import { lookupProjectValueKey, lookupProjectValue, asProjectKey, toProjectKey, encodedNameFor, keyOf, keyOfTab, lookupKey, parseProjectKey, sameKey, sessionKeyOf, sessionKeyOfTab, type ProjectKey } from "./hosts/projectKey";
@@ -478,16 +477,10 @@ export default function App() {
         .catch(() => {});
     });
   }, []);
-  // Update check — fetches GitHub Releases on mount; the result drives the red badge on the
-  // Settings cog (Sidebar), the About page (SettingsView), and the on-start dialog.
-  const updateInfo = useUpdateCheck();
-  // One-time-per-version dialog — opens once per launch when GitHub has a newer release AND
-  // the user hasn't already skipped that specific version. `lastSeenUpdateVersion` is loaded
-  // from the store and re-written on "Skip this version".
-  const [lastSeenUpdateVersion, setLastSeenUpdateVersion] = useState<string | null>(null);
-  const [lastSeenLoaded, setLastSeenLoaded] = useState(false);
-  const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
-  const [updateDialogShown, setUpdateDialogShown] = useState(false);
+  // The badge on the Settings cog (TabBar, Sidebar) and the About dot: this Desktop has an
+  // update on offer, also when its notice was dismissed (D6).
+  const desktopUpdateState = useDesktopUpdate();
+  const desktopUpdateAvailable = desktopUpdateState?.available != null;
   const tabsRef = useRef<Tab[]>([]);
   const activeTabIdRef = useRef<string>("home");
 
@@ -605,44 +598,6 @@ export default function App() {
     setRecentSessions(sessions);
     setInitialLoading(false);
   }), []);
-
-  // ── Load the last skipped-update version from the store ───────────
-  useEffect(() => {
-    (async () => {
-      try {
-        const store = await load("settings.json", { defaults: {}, autoSave: true });
-        const v = await store.get<string>("last_seen_update_version");
-        if (typeof v === "string") setLastSeenUpdateVersion(v);
-      } catch (_) {}
-      setLastSeenLoaded(true);
-    })();
-  }, []);
-
-  // Open the update dialog once per launch, only if the user hasn't already skipped this
-  // exact version. `updateDialogShown` ensures it never re-opens within the same session
-  // even if the hook re-renders.
-  useEffect(() => {
-    if (!lastSeenLoaded || updateDialogShown) return;
-    if (updateInfo.loading || updateInfo.error) return;
-    if (!updateInfo.updateAvailable || !updateInfo.latestVersion) return;
-    if (lastSeenUpdateVersion === updateInfo.latestVersion) return;
-    setUpdateDialogOpen(true);
-    setUpdateDialogShown(true);
-  }, [lastSeenLoaded, updateDialogShown, updateInfo.loading, updateInfo.error, updateInfo.updateAvailable, updateInfo.latestVersion, lastSeenUpdateVersion]);
-
-  // Any close path through the dialog runs through here. Always persists `last_seen_update_version`
-  // so the dialog won't fire again until GitHub ships a NEWER tag — the badge + About dot are
-  // unaffected and stay until the bundled version actually catches up.
-  const dismissUpdateDialog = useCallback(async () => {
-    const v = updateInfo.latestVersion;
-    setUpdateDialogOpen(false);
-    if (!v) return;
-    setLastSeenUpdateVersion(v);
-    try {
-      const store = await load("settings.json", { defaults: {}, autoSave: true });
-      await store.set("last_seen_update_version", v);
-    } catch (_) {}
-  }, [updateInfo.latestVersion]);
 
   // ── Derive user projects ──────────────────────────────────────────
   useEffect(() => {
@@ -1457,7 +1412,7 @@ export default function App() {
   // Viewing consumes only this Desktop's exact observation, never a Host message.
   const visibleIds = visibleTerminalIds(tabs, groups, activeTabId);
   const viewingIds = new Set<string>();
-  if (rightPanelsLoaded && desktopForeground && !hostUpdateConfirmation && !tabDialogOpen && !showProjectPicker && !agentPickerProject && !editingProjectKey && !updateDialogOpen) {
+  if (rightPanelsLoaded && desktopForeground && !hostUpdateConfirmation && !tabDialogOpen && !showProjectPicker && !agentPickerProject && !editingProjectKey) {
     for (const tab of tabs) {
       if (!visibleIds.has(tab.id) || closingTabIds.has(tab.id)) continue;
       const host = daemonHost(tab);
@@ -1977,16 +1932,16 @@ export default function App() {
           <span>Loading...</span>
         </div>
       )}
-      <TabBar onSaveInProcessTitle={saveInProcessTitle} onDialogOpenChange={setTabDialogOpen} completionSeen={completionSeen} viewingIds={viewingIds} groupTabsByProject={groupTabsByProject} tabs={tabs} entries={entries} onRenameGroup={(id, name) => setGroups(prev => prev.map(g => g.id === id ? { ...g, name } : g))} closingTabIds={closingTabIds} activeTabId={activeTabId} selectedProject={selectedProject} hoveredProjectKey={hoveredProjectKey} linkedProjectKey={activeTabProjectKey} activeTabProject={contextProject} openSessionIds={new Set(tabs.map(sessionKeyOfTab).filter(Boolean) as string[])} projectIcons={projectIcons} pinnedProjects={userProjects} sidebarCollapsed={sidebarCollapsed} defaultShell={defaultShell} installedAgents={installedAgentsFor(contextProject?.host)} updateAvailable={updateInfo.updateAvailable} onExpandSidebar={() => setSidebarCollapsed(false)} onSelectTab={handleSelectTab} onCloseTab={handleCloseTab} onReorderTabs={handleReorderTabs} onNewChat={handleNewChat} onNewChatInActive={handleNewChatInActive} onNewShellInContext={handleNewShellInContext} onOpenSession={handleOpenSession} onNewShell={handleNewShell} onGoHome={handleGoHome} onOpenSettings={() => setActiveTabId("settings")} onToggleSidebar={() => setSidebarCollapsed(c => !c)} />
+      <TabBar onSaveInProcessTitle={saveInProcessTitle} onDialogOpenChange={setTabDialogOpen} completionSeen={completionSeen} viewingIds={viewingIds} groupTabsByProject={groupTabsByProject} tabs={tabs} entries={entries} onRenameGroup={(id, name) => setGroups(prev => prev.map(g => g.id === id ? { ...g, name } : g))} closingTabIds={closingTabIds} activeTabId={activeTabId} selectedProject={selectedProject} hoveredProjectKey={hoveredProjectKey} linkedProjectKey={activeTabProjectKey} activeTabProject={contextProject} openSessionIds={new Set(tabs.map(sessionKeyOfTab).filter(Boolean) as string[])} projectIcons={projectIcons} pinnedProjects={userProjects} sidebarCollapsed={sidebarCollapsed} defaultShell={defaultShell} installedAgents={installedAgentsFor(contextProject?.host)} updateAvailable={desktopUpdateAvailable} onExpandSidebar={() => setSidebarCollapsed(false)} onSelectTab={handleSelectTab} onCloseTab={handleCloseTab} onReorderTabs={handleReorderTabs} onNewChat={handleNewChat} onNewChatInActive={handleNewChatInActive} onNewShellInContext={handleNewShellInContext} onOpenSession={handleOpenSession} onNewShell={handleNewShell} onGoHome={handleGoHome} onOpenSettings={() => setActiveTabId("settings")} onToggleSidebar={() => setSidebarCollapsed(c => !c)} />
       <div className="app-body">
-      <Sidebar projects={userProjects} projectIcons={projectIcons} selectedProject={selectedProject} activeCountByProject={activeCountByProject} sidebarLayout={sidebarLayout} onLayoutChange={persistSidebarLayout} onSelectProject={handleSelectProject} onGoHome={handleGoHome} onRemoveProject={handleRemoveProject} onEditProject={(k) => setEditingProjectKey(k)} onHoverProject={setHoveredProjectKey} onOpenSettings={() => setActiveTabId("settings")} onAddProject={() => setShowProjectPicker(true)} onCollapse={() => setSidebarCollapsed(true)} activeTabId={activeTabId} linkedProjectKey={activeTabProjectKey} showRateLimit={showRateLimitInSidebar} showRateLimitCodex={showRateLimitInSidebarCodex} updateAvailable={updateInfo.updateAvailable} />
+      <Sidebar projects={userProjects} projectIcons={projectIcons} selectedProject={selectedProject} activeCountByProject={activeCountByProject} sidebarLayout={sidebarLayout} onLayoutChange={persistSidebarLayout} onSelectProject={handleSelectProject} onGoHome={handleGoHome} onRemoveProject={handleRemoveProject} onEditProject={(k) => setEditingProjectKey(k)} onHoverProject={setHoveredProjectKey} onOpenSettings={() => setActiveTabId("settings")} onAddProject={() => setShowProjectPicker(true)} onCollapse={() => setSidebarCollapsed(true)} activeTabId={activeTabId} linkedProjectKey={activeTabProjectKey} showRateLimit={showRateLimitInSidebar} showRateLimitCodex={showRateLimitInSidebarCodex} updateAvailable={desktopUpdateAvailable} />
       <div className="main-content">
         <HostUpdateConfirmation />
         {/* Fixed bottom-right over the content: never changes the work area's size. */}
         <UpdateNotices />
         {/* Settings view — hidden unless activeTabId === 'settings' */}
         <div style={{ display: showSettings ? "flex" : "none", flex: 1, overflow: "hidden" }}>
-          <SettingsView groupTabsByProject={groupTabsByProject} onSetGroupTabsByProject={persistGroupTabsByProject} onSaveHosts={async list => { await persistHosts(list); }} onRemoveHost={handleRemoveHost} onHostAddedToRing={moveHostToRing} ringStays={ringStays} ringArrival={ringArrival} onRingArrivalConsumed={consumeRingArrival} theme={theme} onSetTheme={persistTheme} defaultAgent={defaultAgent} onSetDefaultAgent={persistDefaultAgent} gitLazyPolling={gitLazyPolling} onSetGitLazyPolling={persistGitLazyPolling} gitChangesTree={gitChangesTree} onSetGitChangesTree={persistGitChangesTree} fileExplorerOnStart={fileExplorerOnStart} onSetFileExplorerOnStart={persistFileExplorerOnStart} contextTreeEnabled={contextTreeEnabled} onSetContextTreeEnabled={persistContextTreeEnabled} terminalBgColor={terminalBgColor} onSetTerminalBgColor={persistTerminalBgColor} defaultTerminalFontSize={defaultTerminalFontSize} onSetDefaultTerminalFontSize={persistDefaultTerminalFontSize} alwaysOnTop={alwaysOnTop} onSetAlwaysOnTop={persistAlwaysOnTop} defaultShell={defaultShell} onSetDefaultShell={persistDefaultShell} fullscreenRendering={fullscreenRendering} onSetFullscreenRendering={persistFullscreenRendering} forceSyncOutput={forceSyncOutput} onSetForceSyncOutput={persistForceSyncOutput} webglRendering={webglRendering} onSetWebglRendering={persistWebglRendering} terminalFontWeight={terminalFontWeight} onSetTerminalFontWeight={persistTerminalFontWeight} eagerInitTabs={eagerInitTabs} onSetEagerInitTabs={persistEagerInitTabs} showRateLimitInSidebar={showRateLimitInSidebar} onSetShowRateLimitInSidebar={persistShowRateLimitInSidebar} showSessionRowMetrics={showSessionRowMetrics} onSetShowSessionRowMetrics={persistShowSessionRowMetrics} showSessionRowMetricsCodex={showSessionRowMetricsCodex} onSetShowSessionRowMetricsCodex={persistShowSessionRowMetricsCodex} showSessionRowMetricsOpencode={showSessionRowMetricsOpencode} onSetShowSessionRowMetricsOpencode={persistShowSessionRowMetricsOpencode} showRateLimitInSidebarCodex={showRateLimitInSidebarCodex} onSetShowRateLimitInSidebarCodex={persistShowRateLimitInSidebarCodex} showTerminalHeaderStats={showTerminalHeaderStats} onSetShowTerminalHeaderStats={persistShowTerminalHeaderStats} showProjectStatsChart={showProjectStatsChart} onSetShowProjectStatsChart={persistShowProjectStatsChart} updateInfo={updateInfo} visible={showSettings} onOpenRingSetup={openRingSetup} />
+          <SettingsView groupTabsByProject={groupTabsByProject} onSetGroupTabsByProject={persistGroupTabsByProject} onSaveHosts={async list => { await persistHosts(list); }} onRemoveHost={handleRemoveHost} onHostAddedToRing={moveHostToRing} ringStays={ringStays} ringArrival={ringArrival} onRingArrivalConsumed={consumeRingArrival} theme={theme} onSetTheme={persistTheme} defaultAgent={defaultAgent} onSetDefaultAgent={persistDefaultAgent} gitLazyPolling={gitLazyPolling} onSetGitLazyPolling={persistGitLazyPolling} gitChangesTree={gitChangesTree} onSetGitChangesTree={persistGitChangesTree} fileExplorerOnStart={fileExplorerOnStart} onSetFileExplorerOnStart={persistFileExplorerOnStart} contextTreeEnabled={contextTreeEnabled} onSetContextTreeEnabled={persistContextTreeEnabled} terminalBgColor={terminalBgColor} onSetTerminalBgColor={persistTerminalBgColor} defaultTerminalFontSize={defaultTerminalFontSize} onSetDefaultTerminalFontSize={persistDefaultTerminalFontSize} alwaysOnTop={alwaysOnTop} onSetAlwaysOnTop={persistAlwaysOnTop} defaultShell={defaultShell} onSetDefaultShell={persistDefaultShell} fullscreenRendering={fullscreenRendering} onSetFullscreenRendering={persistFullscreenRendering} forceSyncOutput={forceSyncOutput} onSetForceSyncOutput={persistForceSyncOutput} webglRendering={webglRendering} onSetWebglRendering={persistWebglRendering} terminalFontWeight={terminalFontWeight} onSetTerminalFontWeight={persistTerminalFontWeight} eagerInitTabs={eagerInitTabs} onSetEagerInitTabs={persistEagerInitTabs} showRateLimitInSidebar={showRateLimitInSidebar} onSetShowRateLimitInSidebar={persistShowRateLimitInSidebar} showSessionRowMetrics={showSessionRowMetrics} onSetShowSessionRowMetrics={persistShowSessionRowMetrics} showSessionRowMetricsCodex={showSessionRowMetricsCodex} onSetShowSessionRowMetricsCodex={persistShowSessionRowMetricsCodex} showSessionRowMetricsOpencode={showSessionRowMetricsOpencode} onSetShowSessionRowMetricsOpencode={persistShowSessionRowMetricsOpencode} showRateLimitInSidebarCodex={showRateLimitInSidebarCodex} onSetShowRateLimitInSidebarCodex={persistShowRateLimitInSidebarCodex} showTerminalHeaderStats={showTerminalHeaderStats} onSetShowTerminalHeaderStats={persistShowTerminalHeaderStats} showProjectStatsChart={showProjectStatsChart} onSetShowProjectStatsChart={persistShowProjectStatsChart} visible={showSettings} onOpenRingSetup={openRingSetup} />
         </div>
         {/* The Ring setup screen — mounted only while shown */}
         <div style={{ display: showRingSetup ? "flex" : "none", flex: 1, overflow: "auto" }}>
@@ -2097,7 +2052,6 @@ export default function App() {
         const settings = lookupProjectValue(projectIcons, editingProjectKey) || {};
         return <ProjectEditorDialog project={proj} settings={settings} onSave={(s) => handleSaveProjectSettings(editingProjectKey, s)} onClose={() => setEditingProjectKey(null)} />;
       })()}
-      {updateDialogOpen && <UpdateDialog info={updateInfo} onDismiss={dismissUpdateDialog} />}
       {showRemovedNotice && <RingRemovedNotice onJoin={() => openRingSetup("join")} onDismiss={() => setRemovedDismissedAt(removedAt)} />}
       <AppNotice notice={notice} onDismiss={dismissNotice} />
       <QuitPrompt />

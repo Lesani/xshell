@@ -7,9 +7,10 @@ import type { HostStatus } from "../hosts/types";
 // versions store. settings.json is one map that outlives the modules: `mount()` loads
 // everything anew, as a Desktop restart does.
 const disk = vi.hoisted(() => ({ settings: new Map<string, unknown>() }));
-const native = vi.hoisted(() => ({ upgrade: null as null | ((host: string) => Promise<unknown>) }));
+const native = vi.hoisted(() => ({ upgrade: null as null | ((host: string) => Promise<unknown>), desktop: null as unknown }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async (command: string, args?: { host?: string }) => {
   switch (command) {
+    case "desktop_update_state": return native.desktop;
     case "hosts_available": return { sequence: 0, hosts: [] };
     case "hosts_status": return [];
     case "host_upgrade": return native.upgrade ? native.upgrade(args!.host!) : null;
@@ -67,7 +68,7 @@ async function mount(status: HostStatus[], { settings = false, local = false } =
   return m;
 }
 
-beforeEach(() => { vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true); disk.settings.clear(); native.upgrade = null; });
+beforeEach(() => { vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true); disk.settings.clear(); native.upgrade = null; native.desktop = null; });
 afterEach(() => { for (const m of mounted) m.unmount(); mounted = []; vi.unstubAllGlobals(); });
 
 describe("the Hosts Update Notice", () => {
@@ -82,6 +83,10 @@ describe("the Hosts Update Notice", () => {
     await m.click("[data-update-fold]");
     expect(m.rows()).toEqual([A.id, B.id]);
     expect(m.text(`[data-update-row="${A.id}"]`)).toContain("From 1.6.0 to 1.7.0");
+    // A machine whose xshell app is older than its Daemon is updated from the app's version.
+    await m.push(offered(A.id, "1.7.0", { installedDesktopVersion: "1.5.0", updateIncludesDesktop: true }));
+    expect(m.text(`[data-update-row="${A.id}"]`)).toContain("From 1.5.0 to 1.7.0");
+    await m.push(offered(A.id));
 
     await m.push(healthy(B.id));
     expect(m.rows()).toEqual([A.id]);
@@ -225,5 +230,56 @@ describe("the Hosts Update Notice", () => {
     // The Local Host is never in the Hosts notice.
     await m.push(offered("local"));
     expect(m.q("[data-update-notices]")).toBeNull();
+  });
+});
+
+describe("the Desktop notice in the column", () => {
+  const desktop = { current: "1.6.0", channel: "stable", available: { version: "1.7.0", notes: null, date: null }, dismissed: false, canSelfUpdate: true, reason: null, phase: "idle", progress: null, error: null, checking: false, lastCheckFailed: false };
+  it("sits above the Hosts notice; Update calls the backend and nothing takes focus", async () => {
+    native.desktop = desktop;
+    const m = await mount([offered(A.id)]);
+    const children = [...m.q("[data-update-notices]")!.children].map(c => c.hasAttribute("data-desktop-update-notice") ? "desktop" : c.hasAttribute("data-hosts-notice") ? "hosts" : "other");
+    expect(children).toEqual(["desktop", "hosts"]);
+    const before = document.activeElement;
+    m.invoke.mockClear();
+    await m.click("[data-desktop-update-action]");
+    expect(m.invoke.mock.calls.map(c => c[0])).toEqual(["desktop_update_install"]);
+    expect(document.activeElement).toBe(before);
+  });
+  it("a failure has Retry (one backend call, also after offline) and Dismiss beside it; nothing takes focus", async () => {
+    native.desktop = { ...desktop, error: { kind: "offline", detail: "x" } };
+    const m = await mount([]);
+    expect(m.q("[data-desktop-update-notice=failed]")).not.toBeNull();
+    const before = document.activeElement;
+    m.invoke.mockClear();
+    await m.click("[data-desktop-update-retry]");
+    expect(m.invoke.mock.calls.map(c => c[0])).toEqual(["desktop_update_install"]);
+    m.invoke.mockClear();
+    await m.click("[data-desktop-update-dismiss]");
+    expect(m.invoke.mock.calls).toEqual([["desktop_update_dismiss", { version: "1.7.0" }]]);
+    expect(document.activeElement).toBe(before);
+    // With nothing on offer the failure is still dismissable (by the running version).
+    native.desktop = { ...desktop, available: null, error: { kind: "failed", detail: "x" } };
+    const none = await mount([]);
+    none.invoke.mockClear();
+    await none.click("[data-desktop-update-dismiss]");
+    expect(none.invoke.mock.calls).toEqual([["desktop_update_dismiss", { version: "1.6.0" }]]);
+  });
+  it("a running update has no Dismiss", async () => {
+    native.desktop = { ...desktop, phase: "downloading", progress: 0.5 };
+    const m = await mount([]);
+    expect(m.q("[data-desktop-update-notice=running]")).not.toBeNull();
+    expect(m.q("[data-desktop-update-dismiss]")).toBeNull();
+  });
+  it("is the only notice when no machine has an update; with nothing on offer there is no column", async () => {
+    native.desktop = desktop;
+    const m = await mount([]);
+    expect(m.q("[data-desktop-update-notice]")).not.toBeNull();
+    expect(m.q("[data-hosts-notice]")).toBeNull();
+    const none = await mount([healthy(B.id)]);
+    expect(none.q("[data-update-notices]")).not.toBeNull();
+    native.desktop = { ...desktop, available: null };
+    const empty = await mount([]);
+    expect(empty.q("[data-update-notices]")).toBeNull();
   });
 });

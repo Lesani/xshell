@@ -30,13 +30,16 @@ pub use companion::registration_child;
 #[cfg(any(unix, windows))]
 mod completion;
 mod conn;
+mod desktop;
 mod drops;
 mod last_line;
 mod orphans;
+mod peer;
 #[cfg(any(unix, windows))]
 pub(crate) mod standalone_journal;
 pub use orphans::Cleanup;
 mod outbox;
+mod owner_update;
 pub mod parent;
 mod prompt_cell;
 mod prompts;
@@ -124,6 +127,18 @@ pub struct Config {
     /// and the mode marker says `gui-bound`. `None`: a Persistent Daemon.
     pub gui_bound: Option<GuiBound>,
     pub supports_selected_restart: bool,
+    /// Windows, GUI-bound (slice 5): the owning Desktop is the registered installation and
+    /// updates this machine itself (`--owner-updates`): offer `daemon.update-machine`
+    /// without `daemon.stage`, and hand owner updates to that Desktop.
+    pub owner_updates: bool,
+    /// How long an owner update waits for the owning Desktop's answer
+    /// ([`xshell_protocol::msg::OWNER_UPDATE_WAIT_SECS`]; tests shorten it).
+    pub owner_wait: Duration,
+    /// How long a prepared owner update waits for its `daemon.update-commit`.
+    pub owner_ready_hold: Duration,
+    /// How long a committed owner update waits for the owner's acknowledgement before it
+    /// ends and the registry thaws (amendment 12; tests shorten it).
+    pub owner_ack_wait: Duration,
     /// Stops the server from another thread, also while it is still starting: a trigger
     /// during restore abandons the start (Terminals ended, state file kept).
     pub abort: Option<Arc<StopLatch>>,
@@ -218,6 +233,9 @@ pub struct Config {
     /// empty (read here, so in-process Daemons of tests honour it too), else
     /// [`crate::GET_BASE_DEFAULT`].
     pub get_base: String,
+    /// The public key update signatures must verify with ([`crate::update_key`]; tests set
+    /// a throwaway key here).
+    pub update_key: String,
     /// Test hook (S4 C1): restore fails the first Terminal record.
     #[doc(hidden)]
     pub test_fail_restore: bool,
@@ -282,6 +300,9 @@ pub enum TestPoint {
     StandaloneHandoffEnded { installed: bool },
     /// Selected-update worker reservation (registry locked); true refuses its spawn.
     UpgradeWorker,
+    /// A `daemon.desktop-register` wrote its files and is about to bind its connection and
+    /// answer (the registration order lock held, no other; a hook may block).
+    DesktopRegisterBeforeBind,
     /// A staged build is complete and about to be run for validation, before the requester
     /// is checked again (no lock held; a hook may block).
     StageBeforeVerify,
@@ -625,6 +646,10 @@ impl Config {
             job_launcher: std::env::current_exe().ok(),
             gui_bound: None,
             supports_selected_restart: false,
+            owner_updates: false,
+            owner_wait: Duration::from_secs(xshell_protocol::msg::OWNER_UPDATE_WAIT_SECS),
+            owner_ready_hold: Duration::from_secs(600),
+            owner_ack_wait: Duration::from_secs(xshell_protocol::msg::OWNER_ACK_WAIT_SECS),
             abort: None,
             ring_backoff_unit: Duration::from_secs(1),
             ring_timeouts: Default::default(),
@@ -661,6 +686,7 @@ impl Config {
                 .ok()
                 .filter(|v| !v.is_empty())
                 .unwrap_or_else(|| crate::GET_BASE_DEFAULT.to_string()),
+            update_key: crate::update_key(),
             test_fail_restore: false,
             strict_restore: false,
             protocol: xshell_protocol::PROTOCOL,
@@ -905,6 +931,8 @@ impl Server {
             session_streams,
             staging: Default::default(),
             restore_failures: std::sync::atomic::AtomicUsize::new(0),
+            desktop: Default::default(),
+            owner_updates: Default::default(),
         });
         d.ring.bind_store_admission(&d.store_admission);
         // Sessions through the Relay are served by this Daemon.
@@ -918,6 +946,9 @@ impl Server {
             d.exit(ExitReason::Shutdown);
             return Err(StartError::Aborted);
         }
+        // Slice 4, amendment 6: an open machine update is recovered at every start.
+        desktop::on_start(&d);
+        owner_update::sweep(&d);
         // The existing Daemon owner lock also owns the distinct private counterpart
         // endpoint. Bind before resuming any Relay client; a second owner fails closed.
         #[cfg(any(unix, windows))]
@@ -1130,6 +1161,30 @@ impl ServerHandle {
         std::thread::Builder::new()
             .name(format!("conn-{id}-r"))
             .spawn(move || conn::handle(d, server, id, role, None, conn::Ingress::InProcess))?;
+        Ok(client)
+    }
+
+    /// Test hook: [`ServerHandle::connect_in_process`] as if from process `pid` (the client
+    /// process a named pipe reports): with `--owner-updates`, the owning Desktop's process
+    /// is `GuiBound::parent_pid`.
+    #[doc(hidden)]
+    pub fn connect_in_process_from(&self, role: Role, pid: u32) -> io::Result<transport::Stream> {
+        let (client, server) = transport::pair()?;
+        let id = self.d.next_conn.fetch_add(1, Ordering::SeqCst);
+        let d = self.d.clone();
+        std::thread::Builder::new()
+            .name(format!("conn-{id}-r"))
+            .spawn(move || {
+                conn::handle_from(
+                    d,
+                    server,
+                    id,
+                    role,
+                    None,
+                    conn::Ingress::InProcess,
+                    Some(pid),
+                )
+            })?;
         Ok(client)
     }
 

@@ -428,6 +428,25 @@ pub fn host_install_command(os: Option<String>) -> String {
     .to_string()
 }
 
+/// This Desktop's Release Channel: `"stable"` or `"dev"` (D18).
+#[tauri::command]
+pub fn hosts_release_channel(state: State<'_, Hosts>) -> String {
+    state.release_channel().as_str().to_string()
+}
+
+/// Follow Release Channel `channel` (`"stable"` or `"dev"`; anything else is refused): saved
+/// as `release_channel` in `settings.json` and in effect at once, without a restart.
+#[tauri::command]
+pub fn hosts_set_release_channel(
+    state: State<'_, Hosts>,
+    desktop: State<'_, crate::desktop_update::DesktopUpdate>,
+    channel: String,
+) -> Result<(), String> {
+    // Refused while the Desktop updates itself; a change discards its offer and checks
+    // again on the new channel (slice 3, amendment 9).
+    desktop.change_channel(|| state.set_release_channel(&channel))
+}
+
 #[tauri::command]
 pub fn list_ssh_hosts() -> Vec<String> {
     match dirs::home_dir() {

@@ -7,7 +7,7 @@ import { LOCAL_HOST } from "./localHost";
 import type { AvailableHost, HostConfig, HostId, HostStatus, TerminalInfo } from "./types";
 
 export function useHostsSnapshot(): RegistrySnapshot {
-  return useSyncExternalStore(registry.subscribe, registry.getSnapshot);
+  return useSyncExternalStore(registry.subscribe, registry.getSnapshot, registry.getSnapshot);
 }
 
 export function useHostConfigs(): HostConfig[] {
@@ -49,7 +49,6 @@ export function statusLabel(s: HostStatus | undefined): string {
     "reconnecting": fmt("hosts.status.reconnecting"),
     "offline": fmt("hosts.status.offline"),
     "upgrade-pending": fmt("hosts.status.upgradePending"),
-    "build-differs": fmt("hosts.status.buildDiffers"),
     "incompatible": fmt("hosts.status.incompatible"),
   }[s.status];
   return base;

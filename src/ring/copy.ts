@@ -100,7 +100,6 @@ export const C = {
   "quit.close.body": "These terminals will end for every device because xshell on Windows cannot yet keep them running after it closes.",
   "quit.close.body.unknown": "Any terminals running on this machine will end for every device because xshell on Windows cannot yet keep them running after it closes.",
   "quit.close.confirm": "Close xshell",
-  "update.app.manual": "To update xshell, close it and run the install command from {url} again.",
   "local.failed.title": "Can't start terminals on this machine",
   "local.failed.body": "xshell couldn't start the background process for terminals. Check the log at {path}, then try again.",
   "local.retry": "Retry",

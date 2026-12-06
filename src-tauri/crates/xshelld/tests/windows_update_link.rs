@@ -44,6 +44,7 @@ fn start(h: &TestHome, restart: bool, get_base: String) -> ServerHandle {
     });
     cfg.supports_selected_restart = restart;
     cfg.get_base = get_base;
+    cfg.update_key = get_stub::test_public_key();
     Server::start(cfg).unwrap()
 }
 
@@ -140,6 +141,9 @@ fn stage(c: &mut Client, version: &str, build: &BuildId, bytes: &[u8]) -> Result
         build: build.clone(),
         sha256: sha(bytes),
         length: bytes.len() as u64,
+        signature: Some(get_stub::sign(bytes)),
+        artefact: None,
+        channel: None,
     })?;
     if begun["installed"] == json!(true) {
         return Ok(install_dir_name(version, Some(build)));
@@ -192,7 +196,12 @@ fn update_capabilities_follow_selected_restart() {
     let (bytes, build) = patched(1, VERSION);
     let e = stage(&mut c, VERSION, &build, &bytes).unwrap_err();
     assert!(e.contains("cannot be updated over its link"), "{e}");
-    let e = c.request(&ClientMsg::DaemonUpdateLatest).unwrap_err();
+    let e = c
+        .request(&ClientMsg::DaemonUpdateLatest {
+            channel: None,
+            machine: false,
+        })
+        .unwrap_err();
     assert!(e.contains("cannot be updated over its link"), "{e}");
     assert!(!root(&without).exists() || part_files(&without).is_empty());
     srv.shutdown();
@@ -229,6 +238,9 @@ fn staged_build_is_installed_where_the_selected_restart_reads() {
             build: build.clone(),
             sha256: sha(&bytes),
             length: bytes.len() as u64,
+            signature: Some(get_stub::sign(&bytes)),
+            artefact: None,
+            channel: None,
         })
         .unwrap();
     assert_eq!(again["installed"], json!(true));
@@ -237,6 +249,8 @@ fn staged_build_is_installed_where_the_selected_restart_reads() {
     c.request(&ClientMsg::DaemonUpgradeSelected {
         version: VERSION.into(),
         build: build.clone(),
+        channel: None,
+        desktop: None,
     })
     .unwrap();
     assert_eq!(srv.wait_timeout(T), Some(ExitReason::Upgrade));
@@ -266,6 +280,9 @@ fn staged_build_that_fails_a_check_installs_nothing() {
             build: build.clone(),
             sha256: sha(&bytes),
             length: bytes.len() as u64,
+            signature: Some(get_stub::sign(&bytes)),
+            artefact: None,
+            channel: None,
         })
         .unwrap();
     let id: Uuid = serde_json::from_value(begun["stage"].clone()).unwrap();
@@ -331,7 +348,12 @@ fn update_latest_installs_the_windows_release() {
     let srv = start(&h, true, stub.url());
     let mut c = Client::connect(&h.pipe);
     c.hello();
-    let r = c.request(&ClientMsg::DaemonUpdateLatest).unwrap();
+    let r = c
+        .request(&ClientMsg::DaemonUpdateLatest {
+            channel: None,
+            machine: false,
+        })
+        .unwrap();
     let dir = install_dir_name(&next, Some(&build));
     assert_eq!(
         r,
@@ -350,14 +372,29 @@ fn update_latest_installs_the_windows_release() {
     );
     assert_eq!(
         stub.hits(),
-        vec!["/latest".to_string(), format!("{asset}.sha256"), asset]
+        vec![
+            "/latest".to_string(),
+            format!("{asset}.sha256"),
+            format!("{asset}.sig"),
+            asset
+        ]
     );
     // Asked again: the same bytes are there already.
-    let r = c.request(&ClientMsg::DaemonUpdateLatest).unwrap();
+    let r = c
+        .request(&ClientMsg::DaemonUpdateLatest {
+            channel: None,
+            machine: false,
+        })
+        .unwrap();
     assert_eq!(r["dir"], json!(dir));
     // Not newer: current, nothing downloaded.
     stub.body("/latest", format!("{VERSION}\n"));
-    let r = c.request(&ClientMsg::DaemonUpdateLatest).unwrap();
+    let r = c
+        .request(&ClientMsg::DaemonUpdateLatest {
+            channel: None,
+            machine: false,
+        })
+        .unwrap();
     assert_eq!(r, json!({"current": true, "version": VERSION}));
     srv.shutdown();
 }
@@ -376,7 +413,12 @@ fn update_latest_failures_install_nothing() {
     c.hello();
 
     stub.release(&next, TRIPLE, &bytes, Some(&"0".repeat(64)));
-    let e = c.request(&ClientMsg::DaemonUpdateLatest).unwrap_err();
+    let e = c
+        .request(&ClientMsg::DaemonUpdateLatest {
+            channel: None,
+            machine: false,
+        })
+        .unwrap_err();
     assert_prefix(&e, UPDATE_LATEST_BAD_BUILD);
     assert!(!root(&h).join(&dir).exists(), "the created directory goes");
     assert!(part_files(&h).is_empty());
@@ -384,7 +426,12 @@ fn update_latest_failures_install_nothing() {
     let asset = GetStub::asset(&next, TRIPLE);
     stub.remove(&asset);
     stub.remove(&format!("{asset}.sha256"));
-    let e = c.request(&ClientMsg::DaemonUpdateLatest).unwrap_err();
+    let e = c
+        .request(&ClientMsg::DaemonUpdateLatest {
+            channel: None,
+            machine: false,
+        })
+        .unwrap_err();
     assert_prefix(&e, UPDATE_LATEST_NO_BUILD);
     assert!(!root(&h).join(&dir).exists());
     assert_eq!(selected(&h), None);
@@ -395,7 +442,12 @@ fn update_latest_failures_install_nothing() {
     let srv = start(&h, true, closed_get_url());
     let mut c = Client::connect(&h.pipe);
     c.hello();
-    let e = c.request(&ClientMsg::DaemonUpdateLatest).unwrap_err();
+    let e = c
+        .request(&ClientMsg::DaemonUpdateLatest {
+            channel: None,
+            machine: false,
+        })
+        .unwrap_err();
     assert_prefix(&e, UPDATE_LATEST_UNREACHABLE);
     assert!(!srv.stage_active());
     srv.shutdown();
@@ -416,6 +468,7 @@ fn selected_build_that_cannot_start_falls_back_to_the_apps_own() {
         &dir,
         &sha(&bytes),
         bytes.len() as u64,
+        None,
         &mut base64::engine::general_purpose::STANDARD
             .encode(&bytes)
             .as_bytes(),
@@ -504,6 +557,7 @@ fn dial_after_selected(
         &dir,
         &sha(&bytes),
         bytes.len() as u64,
+        None,
         &mut base64::engine::general_purpose::STANDARD
             .encode(&bytes)
             .as_bytes(),

@@ -36,9 +36,9 @@ export interface HostConfig {
   launchPrefixes?: Partial<Record<string, string>>;
 }
 
-// "build-differs" (#49): the Daemon runs this version from another (or an unknown) build. It
-// is usable, like "upgrade-pending"; "Replace with Desktop's build" is offered.
-export type HostStatusKind = "reconnecting" | "connected" | "upgrade-pending" | "build-differs" | "offline" | "incompatible";
+// A build of the same version is no state of its own (D21): the Host is "connected". An older
+// backend process may still send "build-differs"; `normalizeStatus` reads it as "connected".
+export type HostStatusKind = "reconnecting" | "connected" | "upgrade-pending" | "offline" | "incompatible";
 
 export type HostErrorHint =
   | "host-key"
@@ -64,12 +64,22 @@ export interface HostStatus {
   protocol: number | null;
   os: "linux" | "macos" | "windows" | null;
   linkGeneration?: number;
-  updateAction?: "update" | "replace" | null;
+  updateAction?: "update" | null;
   // The version the offered update leads to, and who supplies it: "release" = the Host
-  // downloads the latest release itself, "desktop" = this Desktop sends its own build. Absent
-  // when nothing is offered; an older Rust side sends neither (read as "desktop").
+  // downloads the latest release itself, "desktop" = this Desktop sends its own build (only the
+  // Local Host and saved SSH routes with an older version). Absent when nothing is offered;
+  // an older Rust side sends neither (read as "desktop").
   updateVersion?: string | null;
   updateSource?: "release" | "desktop" | null;
+  // The version the running (or last) update actually resolved to: the offered one at the
+  // start, then what the Host installed or this Desktop sent (a dev offer can resolve to the
+  // stable release). Absent from an older Rust side.
+  updateResolvedVersion?: string | null;
+  // The xshell app installed on that machine (absent from an older backend, or when the
+  // machine has none), and whether the offered update also replaces it. `updateVersion` is
+  // the version the machine will be on afterwards.
+  installedDesktopVersion?: string | null;
+  updateIncludesDesktop?: boolean;
   updateUnavailable?: "windows-owner" | "desktop-owned" | null;
   // "ring-update-unsupported": a Ring Host whose xshell cannot take an update over the Ring
   // (no `daemon.stage`, or no common protocol); it is updated with the install command there.

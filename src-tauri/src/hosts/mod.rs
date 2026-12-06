@@ -40,6 +40,10 @@ pub struct Hosts {
     pub switch_lock: tokio::sync::Mutex<()>,
     /// What keeps the Daemon running (Unix).
     pub service: Arc<service::ServiceState>,
+    /// Wakes the latest-release thread (a Release Channel change).
+    pub latest_wake: Arc<latest::Wake>,
+    /// The AppImage this Desktop runs from and its file at start (Linux; slice 4).
+    pub desktop_install: Option<xshell_hostlink::DesktopInstall>,
     /// The mode and Daemon now: a Retry from `Failed` replaces them.
     current: Mutex<local::LocalMode>,
     daemon: DaemonSlot,
@@ -302,6 +306,13 @@ impl Hosts {
             }
         };
         let svc = Arc::new(service::ServiceState::default());
+        let desktop_install = xshell_hostlink::DesktopInstall::detect(
+            &|k| std::env::var_os(k),
+            std::env::current_exe().ok().as_deref(),
+            &version,
+        );
+        #[cfg(unix)]
+        relaunch_if_rolled_back(app, desktop_install.as_ref(), home_of().as_deref());
         let (local_mode, local_daemon) = setup_local(&version, exe_dir.as_deref(), &svc, home_of());
         let cache_dir = app
             .path()
@@ -319,7 +330,13 @@ impl Hosts {
             Arc::new(TauriObserver(app.clone(), available.clone())),
         );
         cfg.desktop_build = crate::build_id::BUILD.clone();
+        let get = latest::get_base(&|k| std::env::var_os(k));
+        // D13: release builds for a Ring Host that cannot reach the release server.
+        cfg.releases = Arc::new(binaries::GetReleaseSource::new(get.clone()));
+        cfg.desktop_install = desktop_install.clone();
         let manager = Arc::new(Manager::new(cfg));
+        // This Desktop's Release Channel (D18), before anything is offered.
+        manager.set_release_channel(latest::read_channel(store.as_deref()));
         available.bind_manager(&manager);
         if local_daemon.is_some() {
             manager.set_local(local_host_config());
@@ -333,6 +350,8 @@ impl Hosts {
             store,
             switch_lock: tokio::sync::Mutex::new(()),
             service: svc,
+            latest_wake: Arc::new(latest::Wake::default()),
+            desktop_install,
             daemon: slot,
             app: app.clone(),
             version,
@@ -341,11 +360,36 @@ impl Hosts {
         hosts.start_service_install();
         // The latest release, for Ring Hosts that update themselves from it (D3); never
         // waited for.
-        latest::spawn(
-            hosts.manager.clone(),
-            latest::get_base(&|k| std::env::var_os(k)),
-        );
+        latest::spawn(hosts.manager.clone(), get, hosts.latest_wake.clone());
         hosts
+    }
+
+    /// This Desktop's Release Channel.
+    pub fn release_channel(&self) -> xshell_hostlink::Channel {
+        self.manager.release_channel()
+    }
+
+    /// Follow `name` (`"stable"`, `"dev"`; anything else is refused): stored in
+    /// `settings.json` first, then in effect at once (offers worked out again, the release
+    /// server asked again), without a restart.
+    pub fn set_release_channel(&self, name: &str) -> Result<(), String> {
+        latest::set_channel(
+            self.store.as_deref(),
+            &self.manager,
+            &self.latest_wake,
+            name,
+        )
+    }
+
+    /// Follow `channel` because this machine's own Daemon says a machine update chose it
+    /// (slice 4): stored and in effect at once, like a choice in Settings. Nothing when it
+    /// is followed already.
+    pub fn adopt_channel(&self, channel: xshell_hostlink::Channel) -> Result<(), String> {
+        if self.release_channel() == channel {
+            return Ok(());
+        }
+        eprintln!("xshell: a machine update chose the {channel} release channel");
+        self.set_release_channel(channel.as_str())
     }
 
     /// The mode now (a Retry may have set the Daemon up after a failed start).
@@ -536,6 +580,61 @@ fn retry_setup(
     set_up
 }
 
+/// Slice 4, after a power loss during a machine update: this process may be the new
+/// Desktop while the update was never accepted. Settling the trial (as every Daemon start
+/// does) then rolls it back and puts the previous AppImage back at our path. Before any
+/// Daemon is started from here (whose embedded build would retry the failed version), run
+/// the restored file instead.
+#[cfg(unix)]
+fn relaunch_if_rolled_back(
+    app: &AppHandle,
+    install: Option<&xshell_hostlink::DesktopInstall>,
+    home: Option<&std::path::Path>,
+) {
+    let (Some(install), Some(home)) = (install, home) else {
+        return;
+    };
+    xshell_hostlink::local::wait_until_may_start(home);
+    if install.file_changed() {
+        eprintln!(
+            "xshell: {} was restored by a rolled-back update; starting it",
+            install.path.display()
+        );
+        tauri::process::restart(&app.env());
+    }
+}
+
+/// `desktop.restart` from this machine's own Daemon (slice 4): store the adopted channel,
+/// then restart into the replaced AppImage past the quit prompt. Ignored unless the file
+/// really changed since this process started (after a rollback it is the original again).
+fn machine_restart(app: &AppHandle, channel: Option<xshell_hostlink::Channel>) {
+    let Some(hosts) = app.try_state::<Hosts>() else {
+        return;
+    };
+    if let Some(c) = channel {
+        if let Err(e) = hosts.adopt_channel(c) {
+            eprintln!("xshell: cannot adopt the {c} release channel: {e}");
+        }
+    }
+    match &hosts.desktop_install {
+        Some(i) if i.file_changed() => {
+            eprintln!(
+                "xshell: a machine update replaced {}; restarting",
+                i.path.display()
+            );
+            if let Some(q) = app.try_state::<quit::QuitState>() {
+                q.set_bypass();
+            }
+            app.request_restart();
+        }
+        Some(i) => eprintln!(
+            "xshell: ignored a restart request: {} is unchanged",
+            i.path.display()
+        ),
+        None => eprintln!("xshell: ignored a restart request: not running from an AppImage"),
+    }
+}
+
 fn local_host_config() -> HostConfig {
     HostConfig {
         id: LOCAL_HOST_ID.into(),
@@ -581,7 +680,7 @@ fn auto_replace_local(app: &AppHandle, s: &HostStatus) {
     static WORKER: std::sync::OnceLock<Mutex<std::sync::mpsc::Sender<HostStatus>>> =
         std::sync::OnceLock::new();
     let version = app.package_info().version.to_string();
-    if !local::auto_replace_wanted(s, &version, crate::build_id::BUILD.as_ref()) {
+    if !local::auto_replace_wanted(s, &version) {
         return;
     }
     let tx = WORKER.get_or_init(|| {
@@ -645,7 +744,11 @@ fn local_daemon(
         version: version.into(),
         build: crate::build_id::BUILD.clone(),
     })
-    .map(Arc::new)
+    .map(|d| {
+        // Slice 5 (Windows): only the registered installation updates the machine itself.
+        d.set_owner_updates(crate::desktop_update::registered_installation());
+        Arc::new(d)
+    })
     .map_err(|e| format!("cannot set up the Local Host's Daemon: {e}"))
 }
 
@@ -689,6 +792,69 @@ impl Observer for TauriObserver {
     fn open_url(&self, host: &str, _terminal: uuid::Uuid, url: &str) {
         // The Daemon sent it here because a person attends that Terminal in this Desktop.
         crate::links::open_from_host(host, url);
+    }
+    fn desktop_restart(&self, channel: Option<xshell_hostlink::Channel>) {
+        // Off the link's reader thread: storing the settings and the restart may take a while.
+        let app = self.0.clone();
+        let _ = std::thread::Builder::new()
+            .name("machine-restart".into())
+            .spawn(move || machine_restart(&app, channel));
+    }
+    fn owner_update(&self, push: xshell_hostlink::OwnerPush, answer: xshell_hostlink::OwnerAnswer) {
+        // Slice 5: this machine's own Daemon hands an update another Desktop asked for (the
+        // Local Host link only; hostlink checked that). Off the reader thread: the download
+        // and the installer take a while.
+        let app = self.0.clone();
+        let _ = std::thread::Builder::new()
+            .name("owner-update".into())
+            .spawn(move || {
+                use xshell_protocol::msg::OwnerOutcome;
+                let reply =
+                    |op, outcome| answer(xshell_hostlink::OwnerReply::Result { op, outcome });
+                let Some(du) = app.try_state::<crate::desktop_update::DesktopUpdate>() else {
+                    if let xshell_hostlink::OwnerPush::Prepare { op, .. } = push {
+                        reply(
+                            op,
+                            OwnerOutcome::Failed {
+                                detail: Some("the update is not set up yet".into()),
+                            },
+                        );
+                    }
+                    return;
+                };
+                match push {
+                    xshell_hostlink::OwnerPush::Prepare {
+                        op,
+                        channel,
+                        staged,
+                    } => {
+                        let outcome = match xshell_hostlink::Channel::parse(&channel) {
+                            Some(ch) => du.owner_prepare(op, ch, staged),
+                            None => OwnerOutcome::Failed {
+                                detail: Some(format!("unknown release channel {channel:?}")),
+                            },
+                        };
+                        reply(op, outcome);
+                    }
+                    xshell_hostlink::OwnerPush::Commit { op } => {
+                        // Acknowledged right before the installer starts (amendment 12).
+                        let ack = || answer(xshell_hostlink::OwnerReply::Ack { op });
+                        let _ = du.owner_commit(op, &ack);
+                    }
+                }
+            });
+    }
+    fn adopt_channel(&self, channel: xshell_hostlink::Channel) {
+        let app = self.0.clone();
+        let _ = std::thread::Builder::new()
+            .name("adopt-channel".into())
+            .spawn(move || {
+                if let Some(h) = app.try_state::<Hosts>() {
+                    if let Err(e) = h.adopt_channel(channel) {
+                        eprintln!("xshell: cannot adopt the {channel} release channel: {e}");
+                    }
+                }
+            });
     }
 }
 
@@ -1536,6 +1702,7 @@ mod local_readiness_tests {
                                         dirty: None,
                                         time: 1,
                                     }),
+                                    desktop: None,
                                 },
                             );
                             let _ = w.write_all(
@@ -1607,11 +1774,8 @@ mod local_readiness_tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let st = loop {
             let st = m.access(LOCAL_HOST_ID).unwrap().status();
-            if local::auto_replace_wanted(
-                &st,
-                env!("CARGO_PKG_VERSION"),
-                crate::build_id::BUILD.as_ref(),
-            ) || std::time::Instant::now() >= deadline
+            if local::auto_replace_wanted(&st, env!("CARGO_PKG_VERSION"))
+                || std::time::Instant::now() >= deadline
             {
                 break st;
             }
@@ -1621,11 +1785,7 @@ mod local_readiness_tests {
             return;
         }
         assert!(
-            local::auto_replace_wanted(
-                &st,
-                env!("CARGO_PKG_VERSION"),
-                crate::build_id::BUILD.as_ref()
-            ),
+            local::auto_replace_wanted(&st, env!("CARGO_PKG_VERSION")),
             "{st:#?} seen {:?}",
             seen.lock().unwrap()
         );

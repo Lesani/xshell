@@ -73,6 +73,15 @@ impl Limits {
     }
 }
 
+/// The Desktop build a machine update installs together with a Daemon trial (slice 4).
+#[derive(Debug, Clone)]
+pub struct DesktopPlan {
+    /// The prepared version (`.next` beside the registered AppImage).
+    pub to: semver::Version,
+    /// The Release Channel the Desktop adopts once the trial is accepted.
+    pub channel: Option<String>,
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
@@ -108,7 +117,18 @@ mod linux {
     /// Open a trial for the installed build `target` (C4 order: staged directory complete →
     /// trial file → `selected`). The caller holds the registry lock and has just saved the
     /// Terminal records. `ring`: this Daemon is connected to its Ring now.
-    pub fn begin(home: &Path, target: &str, ring: bool) -> Result<(), String> {
+    ///
+    /// With `desktop` (slice 4) the prepared Desktop build replaces the registered AppImage
+    /// first: the `machine-update` record, then the swap (the original kept as `.prev`), then
+    /// the trial file, then the record's trial phase, then `selected`. Any failure before the
+    /// trial is complete puts the original AppImage back; a trial record left for the next
+    /// start rolls back through `trial::rollback`, which restores it too.
+    pub fn begin(
+        home: &Path,
+        target: &str,
+        ring: bool,
+        desktop: Option<&DesktopPlan>,
+    ) -> Result<(), String> {
         let root = trial::root(home);
         if xshell_core::server::valid_install(&root, target).is_none() {
             return Err(format!("{target} is not installed"));
@@ -140,10 +160,19 @@ mod linux {
             at_ms: trial::now_ms(),
             pid: std::process::id(),
         };
+        use xshell_hostlink::desktop_install;
+        if let Some(p) = desktop {
+            desktop_install::apply(home, &p.to, p.channel.as_deref(), Some(target))
+                .map_err(|e| e.to_string())?;
+            crate::log!("INFO", "machine update: xshell app {} swapped in", p.to);
+        }
         let r = (|| {
             trial::snapshot(home)?;
             let _ = fs::remove_file(root.join(trial::READY));
             trial::write(home, &t)?;
+            if desktop.is_some() {
+                desktop_install::mark_trial(home)?;
+            }
             trial::select(home, target)
         })();
         if let Err(e) = r {
@@ -154,6 +183,7 @@ mod linux {
                 .is_ok_and(|s| s.lines().next() == Some(target));
             if !changed {
                 let _ = trial::remove(home);
+                let _ = desktop_install::restore(home);
             } else if let Err(e2) = trial::select(home, &own_dir()) {
                 crate::log!(
                     "ERROR",
@@ -161,6 +191,7 @@ mod linux {
                 );
             } else {
                 let _ = trial::remove(home);
+                let _ = desktop_install::restore(home);
             }
             return Err(format!("cannot prepare the update: {e}"));
         }
@@ -602,6 +633,7 @@ mod linux {
                 version: env!("CARGO_PKG_VERSION").into(),
                 capabilities: Vec::new(),
                 build: crate::build_id::BUILD.clone(),
+                desktop: None,
             });
             let frame = encode_msg(&ours, None).map_err(|e| fail(e.to_string()))?;
             s.write_all(&frame).map_err(|e| fail(e.to_string()))?;
@@ -839,12 +871,19 @@ pub fn watch_main(_args: Vec<OsString>) -> i32 {
 ///   that directory. It records it as `selected` only on a fresh machine (no Daemon of this
 ///   home alive, no update trial; under `trial.lock`, S4 P1-2); with a running Daemon the
 ///   selection goes through that Daemon's transactional update (`--switch`).
-/// - `--switch` brings a running Daemon of another build onto this one:
+/// - `--switch` brings a running Daemon of another build onto this one (a newer one keeps
+///   running, D20: it prints `kept <its install directory>`):
 ///   `daemon.upgrade-selected` where it is offered; an older Daemon gets `daemon.upgrade`,
 ///   is waited for until it has gone, and then this build is selected (P1-3).
 /// - `--in-ring`: exit 0 when the running Daemon is in a Ring.
+/// - `--signature FILE` (with `--select`): the release's `.sig` of this binary, kept beside
+///   the installed build (`xshelld.sig`) when it verifies with the built-in key, so a later
+///   selection from outside this machine (the SSH bridge, `--switch` itself, the Relay)
+///   accepts this build like one a Daemon update installed. Trust does not depend on it:
+///   `install.sh` checks the SHA-256; one that does not verify is not kept.
 pub fn self_install_main(args: Vec<OsString>) -> i32 {
     let mut select = false;
+    let mut signature: Option<PathBuf> = None;
     let mut switch = false;
     let mut in_ring = false;
     let mut home: Option<PathBuf> = None;
@@ -854,6 +893,13 @@ pub fn self_install_main(args: Vec<OsString>) -> i32 {
             Some("--select") => select = true,
             Some("--switch") => switch = true,
             Some("--in-ring") => in_ring = true,
+            Some("--signature") => match it.next() {
+                Some(v) => signature = Some(v.into()),
+                None => {
+                    eprintln!("xshelld: --signature needs a file");
+                    return 2;
+                }
+            },
             Some("--home") => match it.next() {
                 Some(v) => home = Some(v.into()),
                 None => {
@@ -863,7 +909,7 @@ pub fn self_install_main(args: Vec<OsString>) -> i32 {
             },
             _ => {
                 eprintln!(
-                    "xshelld: usage: xshelld self-install [--select] [--switch] [--home DIR]"
+                    "xshelld: usage: xshelld self-install [--select [--signature FILE]] [--switch] [--home DIR]"
                 );
                 return 2;
             }
@@ -880,7 +926,12 @@ pub fn self_install_main(args: Vec<OsString>) -> i32 {
     {
         if select {
             match select_self(&home) {
-                Ok(dir) => println!("{dir}"),
+                Ok(dir) => {
+                    if let Some(sig) = &signature {
+                        keep_signature(&home, &dir, sig);
+                    }
+                    println!("{dir}")
+                }
                 Err(e) => {
                     eprintln!("xshelld: {e}");
                     return 1;
@@ -900,7 +951,7 @@ pub fn self_install_main(args: Vec<OsString>) -> i32 {
     }
     #[cfg(not(unix))]
     {
-        let _ = (select, switch, in_ring, home);
+        let _ = (select, switch, in_ring, home, signature);
         eprintln!("xshelld: self-install is Linux and macOS only");
         1
     }
@@ -914,6 +965,56 @@ fn select_self(home: &Path) -> Result<String, String> {
         .map_err(|e| format!("cannot install: {e}"))?;
     trial::select_if_fresh(home, &dir).map_err(|e| format!("cannot select {dir}: {e}"))?;
     Ok(dir)
+}
+
+/// Keep the release's signature `sig` beside the installed build `dir` (`<dir>/xshelld.sig`,
+/// as a staged build keeps it) when it verifies over the installed bytes with the key this
+/// build trusts. Never fatal: the install itself is trusted by its checksum.
+#[cfg(unix)]
+fn keep_signature(home: &Path, dir: &str, sig: &Path) {
+    match keep_signature_inner(home, dir, sig) {
+        Ok(()) => {}
+        Err(e) => eprintln!("xshelld: the release's signature is not kept: {e}"),
+    }
+}
+
+#[cfg(unix)]
+fn keep_signature_inner(home: &Path, dir: &str, sig: &Path) -> Result<(), String> {
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut text = String::new();
+    std::fs::File::open(sig)
+        .map_err(|e| e.to_string())?
+        .take(xshell_release::SIG_MAX + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| e.to_string())?;
+    let text = text.trim();
+    if text.is_empty() || text.len() as u64 > xshell_release::SIG_MAX {
+        return Err("not a signature".into());
+    }
+    let bin = xshell_core::server::server_root(home)
+        .join(dir)
+        .join("xshelld");
+    let bytes = std::fs::read(&bin).map_err(|e| e.to_string())?;
+    xshell_release::verify(&crate::update_key(), &bytes, text).map_err(|e| e.to_string())?;
+    let dest = bin.with_file_name("xshelld.sig");
+    let tmp = bin.with_file_name(format!(".xshelld.sig-{}", std::process::id()));
+    let r = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, &dest)
+    })();
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r.map_err(|e| e.to_string())
 }
 
 /// Whether the running Daemon of `home` is a member of a Ring (`ring.identity`).
@@ -974,6 +1075,11 @@ fn switch_running(home: &Path) -> i32 {
     if theirs == dir {
         return 0;
     }
+    // Never back (D20): a newer Daemon keeps running; say which one serves.
+    if newer_than_this(&c.hello.version) {
+        println!("kept {theirs}");
+        return 0;
+    }
     let has = |cap: &str| c.hello.capabilities.iter().any(|x| x == cap);
     if let (Some(build), true) = (
         crate::build_id::BUILD.clone(),
@@ -983,6 +1089,8 @@ fn switch_running(home: &Path) -> i32 {
         let msg = ClientMsg::DaemonUpgradeSelected {
             version: env!("CARGO_PKG_VERSION").into(),
             build,
+            channel: None,
+            desktop: None,
         };
         return match c.request(&msg) {
             Ok(_) => 0,
@@ -1008,6 +1116,18 @@ fn switch_running(home: &Path) -> i32 {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     select_fresh(home, &dir)
+}
+
+/// Whether a Daemon of `version` is strictly newer than this build (semver precedence).
+#[cfg(unix)]
+fn newer_than_this(version: &str) -> bool {
+    match (
+        semver::Version::parse(version),
+        semver::Version::parse(env!("CARGO_PKG_VERSION")),
+    ) {
+        (Ok(theirs), Ok(ours)) => theirs.cmp_precedence(&ours).is_gt(),
+        _ => false,
+    }
 }
 
 /// Select `dir` when nothing else decides the selection; 0 also when something does.
@@ -1052,6 +1172,7 @@ impl Client {
             version: env!("CARGO_PKG_VERSION").into(),
             capabilities: Vec::new(),
             build: crate::build_id::BUILD.clone(),
+            desktop: None,
         });
         let mut w = s.try_clone()?;
         w.write_all(&encode_msg(&ours, None).map_err(std::io::Error::other)?)?;

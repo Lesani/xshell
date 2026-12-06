@@ -16,7 +16,6 @@ vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => ({
   onFocusChanged: async (cb: typeof native.changed) => { native.changed = cb; return () => { native.changed = null; }; },
 }) }));
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: async () => "1.5.0" }));
-vi.mock("@tauri-apps/plugin-updater", () => ({ check: async () => null }));
 vi.mock("@tauri-apps/plugin-store", () => ({ load: vi.fn() }));
 vi.mock("./lib/fonts", () => ({ detectMonoFontFamily: () => "monospace", ensureMonoFontsLoaded: async () => {} }));
 vi.mock("@xterm/xterm", () => ({ Terminal: class {
@@ -119,7 +118,7 @@ it.each(["success", "admission", "abort", "partial-abort", "offline-abort"])("ac
       case "detect_agent_binary": return { installed: false };
       case "probe_statusline_setup": return { stats_dir_present: false, stats_session_count: 0 };
       case "app_build": return { version: "1.5.0", build: null };
-      case "app_updates_enabled": return true;
+      case "desktop_update_state": return null; // no Desktop update on offer (as on an older backend)
       default: unexpected.push(method); throw new Error(`unexpected retarget native call ${method}`);
     }
   });

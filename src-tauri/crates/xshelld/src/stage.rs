@@ -19,8 +19,13 @@ pub struct Verifier {
 impl Verifier {
     /// Refuses a length of 0 or above the limit, and a SHA-256 that is not 64 hex digits.
     pub fn new(sha256: &str, length: u64) -> io::Result<Verifier> {
+        Verifier::with_max(sha256, length, MAX_BINARY)
+    }
+
+    /// [`Verifier::new`] with another limit (a Desktop AppImage, slice 4).
+    pub fn with_max(sha256: &str, length: u64, max: u64) -> io::Result<Verifier> {
         if length == 0
-            || length > MAX_BINARY
+            || length > max
             || sha256.len() != 64
             || !sha256.bytes().all(|b| b.is_ascii_hexdigit())
         {
@@ -92,6 +97,34 @@ pub fn decode(input: &mut dyn Read, hash: &str, length: u64) -> io::Result<Vec<u
 pub fn native_identity(
     bin: &Path,
 ) -> io::Result<(String, Option<xshell_protocol::build::BuildId>)> {
+    let text = version_text(bin)?;
+    let v = text
+        .lines()
+        .find_map(xshell_hostlink::install::parse_version_json)
+        .ok_or_else(|| io::Error::other("the build does not report its version"))?;
+    Ok((v.version, v.build))
+}
+
+/// The operating system (`uname -s` style) and architecture `bin --version` reports.
+#[cfg(unix)]
+pub fn native_platform(bin: &Path) -> io::Result<(String, String)> {
+    let text = version_text(bin)?;
+    text.lines()
+        .find_map(|l| {
+            let v: serde_json::Value = serde_json::from_str(l.trim()).ok()?;
+            (v["name"] == "xshelld").then(|| {
+                (
+                    v["os"].as_str().unwrap_or("").to_string(),
+                    v["arch"].as_str().unwrap_or("").to_string(),
+                )
+            })
+        })
+        .ok_or_else(|| io::Error::other("the build does not report its platform"))
+}
+
+/// What `bin --version` prints (see [`native_identity`]).
+#[cfg(unix)]
+fn version_text(bin: &Path) -> io::Result<String> {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
     let mut cmd = Command::new(bin);
@@ -144,12 +177,7 @@ pub fn native_identity(
             bin.display()
         )));
     }
-    let text = String::from_utf8_lossy(&buf);
-    let v = text
-        .lines()
-        .find_map(xshell_hostlink::install::parse_version_json)
-        .ok_or_else(|| io::Error::other("the build does not report its version"))?;
-    Ok((v.version, v.build))
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 pub fn stage(
@@ -157,11 +185,12 @@ pub fn stage(
     dir: &str,
     hash: &str,
     length: u64,
+    signature: Option<&str>,
     input: &mut dyn Read,
 ) -> io::Result<()> {
     #[cfg(not(windows))]
     {
-        let _ = (home, dir, hash, length, input);
+        let _ = (home, dir, hash, length, signature, input);
         Err(io::Error::other("native staging is Windows-only"))
     }
     #[cfg(windows)]
@@ -173,6 +202,11 @@ pub fn stage(
             return Err(io::Error::other("invalid install directory"));
         }
         let bytes = decode(input, hash, length)?;
+        // Amendment 14: a signature that comes with the build must verify; it is kept
+        // beside the staged build so a selection through the SSH bridge accepts it.
+        if let Some(sig) = signature {
+            xshell_release::verify(&crate::update_key(), &bytes, sig).map_err(io::Error::other)?;
+        }
         let stamp = scan_stamp(&bytes)
             .map_err(io::Error::other)?
             .ok_or_else(|| io::Error::other("unknown Daemon build stamp"))?;
@@ -189,6 +223,9 @@ pub fn stage(
                 ));
             }
             server::windows_install(home, dir)?;
+            if let Some(sig) = signature {
+                keep_signature(&file, sig)?;
+            }
             return Ok(());
         }
         let tmp = target.join(format!(".stage.{}.exe", uuid::Uuid::new_v4().simple()));
@@ -203,12 +240,37 @@ pub fn stage(
                     "staged Daemon does not match target directory",
                 ));
             }
+            if let Some(sig) = signature {
+                keep_signature(&file, sig)?;
+            }
             // Hard-link publication is exclusive: it never replaces a running image or a competing install.
             std::fs::hard_link(&tmp, &file)
         })();
         let _ = std::fs::remove_file(tmp);
         result
     }
+}
+
+/// Keep `signature` as `<file>.sig` (private, replacing an older one).
+#[cfg(windows)]
+fn keep_signature(file: &Path, signature: &str) -> io::Result<()> {
+    use std::io::Write;
+    let mut dest = file.as_os_str().to_owned();
+    dest.push(".sig");
+    let dest = std::path::PathBuf::from(dest);
+    let tmp = dest.with_extension(format!("sig-{}", uuid::Uuid::new_v4().simple()));
+    let r = (|| {
+        let mut f = xshell_core::private_fs::create_new(&tmp)?;
+        f.write_all(signature.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        let _ = std::fs::remove_file(&dest);
+        std::fs::rename(&tmp, &dest)
+    })();
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
 }
 
 #[cfg(test)]

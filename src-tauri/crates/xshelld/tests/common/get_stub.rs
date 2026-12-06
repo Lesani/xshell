@@ -25,7 +25,37 @@ pub fn closed_get_url() -> String {
 /// the variable or `Config::get_base` themselves.
 pub fn no_release_server() {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| std::env::set_var("XSHELL_GET_URL", closed_get_url()));
+    ONCE.call_once(|| {
+        std::env::set_var("XSHELL_GET_URL", closed_get_url());
+        use_test_key();
+    });
+}
+
+/// This test process's throwaway update signing key (never the release key).
+#[allow(dead_code)]
+pub fn test_key() -> &'static xshell_release::test_sign::SecretKey {
+    static K: std::sync::OnceLock<xshell_release::test_sign::SecretKey> =
+        std::sync::OnceLock::new();
+    K.get_or_init(xshell_release::test_sign::keygen)
+}
+
+/// The public half of [`test_key`].
+#[allow(dead_code)]
+pub fn test_public_key() -> String {
+    test_key().public_b64()
+}
+
+/// Daemons this process starts (in process, or as children of the debug test build that
+/// inherit the environment) verify with [`test_key`].
+#[allow(dead_code)]
+pub fn use_test_key() {
+    std::env::set_var(xshelld::TEST_UPDATE_KEY_ENV, test_public_key());
+}
+
+/// A `.sig` for `bytes` made with [`test_key`].
+#[allow(dead_code)]
+pub fn sign(bytes: &[u8]) -> String {
+    test_key().sign(bytes, "xshelld")
 }
 
 #[derive(Clone)]
@@ -36,6 +66,9 @@ pub enum Route {
     Status(u16),
     /// 302 to this location (a path on the stub, or a full URL).
     Redirect(String),
+    /// 200 announcing this many bytes, then closed without sending them (a build too large
+    /// to fetch).
+    Declared(u64),
 }
 
 #[derive(Default)]
@@ -129,13 +162,26 @@ impl GetStub {
     }
 
     /// Serve `version` as the latest release with `bytes` as its build for `triple` and
-    /// `sha256` (the real digest when `None`) in its checksum file.
+    /// `sha256` (the real digest when `None`) in its checksum file, signed with
+    /// [`test_key`].
     pub fn release(&self, version: &str, triple: &str, bytes: &[u8], sha256: Option<&str>) {
+        self.body("/latest", format!("{version}\n"));
+        self.build(version, triple, bytes, sha256);
+    }
+
+    /// [`GetStub::release`] without moving any pointer.
+    pub fn build(&self, version: &str, triple: &str, bytes: &[u8], sha256: Option<&str>) {
+        let asset = Self::asset(version, triple);
+        self.body(&format!("{asset}.sig"), sign(bytes));
+        self.unsigned_build(version, triple, bytes, sha256);
+    }
+
+    /// The build and its checksum file, without a signature.
+    pub fn unsigned_build(&self, version: &str, triple: &str, bytes: &[u8], sha256: Option<&str>) {
         use sha2::Digest;
         let digest = sha256
             .map(str::to_string)
             .unwrap_or_else(|| format!("{:x}", sha2::Sha256::digest(bytes)));
-        self.body("/latest", format!("{version}\n"));
         let asset = Self::asset(version, triple);
         self.body(
             &format!("{asset}.sha256"),
@@ -216,6 +262,10 @@ fn serve(c: TcpStream, state: &(Mutex<State>, Condvar)) {
                 "HTTP/1.1 302 Found\r\nlocation: {to}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
             )
             .as_bytes(),
+        ),
+        Some(Route::Declared(n)) => w.write_all(
+            format!("HTTP/1.1 200 OK\r\ncontent-length: {n}\r\nconnection: close\r\n\r\n")
+                .as_bytes(),
         ),
         None => w.write_all(
             b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",

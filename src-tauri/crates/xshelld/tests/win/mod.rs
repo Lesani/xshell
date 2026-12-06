@@ -592,6 +592,7 @@ impl Client {
                 version: "test".into(),
                 capabilities: vec!["call".into(), "term".into()],
                 build: None,
+                desktop: None,
             }),
             None,
         );

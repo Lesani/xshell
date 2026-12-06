@@ -364,9 +364,14 @@ pub fn snapshot(home: &Path) -> io::Result<()> {
 /// removed. Without a previous install directory, `selected` is removed and the failed
 /// build's directory is moved aside, so the newest-installed fallback cannot pick it. The
 /// caller holds `trial.lock` and has made sure no Daemon of this home runs.
+///
+/// Every rollback also puts back the Desktop AppImage a machine update swapped in with this
+/// trial (slice 4, [`crate::desktop_install::restore`]: the original file, its own inode).
+/// A failure there leaves the `machine-update` record; the next Daemon start restores.
 #[cfg(unix)]
 pub fn rollback(home: &Path, t: &Trial, reason: &str) -> io::Result<()> {
     let r = root(home);
+    let _ = crate::desktop_install::restore(home);
     match fs::read(r.join(SNAPSHOT)) {
         Ok(bytes) => {
             let state = state_path(home);
@@ -557,6 +562,37 @@ mod tests {
         assert!(failure(h.path(), at + FAILURE_TTL.as_millis() as u64).is_none());
         clear_failure(h.path()).unwrap();
         assert!(failure(h.path(), at).is_none());
+    }
+
+    /// Slice 4: a rollback through a launcher's `settle` also puts back the Desktop the
+    /// machine update swapped in (its original inode).
+    #[test]
+    fn settle_rollback_restores_the_desktop() {
+        use crate::desktop_install as di;
+        use std::os::unix::fs::PermissionsExt;
+        let h = home();
+        let apps = h.path().join("apps");
+        fs::create_dir_all(&apps).unwrap();
+        fs::set_permissions(&apps, fs::Permissions::from_mode(0o755)).unwrap();
+        let app = apps.join("xshell.AppImage");
+        let img = |t: &str| [&b"\x7fELF\x02\x01\x01\x00AI\x02\x00\x00"[..], t.as_bytes()].concat();
+        fs::write(&app, img("old")).unwrap();
+        let staged = h.path().join("staged");
+        fs::write(&staged, img("new")).unwrap();
+        let v = |s: &str| semver::Version::parse(s).unwrap();
+        di::register(h.path(), &app, &v("1.5.0"), "stable").unwrap();
+        di::prepare(h.path(), &v("1.6.0"), &staged).unwrap();
+        let orig = di::file_id(&app).unwrap();
+        di::apply(h.path(), &v("1.6.0"), None, Some("1.6.0+bbbbbbbbbbbb")).unwrap();
+        write(h.path(), &trial(h.path(), Some("1.5.0+aaaaaaaaaaaa"))).unwrap();
+        di::mark_trial(h.path()).unwrap();
+        select(h.path(), "1.6.0+bbbbbbbbbbbb").unwrap();
+        assert_eq!(di::installed(h.path()), Some(v("1.6.0")));
+        // Nobody owns the trial: the launcher rolls back, and the Desktop with it.
+        assert_eq!(settle(h.path()).unwrap(), None);
+        assert_eq!(di::file_id(&app).unwrap(), orig);
+        assert!(!di::machine_update_open(h.path()));
+        assert_eq!(di::installed(h.path()), Some(v("1.5.0")));
     }
 
     #[test]

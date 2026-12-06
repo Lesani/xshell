@@ -481,9 +481,9 @@ export function TabBar({ onSaveInProcessTitle, onDialogOpenChange, completionSee
         <span className="tb-search-kbd">{shortcutLabel}</span>
       </button>
 
-      <button className={`tb-settings-btn ${activeTabId === "settings" ? "active" : ""}`} onClick={onOpenSettings} onMouseEnter={(e) => showTooltip(updateAvailable ? "Settings — update available" : "Settings", e.currentTarget)} onMouseLeave={hideTooltip} aria-label="Settings">
+      <button className={`tb-settings-btn ${activeTabId === "settings" ? "active" : ""}`} onClick={onOpenSettings} onMouseEnter={(e) => showTooltip(updateAvailable ? fmt("update.badge") : "Settings", e.currentTarget)} onMouseLeave={hideTooltip} aria-label="Settings">
         <Settings size={15} />
-        {updateAvailable && <span className="tb-settings-badge" title="Update available">+1</span>}
+        {updateAvailable && <span className="tb-settings-badge" title={fmt("update.badge")}>+1</span>}
       </button>
 
       <div className="window-controls">

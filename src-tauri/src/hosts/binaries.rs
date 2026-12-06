@@ -1,5 +1,12 @@
-//! Where the Desktop gets `xshelld` binaries for a Host's platform: next to the executable,
-//! the cargo target dir (debug builds), then the GitHub release of this Desktop's version.
+//! Where the Desktop gets `xshelld` binaries for a saved SSH route: the signed release build
+//! of this Desktop's version from the release server (ADR-0022 amendments 8 and 14), its
+//! signature uploaded beside it; in debug builds first the binaries next to the executable
+//! and the cargo target dir (unsigned: installable, but a running Daemon does not switch to
+//! them from outside). The Daemon embedded in this Desktop is for the Local Host only and is
+//! trusted as part of the Desktop, the signed file.
+//!
+//! Also the release builds a Ring Host that cannot reach the release server gets through
+//! this Desktop (D13): [`GetReleaseSource`].
 
 use sha2::{Digest, Sha256};
 use std::future::Future;
@@ -12,13 +19,14 @@ use tokio::sync::Notify;
 use xshell_hostlink::{BinarySource, CancelToken, ChainSource, DirSource, Fetched, Origin, Wanted};
 use xshell_protocol::build::{install_dir_name, scan_stamp};
 
-#[path = "../../windows_asset.rs"]
-mod windows_asset;
-include!(concat!(env!("OUT_DIR"), "/windows-daemon.rs"));
+// The asset checks run in build.rs; here only their tests.
+#[cfg(test)]
 #[path = "../../daemon_asset.rs"]
 mod daemon_asset;
+#[cfg(test)]
+#[path = "../../windows_asset.rs"]
+mod windows_asset;
 include!(concat!(env!("OUT_DIR"), "/own-daemon.rs"));
-include!(concat!(env!("OUT_DIR"), "/linux-daemon.rs"));
 
 /// The `xshelld` of this Desktop's own target, embedded at build time (ADR-0017;
 /// `XSHELL_DAEMON_ASSET`). `None` in debug and test builds that embed nothing.
@@ -26,126 +34,14 @@ pub fn embedded_own() -> Option<&'static [u8]> {
     EMBEDDED_OWN_DAEMON.map(|(bytes, _)| bytes)
 }
 
-/// The embedded own-target Daemon as a source: only for this Desktop's own triple, version
-/// and build. Anything else falls through to the next source.
-pub struct EmbeddedOwnSource {
-    pub embedded: Option<(&'static [u8], &'static str)>,
-    pub triple: Option<&'static str>,
-    pub version: String,
-    pub build: Option<xshell_protocol::build::BuildId>,
-}
-
-impl EmbeddedOwnSource {
-    pub fn production() -> Self {
-        Self {
-            embedded: EMBEDDED_OWN_DAEMON,
-            triple: own_triple(),
-            version: env!("CARGO_PKG_VERSION").into(),
-            build: crate::build_id::BUILD.clone(),
-        }
-    }
-}
-
-impl BinarySource for EmbeddedOwnSource {
-    fn fetch(&self, want: &Wanted, cancel: &CancelToken) -> Result<Fetched, String> {
-        let (bytes, hash) = self.embedded.ok_or("no embedded Daemon")?;
-        if self.triple != Some(want.triple.as_str()) {
-            return Err(format!("the embedded Daemon is not for {}", want.triple));
-        }
-        let same_build = match (&want.build, &self.build) {
-            (Some(w), Some(b)) => w.same(b),
-            _ => false,
-        };
-        if want.version != self.version || !same_build {
-            return Err("the embedded Daemon is another build".into());
-        }
-        if let Some(b) = &want.build {
-            daemon_asset::verify_own(bytes, hash, b, std::env::consts::OS, std::env::consts::ARCH)?;
-        }
-        if cancel.is_cancelled() {
-            return Err("cancelled".into());
-        }
-        Ok(Fetched {
-            bytes: bytes.to_vec(),
-            origin: Origin::Bundled("<embedded Daemon>".into()),
-        })
-    }
-}
-
-/// The x86_64 musl `xshelld` of this build, embedded in a Desktop that is not Linux (W5;
-/// `XSHELL_LINUX_DAEMON_ASSET`): a Windows Desktop updates Linux machines over the Ring
-/// without a download. Only for that triple, this version and this build.
-pub struct EmbeddedLinuxSource {
-    pub embedded: Option<(&'static [u8], &'static str)>,
-    pub version: String,
-    pub build: Option<xshell_protocol::build::BuildId>,
-}
-
-impl EmbeddedLinuxSource {
-    pub const TRIPLE: &'static str = "x86_64-unknown-linux-musl";
-
-    pub fn production() -> Self {
-        Self {
-            embedded: EMBEDDED_LINUX_DAEMON,
-            version: env!("CARGO_PKG_VERSION").into(),
-            build: crate::build_id::BUILD.clone(),
-        }
-    }
-}
-
-impl BinarySource for EmbeddedLinuxSource {
-    fn fetch(&self, want: &Wanted, cancel: &CancelToken) -> Result<Fetched, String> {
-        let (bytes, hash) = self.embedded.ok_or("no embedded Linux Daemon")?;
-        if want.triple != Self::TRIPLE {
-            return Err(format!(
-                "the embedded Linux Daemon is not for {}",
-                want.triple
-            ));
-        }
-        let same_build = match (&want.build, &self.build) {
-            (Some(w), Some(b)) => w.same(b),
-            _ => false,
-        };
-        if want.version != self.version || !same_build {
-            return Err("the embedded Linux Daemon is another build".into());
-        }
-        if let Some(b) = &want.build {
-            daemon_asset::verify_own(bytes, hash, b, "linux", "x86_64")?;
-        }
-        if cancel.is_cancelled() {
-            return Err("cancelled".into());
-        }
-        Ok(Fetched {
-            bytes: bytes.to_vec(),
-            origin: Origin::Bundled("<embedded Linux Daemon>".into()),
-        })
-    }
-}
-
-/// Windows updates use only bytes embedded in the delivered Desktop. Missing assets do
-/// not fall back to a same-version GitHub release from a different source revision.
+/// The builds for saved SSH routes: Windows ones too come from the signed release, never
+/// from bytes embedded in this Desktop (amendment 14).
 pub struct DesktopBinarySource {
     other: ChainSource,
 }
 impl BinarySource for DesktopBinarySource {
     fn fetch(&self, want: &Wanted, cancel: &CancelToken) -> Result<Fetched, String> {
-        if want.triple != "x86_64-pc-windows-msvc" {
-            return self.other.fetch(want, cancel);
-        }
-        let (bytes, hash) =
-            EMBEDDED_WINDOWS_DAEMON.ok_or("This Desktop’s Windows Daemon build is unavailable.")?;
-        let build = want
-            .build
-            .as_ref()
-            .ok_or("this Desktop’s exact build is unknown")?;
-        windows_asset::verify(bytes, hash, build)?;
-        if cancel.is_cancelled() {
-            return Err("cancelled".into());
-        }
-        Ok(Fetched {
-            bytes: bytes.to_vec(),
-            origin: Origin::Bundled("<embedded Windows Daemon>".into()),
-        })
+        self.other.fetch(want, cancel)
     }
 }
 
@@ -165,16 +61,22 @@ pub const GET_INSTALL_COMMAND: &str = "curl -fsSL https://get.xshell.sh | sh";
 /// which installs or updates the xshell app there. Never the `curl | sh` command.
 pub const GET_INSTALL_COMMAND_WINDOWS: &str = "irm https://get.xshell.sh/install.ps1 | iex";
 
-pub fn release_base(repo: &str) -> String {
-    format!("https://github.com/{repo}/releases/download")
-}
-
+/// A release asset on the release server (`<get>/release/v<V>/<asset>`, `.exe` for a
+/// Windows target): the get Worker maps releases and dev builds alike.
 pub fn asset_url(base: &str, version: &str, triple: &str) -> String {
-    format!("{base}/v{version}/xshelld-{triple}")
+    format!(
+        "{}/release/v{version}/{}",
+        base.trim_end_matches('/'),
+        xshell_release::asset_name(triple)
+    )
 }
 
 pub fn sha256_url(base: &str, version: &str, triple: &str) -> String {
     format!("{}.sha256", asset_url(base, version, triple))
+}
+
+pub fn sig_url(base: &str, version: &str, triple: &str) -> String {
+    format!("{}.sig", asset_url(base, version, triple))
 }
 
 /// The digest from a `sha256sum` line (`<hex>  name`) or a bare hex digest.
@@ -221,24 +123,31 @@ async fn cancellable<F: Future>(f: F, cancel: Arc<Notify>) -> Option<F::Output> 
     .await
 }
 
-/// Downloads the release asset and its required `.sha256` sidecar, caching verified
-/// binaries under `cache_dir/xshelld/<source>/<version>+<build>/` (the release source's
-/// digest, then the install directory name). The URL names the plain version; the build the
-/// binary carries is the release's (its stamp), checked by the installer.
+/// Downloads the release asset with its required `.sha256` and `.sig` sidecars, caching
+/// verified binaries under `cache_dir/xshelld/<source>/<version>+<build>/` (the release
+/// source's digest, then the install directory name) with their signature beside them. The
+/// URL names the plain version; the build the binary carries is the release's (its stamp),
+/// checked by the installer. Nothing unsigned is used or cached (amendment 8).
 pub struct HttpReleaseSource {
     pub cache_dir: PathBuf,
+    /// The release server (`XSHELL_GET_URL`, else `https://get.xshell.sh`).
     pub base: String,
-    pub connect_timeout: Duration,
+    /// Followed over https only (the default base).
+    pub https_only: bool,
     pub timeout: Duration,
+    /// The public key the signature must verify with.
+    pub key: String,
 }
 
 impl HttpReleaseSource {
     pub fn new(cache_dir: PathBuf) -> Self {
+        let (base, https_only) = super::latest::get_base(&|k| std::env::var_os(k));
         Self {
             cache_dir,
-            base: release_base(release_repo()),
-            connect_timeout: Duration::from_secs(10),
+            base,
+            https_only,
             timeout: Duration::from_secs(120),
+            key: xshell_release::PUBLIC_KEY.to_string(),
         }
     }
 
@@ -259,14 +168,8 @@ impl HttpReleaseSource {
         }
     }
 
-    async fn download(&self, version: &str, triple: &str) -> Result<Vec<u8>, String> {
-        crate::install_tls_provider();
-        let client = reqwest::Client::builder()
-            .connect_timeout(self.connect_timeout)
-            .timeout(self.timeout)
-            .user_agent(concat!("xshell/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|e| e.to_string())?;
+    async fn download(&self, version: &str, triple: &str) -> Result<(Vec<u8>, String), String> {
+        let client = super::latest::client_with(self.https_only, self.timeout)?;
         let get = |url: String| {
             let client = client.clone();
             async move {
@@ -283,6 +186,16 @@ impl HttpReleaseSource {
             .text()
             .await
             .map_err(|e| e.to_string())?;
+        let sig = get(sig_url(&self.base, version, triple))
+            .await
+            .map_err(|e| format!("the release is not signed: {e}"))?;
+        if sig
+            .content_length()
+            .is_some_and(|n| n > xshell_release::SIG_MAX)
+        {
+            return Err("the signature file is too long".into());
+        }
+        let sig = sig.text().await.map_err(|e| e.to_string())?;
         let mut resp = get(asset_url(&self.base, version, triple)).await?;
         if resp.content_length().is_some_and(|n| n > MAX_BINARY) {
             return Err("the release asset is larger than 64 MiB".into());
@@ -294,41 +207,50 @@ impl HttpReleaseSource {
                 return Err("the release asset is larger than 64 MiB".into());
             }
         }
+        xshell_release::verify(&self.key, &bytes, &sig).map_err(|e| e.to_string())?;
         verify_sha256(&bytes, &sidecar)?;
-        Ok(bytes)
+        Ok((bytes, sig))
     }
 
-    /// The cached binary, only if it matches the digest stored next to it and carries the
-    /// expected build. Anything else (missing digest, mismatch) is deleted, so the caller
-    /// downloads again.
-    fn read_cached(&self, path: &Path, want: &Wanted) -> Option<Vec<u8>> {
+    /// The cached binary, only if it matches the digest stored next to it, its stored
+    /// signature verifies and it carries the expected build. Anything else (missing digest
+    /// or signature, mismatch) is deleted, so the caller downloads again.
+    fn read_cached(&self, path: &Path, want: &Wanted) -> Option<(Vec<u8>, String)> {
         let digest = digest_path(path);
+        let sig = sig_path(path);
         let bytes = std::fs::read(path).ok();
         let sidecar = std::fs::read_to_string(&digest).ok();
-        match (bytes, sidecar) {
-            (Some(b), Some(d))
-                if verify_sha256(&b, &d).is_ok() && Self::stamp_matches(&b, want) =>
+        let signature = std::fs::read_to_string(&sig).ok();
+        match (bytes, sidecar, signature) {
+            (Some(b), Some(d), Some(g))
+                if verify_sha256(&b, &d).is_ok()
+                    && xshell_release::verify(&self.key, &b, &g).is_ok()
+                    && Self::stamp_matches(&b, want) =>
             {
-                Some(b)
+                Some((b, g))
             }
-            (None, None) => None,
+            (None, None, None) => None,
             _ => {
                 let _ = std::fs::remove_file(path);
                 let _ = std::fs::remove_file(&digest);
+                let _ = std::fs::remove_file(&sig);
                 None
             }
         }
     }
 
     /// Publish a verified download: each file goes through its own exclusive temp file and
-    /// an atomic rename, so concurrent fetches (other triples, other windows) never mix.
-    fn store(&self, path: &Path, bytes: &[u8]) {
+    /// an atomic rename, so concurrent fetches (other triples, other windows) never mix. The
+    /// binary goes last: a cache entry without digest or signature is never read as valid.
+    fn store(&self, path: &Path, bytes: &[u8], signature: &str) {
         let Some(dir) = path.parent() else { return };
         if std::fs::create_dir_all(dir).is_err() {
             return;
         }
         let digest = format!("{}\n", sha256_hex(bytes));
-        if publish(&digest_path(path), digest.as_bytes()).is_ok() {
+        if publish(&digest_path(path), digest.as_bytes()).is_ok()
+            && publish(&sig_path(path), signature.as_bytes()).is_ok()
+        {
             let _ = publish(path, bytes);
         }
     }
@@ -338,23 +260,31 @@ impl BinarySource for HttpReleaseSource {
     fn fetch(&self, want: &Wanted, cancel: &CancelToken) -> Result<Fetched, String> {
         let origin = Origin::Release(asset_url(&self.base, &want.version, &want.triple));
         let path = self.cached(want);
-        if let Some(bytes) = self.read_cached(&path, want) {
-            return Ok(Fetched { bytes, origin });
+        if let Some((bytes, sig)) = self.read_cached(&path, want) {
+            return Ok(Fetched {
+                bytes,
+                origin,
+                signature: Some(sig),
+            });
         }
         let stop = Arc::new(Notify::new());
         let s = stop.clone();
         let _hook = cancel.on_cancel(move || s.notify_one());
         // The supervisor thread is not a runtime worker, so blocking here is allowed.
-        let bytes = tauri::async_runtime::block_on(cancellable(
+        let (bytes, sig) = tauri::async_runtime::block_on(cancellable(
             self.download(&want.version, &want.triple),
             stop,
         ))
         .unwrap_or_else(|| Err("cancelled".into()))?;
         // Another build than expected is never cached; the installer refuses it.
         if Self::stamp_matches(&bytes, want) {
-            self.store(&path, &bytes);
+            self.store(&path, &bytes, &sig);
         }
-        Ok(Fetched { bytes, origin })
+        Ok(Fetched {
+            bytes,
+            origin,
+            signature: Some(sig),
+        })
     }
 }
 
@@ -363,6 +293,160 @@ fn digest_path(p: &Path) -> PathBuf {
     s.push(".sha256");
     PathBuf::from(s)
 }
+
+fn sig_path(p: &Path) -> PathBuf {
+    let mut s = p.as_os_str().to_owned();
+    s.push(".sig");
+    PathBuf::from(s)
+}
+
+/// D13: the release builds a Ring Host gets through this Desktop when it cannot reach the
+/// release server itself, from the same server (`<get>/release/v<V>/<asset>` with its
+/// `.sha256` and `.sig`). Not verified here: hostlink checks the signature, checksum and
+/// stamp before anything is sent, and the Host checks again.
+pub struct GetReleaseSource {
+    pub base: String,
+    pub https_only: bool,
+    pub timeout: Duration,
+}
+
+impl GetReleaseSource {
+    pub fn new((base, https_only): (String, bool)) -> Self {
+        Self {
+            base: base.trim_end_matches('/').to_string(),
+            https_only,
+            timeout: Duration::from_secs(120),
+        }
+    }
+
+    pub fn asset(&self, version: &semver::Version, triple: &str) -> String {
+        format!(
+            "{}/release/v{version}/{}",
+            self.base,
+            xshell_release::asset_name(triple)
+        )
+    }
+
+    async fn get(
+        client: &reqwest::Client,
+        url: &str,
+        limit: u64,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let mut res = client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| format!("{url}: {e}"))?;
+        if res.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        res = res.error_for_status().map_err(|e| format!("{url}: {e}"))?;
+        if res.content_length().is_some_and(|n| n > limit) {
+            return Err(format!("{url}: larger than {limit} bytes"));
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = res.chunk().await.map_err(|e| format!("{url}: {e}"))? {
+            body.extend_from_slice(&chunk);
+            if body.len() as u64 > limit {
+                return Err(format!("{url}: larger than {limit} bytes"));
+            }
+        }
+        Ok(Some(body))
+    }
+
+    async fn download(
+        &self,
+        version: &semver::Version,
+        triple: &str,
+    ) -> Result<xshell_hostlink::ReleaseDownload, xshell_hostlink::ReleaseFetchError> {
+        use xshell_hostlink::ReleaseFetchError::{Failed, NotFound};
+        let client = super::latest::client_with(self.https_only, self.timeout).map_err(Failed)?;
+        let asset = self.asset(version, triple);
+        let missing = || NotFound(format!("{asset}: not found"));
+        let sums = Self::get(&client, &format!("{asset}.sha256"), 1024)
+            .await
+            .map_err(Failed)?
+            .ok_or_else(missing)?;
+        // No `.sig`: an empty signature, refused by the verification that follows.
+        let signature = Self::get(&client, &format!("{asset}.sig"), xshell_release::SIG_MAX)
+            .await
+            .map_err(Failed)?
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+        let bytes = Self::get(&client, &asset, MAX_BINARY)
+            .await
+            .map_err(Failed)?
+            .ok_or_else(missing)?;
+        Ok(xshell_hostlink::ReleaseDownload {
+            bytes,
+            sha256: parse_sha256(&String::from_utf8_lossy(&sums)).map_err(Failed)?,
+            signature,
+        })
+    }
+}
+
+impl xshell_hostlink::ReleaseSource for GetReleaseSource {
+    fn fetch(
+        &self,
+        version: &semver::Version,
+        triple: &str,
+        cancel: &CancelToken,
+    ) -> Result<xshell_hostlink::ReleaseDownload, xshell_hostlink::ReleaseFetchError> {
+        let stop = Arc::new(Notify::new());
+        let s = stop.clone();
+        let _hook = cancel.on_cancel(move || s.notify_one());
+        tauri::async_runtime::block_on(cancellable(self.download(version, triple), stop))
+            .unwrap_or_else(|| {
+                Err(xshell_hostlink::ReleaseFetchError::Failed(
+                    "cancelled".into(),
+                ))
+            })
+    }
+
+    /// Slice 4: the AppImage at the manifest's url (its signature is the manifest's), at most
+    /// [`xshell_protocol::msg::STAGE_DESKTOP_MAX_BYTES`], within [`DESKTOP_TIMEOUT`].
+    fn fetch_desktop(
+        &self,
+        release: &xshell_release::LatestDesktop,
+        cancel: &CancelToken,
+    ) -> Result<xshell_hostlink::release::DesktopDownload, xshell_hostlink::ReleaseFetchError> {
+        use xshell_hostlink::ReleaseFetchError::{Failed, NotFound};
+        let stop = Arc::new(Notify::new());
+        let s = stop.clone();
+        let _hook = cancel.on_cancel(move || s.notify_one());
+        let download = async {
+            let client =
+                super::latest::client_with(self.https_only, DESKTOP_TIMEOUT).map_err(Failed)?;
+            let bytes = Self::get(
+                &client,
+                &release.url,
+                xshell_protocol::msg::STAGE_DESKTOP_MAX_BYTES,
+            )
+            .await
+            .map_err(Failed)?
+            .ok_or_else(|| NotFound(format!("{}: not found", release.url)))?;
+            Ok(xshell_hostlink::release::DesktopDownload {
+                bytes,
+                signature: release.signature.clone(),
+            })
+        };
+        tauri::async_runtime::block_on(cancellable(download, stop))
+            .unwrap_or_else(|| Err(Failed("cancelled".into())))
+    }
+
+    fn has_build(&self, version: &semver::Version, triple: &str) -> Result<bool, String> {
+        let url = format!("{}.sig", self.asset(version, triple));
+        tauri::async_runtime::block_on(async {
+            let client = super::latest::client(self.https_only)?;
+            Ok(Self::get(&client, &url, xshell_release::SIG_MAX)
+                .await?
+                .is_some())
+        })
+    }
+}
+
+/// How long downloading the xshell app for a machine update may take (about 85 MiB).
+const DESKTOP_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 /// Write `bytes` to a fresh temp file next to `path` (unique per process, call and name;
 /// created exclusively), then rename it over `path`.
@@ -429,6 +513,7 @@ impl BinarySource for CargoArtifactSource {
                         path: p.clone(),
                         target: target.clone(),
                     },
+                    signature: None,
                 });
             }
         }
@@ -442,17 +527,14 @@ impl BinarySource for CargoArtifactSource {
     }
 }
 
-/// The embedded Daemons first (this Desktop's own target, then the musl one a non-Linux
-/// Desktop carries), next to the executable (shipped or copied binaries), then (debug
-/// builds) the workspace's own build output, then the release download.
+/// The builds for saved SSH routes (amendment 14): the signed release download; before it,
+/// in debug builds only, the binaries next to the executable and the workspace's own build
+/// output. The embedded Daemons are never sent to another machine.
 pub fn production_source(exe_dir: Option<PathBuf>, cache_dir: PathBuf) -> DesktopBinarySource {
-    let mut v: Vec<Box<dyn BinarySource>> = vec![
-        Box::new(EmbeddedOwnSource::production()),
-        Box::new(EmbeddedLinuxSource::production()),
-    ];
-    if let Some(d) = &exe_dir {
-        v.push(Box::new(DirSource(d.clone())));
-        if cfg!(debug_assertions) {
+    let mut v: Vec<Box<dyn BinarySource>> = Vec::new();
+    if cfg!(debug_assertions) {
+        if let Some(d) = &exe_dir {
+            v.push(Box::new(DirSource(d.clone())));
             if let Some(target) = d.parent() {
                 v.push(Box::new(CargoArtifactSource(target.to_path_buf())));
             }
@@ -470,70 +552,6 @@ mod tests {
     use std::time::Instant;
     use xshell_protocol::build::BuildId;
 
-    #[test]
-    fn embedded_own_source_only_own_triple_and_build() {
-        let build = BuildId {
-            commit: "85ee920a1b2c".into(),
-            dirty: None,
-            time: 7,
-        };
-        if std::env::consts::OS != "linux" || std::env::consts::ARCH != "x86_64" {
-            return;
-        }
-        // An x86_64 ELF carrying the build's stamp.
-        let mut elf = vec![0u8; 64];
-        elf[..4].copy_from_slice(b"\x7fELF");
-        elf[4] = 2;
-        elf[5] = 1;
-        elf[18..20].copy_from_slice(&62u16.to_le_bytes());
-        elf.extend_from_slice(b"@@XSHELL-BUILD-V1:85ee920a1b2c:7@@");
-        let bytes: &'static [u8] = Box::leak(elf.into_boxed_slice());
-        let hash: &'static str = Box::leak(sha256_hex(bytes).into_boxed_str());
-        let src = EmbeddedOwnSource {
-            embedded: Some((bytes, hash)),
-            triple: Some("x86_64-unknown-linux-musl"),
-            version: "1.5.0".into(),
-            build: Some(build.clone()),
-        };
-        let mut w = want("x86_64-unknown-linux-musl", "1.5.0");
-        w.build = Some(build.clone());
-        let got = src.fetch(&w, &CancelToken::new()).unwrap();
-        assert_eq!(got.bytes, bytes);
-        // Corrupt bytes for the recorded hash are refused.
-        let bad = EmbeddedOwnSource {
-            embedded: Some((b"daemon-bytes", hash)),
-            triple: src.triple,
-            version: src.version.clone(),
-            build: src.build.clone(),
-        };
-        assert!(bad.fetch(&w, &CancelToken::new()).is_err());
-        assert_eq!(got.origin, Origin::Bundled("<embedded Daemon>".into()));
-        // Another triple, version, build, or an unknown build: not this source's.
-        let mut other = w.clone();
-        other.triple = "aarch64-unknown-linux-musl".into();
-        assert!(src.fetch(&other, &CancelToken::new()).is_err());
-        let mut other = w.clone();
-        other.version = "1.6.0".into();
-        assert!(src.fetch(&other, &CancelToken::new()).is_err());
-        let mut other = w.clone();
-        other.build = Some(BuildId {
-            commit: "000000000000".into(),
-            ..build.clone()
-        });
-        assert!(src.fetch(&other, &CancelToken::new()).is_err());
-        let mut other = w.clone();
-        other.build = None;
-        assert!(src.fetch(&other, &CancelToken::new()).is_err());
-        // Nothing embedded.
-        let none = EmbeddedOwnSource {
-            embedded: None,
-            ..src
-        };
-        assert!(none.fetch(&w, &CancelToken::new()).is_err());
-        // This test build embeds nothing (no XSHELL_DAEMON_ASSET).
-        assert_eq!(embedded_own().is_some(), EMBEDDED_OWN_DAEMON.is_some());
-    }
-
     fn stamped_elf(stamp: &str) -> &'static [u8] {
         let mut elf = vec![0u8; 64];
         elf[..4].copy_from_slice(b"\x7fELF");
@@ -542,80 +560,6 @@ mod tests {
         elf[18..20].copy_from_slice(&62u16.to_le_bytes());
         elf.extend_from_slice(stamp.as_bytes());
         Box::leak(elf.into_boxed_slice())
-    }
-
-    /// W5: the musl Daemon a non-Linux Desktop embeds answers only the musl triple, this
-    /// version and this build, verified at fetch time.
-    #[test]
-    fn embedded_linux_source_only_musl_same_build() {
-        let build = BuildId {
-            commit: "85ee920a1b2c".into(),
-            dirty: None,
-            time: 7,
-        };
-        let bytes = stamped_elf("@@XSHELL-BUILD-V1:85ee920a1b2c:7@@");
-        let hash: &'static str = Box::leak(sha256_hex(bytes).into_boxed_str());
-        let src = EmbeddedLinuxSource {
-            embedded: Some((bytes, hash)),
-            version: "1.6.0".into(),
-            build: Some(build.clone()),
-        };
-        let mut w = want("x86_64-unknown-linux-musl", "1.6.0");
-        w.build = Some(build.clone());
-        let got = src.fetch(&w, &CancelToken::new()).unwrap();
-        assert_eq!(got.bytes, bytes);
-        assert_eq!(
-            got.origin,
-            Origin::Bundled("<embedded Linux Daemon>".into())
-        );
-        xshell_hostlink::install::check_fetched(&got, &w).unwrap();
-        // Corrupt bytes for the recorded hash.
-        let corrupt = EmbeddedLinuxSource {
-            embedded: Some((b"daemon-bytes", hash)),
-            version: src.version.clone(),
-            build: src.build.clone(),
-        };
-        assert!(corrupt.fetch(&w, &CancelToken::new()).is_err());
-        // Bytes of another build under their own (correct) hash.
-        let other_bytes = stamped_elf("@@XSHELL-BUILD-V1:000000000000:7@@");
-        let other_hash: &'static str = Box::leak(sha256_hex(other_bytes).into_boxed_str());
-        let mislabelled = EmbeddedLinuxSource {
-            embedded: Some((other_bytes, other_hash)),
-            version: src.version.clone(),
-            build: src.build.clone(),
-        };
-        assert!(mislabelled.fetch(&w, &CancelToken::new()).is_err());
-        // Another triple, version, build, or an unknown build.
-        for triple in [
-            "aarch64-unknown-linux-musl",
-            "x86_64-pc-windows-msvc",
-            "aarch64-apple-darwin",
-        ] {
-            let mut other = w.clone();
-            other.triple = triple.into();
-            assert!(src.fetch(&other, &CancelToken::new()).is_err(), "{triple}");
-        }
-        let mut other = w.clone();
-        other.version = "1.6.1".into();
-        assert!(src.fetch(&other, &CancelToken::new()).is_err());
-        let mut other = w.clone();
-        other.build = Some(BuildId {
-            commit: "000000000000".into(),
-            ..build.clone()
-        });
-        assert!(src.fetch(&other, &CancelToken::new()).is_err());
-        let mut other = w.clone();
-        other.build = None;
-        assert!(src.fetch(&other, &CancelToken::new()).is_err());
-        let none = EmbeddedLinuxSource {
-            embedded: None,
-            ..src
-        };
-        assert!(none.fetch(&w, &CancelToken::new()).is_err());
-        // A Linux Desktop never embeds it (its own Daemon covers Linux).
-        if cfg!(target_os = "linux") {
-            assert!(EMBEDDED_LINUX_DAEMON.is_none());
-        }
     }
 
     /// The own-target check on a Windows Desktop is the Windows asset check: an x86_64 PE
@@ -649,80 +593,39 @@ mod tests {
         assert!(daemon_asset::verify_own(&pe, &hash, &build, "linux", "x86_64").is_err());
     }
 
-    /// A6: the Windows Desktop's production source serves its embedded musl Daemon for a
-    /// Ring update of a Linux machine: the exact bytes, accepted by the install check and
-    /// within the staging bound. The test build must set `XSHELL_LINUX_DAEMON_*`.
-    #[cfg(windows)]
+    /// Amendment 14 (and slice 5: no cross-embedded Daemons at all): no build embedded in
+    /// this Desktop is sent over a saved SSH route, Windows triple included; they come from
+    /// the signed release, and with nothing reachable the build is simply unavailable.
     #[test]
-    fn musl_asset_served_for_ring_update() {
-        let (bytes, hash) = EMBEDDED_LINUX_DAEMON
-            .expect("build the Windows Desktop tests with XSHELL_LINUX_DAEMON_ASSET/_SHA256 set");
-        let build = scan_stamp(bytes).unwrap().unwrap();
-        assert!(
-            crate::build_id::BUILD
-                .as_ref()
-                .is_some_and(|own| own.same(&build)),
-            "the embedded musl Daemon is this build"
-        );
-        daemon_asset::verify_own(bytes, hash, &build, "linux", "x86_64").unwrap();
+    fn ssh_routes_never_get_embedded_builds() {
         let source = production_source(None, PathBuf::from("unused-cache"));
-        let mut wanted = want("x86_64-unknown-linux-musl", env!("CARGO_PKG_VERSION"));
-        wanted.build = Some(build.clone());
-        let fetched = source.fetch(&wanted, &CancelToken::new()).unwrap();
-        assert_eq!(fetched.bytes, bytes);
-        assert_eq!(
-            fetched.origin,
-            Origin::Bundled("<embedded Linux Daemon>".into())
-        );
-        xshell_hostlink::install::check_fetched(&fetched, &wanted).unwrap();
-        assert!(fetched.bytes.len() as u64 <= xshell_protocol::msg::STAGE_MAX_BYTES);
-        // Another build is not served from the embed (and this test never downloads).
-        let mut other = wanted.clone();
-        other.build = Some(BuildId {
-            commit: "000000000000".into(),
-            ..build
-        });
-        assert!(EmbeddedLinuxSource::production()
-            .fetch(&other, &CancelToken::new())
-            .is_err());
-    }
-
-    #[test]
-    fn embedded_windows_source_is_exact_or_explicitly_unavailable() {
-        let source = production_source(None, PathBuf::from("unused-cache"));
-        let mut wanted = want("x86_64-pc-windows-msvc", env!("CARGO_PKG_VERSION"));
-        match EMBEDDED_WINDOWS_DAEMON {
-            None => assert_eq!(
-                source.fetch(&wanted, &CancelToken::new()).unwrap_err(),
-                "This Desktop’s Windows Daemon build is unavailable."
-            ),
-            Some((bytes, hash)) => {
-                let build = scan_stamp(bytes).unwrap().unwrap();
-                wanted.build = Some(build.clone());
-                assert_eq!(
-                    source.fetch(&wanted, &CancelToken::new()).unwrap().bytes,
-                    bytes
+        for triple in ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-musl"] {
+            let mut wanted = want(triple, env!("CARGO_PKG_VERSION"));
+            wanted.build = crate::build_id::BUILD.clone();
+            if let Ok(f) = source.fetch(&wanted, &CancelToken::new()) {
+                assert!(
+                    !matches!(f.origin, Origin::Bundled(ref p) if p.to_string_lossy().contains("embedded")),
+                    "{triple}: {:?}",
+                    f.origin
                 );
-                windows_asset::verify(bytes, hash, &build).unwrap();
-                wanted.build = Some(BuildId {
-                    commit: "000000000000".into(),
-                    ..build
-                });
-                assert!(source.fetch(&wanted, &CancelToken::new()).is_err());
             }
         }
     }
 
     #[test]
     fn release_asset_urls() {
-        let base = release_base("MertPROJ/xshell");
+        let base = "https://get.xshell.sh/";
         assert_eq!(
-            asset_url(&base, "1.5.0", "x86_64-unknown-linux-musl"),
-            "https://github.com/MertPROJ/xshell/releases/download/v1.5.0/xshelld-x86_64-unknown-linux-musl"
+            asset_url(base, "1.5.0", "x86_64-unknown-linux-musl"),
+            "https://get.xshell.sh/release/v1.5.0/xshelld-x86_64-unknown-linux-musl"
         );
         assert_eq!(
-            sha256_url(&base, "1.5.0", "x86_64-unknown-linux-musl"),
-            "https://github.com/MertPROJ/xshell/releases/download/v1.5.0/xshelld-x86_64-unknown-linux-musl.sha256"
+            sha256_url(base, "1.5.0", "x86_64-unknown-linux-musl"),
+            "https://get.xshell.sh/release/v1.5.0/xshelld-x86_64-unknown-linux-musl.sha256"
+        );
+        assert_eq!(
+            sig_url(base, "1.5.0", "x86_64-pc-windows-msvc"),
+            "https://get.xshell.sh/release/v1.5.0/xshelld-x86_64-pc-windows-msvc.exe.sig"
         );
     }
 
@@ -731,10 +634,6 @@ mod tests {
         assert_eq!(
             release_repo(),
             option_env!("XSHELL_RELEASE_REPO").unwrap_or("Lesani/xshell")
-        );
-        assert_eq!(
-            release_base("Lesani/xshell"),
-            "https://github.com/Lesani/xshell/releases/download"
         );
         // What a machine that cannot be updated over the Ring is told to run: the latest
         // release's installer from the release server (D6).
@@ -819,17 +718,37 @@ mod tests {
         assert!(s.fetch(&want(other, "1"), &c).is_err());
     }
 
+    /// This test process's throwaway signing key.
+    fn key() -> &'static xshell_release::test_sign::SecretKey {
+        static K: std::sync::OnceLock<xshell_release::test_sign::SecretKey> =
+            std::sync::OnceLock::new();
+        K.get_or_init(xshell_release::test_sign::keygen)
+    }
+
+    fn sig(bytes: &[u8]) -> String {
+        key().sign(bytes, "xshelld")
+    }
+
+    /// An [`HttpReleaseSource`] that verifies with the test key.
+    fn source(cache: &Path) -> HttpReleaseSource {
+        let mut s = HttpReleaseSource::new(cache.into());
+        s.key = key().public_b64();
+        // The tests' servers are plain http on loopback.
+        s.https_only = false;
+        s
+    }
+
     #[test]
     fn cache_is_verified_on_read() {
         let t = tempfile::tempdir().unwrap();
-        let mut s = HttpReleaseSource::new(t.path().into());
+        let mut s = source(t.path());
         s.base = "http://127.0.0.1:9".into(); // nothing listens on discard
         let triple = "x86_64-unknown-linux-musl";
         let c = CancelToken::new();
         let w = want(triple, "1.5.0");
         let p = s.cached(&w);
         // A verified download is served from the cache.
-        s.store(&p, b"CACHED");
+        s.store(&p, b"CACHED", &sig(b"CACHED"));
         let got = s.fetch(&w, &c).unwrap();
         assert_eq!(got.bytes, b"CACHED");
         assert_eq!(
@@ -849,6 +768,194 @@ mod tests {
         std::fs::write(&p, b"NO DIGEST").unwrap();
         assert!(s.fetch(&w, &c).is_err());
         assert!(!p.exists());
+        // Amendment 8: a cached build without a verified signature is discarded.
+        s.store(&p, b"CACHED", &sig(b"CACHED"));
+        std::fs::remove_file(sig_path(&p)).unwrap();
+        assert!(s.fetch(&w, &c).is_err());
+        assert!(!p.exists() && !digest_path(&p).exists());
+        let foreign = xshell_release::test_sign::keygen();
+        s.store(&p, b"CACHED", &foreign.sign(b"CACHED", "x"));
+        assert!(s.fetch(&w, &c).is_err());
+        assert!(!p.exists() && !sig_path(&p).exists());
+    }
+
+    /// A loopback release server: path -> body; anything else is 404.
+    fn serve(routes: Vec<(String, Vec<u8>)>) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                let Ok(c) = c else { return };
+                let mut r = BufReader::new(c.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = r.read_line(&mut line);
+                let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                        break;
+                    }
+                }
+                let body = routes.iter().find(|(p, _)| *p == path).map(|(_, b)| b);
+                let mut w = c;
+                let _ = match body {
+                    Some(b) => w
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                                b.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .and_then(|_| w.write_all(b)),
+                    None => w.write_all(
+                        b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    ),
+                };
+            }
+        });
+        base
+    }
+
+    /// Amendment 8: the saved-SSH release download needs a signature that verifies; an
+    /// unsigned or foreign-signed one is refused and nothing is cached.
+    #[test]
+    fn release_download_requires_a_signature() {
+        let triple = "x86_64-unknown-linux-musl";
+        let bytes = b"RELEASE BUILD".to_vec();
+        let w = want(triple, "1.5.0");
+        let routes = |signature: Option<String>| {
+            let mut r = vec![
+                (
+                    "/release/v1.5.0/xshelld-x86_64-unknown-linux-musl.sha256".to_string(),
+                    format!("{}  xshelld\n", sha256_hex(&bytes)).into_bytes(),
+                ),
+                (
+                    "/release/v1.5.0/xshelld-x86_64-unknown-linux-musl".to_string(),
+                    bytes.clone(),
+                ),
+            ];
+            if let Some(s) = signature {
+                r.push((
+                    "/release/v1.5.0/xshelld-x86_64-unknown-linux-musl.sig".to_string(),
+                    s.into_bytes(),
+                ));
+            }
+            r
+        };
+        let foreign = xshell_release::test_sign::keygen();
+        for (what, signature) in [
+            ("unsigned", None),
+            ("foreign key", Some(foreign.sign(&bytes, "x"))),
+            ("other bytes", Some(sig(b"other"))),
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            let mut s = source(t.path());
+            s.base = serve(routes(signature));
+            assert!(s.fetch(&w, &CancelToken::new()).is_err(), "{what}");
+            assert!(!s.cached(&w).exists(), "{what}: nothing cached");
+        }
+        let t = tempfile::tempdir().unwrap();
+        let mut s = source(t.path());
+        s.base = serve(routes(Some(sig(&bytes))));
+        assert_eq!(s.fetch(&w, &CancelToken::new()).unwrap().bytes, bytes);
+        let p = s.cached(&w);
+        assert!(p.exists() && sig_path(&p).exists());
+    }
+
+    /// D13's source asks the release server's `/release/v<V>/<asset>` paths (`.exe` for
+    /// Windows), reports a missing build as not found, a missing `.sig` as an empty
+    /// signature (refused by hostlink's verification), and answers which targets a version
+    /// has from its `.sig`.
+    #[test]
+    fn get_release_source_paths() {
+        use xshell_hostlink::{ReleaseFetchError, ReleaseSource};
+        let v = semver::Version::parse("1.6.0-rjw.15.dev.2612051045").unwrap();
+        let bytes = b"BUILD".to_vec();
+        let a = "/release/v1.6.0-rjw.15.dev.2612051045/xshelld-x86_64-unknown-linux-musl";
+        let base =
+            serve(vec![
+            (format!("{a}.sha256"), format!("{}  x\n", sha256_hex(&bytes)).into_bytes()),
+            (format!("{a}.sig"), b"SIG".to_vec()),
+            (a.to_string(), bytes.clone()),
+            (
+                "/release/v1.6.0-rjw.15.dev.2612051045/xshelld-aarch64-unknown-linux-musl.sha256"
+                    .to_string(),
+                format!("{}  x\n", sha256_hex(&bytes)).into_bytes(),
+            ),
+            (
+                "/release/v1.6.0-rjw.15.dev.2612051045/xshelld-aarch64-unknown-linux-musl"
+                    .to_string(),
+                bytes.clone(),
+            ),
+        ]);
+        let g = GetReleaseSource::new((format!("{base}/"), false));
+        assert_eq!(
+            g.asset(&v, "x86_64-pc-windows-msvc"),
+            format!("{base}/release/v{v}/xshelld-x86_64-pc-windows-msvc.exe")
+        );
+        let c = CancelToken::new();
+        let d = g.fetch(&v, "x86_64-unknown-linux-musl", &c).unwrap();
+        assert_eq!(
+            (d.bytes, d.sha256, d.signature),
+            (bytes.clone(), sha256_hex(&bytes), "SIG".to_string())
+        );
+        let unsigned = g.fetch(&v, "aarch64-unknown-linux-musl", &c).unwrap();
+        assert_eq!(unsigned.signature, "");
+        assert!(matches!(
+            g.fetch(&v, "x86_64-pc-windows-msvc", &c),
+            Err(ReleaseFetchError::NotFound(_))
+        ));
+        assert_eq!(g.has_build(&v, "x86_64-unknown-linux-musl"), Ok(true));
+        assert_eq!(g.has_build(&v, "aarch64-unknown-linux-musl"), Ok(false));
+        assert_eq!(g.has_build(&v, "x86_64-pc-windows-msvc"), Ok(false));
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = format!("http://{}", l.local_addr().unwrap());
+        drop(l);
+        let g = GetReleaseSource::new((closed, false));
+        assert!(g.has_build(&v, "x86_64-unknown-linux-musl").is_err());
+        assert!(matches!(
+            g.fetch(&v, "x86_64-unknown-linux-musl", &c),
+            Err(ReleaseFetchError::Failed(_))
+        ));
+    }
+
+    /// Slice 4: the xshell app at the manifest's url, with the manifest's signature; a
+    /// missing file is not found, an unreachable server a failure.
+    #[test]
+    fn get_release_source_fetches_the_desktop_from_the_manifest() {
+        use xshell_hostlink::{ReleaseFetchError, ReleaseSource};
+        let bytes = b"APPIMAGE".to_vec();
+        let base = serve(vec![(
+            "/release/v1.7.0/xshell_1.7.0_amd64.AppImage".to_string(),
+            bytes.clone(),
+        )]);
+        let release = |url: String| xshell_release::LatestDesktop {
+            version: semver::Version::parse("1.7.0").unwrap(),
+            url,
+            signature: "SIG".into(),
+        };
+        let g = GetReleaseSource::new((base.clone(), false));
+        let c = CancelToken::new();
+        let d = g
+            .fetch_desktop(
+                &release(format!("{base}/release/v1.7.0/xshell_1.7.0_amd64.AppImage")),
+                &c,
+            )
+            .unwrap();
+        assert_eq!((d.bytes, d.signature.as_str()), (bytes, "SIG"));
+        assert!(matches!(
+            g.fetch_desktop(&release(format!("{base}/release/v1.7.0/missing")), &c),
+            Err(ReleaseFetchError::NotFound(_))
+        ));
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = format!("http://{}/x.AppImage", l.local_addr().unwrap());
+        drop(l);
+        assert!(matches!(
+            g.fetch_desktop(&release(closed), &c),
+            Err(ReleaseFetchError::Failed(_))
+        ));
     }
 
     fn want(triple: &str, version: &str) -> Wanted {
@@ -872,7 +979,7 @@ mod tests {
     #[test]
     fn cache_key_and_stamp() {
         let t = tempfile::tempdir().unwrap();
-        let mut s = HttpReleaseSource::new(t.path().into());
+        let mut s = source(t.path());
         s.base = "http://127.0.0.1:9".into();
         let ours = build("85ee920a1b2c");
         let w = Wanted {
@@ -914,10 +1021,11 @@ mod tests {
         let stamped = |b: &BuildId| {
             format!("x @@XSHELL-BUILD-V1:{}:{}@@ y", b.display(), b.time).into_bytes()
         };
-        s.store(&p, &stamped(&build("000000000000")));
+        let other = stamped(&build("000000000000"));
+        s.store(&p, &other, &sig(&other));
         assert!(s.read_cached(&p, &w).is_none());
         assert!(!p.exists());
-        s.store(&p, &stamped(&ours));
+        s.store(&p, &stamped(&ours), &sig(&stamped(&ours)));
         assert_eq!(
             s.fetch(&w, &CancelToken::new()).unwrap().bytes,
             stamped(&ours)
@@ -956,6 +1064,7 @@ mod tests {
         let r = Fetched {
             bytes: f.bytes,
             origin: Origin::Release("u".into()),
+            signature: None,
         };
         assert_eq!(
             xshell_hostlink::install::check_fetched(&r, &w).unwrap_err(),
@@ -966,7 +1075,7 @@ mod tests {
     #[test]
     fn concurrent_stores_never_mix() {
         let t = tempfile::tempdir().unwrap();
-        let s = Arc::new(HttpReleaseSource::new(t.path().into()));
+        let s = Arc::new(source(t.path()));
         let joins: Vec<_> = (0..8u8)
             .map(|i| {
                 let s = s.clone();
@@ -975,7 +1084,7 @@ mod tests {
                     let bytes = vec![i % 2; 256 * 1024];
                     let p = s.cached(&want(triple, "1.5.0"));
                     for _ in 0..10 {
-                        s.store(&p, &bytes);
+                        s.store(&p, &bytes, &sig(&bytes));
                     }
                 })
             })
@@ -986,6 +1095,7 @@ mod tests {
         for (triple, byte) in [("a-triple", 0u8), ("b-triple", 1u8)] {
             let w = want(triple, "1.5.0");
             let b = s.read_cached(&s.cached(&w), &w).expect("verified");
+            let (b, _) = b;
             assert!(b.len() == 256 * 1024 && b.iter().all(|x| *x == byte));
         }
     }
@@ -1012,6 +1122,7 @@ mod tests {
         let (accepted, base) = stalled_server();
         let t = tempfile::tempdir().unwrap();
         let mut s = HttpReleaseSource::new(t.path().into());
+        s.https_only = false;
         s.base = base;
         let cancel = CancelToken::new();
         let c2 = cancel.clone();
@@ -1065,6 +1176,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let mut src = HttpReleaseSource::new(t.path().into());
         src.base = base;
+        src.https_only = false;
         let obs = Arc::new(Probing::default());
         let m = Manager::new(ManagerConfig::new(
             "1.5.0",

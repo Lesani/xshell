@@ -111,6 +111,9 @@ pub fn override_version_command(cmd: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverrideProbe {
     pub installed: DaemonVersion,
+    /// `updateKey` (the key id the Daemon verifies with): present from the first Daemon that
+    /// requires signatures, which also takes a signature in `stage-build`.
+    pub update_key: Option<String>,
     /// `uname -s` / `uname -m` spelling; absent from Daemons older than this field.
     pub os: Option<String>,
     pub arch: Option<String>,
@@ -123,6 +126,7 @@ pub fn parse_override_probe(stdout: &str) -> Option<OverrideProbe> {
         let field = |k: &str| v[k].as_str().map(String::from);
         Some(OverrideProbe {
             installed,
+            update_key: field("updateKey"),
             os: field("os"),
             arch: field("arch"),
         })
@@ -170,6 +174,15 @@ pub fn upload_script(dir: &str) -> String {
         "set -e; umask 077; d={}; mkdir -p \"$d\"; t=\"$d/.xshelld.$$.tmp\"; \
          trap 'rm -f \"$t\"' EXIT; cat > \"$t\"; chmod 700 \"$t\"; mv -f \"$t\" \"$d/xshelld\"; \
          \"$d/xshelld\" --version",
+        server_dir(dir)
+    )
+}
+
+/// Keep the uploaded build's signature beside it (`<dir>/xshelld.sig`, from stdin).
+pub fn signature_script(dir: &str) -> String {
+    format!(
+        "set -e; umask 077; d={}; t=\"$d/.xshelld.sig.$$.tmp\"; \
+         trap 'rm -f \"$t\"' EXIT; cat > \"$t\"; mv -f \"$t\" \"$d/xshelld.sig\"",
         server_dir(dir)
     )
 }
@@ -368,6 +381,11 @@ pub enum Origin {
 pub struct Fetched {
     pub bytes: Vec<u8>,
     pub origin: Origin,
+    /// The build's `.sig` when it is a signed release (ADR-0022): uploaded beside the binary,
+    /// so the Host's Daemon accepts a selection of it through the SSH bridge (amendment 14).
+    /// `None` for a build this Desktop carries or a development build: installable, but a
+    /// running Daemon refuses to switch to it from outside.
+    pub signature: Option<String>,
 }
 
 pub trait BinarySource: Send + Sync {
@@ -386,6 +404,7 @@ impl BinarySource for DirSource {
         Ok(Fetched {
             bytes,
             origin: Origin::Bundled(p),
+            signature: None,
         })
     }
 }
@@ -399,6 +418,7 @@ impl BinarySource for FileSource {
         Ok(Fetched {
             bytes,
             origin: Origin::Bundled(self.0.clone()),
+            signature: None,
         })
     }
 }
@@ -570,6 +590,7 @@ pub fn ensure_installed(
         return Err(InstallError::cancelled());
     }
     on_upload();
+    let signature = fetched.signature.clone();
     let out = run_script(
         t,
         &sh_wrap(&upload_script(&dir)),
@@ -578,6 +599,22 @@ pub fn ensure_installed(
         cancel,
     )
     .map_err(|e| proc_failure(e, "the upload"))?;
+    if let Some(sig) = signature {
+        let kept = run_script(
+            t,
+            &sh_wrap(&signature_script(&dir)),
+            Some(sig.into_bytes()),
+            PROBE_TIMEOUT,
+            cancel,
+        )
+        .map_err(|e| proc_failure(e, "the signature upload"))?;
+        if kept.code != Some(0) {
+            return Err(InstallError::new(
+                classify_ssh_failure(&kept.stderr, None, kept.code),
+                format!("the signature upload failed: {}", kept.stderr.trim()),
+            ));
+        }
+    }
     let reported = out.stdout.lines().rev().find_map(parse_version_json);
     match reported {
         Some(d) if d.version != version => Err(InstallError::new(
@@ -931,6 +968,7 @@ pub(crate) mod testutil {
             Ok(Fetched {
                 bytes: self.0.clone(),
                 origin: Origin::Bundled("test-bytes".into()),
+                signature: None,
             })
         }
     }
@@ -1365,6 +1403,7 @@ mod tests {
         let f = |origin, b: Option<&BuildId>| Fetched {
             bytes: fake_daemon_build("1.5.0", b),
             origin,
+            signature: None,
         };
         // The expected build passes; no expectation passes anything.
         check_fetched(&f(Origin::Release("u".into()), Some(&ours)), &want).unwrap();
@@ -1665,6 +1704,60 @@ mod tests {
         assert_eq!(uploads.load(Ordering::SeqCst), 1);
     }
 
+    /// Amendment 14: a signed release build is uploaded with its signature beside it
+    /// (`xshelld.sig`, private), so the Host's Daemon accepts a selection of it through
+    /// the SSH bridge; an unsigned one gets none.
+    #[cfg(unix)]
+    #[test]
+    fn signed_build_is_installed_with_its_signature() {
+        use std::os::unix::fs::PermissionsExt;
+        struct Signed(Vec<u8>);
+        impl BinarySource for Signed {
+            fn fetch(&self, _: &Wanted, _: &CancelToken) -> Result<Fetched, String> {
+                Ok(Fetched {
+                    bytes: self.0.clone(),
+                    origin: Origin::Release("test".into()),
+                    signature: Some("U0lH".into()),
+                })
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let t = local(home.path(), None);
+        let c = CancelToken::new();
+        ensure_installed(
+            &t,
+            &Signed(fake_daemon("1.5.0")),
+            "1.5.0",
+            None,
+            R11,
+            &c,
+            &|| {},
+        )
+        .unwrap();
+        let sig = home.path().join(".xshell/server/1.5.0/xshelld.sig");
+        assert_eq!(std::fs::read_to_string(&sig).unwrap(), "U0lH");
+        assert_eq!(
+            std::fs::metadata(&sig).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let home = tempfile::tempdir().unwrap();
+        let t = local(home.path(), None);
+        ensure_installed(
+            &t,
+            &Bytes(fake_daemon("1.5.0")),
+            "1.5.0",
+            None,
+            R11,
+            &c,
+            &|| {},
+        )
+        .unwrap();
+        assert!(!home
+            .path()
+            .join(".xshell/server/1.5.0/xshelld.sig")
+            .exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn rejects_wrong_reported_version() {
@@ -1936,7 +2029,21 @@ pub fn stage_windows(
         return Err(InstallError::new(None, "invalid install directory"));
     }
     let hash = format!("{:x}", Sha256::digest(&fetched.bytes));
-    let remote = format!("{cmd} stage-build {dir} {hash} {}", fetched.bytes.len());
+    // A Daemon that requires signatures (it reports `updateKey`) gets the build's signature
+    // to keep beside it; an older one takes three arguments only.
+    let remote = match (&fetched.signature, &probe.update_key) {
+        (Some(sig), Some(_))
+            if sig
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b)) =>
+        {
+            format!(
+                "{cmd} stage-build {dir} {hash} {} {sig}",
+                fetched.bytes.len()
+            )
+        }
+        _ => format!("{cmd} stage-build {dir} {hash} {}", fetched.bytes.len()),
+    };
     let encoded = base64::engine::general_purpose::STANDARD
         .encode(&fetched.bytes)
         .into_bytes();

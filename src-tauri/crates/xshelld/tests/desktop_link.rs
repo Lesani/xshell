@@ -317,7 +317,7 @@ fn hup_proof(fx: &Fx) -> xshell_core::launch::LaunchSpec {
 
 #[test]
 fn upgrade_restores_same_uuid_new_pid() {
-    // A real initial Daemon from a different test build, followed by this Desktop's
+    // A real initial Daemon from a different, older test build, followed by this Desktop's
     // exact executable. Both native --version and hello parse the modified stamp.
     let initial = tempfile::tempdir().unwrap();
     let old = initial.path().join("xshelld");
@@ -333,6 +333,26 @@ fn upgrade_restores_same_uuid_new_pid() {
         }
     }
     assert!(changes > 0);
+    // And an older version (D21: only an older version is updated): this version with its
+    // last digit lowered, the same length, everywhere it is written in the binary.
+    let last = VERSION.chars().last().unwrap().to_digit(10).unwrap();
+    assert!(
+        last > 0,
+        "the fixture needs a last digit above 0: {VERSION}"
+    );
+    let older = format!("{}{}", &VERSION[..VERSION.len() - 1], last - 1);
+    let mut versions = 0;
+    let mut i = 0;
+    while let Some(at) = bytes[i..]
+        .windows(VERSION.len())
+        .position(|w| w == VERSION.as_bytes())
+    {
+        let start = i + at;
+        bytes[start..start + older.len()].copy_from_slice(older.as_bytes());
+        i = start + older.len();
+        versions += 1;
+    }
+    assert!(versions > 0);
     std::fs::write(&old, bytes).unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1087,6 +1107,7 @@ fn fake_old_daemon_process() {
             version: "0.9.0".into(),
             capabilities: vec![],
             build: None,
+            desktop: None,
         }),
         None,
     )

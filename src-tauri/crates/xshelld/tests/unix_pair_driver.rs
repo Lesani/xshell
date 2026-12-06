@@ -1543,6 +1543,7 @@ fn offline_pair_final_receipt_failure_is_nonzero_and_exact_accepted_recovery_rem
                 version: "test".into(),
                 capabilities: vec!["call".into(), "term".into()],
                 build: None,
+                desktop: None,
             }),
             None,
         );

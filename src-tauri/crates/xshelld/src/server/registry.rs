@@ -67,6 +67,10 @@ pub(crate) struct Daemon {
     /// Terminal records the last restore could not start again (an update trial fails on
     /// any, S4 C1).
     pub restore_failures: std::sync::atomic::AtomicUsize,
+    /// The Desktop installed beside this Daemon (slice 4).
+    pub desktop: super::desktop::DesktopState,
+    /// The update its owning Windows Desktop carries out (slice 5, `--owner-updates`).
+    pub owner_updates: super::owner_update::OwnerUpdates,
 }
 
 /// Installed snapshots suppress older prepared writes, but only a confirmed durable
@@ -83,6 +87,15 @@ pub(crate) struct Peer {
     pub role: Role,
     /// Its hello lists `term.open-url`: it opens the links its Terminals' programs open.
     pub open_url: bool,
+    /// Its hello lists `daemon.update-machine`: it is told `daemon.desktop` (slice 4).
+    pub machine: bool,
+    /// The AppImage this connection registered (`daemon.desktop-register`); at most one
+    /// connection holds a path. Only it is told `desktop.restart`.
+    pub desktop_path: Option<std::path::PathBuf>,
+    /// The connection of the Desktop that started this Daemon (slice 5, `--owner-updates`):
+    /// a Desktop connection from process `GuiBound::parent_pid` whose hello lists
+    /// `daemon.update-machine`. Only it is told `desktop.update*`; the newest one wins.
+    pub owner: bool,
 }
 
 #[derive(Default)]
@@ -590,19 +603,16 @@ impl Daemon {
                 Ok(sock) => {
                     let id = self.next_conn.fetch_add(1, Ordering::SeqCst);
                     let d = self.clone();
-                    // The socket carries Desktops only: local ones and `xshelld connect`.
+                    // The socket carries Desktops only: local ones and `xshelld connect`
+                    // (bridged, amendment 14), told apart by the process at the other end.
+                    let ingress = if super::peer::bridged(&sock) {
+                        conn::Ingress::Bridged
+                    } else {
+                        conn::Ingress::LocalOrSsh
+                    };
                     let r = std::thread::Builder::new()
                         .name(format!("conn-{id}-r"))
-                        .spawn(move || {
-                            conn::handle(
-                                d,
-                                sock,
-                                id,
-                                Role::Desktop,
-                                None,
-                                conn::Ingress::LocalOrSsh,
-                            )
-                        });
+                        .spawn(move || conn::handle(d, sock, id, Role::Desktop, None, ingress));
                     if let Err(e) = r {
                         crate::log!("ERROR", "cannot start connection thread: {e}");
                     }
@@ -691,6 +701,21 @@ impl Daemon {
         self.last_lines.stop();
         self.prompts.stop();
         self.session_streams.stop();
+        // An upgrade exits right after answering the request that started it: let queued
+        // answers reach the transports first (bounded), so the goodbye (which closes the
+        // Relay sessions) does not overtake them.
+        if matches!(reason, ExitReason::Upgrade) {
+            let obs: Vec<Arc<Outbox>> = {
+                let reg = self.reg.lock().unwrap();
+                reg.conns.values().map(|p| p.ob.clone()).collect()
+            };
+            let until = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < until && obs.iter().any(|o| o.queued_bytes() > 0) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // The writer took the last frame; give it and a Relay session a moment.
+            std::thread::sleep(Duration::from_millis(100));
+        }
         // The goodbye runs alongside ending the Terminals and is over before the lock is
         // released, so an upgraded successor connects only after it.
         let me = self.clone();

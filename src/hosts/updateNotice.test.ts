@@ -3,7 +3,7 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
 import { HostUpdates, type AllRun } from "./hostUpdate";
 import { updateTargetKey } from "./skippedVersions";
-import { dismissPlan, hostsNotice, localSwitching, progressKey, pruneAcks, updatable, updateError, type Acks } from "./updateNotice";
+import { dismissPlan, fromVersion, hostsNotice, localSwitching, progressKey, pruneAcks, updatable, updateError, type Acks } from "./updateNotice";
 import type { HostStatus } from "./types";
 
 // The rules table of the Hosts Update Notice (plan fine-update-notice-slice1, section 2).
@@ -70,10 +70,13 @@ describe("listed machines", () => {
     expect(notice({ r_a: offered("r_a") }, { skips })).toBeNull();
     expect(ids(notice({ r_a: { ...offered("r_a"), phase: "upgrading" }, r_b: failed("r_b"), r_c: offered("r_c") }, { skips }))).toEqual(["r_a", "r_b"]);
   });
-  it("lists a replacement of this Desktop's build (until slice 2)", () => {
-    const n = notice({ r_a: offered("r_a", "1.6.0", { status: "build-differs", updateAction: "replace", updateSource: "desktop" }) });
-    expect(n!.machines[0].offer).toBe("replace");
+  it("lists an update from this Desktop's build for an older Host", () => {
+    const n = notice({ r_a: offered("r_a", "1.6.0", { updateSource: "desktop" }) });
+    expect(n!.machines[0].offer).toBe("update");
     expect(n!.offered).toHaveLength(1);
+  });
+  it("an older backend's replace offer is no offer", () => {
+    expect(notice({ r_a: offered("r_a", "1.6.0", { updateAction: "replace" as never, updateSource: "desktop" }) })).toBeNull();
   });
 });
 
@@ -148,5 +151,20 @@ describe("the shared run and progress", () => {
     expect(updateError("r_a", current("r_a"), { errors: { r_a: "old" } })).toBeNull();
     expect(updateError("r_a", failed("r_a"), { errors: {} })).toBe("stage failed");
     expect(updateError("r_a", offered("r_a"), { errors: { r_a: "" } })).toBeNull();
+  });
+});
+
+describe("the version a machine updates from", () => {
+  it("is the older of the Daemon and the app", () => {
+    expect(fromVersion(offered("r_a", "1.7.0", { daemonVersion: "1.7.0-rjw.15.dev.2612051045", installedDesktopVersion: "1.6.0" }))).toBe("1.6.0");
+    expect(fromVersion(offered("r_a", "1.7.0", { daemonVersion: "1.6.0", installedDesktopVersion: "1.6.0-rjw.15.dev.2612051045" }))).toBe("1.6.0-rjw.15.dev.2612051045");
+    expect(fromVersion(offered("r_a", "1.7.0", { daemonVersion: "1.6.0", installedDesktopVersion: "1.6.5" }))).toBe("1.6.0");
+    expect(fromVersion(offered("r_a", "1.7.0", { installedDesktopVersion: null }))).toBe("1.6.0");
+    expect(fromVersion(offered("r_a", "1.7.0", { daemonVersion: null, installedDesktopVersion: "1.5.0" }))).toBe("1.5.0");
+  });
+  it("lists only the hosts it is given: the Local Host is not among the Remote Hosts", () => {
+    const local = offered("local", "1.7.0", { installedDesktopVersion: "1.5.0", updateIncludesDesktop: true });
+    expect(notice({ local, r_a: offered("r_a") }, { hosts: [A] })?.machines.map(m => m.host.id)).toEqual(["r_a"]);
+    expect(notice({ local }, { hosts: [A] })).toBeNull();
   });
 });

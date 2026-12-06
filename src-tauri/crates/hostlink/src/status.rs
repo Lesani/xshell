@@ -10,12 +10,11 @@ use xshell_protocol::msg::TerminalInfo;
 #[serde(rename_all = "kebab-case")]
 pub enum StatusKind {
     Reconnecting,
+    /// Usable. An older broker process publishes "build-differs" (removed with D21) for a
+    /// usable Host: it reads as connected.
+    #[serde(alias = "build-differs")]
     Connected,
     UpgradePending,
-    /// The managed Daemon runs this version from another build, or from an unknown one
-    /// (#49): usable, and "Replace with this Desktop's build" is offered. Nothing switches by
-    /// itself, so Desktops on different builds never take turns replacing each other.
-    BuildDiffers,
     Offline,
     Incompatible,
 }
@@ -40,11 +39,23 @@ pub enum IncompatibleReason {
 #[serde(rename_all = "kebab-case")]
 pub enum UpdateAction {
     Update,
-    Replace,
 }
 
-/// Who supplies the offered update: the Host downloads the latest release itself
-/// (`daemon.update-latest`), or this Desktop sends its own build over the link.
+/// `updateAction` as an older broker process may publish it: its removed `"replace"` (D21)
+/// reads as no offer.
+fn lenient_update_action<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<UpdateAction>, D::Error> {
+    let v = Option::<String>::deserialize(d)?;
+    Ok(match v.as_deref() {
+        Some("update") => Some(UpdateAction::Update),
+        _ => None,
+    })
+}
+
+/// Who supplies the offered update: a release the Host installs (`daemon.update-latest`, over
+/// the Ring), or this Desktop's own version, which it installs on its Local Host or over a
+/// saved SSH route. A Ring Host is never offered this Desktop's build (D21).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum UpdateSource {
@@ -70,6 +81,15 @@ pub enum RouteUpdateUnavailable {
     IdentityBoundAlias,
 }
 
+/// Slice 5: a Daemon whose owning Desktop updates the machine (`--owner-updates`, Windows):
+/// it says it is Desktop-owned and takes machine updates, but no staged build.
+pub fn owner_updatable(caps: &[String]) -> bool {
+    let has = |cap: &str| caps.iter().any(|c| c == cap);
+    has(xshell_protocol::cap::DAEMON_DESKTOP_OWNED)
+        && has(xshell_protocol::cap::DAEMON_UPDATE_MACHINE)
+        && !has(xshell_protocol::cap::DAEMON_STAGE)
+}
+
 impl UpdateUnavailable {
     pub(crate) fn from_hello(
         os: Option<&str>,
@@ -77,17 +97,25 @@ impl UpdateUnavailable {
         relay: bool,
     ) -> Option<Self> {
         let has = |cap| hello.capabilities.iter().any(|c| c == cap);
-        // Over the Ring a Daemon its Desktop owns is updated on that machine (not "too old",
-        // Windows included), unless it takes a staged build (rjw.9 D5: a Windows one whose
-        // Desktop restarts it into the selected build is updated like a Linux one).
-        // The Daemon says so itself: whether its OS is known yet does not matter.
+        // Slice 5: a Daemon whose owning Desktop updates the machine (Windows,
+        // `--owner-updates`) is updated from here, over any route.
+        if owner_updatable(&hello.capabilities) {
+            return None;
+        }
+        // Over the Ring a Daemon its Desktop owns is updated on that machine (not "too old").
+        // The Daemon says so itself: whether its OS is known yet does not matter. Amendment 1
+        // of slice 5: a Windows one is never swapped Daemon-only any more, also when it takes
+        // a staged build (rjw.9-14): its Desktop needs one manual installer run.
         if relay && has(xshell_protocol::cap::DAEMON_DESKTOP_OWNED) {
-            return (!has(xshell_protocol::cap::DAEMON_STAGE)).then_some(Self::DesktopOwned);
+            let windows =
+                os == Some("windows") || has(xshell_protocol::cap::DAEMON_UPGRADE_SELECTED);
+            return (windows || !has(xshell_protocol::cap::DAEMON_STAGE))
+                .then_some(Self::DesktopOwned);
         }
         if os == Some("windows") {
-            // Selected restart is explicitly authorized by the owning Windows Desktop.
-            return (!has(xshell_protocol::cap::DAEMON_UPGRADE_SELECTED))
-                .then_some(Self::WindowsOwner);
+            // Every Windows Daemon without owner updates: the Desktop-owned row with the
+            // PowerShell command (slice 5, amendment 1).
+            return Some(Self::DesktopOwned);
         }
         has(xshell_protocol::cap::DAEMON_DESKTOP_OWNED).then_some(Self::DesktopOwned)
     }
@@ -135,6 +163,7 @@ pub struct HostStatus {
     pub link_generation: u64,
     /// Retained during reconnect: capability absence alone is not an old-owner diagnosis.
     pub update_unavailable: Option<UpdateUnavailable>,
+    #[serde(default, deserialize_with = "lenient_update_action")]
     pub update_action: Option<UpdateAction>,
     /// The version the offered update leads to (the latest release, or this Desktop's);
     /// `None` when nothing is offered. Defaulted so a broker follower reads an older owner's
@@ -144,6 +173,21 @@ pub struct HostStatus {
     /// Who supplies the offered update; `None` when nothing is offered.
     #[serde(default)]
     pub update_source: Option<UpdateSource>,
+    /// The version the running (or last) update of this Host actually resolved to: the
+    /// offered version when it starts, then what the Host installed or this Desktop sent
+    /// (a dev offer may resolve to the stable release, amendment 13). Kept after the update
+    /// until the next one starts; `None` before any. Defaulted for an older owner.
+    #[serde(default)]
+    pub update_resolved_version: Option<String>,
+    /// The version of the xshell app installed on that machine, as its Daemon validated and
+    /// reported it (`hello.desktop`, then `daemon.desktop`); `None` when there is none, it
+    /// failed validation, or the Daemon does not say (slice 4). Defaulted for an older owner.
+    #[serde(default)]
+    pub installed_desktop_version: Option<String>,
+    /// The offered update also replaces the xshell app installed there (a machine update).
+    /// Defaulted for an older owner.
+    #[serde(default)]
+    pub update_includes_desktop: bool,
     pub route_update_unavailable: Option<RouteUpdateUnavailable>,
 }
 
@@ -178,6 +222,9 @@ impl HostStatus {
             update_action: None,
             update_version: None,
             update_source: None,
+            update_resolved_version: None,
+            installed_desktop_version: None,
+            update_includes_desktop: false,
             route_update_unavailable: None,
         }
     }
@@ -193,7 +240,7 @@ impl HostStatus {
     pub fn usable(&self) -> bool {
         matches!(
             self.status,
-            StatusKind::Connected | StatusKind::UpgradePending | StatusKind::BuildDiffers
+            StatusKind::Connected | StatusKind::UpgradePending
         )
     }
 }
@@ -229,9 +276,9 @@ pub fn now_ms() -> u64 {
 mod tests {
     use super::*;
 
-    /// Over the Ring a machine with the xshell app is updated there, on every system: a
-    /// Windows one is not reported as updatable (or "too old") because its Daemon offers a
-    /// selected restart to its own Desktop.
+    /// A machine with the xshell app is updated there, on every system: a Windows one is not
+    /// reported as updatable (or "too old") because its Daemon offers a selected restart to
+    /// its own Desktop (slice 5: on any route).
     #[test]
     fn desktop_owned_over_the_ring_on_every_system() {
         let hello = |caps: &[&str]| xshell_protocol::msg::Hello {
@@ -252,10 +299,11 @@ mod tests {
                 "{os:?}"
             );
         }
-        // Over SSH nothing changes: the owning Windows Desktop authorizes a selected restart.
+        // Slice 5, amendment 1: over SSH too, a Windows Daemon without owner updates is
+        // Desktop-owned (no Daemon-only swap any more).
         assert_eq!(
             UpdateUnavailable::from_hello(Some("windows"), &owned, false),
-            None
+            Some(UpdateUnavailable::DesktopOwned)
         );
         assert_eq!(
             UpdateUnavailable::from_hello(Some("linux"), &owned, false),
@@ -268,9 +316,10 @@ mod tests {
         );
     }
 
-    /// rjw.9 D5: a Desktop-owned Daemon that takes a staged build (a Windows one this build
-    /// or later, restarted by its Desktop) is updated over the Ring like any other, on every
-    /// route; without `daemon.stage` (rjw.8 and before) it stays Desktop-owned over the Ring.
+    /// Slice 5, amendment 1: only a Windows Daemon whose owning Desktop updates the machine
+    /// (`daemon.update-machine` without `daemon.stage`) is updated from here, on every route;
+    /// every other Windows Daemon (rjw.9-14 with selected restart included) shows the
+    /// Desktop-owned row. Linux is unchanged.
     #[test]
     fn from_hello_matrix_with_stage() {
         use xshell_protocol::cap::{
@@ -289,6 +338,12 @@ mod tests {
         let windows_no_restart = hello(&[OWNED]);
         let linux_always_on = hello(&[SELECTED, STAGE, LATEST]);
         let linux_gui = hello(&[OWNED]);
+        // Slice 5: a Daemon whose owning Desktop updates the machine.
+        let windows_owner = hello(&[
+            OWNED,
+            xshell_protocol::cap::DAEMON_UPDATE_MACHINE,
+            xshell_protocol::cap::DAEMON_UPDATE_CHANNEL,
+        ]);
         type Case<'a> = (
             &'a str,
             Option<&'a str>,
@@ -298,25 +353,46 @@ mod tests {
         );
         let cases: &[Case] = &[
             (
+                "windows owner, Ring",
+                Some("windows"),
+                &windows_owner,
+                true,
+                None,
+            ),
+            (
+                "windows owner, Ring, os unknown",
+                None,
+                &windows_owner,
+                true,
+                None,
+            ),
+            (
+                "windows owner, SSH",
+                Some("windows"),
+                &windows_owner,
+                false,
+                None,
+            ),
+            (
                 "windows now, Ring",
                 Some("windows"),
                 &windows_now,
                 true,
-                None,
+                Some(UpdateUnavailable::DesktopOwned),
             ),
             (
                 "windows now, Ring, os unknown",
                 None,
                 &windows_now,
                 true,
-                None,
+                Some(UpdateUnavailable::DesktopOwned),
             ),
             (
                 "windows now, SSH",
                 Some("windows"),
                 &windows_now,
                 false,
-                None,
+                Some(UpdateUnavailable::DesktopOwned),
             ),
             (
                 "windows rjw.8, Ring",
@@ -330,14 +406,14 @@ mod tests {
                 Some("windows"),
                 &windows_rjw8,
                 false,
-                None,
+                Some(UpdateUnavailable::DesktopOwned),
             ),
             (
                 "windows without restart, SSH",
                 Some("windows"),
                 &windows_no_restart,
                 false,
-                Some(UpdateUnavailable::WindowsOwner),
+                Some(UpdateUnavailable::DesktopOwned),
             ),
             (
                 "windows without restart, Ring",
@@ -407,7 +483,8 @@ mod tests {
                 "daemonBuild":null,"desktopBuild":null,"protocol":null,
                 "daemonCapabilities":[],"os":null,"arch":null,"incompatibleReason":"daemon-older","nextRetryAt":null,
                 "sinceMs":1,"configGeneration":7,"linkGeneration":0,"updateUnavailable":null,"updateAction":null,"updateVersion":null,"updateSource":null,
-                "routeUpdateUnavailable":null
+                "updateResolvedVersion":null,"installedDesktopVersion":null,
+                "updateIncludesDesktop":false,"routeUpdateUnavailable":null
             })
         );
         let mut offered = s.clone();
@@ -433,12 +510,39 @@ mod tests {
             serde_json::json!("upgrade-pending")
         );
         assert!(s.usable());
-        s.set_kind(StatusKind::BuildDiffers);
+        // D21: an older broker's "build-differs" reads as connected, its "replace" as no
+        // offer; neither is ever written.
+        let mut old = serde_json::to_value(&s).unwrap();
+        old["status"] = serde_json::json!("build-differs");
+        old["updateAction"] = serde_json::json!("replace");
+        let back: HostStatus = serde_json::from_value(old).unwrap();
+        assert_eq!(back.status, StatusKind::Connected);
+        assert_eq!(back.update_action, None);
+        let mut cur = serde_json::to_value(&s).unwrap();
+        cur["updateAction"] = serde_json::json!("update");
+        let back: HostStatus = serde_json::from_value(cur).unwrap();
+        assert_eq!(back.update_action, Some(UpdateAction::Update));
+        // Slice 4: an older owner's status has neither machine field.
+        let mut older = serde_json::to_value(&s).unwrap();
+        older
+            .as_object_mut()
+            .unwrap()
+            .remove("installedDesktopVersion");
+        older
+            .as_object_mut()
+            .unwrap()
+            .remove("updateIncludesDesktop");
+        let back: HostStatus = serde_json::from_value(older).unwrap();
+        assert_eq!(back.installed_desktop_version, None);
+        assert!(!back.update_includes_desktop);
+        let mut machine = s.clone();
+        machine.installed_desktop_version = Some("1.6.0".into());
+        machine.update_includes_desktop = true;
+        let v = serde_json::to_value(&machine).unwrap();
         assert_eq!(
-            serde_json::to_value(s.status).unwrap(),
-            serde_json::json!("build-differs")
+            (&v["installedDesktopVersion"], &v["updateIncludesDesktop"]),
+            (&serde_json::json!("1.6.0"), &serde_json::json!(true))
         );
-        assert!(s.usable());
         let b = BuildId {
             commit: "85ee920a1b2c".into(),
             dirty: None,
@@ -471,6 +575,7 @@ mod tests {
         let o = v.as_object_mut().unwrap();
         o.remove("updateVersion").unwrap();
         o.remove("updateSource").unwrap();
+        o.remove("updateResolvedVersion").unwrap();
         let back: HostStatus = serde_json::from_value(v).unwrap();
         assert_eq!(back, s);
         assert_eq!((back.update_version, back.update_source), (None, None));

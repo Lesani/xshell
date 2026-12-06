@@ -238,7 +238,14 @@ pub(crate) fn check(role: Role, ctx: &HostCtx, msg: &ClientMsg) -> Result<(), St
         ClientMsg::DaemonStageChunk { .. } => Err(forbidden("daemon.stage-chunk")),
         ClientMsg::DaemonStageCommit { .. } => Err(forbidden("daemon.stage-commit")),
         ClientMsg::DaemonStageAbort { .. } => Err(forbidden("daemon.stage-abort")),
-        ClientMsg::DaemonUpdateLatest => Err(forbidden("daemon.update-latest")),
+        ClientMsg::DaemonUpdateLatest { .. } => Err(forbidden("daemon.update-latest")),
+        // The machine's own Desktop registers; machine updates are a Desktop's.
+        ClientMsg::DaemonDesktopRegister { .. } => Err(forbidden("daemon.desktop-register")),
+        ClientMsg::DaemonDesktopApply { .. } => Err(forbidden("daemon.desktop-apply")),
+        // Owner updates (slice 5): a Desktop asks; only the owning Desktop answers.
+        ClientMsg::DaemonUpdateCommit { .. } => Err(forbidden("daemon.update-commit")),
+        ClientMsg::DesktopUpdateResult { .. } => Err(forbidden("desktop.update-result")),
+        ClientMsg::DesktopUpdateAck { .. } => Err(forbidden("desktop.update-ack")),
         // Agent hooks report from the Host itself, over the local socket, never from a phone.
         ClientMsg::TermEvent { .. } => Err(forbidden("term.event")),
         // So does a program's link, through the Host's own `BROWSER` helper (#129).
@@ -940,6 +947,8 @@ pub(crate) mod tests {
                     dirty: None,
                     time: 7,
                 },
+                channel: None,
+                desktop: None,
             },
             &ClientMsg::RingIdentity,
             &ClientMsg::RingCompanion {
@@ -956,6 +965,9 @@ pub(crate) mod tests {
                 },
                 sha256: "00".repeat(32),
                 length: 1,
+                signature: None,
+                artefact: None,
+                channel: None,
             },
             &ClientMsg::DaemonStageChunk {
                 stage: t,
@@ -964,7 +976,10 @@ pub(crate) mod tests {
             },
             &ClientMsg::DaemonStageCommit { stage: t },
             &ClientMsg::DaemonStageAbort { stage: t },
-            &ClientMsg::DaemonUpdateLatest,
+            &ClientMsg::DaemonUpdateLatest {
+                channel: None,
+                machine: false,
+            },
         ] {
             assert!(check(Role::Mobile, &ctx, m)
                 .unwrap_err()
@@ -1078,6 +1093,8 @@ pub(crate) mod tests {
             ),
             staging: Default::default(),
             restore_failures: Default::default(),
+            desktop: Default::default(),
+            owner_updates: Default::default(),
         })
     }
 
@@ -1154,6 +1171,7 @@ pub(crate) mod tests {
                         version: "test".into(),
                         capabilities: vec![],
                         build: None,
+                        desktop: None,
                     }),
                     None,
                 )

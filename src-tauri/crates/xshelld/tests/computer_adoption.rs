@@ -392,6 +392,7 @@ mod unix {
                         version: "test".into(),
                         capabilities: vec![],
                         build: None,
+                        desktop: None,
                     }),
                     None,
                 )

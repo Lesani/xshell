@@ -178,6 +178,8 @@ pub fn config(h: &TestHome) -> Config {
     c.resize_persist_delay = Duration::from_millis(200);
     // Never the real release server (`daemon.update-latest`).
     c.get_base = closed_get_url();
+    // Builds are signed with this process's throwaway key.
+    c.update_key = get_stub::test_public_key();
     c
 }
 
@@ -714,6 +716,24 @@ impl Client {
         c
     }
 
+    /// [`Client::in_process_caps`] as if from process `pid` (slice 5: the owning Desktop's
+    /// process is `GuiBound::parent_pid`).
+    pub fn in_process_from(srv: &ServerHandle, role: Role, pid: u32, caps: &[&str]) -> Client {
+        let s = srv.connect_in_process_from(role, pid).unwrap();
+        let mut c = Client::from_io(s.try_clone().unwrap(), s.try_clone().unwrap());
+        c._keep = Some(s);
+        c.hello_with(range(1, 1), caps);
+        c
+    }
+
+    /// The bare client of an in-process connection, before any hello.
+    pub fn in_process_raw(srv: &ServerHandle, role: Role) -> Client {
+        let s = srv.connect_in_process(role).unwrap();
+        let mut c = Client::from_io(s.try_clone().unwrap(), s.try_clone().unwrap());
+        c._keep = Some(s);
+        c
+    }
+
     pub fn from_io(r: impl Read + Send + 'static, w: impl Write + Send + 'static) -> Client {
         let (tx, rx) = channel();
         std::thread::spawn(move || {
@@ -876,6 +896,7 @@ impl Client {
                 version: "test".into(),
                 capabilities: caps.iter().map(|c| c.to_string()).collect(),
                 build: None,
+                desktop: None,
             }),
             None,
         );
@@ -1146,6 +1167,7 @@ impl RawClient {
                 version: "test".into(),
                 capabilities: vec![],
                 build: None,
+                desktop: None,
             }),
             None,
         );
@@ -1344,4 +1366,82 @@ pub fn log_lines(h: &TestHome, needle: &str) -> usize {
         .lines()
         .filter(|l| l.contains(needle))
         .count()
+}
+
+// ── The machine's own Desktop (slice 4) ──────────────────────────────────
+
+/// Copies stdin to the Unix socket `argv[1]` and the socket to stdout.
+#[allow(dead_code)]
+pub const SOCKET_PROXY: &str = r#"
+import os, socket, sys, threading
+s = socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[1])
+def up():
+    while True:
+        b = os.read(0, 65536)
+        if not b:
+            s.shutdown(socket.SHUT_WR)
+            return
+        s.sendall(b)
+threading.Thread(target=up, daemon=True).start()
+while True:
+    b = s.recv(65536)
+    if not b:
+        break
+    os.write(1, b)
+"#;
+
+/// A connection to `socket` from a process whose environment holds `APPIMAGE=appimage`
+/// (the Daemon reads its peer's `/proc/<pid>/environ`), after a hello listing `caps`.
+#[allow(dead_code)]
+pub struct DesktopProxy {
+    pub c: Client,
+    pub hello: Hello,
+    child: std::process::Child,
+}
+
+#[allow(dead_code)]
+impl DesktopProxy {
+    pub fn connect(socket: &Path, appimage: &Path, caps: &[&str]) -> DesktopProxy {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("python3")
+            .arg("-c")
+            .arg(SOCKET_PROXY)
+            .arg(socket)
+            .env("APPIMAGE", appimage)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("python3");
+        let out = child.stdout.take().unwrap();
+        let inp = child.stdin.take().unwrap();
+        let mut c = Client::from_io(out, inp);
+        let (hello, _) = c.hello_with(range(1, 1), caps);
+        DesktopProxy { c, hello, child }
+    }
+}
+
+impl Drop for DesktopProxy {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A fake type 2 AppImage tagged `tag`.
+#[allow(dead_code)]
+pub fn fake_appimage(tag: &str) -> Vec<u8> {
+    let mut b = b"\x7fELF\x02\x01\x01\x00AI\x02\x00\x00\x00\x00\x00\x02\x00\x3e\x00".to_vec();
+    b.extend_from_slice(tag.as_bytes());
+    b
+}
+
+/// A Desktop `.sig` as `tauri signer sign --app-version` writes it, with the test key.
+#[allow(dead_code)]
+pub fn sign_appimage(bytes: &[u8], version: &str) -> String {
+    get_stub::test_key().sign_with_comment(
+        bytes,
+        &format!("timestamp:1\tfile:xshell-x86_64.AppImage\tversion:{version}"),
+    )
 }

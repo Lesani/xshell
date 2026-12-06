@@ -113,8 +113,85 @@ pub fn release_bad(name: &str) -> String {
     format!("Couldn’t verify the update on {name}. Nothing was installed.")
 }
 
+/// The markers the frontend turns into the approved words (`updateErrorLine`): a message
+/// starts with one, followed by the same words for logs.
+pub const MARK_DESKTOP_BAD: &str = "update-desktop-bad";
+pub const MARK_DESKTOP_BUSY: &str = "update-desktop-busy";
+pub const MARK_DESKTOP_NO_ROOM: &str = "update-desktop-no-room";
+/// No frontend copy yet: the frontend shows its fallback for it.
+pub const MARK_DESKTOP_CHANGED: &str = "update-desktop-changed";
+pub const MARK_OWNER_UNAVAILABLE: &str = "update-owner-unavailable";
+
+/// The xshell app update failed its checks (marker for copy `update.desktopBad`).
+pub fn desktop_bad(name: &str) -> String {
+    format!("{MARK_DESKTOP_BAD}: Couldn’t verify the xshell app update for {name}. Nothing was installed.")
+}
+
+/// The xshell app on the Ring Host is updating itself (marker for `update.desktopBusy`).
+pub fn desktop_busy(name: &str) -> String {
+    format!(
+        "{MARK_DESKTOP_BUSY}: The xshell app on {name} is updating itself. This update was skipped. Try again shortly."
+    )
+}
+
+/// The xshell app update does not fit (marker for `update.desktopNoRoom`).
+pub fn desktop_no_room(name: &str) -> String {
+    format!("{MARK_DESKTOP_NO_ROOM}: The xshell app update is too large to send to {name} through this connection, or that machine has too little space. Nothing was installed.")
+}
+
+/// The xshell app on the Ring Host is no longer registered (or changed) while it was asked
+/// to update it. No approved copy yet.
+pub fn desktop_changed(name: &str) -> String {
+    format!("{MARK_DESKTOP_CHANGED}: The xshell app on {name} changed meanwhile. Nothing was installed.")
+}
+
+/// The xshell app on the Ring Host is not older than the update (copy
+/// `update.alreadyCurrent`, an approved text).
+pub fn desktop_current(name: &str) -> String {
+    format!("{name} is already up to date.")
+}
+
+/// A refusal about the xshell app part of a machine update, in approved words (slice 4).
+fn desktop_failure(name: &str, e: &HostError) -> Option<HostError> {
+    use xshell_protocol::msg::{
+        UPDATE_DESKTOP_BAD_BUILD, UPDATE_DESKTOP_BUSY, UPDATE_DESKTOP_NONE,
+        UPDATE_DESKTOP_NOT_NEWER, UPDATE_DESKTOP_NO_ROOM,
+    };
+    if e.code != HostErrorCode::Remote {
+        return None;
+    }
+    let m = e.message.as_str();
+    Some(if m.starts_with(UPDATE_DESKTOP_BUSY) {
+        HostError::new(HostErrorCode::Busy, desktop_busy(name))
+    } else if m.starts_with(UPDATE_DESKTOP_BAD_BUILD) {
+        HostError::offline(desktop_bad(name))
+    } else if m.starts_with(UPDATE_DESKTOP_NO_ROOM) {
+        HostError::offline(desktop_no_room(name))
+    } else if m.starts_with(UPDATE_DESKTOP_NOT_NEWER) {
+        HostError::invalid(desktop_current(name))
+    } else if m.starts_with(UPDATE_DESKTOP_NONE) {
+        HostError::invalid(desktop_changed(name))
+    } else {
+        return None;
+    })
+}
+
 /// How long a Ring Host may take to download and install the latest release (D5).
 const UPDATE_LATEST_WAIT: Duration = Duration::from_secs(150);
+/// The same for a machine update (slice 4 amendment 17): the Host first downloads the xshell
+/// app (its own deadline is 15 min after the manifest's 2 min), then the Daemon build (2 min),
+/// then verifies and prepares both. Longer than all of them together, so a Retry never finds
+/// the Host's update slot still held by the request that timed out here.
+const MACHINE_UPDATE_WAIT: Duration = Duration::from_secs(22 * 60);
+
+/// How long the asking side waits for a `daemon.update-latest` answer.
+fn update_latest_wait(machine: bool) -> Duration {
+    if machine {
+        MACHINE_UPDATE_WAIT
+    } else {
+        UPDATE_LATEST_WAIT
+    }
+}
 
 /// The Daemon refused an update because another one is in progress or still on trial.
 fn update_busy(e: &HostError) -> bool {
@@ -127,17 +204,17 @@ fn update_busy(e: &HostError) -> bool {
 struct ReleaseFailure {
     /// In approved words; the detail goes to the log only.
     error: HostError,
-    /// The Host itself is fine and answered that it cannot get the release (it does not
-    /// reach the release server, or the release has no build for it): this Desktop may send
-    /// its own build instead. Never for a build that failed its checks.
-    desktop_may_send: bool,
+    /// The Host itself is fine and answered that it cannot reach the release server: this
+    /// Desktop downloads the signed release build for it and sends it over the link (D13).
+    /// Never for "no build" or a build that failed its checks.
+    fetch_here: bool,
 }
 
 impl ReleaseFailure {
     fn plain(error: HostError) -> Self {
         ReleaseFailure {
             error,
-            desktop_may_send: false,
+            fetch_here: false,
         }
     }
 }
@@ -155,15 +232,14 @@ fn release_failure(name: &str, e: HostError) -> ReleaseFailure {
     if remote && e.message.starts_with(UPDATE_LATEST_UNREACHABLE) {
         ReleaseFailure {
             error: HostError::offline(release_download_failed(name)),
-            desktop_may_send: true,
+            fetch_here: true,
         }
     } else if remote && e.message.starts_with(UPDATE_LATEST_NO_BUILD) {
-        ReleaseFailure {
-            error: HostError::offline(RING_NO_BUILD),
-            desktop_may_send: true,
-        }
+        ReleaseFailure::plain(HostError::offline(RING_NO_BUILD))
     } else if remote && e.message.starts_with(UPDATE_LATEST_BAD_BUILD) {
         ReleaseFailure::plain(HostError::offline(release_bad(name)))
+    } else if let Some(d) = desktop_failure(name, &e) {
+        ReleaseFailure::plain(d)
     } else if update_busy(&e) {
         ReleaseFailure::plain(HostError::new(HostErrorCode::Busy, ring_busy(name)))
     } else if matches!(e.code, HostErrorCode::Offline | HostErrorCode::Timeout) {
@@ -279,6 +355,10 @@ pub(crate) struct State {
     /// Proof for exactly `gen`, cleared before a different Link can be selected.
     identity: Option<xshell_protocol::ring::SignKey>,
     pub link_closed: bool,
+    /// Owner updates this generation's Daemon pushed before the supervisor adopted its link
+    /// (the Daemon marks the owner at the hello): delivered once by [`Shared::adopt`],
+    /// dropped when the generation closes or a newer one begins.
+    owner_pending: Vec<crate::link::OwnerPush>,
     pub close_reason: Option<String>,
     /// The generation of the newest `terminals` list.
     pub list_gen: u64,
@@ -300,14 +380,40 @@ pub(crate) struct State {
     pub release_updates: bool,
     /// The version and build the running update must come back with when it is not this
     /// Desktop's (a release the Host installed, D5).
-    pub upgrade_identity: Option<(String, xshell_protocol::build::BuildId)>,
+    /// The version (and, when known, the build) an update must come back on; a Windows owner
+    /// update (slice 5) knows only the version: an installer carries no readable stamp.
+    pub upgrade_identity: Option<(String, Option<xshell_protocol::build::BuildId>)>,
     /// The Host answered `daemon.update-latest` with "current" while this Desktop's latest
     /// value was `.0` and the Host ran `.1`: while both hold, nothing is offered for it.
     /// Another latest value or another Host version clears it.
-    pub release_current: Option<(semver::Version, String)>,
-    /// The latest value and Host version a running release update was asked with; a
-    /// "current" answer withdraws exactly that release.
+    /// `.2`: the xshell app version the Host reported then (slice 4).
+    pub release_current: Option<(semver::Version, String, Option<String>)>,
+    /// The offered version and Host version a running release update was asked with; a
+    /// "current" answer withdraws exactly that offer.
     pub release_asked: Option<(semver::Version, String)>,
+    /// What a running release update asked for per part: D13 sends exactly that.
+    pub machine_asked: Option<MachineAsk>,
+    /// The Ring Host's target triple (`daemon.update-info`), when known.
+    pub target: Option<String>,
+    /// The link generation whose Daemon accepted this Desktop's registration
+    /// (`daemon.desktop-register`, Local Host only). A `desktop.restart` is heard only on it.
+    pub desktop_registered: Option<u64>,
+    /// The last `daemon.desktop` of a link generation, kept so that its adoption (which runs
+    /// after the first list and, over the Relay, a platform probe) does not overwrite a
+    /// newer value with the one its hello carried.
+    pub desktop_pushed: Option<(u64, Option<String>)>,
+}
+
+/// The parts of a release update of a Ring Host (slice 4), as it was asked.
+#[derive(Clone, Debug)]
+pub(crate) struct MachineAsk {
+    /// The release its Daemon is updated to; `None`: the Daemon is current.
+    pub daemon: Option<semver::Version>,
+    /// The xshell app release its registered app is updated to; `None`: not part of it.
+    pub desktop: Option<xshell_release::LatestDesktop>,
+    /// The Release Channel the machine's xshell app adopts (this Desktop's), sent with
+    /// `daemon.update-machine` only.
+    pub adopt: Option<crate::release::Channel>,
 }
 
 impl State {
@@ -365,6 +471,13 @@ pub(crate) struct Shared {
     hubs: Mutex<HashMap<Uuid, Arc<crate::attachments::Hub>>>,
     direct_viewer: Uuid,
     facade_lock: Mutex<()>,
+    /// Keeps this Host registered for a new publish when a release's machine types become
+    /// known ([`crate::release::BuildTargets`]); Relay Hosts only.
+    republish: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// This is the Local Host ([`crate::Manager::set_local`]): this machine's own Daemon,
+    /// reached by the direct dialer. Only its link registers this Desktop's AppImage and is
+    /// heard when it says to restart or to adopt a channel (slice 4, amendment 8).
+    pub(crate) local_host: AtomicBool,
 }
 
 type Callback<T> = Box<dyn FnOnce(T) + Send>;
@@ -458,6 +571,8 @@ impl Shared {
             hubs: Mutex::new(HashMap::new()),
             direct_viewer: Uuid::new_v4(),
             facade_lock: Mutex::new(()),
+            republish: Mutex::new(None),
+            local_host: AtomicBool::new(false),
             snap: Mutex::new(HostSnapshot {
                 status: status.clone(),
                 terminals: None,
@@ -471,6 +586,7 @@ impl Shared {
                 identity: None,
                 link: None,
                 link_closed: false,
+                owner_pending: Vec::new(),
                 close_reason: None,
                 list_gen: 0,
                 atts: HashMap::new(),
@@ -485,6 +601,10 @@ impl Shared {
                 upgrade_identity: None,
                 release_current: None,
                 release_asked: None,
+                machine_asked: None,
+                target: None,
+                desktop_registered: None,
+                desktop_pushed: None,
             }),
             cv: Condvar::new(),
             kick: AtomicBool::new(false),
@@ -545,18 +665,25 @@ impl Shared {
 
     /// Emit the status if it changed since the last emit.
     pub(crate) fn publish(&self, st: &mut State) {
-        // Over the Relay, a Daemon that updates itself from the latest release is offered
-        // only that release (D4): outdated is "the latest release is newer", never "another
-        // build". Every other Host keeps this Desktop's build as its update.
-        let release_capable = self.relay.is_some() && st.release_updates;
-        let latest = if release_capable {
-            self.mc.latest()
+        // Over the Relay a Daemon that updates itself (`daemon.update-latest`) is offered
+        // only a release (D4, ADR-0022), one older than that nothing (D21). Every other Host
+        // is offered this Desktop's version when it runs an older one.
+        // Slice 5: a Windows machine whose owning Desktop updates it is offered its
+        // channel's installer on any route.
+        let owner = crate::status::owner_updatable(&st.status.daemon_capabilities);
+        let release_route = self.relay.is_some() || owner;
+        let release_capable = release_route && st.release_updates;
+        let target = if release_capable {
+            self.release_offer(st)
         } else {
             None
         };
+        let offered_version = target.as_ref().map(|t| t.version.clone());
+        let includes_desktop = target.as_ref().is_some_and(|t| t.desktop.is_some());
         if let Some(c) = &st.release_current {
-            let still = latest.as_ref() == Some(&c.0)
-                && st.status.daemon_version.as_deref() == Some(c.1.as_str());
+            let still = offered_version.as_ref() == Some(&c.0)
+                && st.status.daemon_version.as_deref() == Some(c.1.as_str())
+                && st.status.installed_desktop_version == c.2;
             if !still {
                 st.release_current = None;
             }
@@ -564,27 +691,26 @@ impl Shared {
         let withdrawn = release_capable
             && crate::version::release_withdrawn(
                 st.release_current.as_ref(),
-                latest.as_ref(),
+                offered_version.as_ref(),
                 st.status.daemon_version.as_deref().unwrap_or(""),
+                st.status.installed_desktop_version.as_deref(),
             );
-        // A Windows one is offered this Desktop's build when no newer release is known
-        // (rjw.9 D5); with its OS unknown it stays release only.
-        let desktop_fallback = release_capable && st.status.os.as_deref() == Some("windows");
-        let offered = st.status.daemon_version.as_deref().and_then(|v| {
-            crate::version::offered_ring_update(
-                &self.mc.desktop_version,
-                self.mc.desktop_build.as_ref(),
-                latest.as_ref(),
-                release_capable,
-                desktop_fallback,
-                withdrawn,
-                v,
-                st.status.daemon_build.as_ref(),
-            )
-        });
+        let offered = if release_route {
+            offered_version.filter(|_| !withdrawn).map(|v| {
+                (
+                    crate::status::UpdateAction::Update,
+                    v.to_string(),
+                    crate::status::UpdateSource::Release,
+                )
+            })
+        } else {
+            st.status
+                .daemon_version
+                .as_deref()
+                .and_then(|v| crate::version::offered_update(&self.mc.desktop_version, v))
+        };
         if release_capable && st.status.usable() {
             st.status.set_kind(match &offered {
-                Some((crate::status::UpdateAction::Replace, _, _)) => StatusKind::BuildDiffers,
                 Some(_) => StatusKind::UpgradePending,
                 None => StatusKind::Connected,
             });
@@ -593,6 +719,7 @@ impl Shared {
             Some((a, v, s)) => (Some(a), Some(v), Some(s)),
             None => (None, None, None),
         };
+        st.status.update_includes_desktop = includes_desktop && action.is_some();
         st.status.update_action = action;
         st.status.update_version = version;
         st.status.update_source = source;
@@ -600,6 +727,7 @@ impl Shared {
             st.status.update_action = None;
             st.status.update_version = None;
             st.status.update_source = None;
+            st.status.update_includes_desktop = false;
         }
         if st.published.as_ref() != Some(&st.status) {
             st.published = Some(st.status.clone());
@@ -613,6 +741,42 @@ impl Shared {
         self.snap.lock().unwrap().clone()
     }
 
+    /// The update a release-capable Ring Host is offered and the channel its request names
+    /// ([`crate::version::machine_target`]): its Daemon per the Host's machine type, so a
+    /// dev build without one for it is never offered (amendment 13), and with
+    /// `daemon.update-machine` its registered xshell app too (slice 4). A Host whose type is
+    /// unknown is offered what it gets on stable, and no xshell app.
+    pub(crate) fn release_offer(&self, st: &State) -> Option<crate::version::MachineTarget> {
+        let daemon = st.status.daemon_version.as_deref()?;
+        let has = |cap: &str| st.status.daemon_capabilities.iter().any(|c| c == cap);
+        let latest = self.mc.latest_releases();
+        if crate::status::owner_updatable(&st.status.daemon_capabilities) {
+            // Slice 5: its xshell is its Daemon's version (`Hello.desktop` says so too).
+            let installed = st
+                .status
+                .installed_desktop_version
+                .as_deref()
+                .unwrap_or(daemon);
+            return crate::version::owner_target(&latest, installed);
+        }
+        let platform = st
+            .target
+            .as_deref()
+            .is_some_and(crate::release::desktop_platform);
+        crate::version::machine_target(
+            &latest,
+            has(xshell_protocol::cap::DAEMON_UPDATE_CHANNEL),
+            has(xshell_protocol::cap::DAEMON_UPDATE_MACHINE),
+            daemon,
+            st.status.installed_desktop_version.as_deref(),
+            |v| match st.target.as_deref() {
+                Some(t) => self.mc.has_build(v, t),
+                None => Some(false),
+            },
+            |ch| latest.desktop(ch).map(|d| (d.version.clone(), platform)),
+        )
+    }
+
     /// Start a new link generation: everything from older links is ignored from now on.
     pub(crate) fn begin_link(&self, child_pid: Option<u32>) -> u64 {
         let mut st = self.lock();
@@ -623,6 +787,7 @@ impl Shared {
             hub.reset_for_generation(st.gen);
         }
         st.link_closed = false;
+        st.owner_pending.clear();
         st.close_reason = None;
         self.child_pid
             .store(child_pid.unwrap_or(0), Ordering::SeqCst);
@@ -712,7 +877,40 @@ impl Shared {
         st.status.link_generation = gen;
         self.publish(&mut st);
         self.cv.notify_all();
+        let pending = std::mem::take(&mut st.owner_pending);
+        let owner_link = self.local_host.load(Ordering::SeqCst) && self.relay.is_none();
+        drop(st);
+        if owner_link {
+            for push in pending {
+                self.dispatch_owner(link, push);
+            }
+        }
         Some(left)
+    }
+
+    /// Hand owner update `push` to the Desktop; its answers go back on `link`.
+    fn dispatch_owner(&self, link: &Arc<Link>, push: crate::link::OwnerPush) {
+        let weak = Arc::downgrade(link);
+        let answer: crate::manager::OwnerAnswer = Arc::new(move |reply| {
+            if let Some(link) = weak.upgrade() {
+                let msg = match reply {
+                    crate::manager::OwnerReply::Result { op, outcome } => {
+                        ClientMsg::DesktopUpdateResult { op, outcome }
+                    }
+                    crate::manager::OwnerReply::Ack { op } => ClientMsg::DesktopUpdateAck { op },
+                };
+                let _ = link.request(
+                    msg,
+                    Duration::from_secs(30),
+                    Box::new(|r| {
+                        if let Err(e) = r {
+                            eprintln!("xshell: the Daemon refused an update result: {}", e.message);
+                        }
+                    }),
+                );
+            }
+        });
+        self.mc.observer.owner_update(push, answer);
     }
 
     /// Send `term.attach` (and the remembered size) for every attachment not yet attached
@@ -1023,6 +1221,75 @@ impl LinkEvents for LinkObs {
         sh.mc.observer.open_url(&sh.id, t, &url);
     }
 
+    fn desktop_version(&self, version: Option<String>) {
+        let Some(sh) = self.sh.upgrade() else { return };
+        let mut st = sh.lock();
+        if st.gen != self.gen {
+            return;
+        }
+        st.desktop_pushed = Some((self.gen, version.clone()));
+        st.status.installed_desktop_version = version;
+        sh.publish(&mut st);
+    }
+
+    fn desktop_restart(&self, channel: Option<String>) {
+        let Some(sh) = self.sh.upgrade() else { return };
+        // Amendment 8: heard only from this machine's own Daemon, on the link that accepted
+        // this Desktop's registration. The same message from any other Host (over the Ring
+        // or an SSH route) is ignored.
+        let heard = {
+            let st = sh.lock();
+            st.gen == self.gen
+                && sh.local_host.load(Ordering::SeqCst)
+                && sh.relay.is_none()
+                && st.desktop_registered == Some(self.gen)
+        };
+        if !heard {
+            eprintln!(
+                "xshell: host {}: ignored a restart request that did not come from this machine's own registered Daemon link",
+                sh.id
+            );
+            return;
+        }
+        let channel = channel.as_deref().and_then(crate::release::Channel::parse);
+        sh.mc.observer.desktop_restart(channel);
+    }
+
+    fn owner_update(&self, push: crate::link::OwnerPush) {
+        let Some(sh) = self.sh.upgrade() else {
+            eprintln!("xshell: an owner update request arrived for a host that is gone");
+            return;
+        };
+        eprintln!("xshell: host {}: owner update request received", sh.id);
+        // Amendment 8 (slice 4) for owner updates: only this machine's own Daemon, on the
+        // current Local Host link. The same message over the Ring or SSH is ignored. The
+        // Daemon may push before the supervisor adopted this generation's link: held until
+        // then (delivered once by `adopt`).
+        let link = {
+            let mut st = sh.lock();
+            let ours =
+                st.gen == self.gen && sh.local_host.load(Ordering::SeqCst) && sh.relay.is_none();
+            match st.link().cloned() {
+                Some(link) if ours => Some(link),
+                None if ours && !st.link_closed => {
+                    if st.owner_pending.len() < OWNER_PENDING_MAX {
+                        st.owner_pending.push(push);
+                    }
+                    return;
+                }
+                _ => None,
+            }
+        };
+        let Some(link) = link else {
+            eprintln!(
+                "xshell: host {}: ignored an update request that did not come from this machine's own Daemon",
+                sh.id
+            );
+            return;
+        };
+        sh.dispatch_owner(&link, push);
+    }
+
     fn term_exit(&self, t: Uuid, code: i32) {
         let Some(sh) = self.sh.upgrade() else { return };
         let st = sh.lock();
@@ -1061,6 +1328,7 @@ impl LinkEvents for LinkObs {
             return;
         }
         st.link_closed = true;
+        st.owner_pending.clear();
         st.close_reason = Some(why);
         sh.set_link(&mut st, None);
         sh.cv.notify_all();
@@ -1354,8 +1622,17 @@ impl HostHandle {
             mc,
             generation,
         );
+        let sh = Arc::new(sh);
+        let weak = Arc::downgrade(&sh);
+        let handle = sh.mc.build_targets.register(Box::new(move || {
+            if let Some(sh) = weak.upgrade() {
+                let mut st = sh.lock();
+                sh.publish(&mut st);
+            }
+        }));
+        *sh.republish.lock().unwrap() = Some(handle);
         Self {
-            sh: Arc::new(sh),
+            sh,
             identity_access: None,
             generation_access: None,
             run: Mutex::new(None),
@@ -2316,7 +2593,7 @@ impl HostHandle {
         );
     }
 
-    /// "Upgrade now" and "Replace with this Desktop's build" (ADR-0003, #49). First, while
+    /// "Upgrade now" to this Desktop's version (ADR-0003, #49, D21). First, while
     /// the old Daemon still runs, this Desktop's build is installed (its identity checked)
     /// and recorded as the Host's `selected` build, so a refusal touches no Terminal. Then:
     /// connected, `daemon.upgrade`, and the supervisor waits for the old Daemon to close the
@@ -2350,8 +2627,10 @@ impl HostHandle {
             w(Err(error));
             return;
         }
-        // A Ring Host is updated over its link: no SSH, no configured route (S4).
-        if self.sh.relay.is_some() && !mode_switch {
+        // A Ring Host is updated over its link: no SSH, no configured route (S4); so is a
+        // Windows machine whose owning Desktop updates it, on any route (slice 5).
+        let owner = crate::status::owner_updatable(&self.sh.lock().status.daemon_capabilities);
+        if (self.sh.relay.is_some() || owner) && !mode_switch {
             return self.upgrade_ring(target, public, w);
         }
         let once = Once::new(w);
@@ -2430,9 +2709,7 @@ impl HostHandle {
             if !(mode_switch && st.cfg.id == crate::LOCAL_HOST_ID)
                 && !crate::version::update_eligible(
                     &self.sh.mc.desktop_version,
-                    self.sh.mc.desktop_build.as_ref(),
                     st.status.daemon_version.as_deref().unwrap_or(""),
-                    st.status.daemon_build.as_ref(),
                 )
             {
                 return Err(HostError::new(
@@ -2480,6 +2757,7 @@ impl HostHandle {
             st.upgrading = true;
             st.upgrade_expect = false;
             st.upgrade_identity = None;
+            st.status.update_resolved_version = Some(self.sh.mc.desktop_version.clone());
             st.status.phase = Some(Phase::Preparing);
             st.status.last_error = None;
             st.status.error_hint = None;
@@ -2533,7 +2811,16 @@ impl HostHandle {
                     check_upgrade(&sh, op, gen, &cancel)?;
                     match stop {
                         Stop::Request(link) => {
-                            request_upgrade(&sh, &link, op, gen, windows, None, o.clone());
+                            request_upgrade(
+                                &sh,
+                                &link,
+                                op,
+                                gen,
+                                windows,
+                                None,
+                                Machine::default(),
+                                o.clone(),
+                            );
                             return Ok(());
                         }
                         Stop::Script => crate::supervisor::kill_daemon(
@@ -2618,11 +2905,12 @@ impl HostHandle {
         Ok(())
     }
 
-    /// Update a Ring Host over its link (S4; ADR-0019). A Host that updates itself from the
-    /// latest release (`daemon.update-latest`, D5) downloads and installs it; any other gets
-    /// this Desktop's build (`daemon.stage-*`). Then `daemon.upgrade-selected`: the Daemon
-    /// re-executes itself into it and comes back on the same link route. Never touches a
-    /// configured route.
+    /// Update a Ring Host over its link (S4; ADR-0019, ADR-0022). Only a Host that updates
+    /// itself from a release (`daemon.update-latest`, D5) is updated: it downloads, verifies
+    /// and installs the offered release of the named channel; when it cannot reach the
+    /// release server this Desktop sends it the signed build (D13). Then
+    /// `daemon.upgrade-selected`: the Daemon re-executes itself into it and comes back on
+    /// the same link route. Never touches a configured route.
     fn upgrade_ring(&self, target: Option<UpdateTarget>, public: bool, w: Waiter) {
         let once = Once::new(w);
         let reservation = (|| {
@@ -2634,8 +2922,11 @@ impl HostHandle {
             {
                 return Err(HostError::invalid(reason.message()));
             }
+            // Slice 5: a Windows machine whose owning Desktop updates it.
+            let owner = crate::status::owner_updatable(&st.status.daemon_capabilities);
             if st.status.route_update_unavailable.is_some()
                 || (!st.status.daemon_capabilities.is_empty()
+                    && !owner
                     && !st
                         .status
                         .daemon_capabilities
@@ -2663,57 +2954,69 @@ impl HostHandle {
             let (link, _) = self
                 .usable_link(&st)
                 .map_err(|_| HostError::offline(ring_offline(&name)))?;
-            if !st
-                .status
-                .daemon_capabilities
-                .iter()
-                .any(|c| c == xshell_protocol::cap::DAEMON_STAGE)
+            if !owner
+                && !st
+                    .status
+                    .daemon_capabilities
+                    .iter()
+                    .any(|c| c == xshell_protocol::cap::DAEMON_STAGE)
             {
                 return Err(HostError::invalid(ring_update_unsupported(&name)));
             }
             let daemon_version = st.status.daemon_version.clone().unwrap_or_default();
-            let latest = self.sh.mc.latest();
-            // The source the offer named (`Shared::publish`): the release when it is
-            // newer and not withdrawn (the Host already answered "current" for this latest
-            // value); otherwise nothing for a Linux Host, this Desktop's build for a
-            // Windows one (rjw.9 D5).
-            let source = crate::version::ring_update_source(
-                st.release_updates,
-                st.release_updates && st.status.os.as_deref() == Some("windows"),
-                latest.as_ref(),
-                st.release_updates
-                    && crate::version::release_withdrawn(
-                        st.release_current.as_ref(),
-                        latest.as_ref(),
-                        &daemon_version,
-                    ),
-                &daemon_version,
-            );
-            let build =
-                if source.is_none() {
-                    return Err(HostError::new(
-                        crate::HostErrorCode::Invalid,
-                        "this Host does not need an update",
-                    ));
-                } else if source == Some(crate::status::UpdateSource::Release) {
-                    st.release_asked = latest.zip(Some(daemon_version.clone()));
-                    None
-                } else {
-                    if !crate::version::update_eligible(
-                        &self.sh.mc.desktop_version,
-                        self.sh.mc.desktop_build.as_ref(),
-                        &daemon_version,
-                        st.status.daemon_build.as_ref(),
-                    ) {
-                        return Err(HostError::new(
-                            crate::HostErrorCode::Invalid,
-                            "this Host does not need this Desktop's build",
-                        ));
-                    }
-                    Some(self.sh.mc.desktop_build.clone().ok_or_else(|| {
-                        HostError::offline("this Desktop's exact build is unknown")
-                    })?)
-                };
+            // Only a Host that updates itself from a release is updated over the Ring
+            // (minimum 1.6.0-rjw.4); the offer it was shown (`Shared::publish`) is the
+            // release it is asked to install, unless withdrawn after a "current" answer.
+            let offer = if st.release_updates {
+                self.sh.release_offer(&st)
+            } else {
+                None
+            };
+            let Some(target) = offer.filter(|t| {
+                !crate::version::release_withdrawn(
+                    st.release_current.as_ref(),
+                    Some(&t.version),
+                    &daemon_version,
+                    st.status.installed_desktop_version.as_deref(),
+                )
+            }) else {
+                return Err(HostError::new(
+                    crate::HostErrorCode::Invalid,
+                    "this Host does not need an update",
+                ));
+            };
+            let has = |cap: &str| st.status.daemon_capabilities.iter().any(|c| c == cap);
+            // An older Daemon takes no channel: it installs the stable release.
+            let channel =
+                has(xshell_protocol::cap::DAEMON_UPDATE_CHANNEL).then_some(target.channel);
+            // Slice 4: with `daemon.update-machine` on both sides the Host also updates the
+            // xshell app registered there, and that app follows this Desktop's channel.
+            let machine = has(xshell_protocol::cap::DAEMON_UPDATE_MACHINE)
+                && xshell_protocol::CAPABILITIES
+                    .contains(&xshell_protocol::cap::DAEMON_UPDATE_MACHINE);
+            let latest = self.sh.mc.latest_releases();
+            st.machine_asked = Some(if owner {
+                // Slice 5: one installer, and the machine adopts the channel only once it
+                // installed (the owning Desktop's pending record).
+                MachineAsk {
+                    daemon: None,
+                    desktop: latest.windows(target.channel).cloned(),
+                    adopt: Some(target.channel),
+                }
+            } else {
+                MachineAsk {
+                    daemon: target.daemon.clone(),
+                    desktop: target
+                        .desktop
+                        .as_ref()
+                        .and_then(|_| latest.desktop(target.channel).cloned()),
+                    adopt: machine.then_some(latest.channel),
+                }
+            });
+            let channel = if owner { Some(target.channel) } else { channel };
+            let version = target.version;
+            st.status.update_resolved_version = Some(version.to_string());
+            st.release_asked = Some((version, daemon_version.clone()));
             let gen = st.gen;
             let op = st.next_epoch();
             st.upgrade_operation = Some(op);
@@ -2721,77 +3024,44 @@ impl HostHandle {
             st.upgrade_expect = false;
             st.upgrade_identity = None;
             // A release update records its install directory once the Host answers.
-            st.ring_update = build.as_ref().map(|b| {
-                (
-                    xshell_protocol::build::install_dir_name(&self.sh.mc.desktop_version, Some(b)),
-                    Instant::now(),
-                )
-            });
+            st.ring_update = None;
             st.status.phase = Some(Phase::Preparing);
             st.status.last_error = None;
             st.status.error_hint = None;
             self.sh.publish(&mut st);
-            Ok((link, gen, op, build, name))
+            Ok((link, gen, op, channel, machine, name, owner))
         })();
-        let (link, gen, op, build, name) = match reservation {
+        let (link, gen, op, channel, machine, name, owner) = match reservation {
             Ok(r) => r,
             Err(e) => return once.call(Err(e)),
         };
         let sh = self.sh.clone();
         let o = once.clone();
         let cancel = self.cancel_token();
-        let Some(build) = build else {
-            let spawned = std::thread::Builder::new()
-                .name("host-release-upgrade".into())
-                .spawn(move || {
-                    let failure =
-                        match upgrade_from_release(&sh, &link, op, gen, &name, &cancel, &o) {
-                            Ok(false) => return,
-                            Ok(true) => return wait_upgrade_completion(&sh, op, &cancel),
-                            Err(f) => f,
-                        };
-                    // The Host cannot get the release by itself: send it this Desktop's build
-                    // when that is newer than what it runs (never a downgrade, never another
-                    // build of the same version).
-                    let own = failure
-                        .desktop_may_send
-                        .then(|| desktop_build_for(&sh, op))
-                        .flatten();
-                    let result = match own {
-                        Some(build) => {
-                            eprintln!("xshell: host {name}: sending this Desktop's build instead");
-                            // This Desktop has no build for that machine: the release
-                            // failure is the news, not "cannot update this type of machine".
-                            send_desktop_build(&sh, &link, op, gen, &name, &build, &cancel, &o)
-                                .map_err(|e| {
-                                    if e.message == RING_NO_BUILD {
-                                        failure.error.clone()
-                                    } else {
-                                        e
-                                    }
-                                })
-                        }
-                        None => Err(failure.error),
-                    };
-                    match result {
-                        Err(e) => {
-                            finish_upgrade(&sh, op, Some(&e));
-                            o.call(Err(e));
-                        }
-                        Ok(()) => wait_upgrade_completion(&sh, op, &cancel),
-                    }
-                });
-            if spawned.is_err() {
-                let e = HostError::offline("cannot start the upgrade");
-                finish_upgrade(&self.sh, op, Some(&e));
-                once.call(Err(e));
-            }
-            return;
-        };
         let spawned = std::thread::Builder::new()
-            .name("host-ring-upgrade".into())
+            .name("host-release-upgrade".into())
             .spawn(move || {
-                match send_desktop_build(&sh, &link, op, gen, &name, &build, &cancel, &o) {
+                if owner {
+                    owner_upgrade(&sh, &link, op, gen, &name, channel, &cancel, &o);
+                    return wait_upgrade_completion(&sh, op, &cancel);
+                }
+                let failure = match upgrade_from_release(
+                    &sh, &link, op, gen, &name, channel, machine, &cancel, &o,
+                ) {
+                    Ok(false) => return,
+                    Ok(true) => return wait_upgrade_completion(&sh, op, &cancel),
+                    Err(f) => f,
+                };
+                // D13: the Host cannot reach the release server. This Desktop downloads the
+                // signed release build for it and sends it over the link; the Host verifies
+                // it again. Never for "no build" or a build that failed its checks.
+                let result = if failure.fetch_here {
+                    eprintln!("xshell: host {name}: sending the release build from this Desktop");
+                    send_release_build(&sh, &link, op, gen, &name, &cancel, &o)
+                } else {
+                    Err(failure.error)
+                };
+                match result {
                     Err(e) => {
                         finish_upgrade(&sh, op, Some(&e));
                         o.call(Err(e));
@@ -2883,62 +3153,147 @@ fn check_upgrade(sh: &Shared, op: u64, gen: u64, cancel: &CancelToken) -> Result
     }
 }
 
-/// This Desktop's build, when the Host of the release update `op` runs an older version
-/// (semver precedence) and so may take it instead of the release it could not get. Records
-/// the build's install directory as the update the Host is expected back on.
-fn desktop_build_for(sh: &Shared, op: u64) -> Option<xshell_protocol::build::BuildId> {
-    let mut st = sh.lock();
-    if st.upgrade_operation != Some(op) {
-        return None;
-    }
-    let build = sh.mc.desktop_build.clone()?;
-    let daemon = semver::Version::parse(st.status.daemon_version.as_deref()?).ok()?;
-    let desktop = semver::Version::parse(&sh.mc.desktop_version).ok()?;
-    if daemon.cmp_precedence(&desktop) != std::cmp::Ordering::Less {
-        return None;
-    }
-    st.release_asked = None;
-    st.upgrade_identity = None;
-    st.ring_update = Some((
-        xshell_protocol::build::install_dir_name(&sh.mc.desktop_version, Some(&build)),
-        Instant::now(),
-    ));
-    Some(build)
-}
-
-/// Send this Desktop's build over the link (`daemon.stage-*`, phase `installing`), then ask
-/// the Host to restart into it (`daemon.upgrade-selected`).
-#[allow(clippy::too_many_arguments)]
-fn send_desktop_build(
+/// D13: the Ring Host of release update `op` cannot reach the release server. Download what
+/// it was asked to install for its machine type (`daemon.update-info`) from this Desktop's
+/// release source and verify all of it before anything is sent (signature, checksum, stamp;
+/// for the xshell app the signature, the version it names and the AppImage format; the Host
+/// checks again). Then send the xshell app build first, then the Daemon build, with their
+/// signatures (`daemon.stage-*`, phase `installing`), and ask the Host to restart into them
+/// (`daemon.upgrade-selected`), or, when only its xshell app is updated, to replace it
+/// (`daemon.desktop-apply`). A dev build without a Daemon build for that machine type falls
+/// back to the stable release when that is newer than the Host, as the Host itself would
+/// (amendment 13); the version actually sent is the one the Host must come back on.
+fn send_release_build(
     sh: &Arc<Shared>,
     link: &Arc<Link>,
     op: u64,
     gen: u64,
     name: &str,
-    build: &xshell_protocol::build::BuildId,
     cancel: &CancelToken,
     once: &Arc<Once<Reply>>,
 ) -> Result<(), HostError> {
     check_upgrade(sh, op, gen, cancel)?;
+    let (daemon, ask) = {
+        let st = sh.lock();
+        let (Some((_, d)), Some(ask)) = (st.release_asked.clone(), st.machine_asked.clone()) else {
+            return Err(HostError::offline(release_download_failed(name)));
+        };
+        (d, ask)
+    };
+    let between = || check_upgrade(sh, op, gen, cancel);
+    let info = crate::stage::update_info(link).map_err(|e| {
+        eprintln!("xshell: host {name}: update-info: {}", e.message);
+        HostError::offline(ring_offline(name))
+    })?;
+    between()?;
+    let failed = |e: &dyn std::fmt::Display| {
+        eprintln!("xshell: host {name}: cannot download the release here: {e}");
+        HostError::offline(release_download_failed(name))
+    };
+    // The xshell app first (slice 4): a Host that cannot take it gets nothing.
+    let desktop = match &ask.desktop {
+        None => None,
+        Some(_) if info.desktop_max_bytes.is_none() => {
+            eprintln!("xshell: host {name}: it cannot receive the xshell app build");
+            return Err(HostError::offline(desktop_no_room(name)));
+        }
+        Some(release) => {
+            let download = match sh.mc.releases.fetch_desktop(release, cancel) {
+                Err(crate::release::ReleaseFetchError::NotFound(e)) => {
+                    eprintln!("xshell: host {name}: the xshell app build is missing: {e}");
+                    return Err(HostError::offline(RING_NO_BUILD));
+                }
+                r => r.map_err(|e| failed(&e))?,
+            };
+            between()?;
+            let signed = crate::release::verify_desktop(&sh.mc.update_key, release, download)
+                .map_err(|e| {
+                    eprintln!(
+                        "xshell: host {name}: the downloaded xshell app failed verification: {e}"
+                    );
+                    HostError::offline(desktop_bad(name))
+                })?;
+            Some(signed)
+        }
+    };
+    let signed = match &ask.daemon {
+        None => None,
+        Some(asked) => {
+            let mut version = asked.clone();
+            let download = match sh.mc.releases.fetch(&version, &info.target, cancel) {
+                Err(crate::release::ReleaseFetchError::NotFound(e))
+                    if xshell_release::is_dev_version(&version) =>
+                {
+                    let stable = sh
+                        .mc
+                        .latest_releases()
+                        .stable
+                        .filter(|s| crate::version::release_outdated(Some(s), &daemon));
+                    match stable {
+                        Some(s) => {
+                            eprintln!(
+                                "xshell: host {name}: {version} has no build for {}: {e}; sending {s}",
+                                info.target
+                            );
+                            version = s;
+                            sh.mc
+                                .releases
+                                .fetch(&version, &info.target, cancel)
+                                .map_err(|e| failed(&e))?
+                        }
+                        None => return Err(HostError::offline(RING_NO_BUILD)),
+                    }
+                }
+                Err(crate::release::ReleaseFetchError::NotFound(e)) => {
+                    eprintln!("xshell: host {name}: no build for {}: {e}", info.target);
+                    return Err(HostError::offline(RING_NO_BUILD));
+                }
+                r => r.map_err(|e| failed(&e))?,
+            };
+            between()?;
+            let signed = crate::release::verify_download(&sh.mc.update_key, &version, download)
+                .map_err(|e| {
+                    eprintln!(
+                        "xshell: host {name}: the downloaded release failed verification: {e}"
+                    );
+                    HostError::offline(release_bad(name))
+                })?;
+            Some(signed)
+        }
+    };
+    if desktop.is_none() && signed.is_none() {
+        return Err(HostError::offline(release_download_failed(name)));
+    }
     {
         let mut st = sh.lock();
         if st.upgrade_operation == Some(op) {
             st.status.phase = Some(Phase::Installing);
+            st.release_asked = None;
             sh.publish(&mut st);
         }
     }
-    crate::stage::stage_over_link(
-        link,
-        &*sh.mc.binaries,
-        &sh.mc.desktop_version,
-        build,
-        cancel,
-        &|| check_upgrade(sh, op, gen, cancel),
-    )
-    .map_err(|e| match e {
+    let staged = |e: crate::stage::StageError, bad: &str| match e {
         crate::stage::StageError::NoBuild { target, detail } => {
-            eprintln!("xshell: host {name}: no build for {target}: {detail}");
-            HostError::offline(RING_NO_BUILD)
+            eprintln!("xshell: host {name}: cannot send the build for {target}: {detail}");
+            HostError::offline(if bad == "desktop" {
+                desktop_no_room(name)
+            } else {
+                RING_NO_BUILD.to_string()
+            })
+        }
+        // The Host refused the build: it failed the Host's own checks.
+        crate::stage::StageError::Failed(e) if e.code == HostErrorCode::Remote => {
+            eprintln!(
+                "xshell: host {name}: the Host refused the {bad} build: {}",
+                e.message
+            );
+            desktop_failure(name, &e).unwrap_or_else(|| {
+                HostError::offline(if bad == "desktop" {
+                    desktop_bad(name)
+                } else {
+                    release_bad(name)
+                })
+            })
         }
         // The transfer itself was lost (the link or the Relay dropped it, or it timed
         // out): say so in approved words, never "hasn't reconnected".
@@ -2952,37 +3307,141 @@ fn send_desktop_build(
             HostError::offline(ring_offline(name))
         }
         crate::stage::StageError::Failed(e) => e,
-    })?;
-    check_upgrade(sh, op, gen, cancel)?;
+    };
+    if let Some(d) = &desktop {
+        crate::stage::stage_desktop_over_link(link, &info, d, &between)
+            .map_err(|e| staged(e, "desktop"))?;
+    }
+    let dir = match &signed {
+        Some(b) => Some(
+            crate::stage::stage_over_link(link, &info, b, &between)
+                .map_err(|e| staged(e, "Daemon"))?,
+        ),
+        None => None,
+    };
+    let desktop_version = desktop.map(|d| d.version);
+    let adopt = ask.adopt.map(|c| c.as_str().to_string());
+    let Some((signed, dir)) = signed.zip(dir) else {
+        // Only the xshell app: replaced without a Daemon update.
+        let version = desktop_version.expect("a part was sent");
+        apply_desktop(sh, link, op, gen, name, version, adopt, cancel, once);
+        return Ok(());
+    };
+    {
+        let mut st = sh.lock();
+        if cancel.is_cancelled() || st.upgrade_operation != Some(op) || st.gen != gen {
+            return Err(HostError::offline(
+                "the Host update was cancelled or its connection changed",
+            ));
+        }
+        st.upgrade_identity = Some((signed.version.clone(), Some(signed.build.clone())));
+        st.status.update_resolved_version = Some(signed.version.clone());
+        st.ring_update = Some((dir, Instant::now()));
+        st.status.phase = Some(Phase::Preparing);
+        sh.publish(&mut st);
+    }
+    request_upgrade(
+        sh,
+        link,
+        op,
+        gen,
+        true,
+        Some((signed.version, signed.build)),
+        Machine {
+            desktop: desktop_version,
+            channel: adopt,
+        },
+        once.clone(),
+    );
+    Ok(())
+}
+
+/// Slice 4: the Ring Host's Daemon is current and only its xshell app is updated, to
+/// `version` prepared there (`daemon.desktop-apply`). The Host replaces the app and
+/// restarts it; the operation ends with its answer (no Daemon restart). The new app version
+/// arrives as `daemon.desktop`.
+#[allow(clippy::too_many_arguments)]
+fn apply_desktop(
+    sh: &Arc<Shared>,
+    link: &Arc<Link>,
+    op: u64,
+    gen: u64,
+    name: &str,
+    version: String,
+    channel: Option<String>,
+    cancel: &CancelToken,
+    once: &Arc<Once<Reply>>,
+) {
+    if let Err(e) = check_upgrade(sh, op, gen, cancel) {
+        finish_upgrade(sh, op, Some(&e));
+        return once.call(Err(e));
+    }
     {
         let mut st = sh.lock();
         if st.upgrade_operation == Some(op) {
-            st.status.phase = Some(Phase::Preparing);
+            st.status.update_resolved_version = Some(version.clone());
             sh.publish(&mut st);
         }
     }
-    request_upgrade(sh, link, op, gen, true, None, once.clone());
-    Ok(())
+    let weak = Arc::downgrade(sh);
+    let o = once.clone();
+    let name = name.to_string();
+    let w: Waiter = Box::new(move |r| {
+        let r = r.map_err(|e| {
+            eprintln!(
+                "xshell: host {name}: replacing the xshell app failed: {}",
+                e.message
+            );
+            desktop_failure(&name, &e).unwrap_or_else(|| {
+                if matches!(e.code, HostErrorCode::Offline | HostErrorCode::Timeout) {
+                    HostError::offline(ring_offline(&name))
+                } else {
+                    HostError::offline(desktop_bad(&name))
+                }
+            })
+        });
+        if let Some(sh) = weak.upgrade() {
+            finish_upgrade(&sh, op, r.as_ref().err());
+        }
+        o.call(r);
+    });
+    if let Err(e) = link.request(
+        ClientMsg::DaemonDesktopApply { version, channel },
+        sh.mc.term_timeout,
+        w,
+    ) {
+        finish_upgrade(sh, op, Some(&e));
+        once.call(Err(e));
+    }
 }
 
 /// D5: the Ring Host downloads and installs the latest release (`daemon.update-latest`,
 /// phase `preparing`), then restarts into it like any Ring update, expected back on the
-/// version and build it answered. `Ok(false)`: it was current already, and the operation is
-/// finished without a restart or an error; `Ok(true)`: the restart was requested.
+/// version and build it answered. With `machine` (slice 4) it also prepares the xshell app
+/// registered there, which the restart then replaces too; when its Daemon is current and
+/// only the app was prepared, the app is replaced without a Daemon restart
+/// ([`apply_desktop`]). `Ok(false)`: the operation is finished (current already, or the app
+/// replaced) without a Daemon restart; `Ok(true)`: the restart was requested.
+#[allow(clippy::too_many_arguments)]
 fn upgrade_from_release(
     sh: &Arc<Shared>,
     link: &Arc<Link>,
     op: u64,
     gen: u64,
     name: &str,
+    channel: Option<crate::release::Channel>,
+    machine: bool,
     cancel: &CancelToken,
     once: &Arc<Once<Reply>>,
 ) -> Result<bool, ReleaseFailure> {
     check_upgrade(sh, op, gen, cancel).map_err(ReleaseFailure::plain)?;
     let (tx, rx) = std::sync::mpsc::channel();
     link.request(
-        ClientMsg::DaemonUpdateLatest,
-        UPDATE_LATEST_WAIT,
+        ClientMsg::DaemonUpdateLatest {
+            channel: channel.map(|c| c.as_str().to_string()),
+            machine,
+        },
+        update_latest_wait(machine),
         Box::new(move |r| {
             let _ = tx.send(r);
         }),
@@ -3004,6 +3463,17 @@ fn upgrade_from_release(
     };
     let answer = serde_json::from_value::<xshell_protocol::msg::UpdateLatest>(answer)
         .map_err(|e| release_failure(name, HostError::new(HostErrorCode::Remote, e.to_string())))?;
+    let adopt = {
+        let st = sh.lock();
+        st.machine_asked
+            .as_ref()
+            .and_then(|a| a.adopt)
+            .map(|c| c.as_str().to_string())
+    };
+    if let (true, Some(desktop)) = (answer.current, answer.desktop.clone()) {
+        apply_desktop(sh, link, op, gen, name, desktop, adopt, cancel, once);
+        return Ok(false);
+    }
     if answer.current {
         // Nothing newer for this Host after all (this Desktop's latest value is ahead of
         // what the release server gave it): withdraw the release this update was asked
@@ -3013,8 +3483,10 @@ fn upgrade_from_release(
             let mut st = sh.lock();
             if st.upgrade_operation == Some(op) {
                 let asked = st.release_asked.take();
-                st.release_current =
-                    asked.filter(|(_, v)| st.status.daemon_version.as_deref() == Some(v.as_str()));
+                let desktop = st.status.installed_desktop_version.clone();
+                st.release_current = asked
+                    .filter(|(_, v)| st.status.daemon_version.as_deref() == Some(v.as_str()))
+                    .map(|(l, v)| (l, v, desktop));
             }
         }
         finish_upgrade(sh, op, None);
@@ -3038,7 +3510,8 @@ fn upgrade_from_release(
                 "the Host update was cancelled or its connection changed",
             )));
         }
-        st.upgrade_identity = Some((answer.version.clone(), build.clone()));
+        st.upgrade_identity = Some((answer.version.clone(), Some(build.clone())));
+        st.status.update_resolved_version = Some(answer.version.clone());
         // A reconnect of another build then asks whether this update was rolled back.
         st.ring_update = Some((dir, Instant::now()));
     }
@@ -3049,9 +3522,300 @@ fn upgrade_from_release(
         gen,
         true,
         Some((answer.version, build)),
+        // The machine follows this Desktop's channel (`update.channel.description`),
+        // whether or not its app was part of this update.
+        Machine {
+            channel: adopt,
+            desktop: answer.desktop,
+        },
         once.clone(),
     );
     Ok(true)
+}
+
+/// The xshell app on a Windows machine is not ready to take an update (copy
+/// `update.ownerUnavailable`, slice 5).
+pub fn owner_unavailable(name: &str) -> String {
+    format!(
+        "{MARK_OWNER_UNAVAILABLE}: The xshell app on {name} is still starting and cannot take the update yet. Try again in a moment."
+    )
+}
+
+/// How long an owner `daemon.update-latest` may take: the owning Desktop downloads the
+/// installer within the Daemon's wait (slice 5).
+/// At most this many owner updates are held for a link not adopted yet (the Daemon sends one
+/// at a time; the bound only keeps a misbehaving peer from growing the buffer).
+const OWNER_PENDING_MAX: usize = 4;
+
+fn owner_update_wait() -> Duration {
+    Duration::from_secs(xshell_protocol::msg::OWNER_UPDATE_WAIT_SECS + 60)
+}
+
+/// A refusal of an owner update, in approved words (slice 5); `None`: not one of its own.
+fn owner_failure(name: &str, e: &HostError) -> Option<HostError> {
+    if e.code != HostErrorCode::Remote {
+        return None;
+    }
+    let m = e.message.as_str();
+    if m.starts_with(xshell_protocol::msg::OWNER_UPDATE_UNAVAILABLE) {
+        Some(HostError::new(HostErrorCode::Busy, owner_unavailable(name)))
+    } else if m.starts_with(xshell_protocol::msg::OWNER_UPDATE_UNKNOWN) {
+        Some(HostError::offline(release_download_failed(name)))
+    } else {
+        desktop_failure(name, e)
+    }
+}
+
+/// Slice 5: update a Windows machine whose owning Desktop updates it (`--owner-updates`).
+/// Its Daemon asks that Desktop to download and verify its channel's installer
+/// (`daemon.update-latest`, answered with an `owner` [`xshell_protocol::msg::UpdateLatest`]);
+/// when the machine cannot reach the release server, this Desktop downloads the installer,
+/// verifies it and stages it (`windows-installer`, D13). Then `daemon.update-commit`: the
+/// Desktop there installs and restarts, and the machine is expected back on the version
+/// alone (an installer has no readable build stamp).
+#[allow(clippy::too_many_arguments)]
+fn owner_upgrade(
+    sh: &Arc<Shared>,
+    link: &Arc<Link>,
+    op: u64,
+    gen: u64,
+    name: &str,
+    channel: Option<crate::release::Channel>,
+    cancel: &CancelToken,
+    once: &Arc<Once<Reply>>,
+) {
+    let fail = |e: HostError| {
+        finish_upgrade(sh, op, Some(&e));
+        once.call(Err(e));
+    };
+    if let Err(e) = check_upgrade(sh, op, gen, cancel) {
+        return fail(e);
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let asked = link.request(
+        ClientMsg::DaemonUpdateLatest {
+            channel: channel.map(|c| c.as_str().to_string()),
+            machine: true,
+        },
+        owner_update_wait(),
+        Box::new(move |r| {
+            let _ = tx.send(r);
+        }),
+    );
+    if let Err(e) = asked {
+        return fail(release_failure(name, e).error);
+    }
+    let answer = loop {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(r) => break r,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if let Err(e) = check_upgrade(sh, op, gen, cancel) {
+                    return fail(e);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return fail(HostError::offline(ring_offline(name)));
+            }
+        }
+    };
+    let answer = match answer {
+        Ok(v) => v,
+        Err(e) => {
+            if let Some(mapped) = owner_failure(name, &e) {
+                eprintln!("xshell: host {name}: owner update refused: {}", e.message);
+                return fail(mapped);
+            }
+            let failure = release_failure(name, e);
+            if !failure.fetch_here {
+                return fail(failure.error);
+            }
+            // D13: this Desktop downloads the installer and sends it.
+            eprintln!("xshell: host {name}: sending the xshell installer from this Desktop");
+            match send_owner_installer(sh, link, op, gen, name, cancel) {
+                Ok((op_id, version)) => {
+                    return owner_commit(sh, link, op, gen, name, op_id, version, once)
+                }
+                Err(e) => return fail(e),
+            }
+        }
+    };
+    let answer = match serde_json::from_value::<xshell_protocol::msg::UpdateLatest>(answer) {
+        Ok(a) if a.owner => a,
+        Ok(_) => return fail(HostError::offline(release_download_failed(name))),
+        Err(e) => return fail(HostError::new(HostErrorCode::Remote, e.to_string())),
+    };
+    if answer.current {
+        // Nothing newer for this machine after all: withdraw the offer as for a Ring Host.
+        {
+            let mut st = sh.lock();
+            if st.upgrade_operation == Some(op) {
+                let asked = st.release_asked.take();
+                let desktop = st.status.installed_desktop_version.clone();
+                st.release_current = asked
+                    .filter(|(_, v)| st.status.daemon_version.as_deref() == Some(v.as_str()))
+                    .map(|(l, v)| (l, v, desktop));
+            }
+        }
+        finish_upgrade(sh, op, None);
+        return once.call(Ok(Value::Null));
+    }
+    let Some(op_id) = answer.op else {
+        return fail(HostError::new(
+            HostErrorCode::Remote,
+            "an owner answer without an operation",
+        ));
+    };
+    owner_commit(sh, link, op, gen, name, op_id, answer.version, once)
+}
+
+/// D13 for a Windows machine (slice 5): the installer its channel announces, downloaded,
+/// verified (signature, the version it names, a Windows program) and staged for its owning
+/// Desktop. Returns the owner operation and the version.
+fn send_owner_installer(
+    sh: &Arc<Shared>,
+    link: &Arc<Link>,
+    op: u64,
+    gen: u64,
+    name: &str,
+    cancel: &CancelToken,
+) -> Result<(uuid::Uuid, String), HostError> {
+    check_upgrade(sh, op, gen, cancel)?;
+    let ask = sh
+        .lock()
+        .machine_asked
+        .clone()
+        .ok_or_else(|| HostError::offline(release_download_failed(name)))?;
+    let Some(release) = ask.desktop else {
+        return Err(HostError::offline(RING_NO_BUILD));
+    };
+    let between = || check_upgrade(sh, op, gen, cancel);
+    let info = crate::stage::update_info(link).map_err(|e| {
+        eprintln!("xshell: host {name}: update-info: {}", e.message);
+        HostError::offline(ring_offline(name))
+    })?;
+    between()?;
+    let download = match sh.mc.releases.fetch_desktop(&release, cancel) {
+        Err(crate::release::ReleaseFetchError::NotFound(e)) => {
+            eprintln!("xshell: host {name}: the xshell installer is missing: {e}");
+            return Err(HostError::offline(RING_NO_BUILD));
+        }
+        Err(e) => {
+            eprintln!("xshell: host {name}: cannot download the installer here: {e}");
+            return Err(HostError::offline(release_download_failed(name)));
+        }
+        Ok(d) => d,
+    };
+    between()?;
+    // Nothing that fails here is ever sent.
+    let signed =
+        crate::release::verify_installer(&sh.mc.update_key, &release, download).map_err(|e| {
+            eprintln!("xshell: host {name}: the downloaded installer failed verification: {e}");
+            HostError::offline(desktop_bad(name))
+        })?;
+    {
+        let mut st = sh.lock();
+        if st.upgrade_operation == Some(op) {
+            st.status.phase = Some(Phase::Installing);
+            st.release_asked = None;
+            sh.publish(&mut st);
+        }
+    }
+    let channel = ask.adopt.map(|c| c.as_str().to_string());
+    let op_id = crate::stage::stage_installer_over_link(link, &info, &signed, channel, &between)
+        .map_err(|e| match e {
+            crate::stage::StageError::NoBuild { target, detail } => {
+                eprintln!("xshell: host {name}: cannot send the installer to {target}: {detail}");
+                HostError::offline(desktop_no_room(name))
+            }
+            crate::stage::StageError::Failed(e) => {
+                eprintln!(
+                    "xshell: host {name}: the installer was refused: {}",
+                    e.message
+                );
+                owner_failure(name, &e).unwrap_or_else(|| {
+                    if matches!(e.code, HostErrorCode::Offline | HostErrorCode::Timeout) {
+                        HostError::offline(ring_offline(name))
+                    } else if e.code == HostErrorCode::Remote {
+                        HostError::offline(desktop_bad(name))
+                    } else {
+                        e
+                    }
+                })
+            }
+        })?;
+    Ok((op_id, signed.version))
+}
+
+/// Slice 5: install owner operation `op_id` (`daemon.update-commit`); the machine restarts
+/// and the supervisor waits for a link whose hello names `version`.
+#[allow(clippy::too_many_arguments)]
+fn owner_commit(
+    sh: &Arc<Shared>,
+    link: &Arc<Link>,
+    op: u64,
+    gen: u64,
+    name: &str,
+    op_id: uuid::Uuid,
+    version: String,
+    once: &Arc<Once<Reply>>,
+) {
+    {
+        let mut st = sh.lock();
+        if st.upgrade_operation != Some(op) || st.gen != gen {
+            drop(st);
+            let e = HostError::offline("the Host update was cancelled or its connection changed");
+            finish_upgrade(sh, op, Some(&e));
+            return once.call(Err(e));
+        }
+        st.upgrade_identity = Some((version.clone(), None));
+        st.status.update_resolved_version = Some(version.clone());
+        st.status.phase = Some(Phase::Preparing);
+        sh.publish(&mut st);
+    }
+    let weak = Arc::downgrade(sh);
+    let o = once.clone();
+    let name = name.to_string();
+    let w: Waiter = Box::new(move |r| {
+        // As for `daemon.upgrade-selected`: a link lost after the commit was sent counts as
+        // accepted; the machine coming back (or not) on `version` decides.
+        let r = if r.as_ref().err().is_some_and(link_lost) {
+            Ok(Value::Null)
+        } else {
+            r
+        };
+        let r = r.map_err(|e| {
+            eprintln!("xshell: host {name}: update commit refused: {}", e.message);
+            owner_failure(&name, &e).unwrap_or_else(|| {
+                if update_busy(&e) || e.message.contains("busy") {
+                    HostError::new(HostErrorCode::Busy, ring_busy(&name))
+                } else if matches!(e.code, HostErrorCode::Offline | HostErrorCode::Timeout) {
+                    HostError::offline(ring_offline(&name))
+                } else {
+                    e
+                }
+            })
+        });
+        if let Some(sh) = weak.upgrade() {
+            match &r {
+                Ok(_) => accept_upgrade(&sh, op, gen, true),
+                Err(e) => finish_upgrade(&sh, op, Some(e)),
+            }
+        }
+        o.call(r);
+    });
+    if let Err(e) = link.request(
+        ClientMsg::DaemonUpdateCommit { op: op_id, version },
+        sh.mc.term_timeout,
+        w,
+    ) {
+        finish_upgrade(sh, op, Some(&e));
+        once.call(Err(e));
+    }
+}
+
+/// The link closed while a request waited for its answer (not a refusal, not a timeout).
+fn link_lost(e: &HostError) -> bool {
+    e.code == HostErrorCode::Offline && e.message.starts_with("connection lost")
 }
 
 fn finish_upgrade(sh: &Shared, op: u64, error: Option<&HostError>) {
@@ -3164,8 +3928,17 @@ pub(crate) fn accept_upgrade(sh: &Shared, op: u64, original_gen: u64, rpc: bool)
     sh.cv.notify_all();
 }
 
+/// The xshell app part of `daemon.upgrade-selected` (slice 4): the app version prepared on
+/// the Host, replaced together with the Daemon, and the channel it adopts.
+#[derive(Default)]
+struct Machine {
+    desktop: Option<String>,
+    channel: Option<String>,
+}
+
 /// `identity`: the installed build to select when it is not this Desktop's (a release the
-/// Host installed itself); used only with `selected`.
+/// Host installed itself); used only with `selected`, as is `machine`.
+#[allow(clippy::too_many_arguments)]
 fn request_upgrade(
     sh: &Arc<Shared>,
     link: &Arc<Link>,
@@ -3173,6 +3946,7 @@ fn request_upgrade(
     original_gen: u64,
     selected: bool,
     identity: Option<(String, xshell_protocol::build::BuildId)>,
+    machine: Machine,
     once: Arc<Once<Reply>>,
 ) {
     let msg = if selected {
@@ -3187,7 +3961,12 @@ fn request_upgrade(
                 (sh.mc.desktop_version.clone(), build)
             }
         };
-        ClientMsg::DaemonUpgradeSelected { version, build }
+        ClientMsg::DaemonUpgradeSelected {
+            version,
+            build,
+            desktop: machine.desktop,
+            channel: machine.channel,
+        }
     } else {
         ClientMsg::DaemonUpgrade
     };
@@ -3195,12 +3974,22 @@ fn request_upgrade(
     let o = once.clone();
     let w: Waiter = Box::new(move |r| {
         let mut r = r;
+        // The Daemon answers and then restarts; its goodbye can overtake the answer (over
+        // the Relay especially). A link lost after the request was sent therefore counts as
+        // accepted: what comes back (version and build) decides the outcome.
+        if r.as_ref().err().is_some_and(link_lost) {
+            eprintln!("xshell: the link closed before the update request was answered; waiting for the Host");
+            r = Ok(Value::Null);
+        }
         if let Some(sh) = weak.upgrade() {
-            // The Host is busy with another update (one still on trial): say so in the
-            // approved words, at once.
+            // The Host is busy with another update (one still on trial), or refused the
+            // xshell app part: say so in the approved words, at once.
             if let Err(e) = &r {
-                if update_busy(e) {
-                    let name = sh.lock().cfg.name.clone();
+                let name = sh.lock().cfg.name.clone();
+                if let Some(d) = desktop_failure(&name, e) {
+                    eprintln!("xshell: host {name}: update refused: {}", e.message);
+                    r = Err(d);
+                } else if update_busy(e) {
                     eprintln!("xshell: host {name}: update refused: {}", e.message);
                     r = Err(HostError::new(HostErrorCode::Busy, ring_busy(&name)));
                 }
@@ -3232,6 +4021,51 @@ fn request_upgrade(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// M3: every refusal of the xshell app part ends the update with the marker the
+    /// frontend turns into its approved words (`updateErrorLine`); "not older" is the
+    /// approved "already up to date" text. Also through the release-update mapping.
+    #[test]
+    fn desktop_part_refusals_carry_the_frontend_markers() {
+        use xshell_protocol::msg::{
+            OWNER_UPDATE_UNAVAILABLE, UPDATE_DESKTOP_BAD_BUILD, UPDATE_DESKTOP_BUSY,
+            UPDATE_DESKTOP_NONE, UPDATE_DESKTOP_NOT_NEWER, UPDATE_DESKTOP_NO_ROOM,
+        };
+        let remote = |m: &str| HostError::new(HostErrorCode::Remote, format!("{m}: detail"));
+        for (refusal, marker) in [
+            (UPDATE_DESKTOP_BAD_BUILD, Some(MARK_DESKTOP_BAD)),
+            (UPDATE_DESKTOP_BUSY, Some(MARK_DESKTOP_BUSY)),
+            (UPDATE_DESKTOP_NO_ROOM, Some(MARK_DESKTOP_NO_ROOM)),
+            (UPDATE_DESKTOP_NONE, Some(MARK_DESKTOP_CHANGED)),
+            (UPDATE_DESKTOP_NOT_NEWER, None),
+        ] {
+            let e = desktop_failure("b3", &remote(refusal)).expect(refusal);
+            let via = release_failure("b3", remote(refusal));
+            assert!(!via.fetch_here, "{refusal}");
+            assert_eq!(via.error.message, e.message, "{refusal}");
+            match marker {
+                Some(m) => assert!(e.message.starts_with(m), "{refusal}: {}", e.message),
+                None => assert_eq!(e.message, "b3 is already up to date."),
+            }
+        }
+        let e = owner_failure("w1", &remote(OWNER_UPDATE_UNAVAILABLE)).unwrap();
+        assert!(
+            e.message.starts_with(MARK_OWNER_UNAVAILABLE),
+            "{}",
+            e.message
+        );
+        // Not a Desktop-part refusal: no marker invented.
+        assert!(desktop_failure("b3", &remote("something else")).is_none());
+        assert!(desktop_failure("b3", &HostError::offline(UPDATE_DESKTOP_BUSY)).is_none());
+    }
+
+    /// Amendment 17: a machine update's request outlasts the Host's own deadlines (manifest
+    /// 2 min, app download 15 min, Daemon fetch 2 min, `xshelld::latest`).
+    #[test]
+    fn machine_update_wait_covers_the_app_download() {
+        assert_eq!(update_latest_wait(false), UPDATE_LATEST_WAIT);
+        assert!(update_latest_wait(true) > Duration::from_secs((2 + 15 + 2) * 60 + 120));
+    }
     use crate::link::testpeer::*;
     use crate::manager::tests::{test_config, NullObserver};
     use serde_json::json;
@@ -3356,6 +4190,7 @@ pub(crate) mod tests {
             version: "1.5.0".into(),
             capabilities: caps.clone(),
             build: None,
+            desktop: None,
         }));
         b.extend(terminals_frame(list));
         peer.write(&b);
@@ -3945,6 +4780,133 @@ pub(crate) mod tests {
         assert_eq!(back.expect("term.input")["data"], "next action");
     }
 
+    /// An observer that records owner updates and answers each Prepare with `current`.
+    #[derive(Default)]
+    struct OwnerRec(Mutex<Vec<String>>);
+    impl crate::Observer for OwnerRec {
+        fn status(&self, _: &HostStatus) {}
+        fn terminals(&self, _: &str, _: &[TerminalInfo]) {}
+        fn owner_update(&self, push: crate::link::OwnerPush, answer: crate::manager::OwnerAnswer) {
+            self.0.lock().unwrap().push(format!("{push:?}"));
+            if let crate::link::OwnerPush::Prepare { op, .. } = push {
+                answer(crate::manager::OwnerReply::Result {
+                    op,
+                    outcome: xshell_protocol::msg::OwnerOutcome::Current {
+                        version: "1.5.0".into(),
+                    },
+                });
+            }
+        }
+    }
+
+    /// A local link established (reader running) but not yet adopted, the Daemon's hello and
+    /// first list already read.
+    fn local_unadopted(sh: &Arc<Shared>) -> (Peer, Arc<Link>, u64) {
+        sh.local_host.store(true, Ordering::SeqCst);
+        let (io, mut peer) = pair();
+        let mut b = msg_frame(&ServerMsg::Hello(Hello {
+            protocol: ProtocolRange { min: 1, max: 1 },
+            version: "1.5.0".into(),
+            capabilities: vec![],
+            build: None,
+            desktop: None,
+        }));
+        b.extend(terminals_frame(vec![]));
+        peer.write(&b);
+        let gen = sh.begin_link(None);
+        let (link, _, _) = Link::establish_with(
+            io,
+            ProtocolRange { min: 1, max: 1 },
+            "1.5.0",
+            None,
+            sh.events(gen),
+            Duration::from_secs(5),
+            crate::link::LinkLimits::default(),
+        )
+        .unwrap();
+        assert!(sh.wait_first_list(gen, Duration::from_secs(5)));
+        peer.expect("hello");
+        (peer, link, gen)
+    }
+
+    fn wait_pending(sh: &Arc<Shared>, n: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while sh.lock().owner_pending.len() != n {
+            assert!(std::time::Instant::now() < deadline, "owner push not held");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Slice 5 (Sol): the Daemon marks the owner at the hello and may push a preparation
+    /// before the supervisor adopted the link. It is held, then delivered exactly once on
+    /// adoption, and its answer goes back to the Daemon.
+    #[test]
+    fn an_owner_push_before_adoption_is_delivered_once_after_it() {
+        let rec = Arc::new(OwnerRec::default());
+        let obs = rec.clone();
+        let sh = shared_with(move |mc| mc.observer = obs);
+        let (mut peer, link, gen) = local_unadopted(&sh);
+        let op = Uuid::new_v4();
+        peer.write(&msg_frame(&ServerMsg::DesktopUpdate {
+            op,
+            channel: "dev".into(),
+            staged: None,
+        }));
+        wait_pending(&sh, 1);
+        assert!(
+            rec.0.lock().unwrap().is_empty(),
+            "not delivered before adoption"
+        );
+        sh.adopt(gen, &link, |st| st.status.set_kind(StatusKind::Connected))
+            .expect("adopted");
+        assert_eq!(rec.0.lock().unwrap().len(), 1, "delivered once on adoption");
+        let r = peer.expect("desktop.update-result");
+        assert_eq!(r["op"], op.to_string());
+        assert!(sh.lock().owner_pending.is_empty());
+        // A later push on the adopted link goes straight through, still once each.
+        peer.write(&msg_frame(&ServerMsg::DesktopUpdateCommit { op }));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while rec.0.lock().unwrap().len() < 2 {
+            assert!(std::time::Instant::now() < deadline, "commit not delivered");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(rec.0.lock().unwrap().len(), 2);
+    }
+
+    /// A push held for a generation that is superseded before adoption is dropped: neither
+    /// the old generation's late adoption nor the next link delivers it.
+    #[test]
+    fn a_held_owner_push_of_a_superseded_generation_is_dropped() {
+        let rec = Arc::new(OwnerRec::default());
+        let obs = rec.clone();
+        let sh = shared_with(move |mc| mc.observer = obs);
+        let (mut peer, old, gen) = local_unadopted(&sh);
+        peer.write(&msg_frame(&ServerMsg::DesktopUpdate {
+            op: Uuid::new_v4(),
+            channel: "stable".into(),
+            staged: None,
+        }));
+        wait_pending(&sh, 1);
+        let (_peer2, new, gen2) = local_unadopted(&sh);
+        assert!(
+            sh.lock().owner_pending.is_empty(),
+            "dropped with its generation"
+        );
+        assert!(
+            sh.adopt(gen, &old, |_| {}).is_none(),
+            "the old generation is not adopted"
+        );
+        sh.adopt(gen2, &new, |st| st.status.set_kind(StatusKind::Connected))
+            .expect("adopted");
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            rec.0.lock().unwrap().is_empty(),
+            "{:?}",
+            rec.0.lock().unwrap()
+        );
+    }
+
     #[test]
     fn open_url_from_the_current_link_reaches_the_observer() {
         let rec = crate::manager::tests::Recorder::new();
@@ -4143,7 +5105,16 @@ pub(crate) mod tests {
             st.upgrade_operation = Some(7);
         }
         let (w, rx) = res_slot();
-        request_upgrade(&sh, &link, 7, 0, false, None, Once::new(w));
+        request_upgrade(
+            &sh,
+            &link,
+            7,
+            0,
+            false,
+            None,
+            Machine::default(),
+            Once::new(w),
+        );
         let id = peer.expect("daemon.upgrade")["id"].as_u64().unwrap();
         peer.write(&res_frame(id, Ok(Value::Null)));
         rx.recv_timeout(T5).unwrap().unwrap();
@@ -4171,7 +5142,16 @@ pub(crate) mod tests {
                 st.upgrade_operation = Some(7);
             }
             let (waiter, reply) = res_slot();
-            request_upgrade(&sh, &link, 7, generation, false, None, Once::new(waiter));
+            request_upgrade(
+                &sh,
+                &link,
+                7,
+                generation,
+                false,
+                None,
+                Machine::default(),
+                Once::new(waiter),
+            );
             let id = peer.expect("daemon.upgrade")["id"].as_u64().unwrap();
             peer.write(&res_frame(id, Err(message.clone())));
             let error = reply.recv_timeout(T5).unwrap().unwrap_err();

@@ -10,7 +10,8 @@ const status = (patch: Partial<HostStatus> = {}): HostStatus => ({ host: host.id
 describe("Host update targeting and eligibility", () => {
   it("uses backend semver eligibility, not incompatible protocol direction", () => {
     expect(updateAction(status())).toBe("update");
-    expect(updateAction(status({ updateAction: "replace" }))).toBe("replace");
+    // An older backend's "replace" is no action.
+    expect(updateAction(status({ updateAction: "replace" as never }))).toBeNull();
     expect(updateAction(status({ updateAction: null, status: "incompatible", incompatibleReason: "daemon-older" }))).toBeNull();
     expect(updateAction(status({ os: "windows", updateUnavailable: "windows-owner" }))).toBeNull();
     expect(updateAction(status({ status: "offline" }))).toBeNull();
@@ -54,14 +55,14 @@ describe("Host update targeting and eligibility", () => {
 });
 
 it("route limitation blocks updates independently of Desktop/Windows ownership, leaving a real SSH control eligible", () => {
-  const eligible = { status: "build-differs", updateAction: "replace", phase: null } as HostStatus;
+  const eligible = { status: "connected", updateAction: "update", phase: null } as HostStatus;
   for (const routeUpdateUnavailable of ["ring-update-unsupported", "identity-bound-alias"] as const) {
     expect(updateAction({ ...eligible, routeUpdateUnavailable })).toBeNull();
     for (const updateUnavailable of ["desktop-owned", "windows-owner"] as const) {
       expect(updateAction({ ...eligible, routeUpdateUnavailable, updateUnavailable })).toBeNull();
     }
   }
-  expect(updateAction(eligible)).toBe("replace");
+  expect(updateAction(eligible)).toBe("update");
 });
 
 describe("Update all", () => {
@@ -225,29 +226,41 @@ describe("Updates from the latest release", () => {
     expect(await run(f)).toEqual([{ host: a, outcome: "ok", version: "1.6.0" }]);
   });
 
+  // Plan amendment 17: dev offered, the stable release sent through the asking Desktop; the
+  // backend says what the update resolved to, and the Host arriving on it is a success.
+  it("a dev offer resolved to the stable release succeeds on the resolved version", async () => {
+    const dev = "1.6.0-rjw.1.dev.2612051045";
+    const offered = { ...release("r_a"), updateVersion: dev };
+    const f = fixture({ r_a: offered });
+    f.replies.set("r_a", async () => {
+      setTimeout(() => f.push(healthy("r_a", 4, { daemonVersion: "1.6.0", updateResolvedVersion: "1.6.0" })), 5);
+      return null;
+    });
+    expect(await run(f)).toEqual([{ host: a, outcome: "ok", version: "1.6.0" }]);
+    // Without the resolved version the offered one still decides.
+    const g = fixture({ r_a: offered }, 50);
+    g.replies.set("r_a", async () => { setTimeout(() => g.push(healthy("r_a", 4, { daemonVersion: "1.6.0" })), 5); return null; });
+    expect((await run(g))[0]).toMatchObject({ host: a, outcome: "failed" });
+  });
+
   it("a release that comes back on another version is not a success", async () => {
     const f = fixture({ r_a: release("r_a") }, 50);
     f.replies.set("r_a", async () => { setTimeout(() => f.push(healthy("r_a", 4, { daemonVersion: "1.5.5" })), 5); return null; });
     expect((await run(f))[0]).toMatchObject({ host: a, outcome: "failed" });
   });
 
-  it("a Host that was sent this Desktop's build instead of the release succeeds on this Desktop's version", async () => {
-    // The Host could not get 1.6.0 itself; the Desktop (1.5.0) sent its own build. 1.6.0 stays offered.
+  it("a Host that comes back on the Desktop's version instead of the release is not a success", async () => {
+    // D21: no Desktop build is sent in place of a release any more.
     const sent = status({ host: "r_a", status: "upgrade-pending", updateAction: "update", updateSource: "release", updateVersion: "1.6.0", daemonVersion: "1.5.0", daemonBuild: build, desktopBuild: build, linkGeneration: 4 });
-    expect(sent.desktopVersion).toBe("1.5.0");
-    const f = fixture({ r_a: { ...release("r_a"), daemonVersion: "1.4.0" } }, 60_000);
+    const f = fixture({ r_a: { ...release("r_a"), daemonVersion: "1.4.0" } }, 50);
     f.replies.set("r_a", async () => { setTimeout(() => f.push(sent), 5); return null; });
-    expect(await run(f)).toEqual([{ host: a, outcome: "ok", version: "1.5.0" }]);
-    // Sol: the result names the version it arrived on, whatever the status says later.
-    const g = fixture({ r_a: { ...release("r_a"), daemonVersion: "1.4.0" } }, 60_000);
-    g.replies.set("r_a", async () => { g.push(sent); g.push({ ...sent, daemonVersion: "1.7.0", linkGeneration: 5 }); return null; });
-    expect(await run(g)).toEqual([{ host: a, outcome: "ok", version: "1.5.0" }]);
+    expect((await run(f))[0]).toMatchObject({ host: a, outcome: "failed" });
   });
 
   // Plan amendment 5: a run clears the machine's earlier error when it starts it, so an
   // acknowledged failure cannot come back after a successful run.
   it("clears an earlier, acknowledged failure when the run starts the machine", async () => {
-    const sent = status({ host: "r_a", status: "upgrade-pending", updateAction: "update", updateSource: "release", updateVersion: "1.6.0", daemonVersion: "1.5.0", daemonBuild: build, desktopBuild: build, linkGeneration: 4 });
+    const sent = status({ host: "r_a", status: "connected", updateAction: null, updateSource: null, updateVersion: null, daemonVersion: "1.6.0", daemonBuild: build, desktopBuild: build, linkGeneration: 4 });
     const f = fixture({ r_a: { ...release("r_a"), daemonVersion: "1.4.0" } }, 60_000);
     f.replies.set("r_a", async () => { throw { message: "busy" }; });
     f.updates.askAll([{ host: a, status: f.statuses.r_a }]);
@@ -257,40 +270,33 @@ describe("Updates from the latest release", () => {
     const skips = { loaded: true, skipped: {} };
     expect(hostsNotice({ hosts: [a], status: f.statuses, updates: f.updates.getSnapshot(), skips, acks })!.machines[0].error).toBeNull();
     f.replies.set("r_a", async () => { setTimeout(() => f.push(sent), 5); return null; });
-    expect(await run(f)).toEqual([{ host: a, outcome: "ok", version: "1.5.0" }]);
+    expect(await run(f)).toEqual([{ host: a, outcome: "ok", version: "1.6.0" }]);
     f.updates.dismissAll();
     expect(f.updates.getSnapshot().errors.r_a).toBe("");
-    // 1.6.0 is still offered (the Desktop sent its own build): an offer, no failure row,
-    // even with the acknowledgement gone.
-    const n = hostsNotice({ hosts: [a], status: f.statuses, updates: f.updates.getSnapshot(), skips, acks: {} })!;
-    expect(n.machines.map(m => [m.host.id, m.error])).toEqual([["r_a", null]]);
+    // Nothing is offered and no failure row stays, even with the acknowledgement gone.
+    expect(hostsNotice({ hosts: [a], status: f.statuses, updates: f.updates.getSnapshot(), skips, acks: {} })).toBeNull();
   });
 
-  // Sol (slice review): the Host came back on the build this Desktop sent, went offline, and
+  // Sol (slice review): the Host came back on the release, went offline, and
   // only then the request failed (its answer lost): that machine was updated, not failed.
   it("a rejection after the expected arrival is a success, also with an offline status between", async () => {
-    const sent = status({ host: "r_a", status: "upgrade-pending", updateAction: "update", updateSource: "release", updateVersion: "1.6.0", daemonVersion: "1.5.0", daemonBuild: build, desktopBuild: build, linkGeneration: 4 });
+    const sent = status({ host: "r_a", status: "connected", updateAction: null, updateSource: null, updateVersion: null, daemonVersion: "1.6.0", daemonBuild: build, desktopBuild: build, linkGeneration: 4 });
     const f = fixture({ r_a: { ...release("r_a"), daemonVersion: "1.4.0" } }, 60_000);
     f.replies.set("r_a", async () => { f.push(sent); f.push({ ...sent, status: "offline" }); throw { message: "the answer was lost" }; });
-    expect(await run(f)).toEqual([{ host: a, outcome: "ok", version: "1.5.0" }]);
+    expect(await run(f)).toEqual([{ host: a, outcome: "ok", version: "1.6.0" }]);
     expect(f.updates.getSnapshot().errors.r_a).toBe("");
     f.updates.dismissAll();
     f.push(sent);
-    const n = hostsNotice({ hosts: [a], status: f.statuses, updates: f.updates.getSnapshot(), skips: { loaded: true, skipped: {} }, acks: {} })!;
-    expect(n.machines.map(m => [m.host.id, m.error])).toEqual([["r_a", null]]);
+    expect(hostsNotice({ hosts: [a], status: f.statuses, updates: f.updates.getSnapshot(), skips: { loaded: true, skipped: {} }, acks: {} })).toBeNull();
   });
 
   it("a Host already on this Desktop's version that only reconnects has not been updated", async () => {
     // Sol: Host and Desktop both run 1.5.0, release 1.6.0 offered; the Host reconnects and
-    // the backend refuses the obsolete target. No build was sent: not a success.
+    // the backend refuses the obsolete target: not a success.
     const back = status({ host: "r_a", status: "upgrade-pending", updateAction: "update", updateSource: "release", updateVersion: "1.6.0", daemonVersion: "1.5.0", daemonBuild: build, desktopBuild: build, linkGeneration: 4 });
     const f = fixture({ r_a: { ...release("r_a"), daemonVersion: "1.5.0" } }, 50);
     f.replies.set("r_a", async () => { f.push(back); throw new Error("the Host's connection changed"); });
     expect((await run(f))[0]).toMatchObject({ host: a, outcome: "failed", error: "the Host's connection changed" });
-    // Another build of this Desktop's version is not the build it sent either.
-    const h = fixture({ r_a: { ...release("r_a"), daemonVersion: "1.4.0" } }, 50);
-    h.replies.set("r_a", async () => { setTimeout(() => h.push({ ...back, daemonBuild: other }), 5); return null; });
-    expect((await run(h))[0]).toMatchObject({ host: a, outcome: "failed" });
   });
 
   it("this Desktop's build still has to come back with the same build", async () => {
@@ -367,5 +373,89 @@ describe("Updates from the latest release", () => {
     await pending;
     updates.reconcile(healthy(host.id, 4));
     expect(updates.getSnapshot().sources[host.id]).toBeUndefined();
+  });
+});
+
+describe("Updates that include the xshell app", () => {
+  const a = { id: "r_a", name: "box-a" };
+  const base = (patch: Partial<HostStatus> = {}) => status({ host: "r_a", daemonVersion: "1.5.0", desktopVersion: "1.5.0", linkGeneration: 3, updateSource: "release", updateVersion: "1.6.0", installedDesktopVersion: "1.5.0", updateIncludesDesktop: true, ...patch });
+  const after = (patch: Partial<HostStatus> = {}) => base({ status: "connected", updateAction: null, updateSource: null, updateVersion: null, updateIncludesDesktop: false, daemonVersion: "1.6.0", installedDesktopVersion: "1.6.0", linkGeneration: 4, ...patch });
+  function fixture(initial: HostStatus, settleMs = 1000) {
+    const statuses: Record<string, HostStatus> = { r_a: initial };
+    const listeners = new Set<() => void>();
+    const push = (s: HostStatus) => { statuses[s.host] = s; for (const l of [...listeners]) l(); };
+    const invoke = vi.fn(async () => null);
+    const updates = new HostUpdates(invoke as never, id => statuses[id], l => { listeners.add(l); return () => { listeners.delete(l); }; }, settleMs);
+    return { updates, push, statuses, invoke };
+  }
+  const run = async (f: ReturnType<typeof fixture>) => { f.updates.askAll([{ host: a, status: f.statuses.r_a }]); await f.updates.confirmAll(); return f.updates.getSnapshot().all!.results; };
+
+  it("records what is expected to change", () => {
+    const u = new HostUpdates(vi.fn());
+    u.ask(host, base({ host: host.id }));
+    expect(u.getSnapshot().confirmation).toMatchObject({ expectsDaemon: true, expectsDesktop: true });
+    u.cancel();
+    u.ask(host, base({ host: host.id, daemonVersion: "1.6.0" }));
+    expect(u.getSnapshot().confirmation).toMatchObject({ expectsDaemon: false, expectsDesktop: true });
+    u.cancel();
+    u.ask(host, base({ host: host.id, updateIncludesDesktop: false }));
+    expect(u.getSnapshot().confirmation).toMatchObject({ expectsDaemon: true, expectsDesktop: false });
+    u.cancel();
+    u.ask(host, base({ host: host.id, daemonVersion: "1.6.0", updateIncludesDesktop: undefined }));
+    expect(u.getSnapshot().confirmation).toMatchObject({ expectsDaemon: true, expectsDesktop: false });
+  });
+
+  it("an app-only update arrives without a new link, once the app reports the target", async () => {
+    const f = fixture(base({ daemonVersion: "1.6.0" }));
+    const pending = run(f);
+    await Promise.resolve(); await Promise.resolve();
+    f.push(after({ linkGeneration: 3 }));
+    expect(await pending).toEqual([{ host: a, outcome: "ok", version: "1.6.0" }]);
+  });
+
+  it("an app-only update is not done while the app is still on the old version", async () => {
+    const f = fixture(base({ daemonVersion: "1.6.0" }), 50);
+    const pending = run(f);
+    await Promise.resolve(); await Promise.resolve();
+    f.push(after({ linkGeneration: 3, installedDesktopVersion: "1.5.0", updateAction: "update" }));
+    expect((await pending)[0]).toMatchObject({ host: a, outcome: "failed" });
+  });
+
+  it("a Daemon and app update needs the new link and both versions", async () => {
+    const f = fixture(base(), 50);
+    const pending = run(f);
+    await Promise.resolve(); await Promise.resolve();
+    f.push(after({ installedDesktopVersion: "1.5.0" }));
+    expect((await pending)[0]).toMatchObject({ outcome: "failed" });
+    const g = fixture(base(), 1000);
+    const p2 = run(g);
+    await Promise.resolve(); await Promise.resolve();
+    g.push(after({ linkGeneration: 3 }));
+    g.push(after());
+    expect(await p2).toEqual([{ host: a, outcome: "ok", version: "1.6.0" }]);
+  });
+
+  it("a Daemon-only update is unaffected by the app", async () => {
+    const f = fixture(base({ updateIncludesDesktop: false, installedDesktopVersion: "1.2.0" }));
+    const pending = run(f);
+    await Promise.resolve(); await Promise.resolve();
+    f.push(after({ installedDesktopVersion: "1.2.0" }));
+    expect(await pending).toEqual([{ host: a, outcome: "ok", version: "1.6.0" }]);
+  });
+
+  it("the resolved version still wins as the target for both parts", async () => {
+    const f = fixture(base({ updateVersion: "1.6.0-rjw.1.dev.2612051045" }));
+    const pending = run(f);
+    await Promise.resolve(); await Promise.resolve();
+    f.push(after({ updateResolvedVersion: "1.6.0" }));
+    expect(await pending).toEqual([{ host: a, outcome: "ok", version: "1.6.0" }]);
+  });
+
+  it("a machine already current ends the wait as skipped", async () => {
+    const f = fixture(base({ daemonVersion: "1.6.0" }));
+    const pending = run(f);
+    await Promise.resolve(); await Promise.resolve();
+    f.push(after({ linkGeneration: 3, daemonVersion: "1.7.0", installedDesktopVersion: "1.7.0" }));
+    expect(await pending).toEqual([{ host: a, outcome: "skipped", reason: "current" }]);
   });
 });

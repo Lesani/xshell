@@ -523,60 +523,58 @@ impl Sup {
             link.close();
             return Attempt::Cancelled;
         }
+        // Slice 5: a Windows machine whose owning Desktop updates it takes an update over
+        // its link too (on any route).
+        let owner_machine = crate::status::owner_updatable(&hello.capabilities);
         let ring_stage = self.relay
-            && hello
-                .capabilities
-                .iter()
-                .any(|c| c == xshell_protocol::cap::DAEMON_STAGE);
+            && (owner_machine
+                || hello
+                    .capabilities
+                    .iter()
+                    .any(|c| c == xshell_protocol::cap::DAEMON_STAGE));
         let upgradable = self.upgradable() || ring_stage;
         let ours_build = mc.desktop_build.as_ref();
         // A Ring Host that differs from this Desktop and cannot take an update over the Ring
         // shows how to update it there instead (S4).
-        let ring_unsupported = self.relay
-            && !ring_stage
-            && version::update_eligible(&version, ours_build, &hello.version, hello.build.as_ref());
+        let ring_unsupported =
+            self.relay && !ring_stage && version::update_eligible(&version, &hello.version);
         // A Ring Host that updates itself from the latest release (ADR-0019 amendment, D4):
-        // outdated only against that release, never "build differs".
-        let release_capable = self.relay
-            && hello
-                .capabilities
-                .iter()
-                .any(|c| c == xshell_protocol::cap::DAEMON_UPDATE_LATEST);
-        let (negotiated, upgrade_pending, build_differs) =
-            match classify(&version, ours_build, mc.ours, &hello, upgradable) {
-                Classified::Compatible {
-                    negotiated,
-                    upgrade_pending,
-                    build_differs,
-                } => (negotiated, upgrade_pending, build_differs),
-                Classified::Incompatible { reason, message } => {
-                    let mut st = self.sh.lock();
-                    st.release_updates = false;
-                    st.status.update_unavailable =
-                        UpdateUnavailable::from_hello(st.status.os.as_deref(), &hello, self.relay);
-                    if self.relay {
-                        // No common protocol: not over the Ring either.
-                        st.status.route_update_unavailable =
-                            Some(RouteUpdateUnavailable::RingUpdateUnsupported);
-                    }
-                    drop(st);
-                    link.close();
-                    return Attempt::Failed(Failure {
-                        message,
-                        hint: None,
-                        incompatible: Some((reason_json(reason), hello.version, hello.build)),
-                        reinstall: false,
-                    });
+        // outdated only against a release.
+        let release_capable = owner_machine
+            || (self.relay
+                && hello
+                    .capabilities
+                    .iter()
+                    .any(|c| c == xshell_protocol::cap::DAEMON_UPDATE_LATEST));
+        let (negotiated, upgrade_pending) = match classify(&version, mc.ours, &hello, upgradable) {
+            Classified::Compatible {
+                negotiated,
+                upgrade_pending,
+            } => (negotiated, upgrade_pending),
+            Classified::Incompatible { reason, message } => {
+                let mut st = self.sh.lock();
+                st.release_updates = false;
+                st.status.update_unavailable =
+                    UpdateUnavailable::from_hello(st.status.os.as_deref(), &hello, self.relay);
+                if self.relay {
+                    // No common protocol: not over the Ring either.
+                    st.status.route_update_unavailable =
+                        Some(RouteUpdateUnavailable::RingUpdateUnsupported);
                 }
-            };
-        let (upgrade_pending, build_differs) = if release_capable {
-            (
-                version::release_outdated(mc.latest().as_ref(), &hello.version),
-                false,
-            )
-        } else {
-            (upgrade_pending, build_differs)
+                drop(st);
+                link.close();
+                return Attempt::Failed(Failure {
+                    message,
+                    hint: None,
+                    incompatible: Some((reason_json(reason), hello.version, hello.build)),
+                    reinstall: false,
+                });
+            }
         };
+        // A Ring Host is outdated only against a release: one that updates itself from it
+        // gets its kind from the offer (`Shared::publish`); an older one (before
+        // `daemon.update-latest`, rjw.4) is offered nothing (D21).
+        let upgrade_pending = upgrade_pending && !self.relay;
         if !self.sh.wait_first_list(gen, FIRST_LIST_TIMEOUT) {
             link.close();
             if self.cancel.is_cancelled() {
@@ -598,9 +596,10 @@ impl Sup {
             None
         };
         let adopted = self.sh.adopt(gen, &link, |st| {
-            if let Some((os, arch)) = &platform {
+            if let Some((os, arch, target)) = &platform {
                 st.status.os = Some((*os).into());
                 st.status.arch = Some(arch.clone());
+                st.target = Some(target.clone());
             }
             // After an upgrade or a replacement (R7, C4): the Daemon must be this Desktop's
             // version and build. Another Desktop's connector may have won the restart.
@@ -613,7 +612,6 @@ impl Sup {
             let (want_v, want_b) = st
                 .upgrade_identity
                 .clone()
-                .map(|(v, b)| (v, Some(b)))
                 .unwrap_or_else(|| (version.clone(), ours_build.cloned()));
             let ver_mismatch = expect && hello.version != want_v;
             let build_mismatch = expect
@@ -622,8 +620,6 @@ impl Sup {
                     .is_some_and(|b| !version::same_build(hello.build.as_ref(), b));
             st.status.set_kind(if upgrade_pending || ver_mismatch {
                 StatusKind::UpgradePending
-            } else if build_differs || build_mismatch {
-                StatusKind::BuildDiffers
             } else {
                 StatusKind::Connected
             });
@@ -637,7 +633,14 @@ impl Sup {
             st.status.daemon_build = hello.build.clone();
             st.status.protocol = Some(negotiated);
             st.status.daemon_capabilities = hello.capabilities.clone();
-            let previous_update_error = (st.status.error_hint == Some(HostErrorHint::UpdateFailed) && (upgrade_pending || build_differs))
+            // Slice 4: the xshell app installed there, as its Daemon validated it.
+            // Unless the link already pushed a newer value before its adoption.
+            st.status.installed_desktop_version = match st.desktop_pushed.take() {
+                Some((g, v)) if g == gen => v,
+                _ => hello.desktop.clone(),
+            };
+            st.desktop_registered = None;
+            let previous_update_error = (st.status.error_hint == Some(HostErrorHint::UpdateFailed) && upgrade_pending)
                 .then(|| st.status.last_error.clone()).flatten();
             // A Ring Host back on an older version than its update: the update failed and
             // it runs that one (a Windows Desktop started its own build again, rjw.9 D4; a
@@ -657,7 +660,7 @@ impl Sup {
                 ))
             } else if build_mismatch {
                 Some(format!(
-                    "xshelld {} ({}) is still running after replacement; expected {want_v} ({}). Try Replace again. If this repeats, quit other xshell apps using this host.",
+                    "xshelld {} ({}) is still running after the update; expected {want_v} ({}). If this repeats, quit other xshell apps using this host.",
                     hello.version,
                     build_text(hello.build.as_ref()),
                     build_text(want_b.as_ref())
@@ -696,6 +699,7 @@ impl Sup {
         if ring_stage {
             self.check_rolled_back(&link, gen, &hello);
         }
+        self.register_desktop(&link, gen, &hello);
         Attempt::Connected(Connected {
             link,
             conn,
@@ -710,7 +714,11 @@ impl Sup {
     /// it stages updates). Asked once on link-up, before the Host is published as usable,
     /// waiting at most `wait`. `None`: unknown (an older Daemon answers the request with an
     /// error, or it did not answer in time); the Desktop's fallback then applies.
-    fn platform_now(&self, link: &Arc<Link>, wait: Duration) -> Option<(&'static str, String)> {
+    fn platform_now(
+        &self,
+        link: &Arc<Link>,
+        wait: Duration,
+    ) -> Option<(&'static str, String, String)> {
         let (tx, rx) = std::sync::mpsc::channel();
         link.request(
             xshell_protocol::msg::ClientMsg::DaemonUpdateInfo,
@@ -722,7 +730,79 @@ impl Sup {
         .ok()?;
         let info = rx.recv_timeout(wait).ok()?.ok()?;
         let info = serde_json::from_value::<xshell_protocol::msg::UpdateInfo>(info).ok()?;
-        platform_of_target(&info.target)
+        platform_of_target(&info.target).map(|(os, arch)| (os, arch, info.target))
+    }
+
+    /// Slice 4: on the Local Host link only (this machine's own Daemon), register the
+    /// AppImage this Desktop runs from (`daemon.desktop-register`), so a machine update
+    /// from another computer can replace it and restart this Desktop. The answer may name a
+    /// channel to adopt (stored first) and ask for a restart into an AppImage replaced while
+    /// this Desktop was not connected.
+    fn register_desktop(&self, link: &Arc<Link>, gen: u64, hello: &xshell_protocol::msg::Hello) {
+        if !self.sh.local_host.load(std::sync::atomic::Ordering::SeqCst) || self.relay {
+            return;
+        }
+        let Some(install) = self.sh.mc.desktop_install.clone() else {
+            return;
+        };
+        if !hello
+            .capabilities
+            .iter()
+            .any(|c| c == xshell_protocol::cap::DAEMON_UPDATE_MACHINE)
+        {
+            return;
+        }
+        let Some(path) = install.path.to_str().map(String::from) else {
+            return;
+        };
+        let channel = self.sh.mc.latest_releases().channel;
+        let weak = Arc::downgrade(&self.sh);
+        let sent = link.request(
+            xshell_protocol::msg::ClientMsg::DaemonDesktopRegister {
+                path,
+                version: install.version.clone(),
+                channel: channel.as_str().to_string(),
+            },
+            self.sh.mc.term_timeout,
+            Box::new(move |r| {
+                let Some(sh) = weak.upgrade() else { return };
+                let answer = match r.and_then(|v| {
+                    serde_json::from_value::<xshell_protocol::msg::DesktopRegistered>(v)
+                        .map_err(|e| crate::errors::HostError::offline(e.to_string()))
+                }) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        eprintln!(
+                            "xshell: this machine's Daemon did not register this app: {}",
+                            e.message
+                        );
+                        return;
+                    }
+                };
+                {
+                    let mut st = sh.lock();
+                    if st.gen != gen {
+                        return;
+                    }
+                    st.desktop_registered = Some(gen);
+                }
+                let adopt = answer
+                    .adopt_channel
+                    .as_deref()
+                    .and_then(crate::release::Channel::parse);
+                if answer.restart {
+                    sh.mc.observer.desktop_restart(adopt);
+                } else if let Some(c) = adopt {
+                    sh.mc.observer.adopt_channel(c);
+                }
+            }),
+        );
+        if let Err(e) = sent {
+            eprintln!(
+                "xshell: cannot register this app with this machine's Daemon: {}",
+                e.message
+            );
+        }
     }
 
     /// After this Desktop updated a Ring Host and another build came back: ask the Daemon
@@ -783,7 +863,6 @@ impl Sup {
                 }
                 let reason = match version::classify(
                     &self.sh.mc.desktop_version,
-                    self.sh.mc.desktop_build.as_ref(),
                     self.sh.mc.ours,
                     &hello,
                     self.upgradable(),

@@ -1,6 +1,7 @@
 #[cfg(unix)]
 mod agent_events;
 mod build_id;
+mod desktop_update;
 mod drag_out;
 mod hosts;
 mod links;
@@ -80,10 +81,35 @@ fn pair_main(daemon_args: Vec<std::ffi::OsString>) -> i32 {
     1
 }
 
-/// Handle `pairing-access`, `pair` or the local agent hook (`event`) before Tauri starts.
-/// Public Pairing-access descriptors and redacted outcomes use the helper's inherited streams.
+/// `xshell --version` (or `-V`).
+fn is_version_cli(args: &[std::ffi::OsString]) -> bool {
+    args.len() == 2 && (args[1] == "--version" || args[1] == "-V")
+}
+
+/// The `--version` line: `{"version":…,"build":…,"updateKey":…}`, in this key order. The
+/// publish scripts read it from the AppImage's binary (version, release key id); `build` is
+/// this binary's build identity (`null` when unknown), `updateKey` the key id of the key it
+/// verifies updates with (`"invalid"` for an unusable key).
+fn version_json() -> String {
+    format!(
+        r#"{{"version":{},"build":{},"updateKey":{}}}"#,
+        serde_json::Value::from(env!("CARGO_PKG_VERSION")),
+        serde_json::to_string(&*build_id::BUILD).expect("a BuildId serializes"),
+        serde_json::Value::from(
+            xshell_release::key_id(xshell_release::PUBLIC_KEY).unwrap_or_else(|_| "invalid".into())
+        ),
+    )
+}
+
+/// Handle `--version`, `pairing-access`, `pair` or the local agent hook (`event`) before
+/// Tauri starts. Public Pairing-access descriptors and redacted outcomes use the helper's
+/// inherited streams.
 pub fn run_cli() -> Option<i32> {
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if is_version_cli(&args) {
+        println!("{}", version_json());
+        return Some(0);
+    }
     if args.get(1).is_some_and(|arg| arg == "pairing-access") {
         return Some(xshell_pairing_access::cli_main(&args[2..]));
     }
@@ -264,18 +290,6 @@ fn app_build() -> AppBuild {
     }
 }
 
-/// Whether this build updates itself in the app. A fork build sets
-/// `XSHELL_DISABLE_UPDATER` at build time: the inherited updater would move it to an
-/// upstream release (W7). Settings → About then says how to update by hand.
-fn updates_enabled() -> bool {
-    option_env!("XSHELL_DISABLE_UPDATER").is_none()
-}
-
-#[tauri::command]
-fn app_updates_enabled() -> bool {
-    updates_enabled()
-}
-
 /// Open a link a person clicked (http/https only, see `links`).
 #[tauri::command]
 fn open_url(url: String) -> Result<(), String> {
@@ -421,7 +435,10 @@ async fn relaunch_terminal(
 #[cfg(test)]
 const DESKTOP_ONLY_COMMANDS: &[&str] = &[
     "app_build",
-    "app_updates_enabled",
+    "desktop_update_state",
+    "desktop_update_check",
+    "desktop_update_install",
+    "desktop_update_dismiss",
     "open_url",
     "reveal_in_explorer",
     "read_image_base64",
@@ -479,6 +496,8 @@ const HOST_LINK_COMMANDS: &[&str] = &[
     "host_term_relaunch",
     "host_upgrade",
     "host_install_command",
+    "hosts_release_channel",
+    "hosts_set_release_channel",
     "host_test",
     "local_host_info",
     "local_daemon_set_persistent",
@@ -803,21 +822,23 @@ mod tls_provider_tests {
 pub fn run() {
     install_tls_provider();
     xshell_core::files::cleanup_old_dropped_files(&ctx());
+    let mut context = tauri::generate_context!();
+    // The local release-server stub of tests and end-to-end runs is plain http.
+    let (get_base, https_only) = hosts::latest::get_base(&|k| std::env::var_os(k));
+    desktop_update::plugin::allow_loopback_http(context.config_mut(), (&get_base, https_only));
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(
             tauri_plugin_store::Builder::new()
                 .default_serialize_fn(local_migration::serialize_settings)
                 .build(),
+        )
+        .plugin(
+            tauri_plugin_updater::Builder::new()
+                .pubkey(xshell_release::PUBLIC_KEY)
+                .build(),
         );
-    // Not registered at all when this build must not update itself (W7).
-    let builder = if updates_enabled() {
-        builder.plugin(tauri_plugin_updater::Builder::new().build())
-    } else {
-        builder
-    };
     builder
-        .plugin(tauri_plugin_process::init())
         .manage(local_migration::MigrationLock::default())
         .manage(transfer::Transfers::default())
         .manage(AppState {
@@ -837,6 +858,7 @@ pub fn run() {
             #[cfg(not(unix))]
             let presence = None;
             app.manage(hosts::quit::QuitState::new(presence));
+            desktop_update::setup(app);
             ring::setup(app.handle());
             open_copies::sweep_in_background(app.handle());
             #[cfg(unix)]
@@ -872,7 +894,10 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             app_build,
-            app_updates_enabled,
+            desktop_update::desktop_update_state,
+            desktop_update::desktop_update_check,
+            desktop_update::desktop_update_install,
+            desktop_update::desktop_update_dismiss,
             list_claude_projects,
             get_sessions,
             get_all_recent_sessions,
@@ -957,6 +982,8 @@ pub fn run() {
             hosts::commands::host_term_relaunch,
             hosts::commands::host_upgrade,
             hosts::commands::host_install_command,
+            hosts::commands::hosts_release_channel,
+            hosts::commands::hosts_set_release_channel,
             hosts::commands::host_test,
             hosts::commands::local_host_info,
             hosts::commands::local_daemon_set_persistent,
@@ -987,12 +1014,12 @@ pub fn run() {
             ring::ssh_host::ring_add_ssh_host,
             ring::ssh_host::ring_ssh_host_keep_running
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building tauri application")
         .run(|app, ev| {
             // An application quit, `code: None` (the platform quits, or the windows are gone)
             // or `Some` (a programmatic exit), goes through the same decision as closing the
-            // last window (A7); the updater's relaunch bypasses it; with no window left
+            // last window (A7); the Desktop update's restart bypasses it; with no window left
             // nothing asks.
             if let tauri::RunEvent::ExitRequested { api, .. } = &ev {
                 if hosts::quit::exit_requested(app) {
@@ -1000,30 +1027,37 @@ pub fn run() {
                 }
             }
             if let tauri::RunEvent::Exit = ev {
-                use tauri::Manager as _;
-                // Say goodbye to the Relay while the local Daemon ends (at most 2.5 s).
-                let a = app.clone();
-                let (tx, rx) = std::sync::mpsc::channel();
-                let bye = std::thread::Builder::new()
-                    .name("ring-quit".into())
-                    .spawn(move || {
-                        ring::quit(&a);
-                        let _ = tx.send(());
-                    });
-                // Kill every ssh (Remote Daemons and their Terminals keep running). Unix: the
-                // always-on Daemon keeps running; Windows: the GUI-bound Daemon ends.
-                if let Some(h) = app.try_state::<hosts::Hosts>() {
-                    h.quit();
-                }
-                if bye.is_ok() {
-                    let _ = rx.recv_timeout(std::time::Duration::from_millis(2500));
-                }
-                #[cfg(unix)]
-                if let Some(s) = app.try_state::<AgentEventSocket>() {
-                    s.0.remove();
-                }
+                orderly_exit(app);
             }
         });
+}
+
+/// What every exit of this process does: the Relay hears goodbye while the Host links end
+/// (every ssh is killed; on Unix the always-on Daemon keeps running, on Windows the GUI-bound
+/// Daemon ends in order, so its outbox drains and its records are written). Run by
+/// `RunEvent::Exit`, and on Windows by the updater's `on_before_exit` before the installer
+/// starts (slice 5: the plugin then exits the process without `RunEvent::Exit`).
+pub(crate) fn orderly_exit(app: &tauri::AppHandle) {
+    use tauri::Manager as _;
+    // Say goodbye to the Relay while the local Daemon ends (at most 2.5 s).
+    let a = app.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let bye = std::thread::Builder::new()
+        .name("ring-quit".into())
+        .spawn(move || {
+            ring::quit(&a);
+            let _ = tx.send(());
+        });
+    if let Some(h) = app.try_state::<hosts::Hosts>() {
+        h.quit();
+    }
+    if bye.is_ok() {
+        let _ = rx.recv_timeout(std::time::Duration::from_millis(2500));
+    }
+    #[cfg(unix)]
+    if let Some(s) = app.try_state::<AgentEventSocket>() {
+        s.0.remove();
+    }
 }
 
 #[cfg(test)]
@@ -1051,6 +1085,25 @@ mod tests {
         assert_eq!(cli_args(&ev), Some(&ev[2..]));
         assert_eq!(cli_args(&a(&["xshell"])), None);
         assert_eq!(cli_args(&a(&["xshell", "--flag"])), None);
+    }
+
+    #[test]
+    fn version_cli_prints_version_build_and_key() {
+        let a = |v: &[&str]| v.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        assert!(is_version_cli(&a(&["xshell", "--version"])));
+        assert!(is_version_cli(&a(&["xshell", "-V"])));
+        assert!(!is_version_cli(&a(&["xshell"])));
+        assert!(!is_version_cli(&a(&["xshell", "--version", "x"])));
+        assert_eq!(cli_args(&a(&["xshell", "--version"])), None);
+        let line = version_json();
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"version": env!("CARGO_PKG_VERSION"), "build": *build_id::BUILD,
+                "updateKey": xshell_release::key_id(xshell_release::PUBLIC_KEY).unwrap()})
+        );
+        assert!(line.starts_with(r#"{"version":"#), "{line}");
+        assert!(line.contains(r#","updateKey":""#), "{line}");
     }
 
     #[test]
@@ -1105,7 +1158,7 @@ mod tests {
     #[test]
     fn host_link_and_desktop_lists_registered() {
         let registered = registered_commands();
-        assert_eq!(registered.len(), 115);
+        assert_eq!(registered.len(), 120);
         for c in DESKTOP_ONLY_COMMANDS
             .iter()
             .chain(TERMINAL_COMMANDS)
@@ -1142,7 +1195,15 @@ mod tests {
                     cmd: cmd.into(),
                     callback: tauri::ipc::CallbackFn(0),
                     error: tauri::ipc::CallbackFn(1),
-                    url: "http://tauri.localhost".parse().unwrap(),
+                    // The app's own origin: since tauri 2.12 a request from any other origin
+                    // needs a capability even for app commands.
+                    url: if cfg!(windows) {
+                        "http://tauri.localhost"
+                    } else {
+                        "tauri://localhost"
+                    }
+                    .parse()
+                    .unwrap(),
                     body: tauri::ipc::InvokeBody::Json(body),
                     headers: Default::default(),
                     invoke_key: INVOKE_KEY.to_string(),
