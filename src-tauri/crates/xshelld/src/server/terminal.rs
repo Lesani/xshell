@@ -8,7 +8,7 @@ use super::size::SizeArbiter;
 use super::{ConnId, TestPoint};
 use portable_pty::{native_pty_system, MasterPty, PtySize};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::ops::Range;
 use std::path::Path;
@@ -935,7 +935,21 @@ struct LinkCell {
     pending: Option<PendingLink>,
     /// The last generation drawn: every report gets a new one.
     gen: u64,
+    /// The Pi process reporting in this run (its incarnation) and the highest sequence
+    /// number it reported: an older report of it is refused.
+    watermark: Option<(String, u64)>,
+    /// Earlier Pi processes of this run (a wrapper started Pi again): their reports are
+    /// refused. At most [`PAST_INCARNATIONS`].
+    past: VecDeque<String>,
+    /// Reports are refused from now on: a Relaunch is replacing this run.
+    closed: bool,
+    /// The newest report refused only because reports were closed (a stop, an update, a
+    /// Relaunch): taken again when they open and the run goes on.
+    refused: Option<Report>,
 }
+
+/// How many earlier Pi incarnations of one run are remembered.
+const PAST_INCARNATIONS: usize = 8;
 
 /// A session report waiting to be checked: only the newest one (its generation still
 /// current) may be linked, kept for a retry or dropped.
@@ -943,8 +957,26 @@ struct LinkCell {
 pub(crate) struct PendingLink {
     pub gen: u64,
     pub sid: String,
-    /// When it was reported: a missing rollout is looked for again until a retry later.
+    /// When it was first reported: a missing session file is looked for again until a
+    /// retry later. A newer report of the same session keeps it.
     pub at: Instant,
+    /// Why the agent entered the session (Pi's `session_start` reason).
+    pub reason: Option<String>,
+    /// The Pi process and its sequence number.
+    pub incarnation: Option<String>,
+    pub seq: Option<u64>,
+    /// The working directory a link-only report named (Claude Code's `SessionStart`).
+    pub cwd: Option<String>,
+}
+
+/// One session report as `term.event` carries it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Report {
+    pub sid: String,
+    pub reason: Option<String>,
+    pub incarnation: Option<String>,
+    pub seq: Option<u64>,
+    pub cwd: Option<String>,
 }
 
 /// A run's Agent Status and the time of its last change.
@@ -2035,6 +2067,19 @@ impl Terminal {
 
     /// A hook's report for process `run`. A change reaches the prompt before the list that
     /// carries it is published.
+    /// Whether run `run` of this Terminal may report: an agent Terminal, the current run.
+    /// Nothing changes (a link-only report).
+    pub fn check_agent_report(&self, run: u64) -> Result<(), String> {
+        let c = self.status.lock().unwrap();
+        if c.tracker.agent().is_none() {
+            return Err("not an agent terminal".into());
+        }
+        if run != self.run {
+            return Err("stale run".into());
+        }
+        Ok(())
+    }
+
     pub fn on_agent_event(
         &self,
         d: &Daemon,
@@ -2211,6 +2256,9 @@ impl Terminal {
     /// in the meantime, exactly once, and drop the pending spec from the state file.
     pub fn abort_relaunch(self: &Arc<Self>, d: &Arc<Daemon>, reg: &mut Registry) {
         self.record.lock().unwrap().pending_skip = None;
+        if let Some(r) = self.open_links() {
+            super::session_link::readmit_one(d, self, r);
+        }
         let held = {
             let mut l = self.life.lock().unwrap();
             l.relaunching = false;
@@ -2747,16 +2795,90 @@ impl Terminal {
         r.meta = meta;
     }
 
-    /// The agent reported session `sid`: it waits for the last-line worker to check it,
-    /// replacing any earlier report still waiting.
-    pub fn request_link(&self, sid: String) {
+    /// Whether a report of Pi process `incarnation` with sequence number `seq` may be
+    /// taken: refused while a Relaunch replaces this run, for an earlier Pi process of this
+    /// run, and below the highest number its process reported. Changes nothing.
+    pub fn admit_report(&self, incarnation: Option<&str>, seq: Option<u64>) -> Result<(), String> {
+        let l = self.link.lock().unwrap();
+        if let (Some(i), Some(n)) = (incarnation, seq) {
+            if l.past.iter().any(|p| p == i) {
+                return Err("stale report: an earlier Pi process".into());
+            }
+            if matches!(&l.watermark, Some((w, high)) if w == i && n < *high) {
+                return Err("stale report: older than one accepted".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// The agent reported session `r.sid` (admitted by [`Terminal::admit_report`] under the
+    /// same registry lock): it waits for the last-line worker to check it. A report of the
+    /// session already waiting, for the same reason and directory, leaves that one as it
+    /// is (its check goes on, its retry deadline holds); any other replaces it.
+    pub fn request_link(&self, r: Report) {
         let mut l = self.link.lock().unwrap();
+        if let (Some(i), Some(n)) = (r.incarnation.clone(), r.seq) {
+            match l.watermark.take() {
+                Some((w, high)) if w == i => l.watermark = Some((w, high.max(n))),
+                old => {
+                    if let Some((w, _)) = old {
+                        l.past.push_back(w);
+                        if l.past.len() > PAST_INCARNATIONS {
+                            l.past.pop_front();
+                        }
+                    }
+                    l.watermark = Some((i, n));
+                }
+            }
+        }
+        if l.pending
+            .as_ref()
+            .is_some_and(|p| p.sid == r.sid && p.reason == r.reason && p.cwd == r.cwd)
+        {
+            return;
+        }
         l.gen += 1;
         l.pending = Some(PendingLink {
             gen: l.gen,
-            sid,
+            sid: r.sid,
             at: Instant::now(),
+            reason: r.reason,
+            incarnation: r.incarnation,
+            seq: r.seq,
+            cwd: r.cwd,
         });
+    }
+
+    /// Refuse reports from now on (a Relaunch); [`Terminal::open_links`] undoes it.
+    pub fn close_links(&self) {
+        self.link.lock().unwrap().closed = true;
+    }
+
+    /// Take reports again; returns the newest one refused while they were closed.
+    pub fn open_links(&self) -> Option<Report> {
+        let mut l = self.link.lock().unwrap();
+        l.closed = false;
+        l.refused.take()
+    }
+
+    /// Whether this Terminal refuses reports (a Relaunch replaces its run).
+    pub fn links_closed(&self) -> bool {
+        self.link.lock().unwrap().closed
+    }
+
+    /// Keep `r`, refused because reports were closed, for when they open again.
+    pub fn keep_refused(&self, r: Report) {
+        self.link.lock().unwrap().refused = Some(r);
+    }
+
+    /// The report refused while reports were closed, if any.
+    pub fn take_refused(&self) -> Option<Report> {
+        self.link.lock().unwrap().refused.take()
+    }
+
+    /// Drop whatever report is still waiting; returns it.
+    pub fn take_pending(&self) -> Option<PendingLink> {
+        self.link.lock().unwrap().pending.take()
     }
 
     /// The session report waiting to be checked.

@@ -28,6 +28,16 @@ pub fn codex_rollout_files(ctx: &HostCtx) -> Vec<std::path::PathBuf> {
 /// [`codex_rollout_files`], visiting at most `max_entries` directory entries: `None` past
 /// that.
 fn rollout_files_within(ctx: &HostCtx, max_entries: usize) -> Option<Vec<PathBuf>> {
+    rollout_files_until(ctx, max_entries, None)
+}
+
+/// [`rollout_files_within`], also giving up (`None`) once `deadline` has passed (checked at
+/// every entry; a single filesystem call that never returns is not bounded).
+fn rollout_files_until(
+    ctx: &HostCtx,
+    max_entries: usize,
+    deadline: Option<std::time::Instant>,
+) -> Option<Vec<PathBuf>> {
     let Some(home) = ctx.home.clone() else {
         return Some(vec![]);
     };
@@ -37,7 +47,7 @@ fn rollout_files_within(ctx: &HostCtx, max_entries: usize) -> Option<Vec<PathBuf
     while let Some(dir) = stack.pop() {
         for entry in fs::read_dir(&dir).ok().into_iter().flatten().flatten() {
             seen += 1;
-            if seen > max_entries {
+            if seen > max_entries || deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                 return None;
             }
             let p = entry.path();
@@ -57,6 +67,33 @@ fn rollout_files_within(ctx: &HostCtx, max_entries: usize) -> Option<Vec<PathBuf
 /// in `-{sid}.jsonl`. The newest by path (the date directories sort by date) when several do.
 pub fn rollout_for(ctx: &HostCtx, sid: &str) -> Option<PathBuf> {
     rollout_for_within(ctx, sid, usize::MAX)
+}
+
+/// A walk of the rollouts that gave up: too many entries, or out of time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalkGaveUp;
+
+/// [`rollout_for_within`] within `deadline` too: `Err(WalkGaveUp)` when the walk gave up,
+/// `Ok(None)` when it saw every entry and none is the rollout.
+pub fn rollout_for_until(
+    ctx: &HostCtx,
+    sid: &str,
+    max_entries: usize,
+    deadline: Option<std::time::Instant>,
+) -> Result<Option<PathBuf>, WalkGaveUp> {
+    if sid.is_empty() {
+        return Ok(None);
+    }
+    let suffix = format!("-{sid}.jsonl");
+    let files = rollout_files_until(ctx, max_entries, deadline).ok_or(WalkGaveUp)?;
+    Ok(files
+        .into_iter()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(&suffix))
+        })
+        .max())
 }
 
 /// [`rollout_for`], giving up (`None`) after visiting `max_entries` directory entries.
@@ -1274,5 +1311,23 @@ mod tests {
         let empty = Fixture::new();
         let c = get_codex_context(&empty.ctx(), path_str(&empty.dir.path().join("p")));
         assert!(!c.present && c.trust_level.is_none() && c.sections.is_empty());
+    }
+
+    /// The final resolve's rollout lookup honours its deadline and entry budget.
+    #[test]
+    fn rollout_for_until_gives_up_on_time_and_entries() {
+        let fx = Fixture::new();
+        let sid = "0199aaaa-0000-7000-8000-00000000000a";
+        let p = fx.write(
+            format!("home/.codex/sessions/2026/10/10/rollout-2026-10-10T10-00-00-{sid}.jsonl"),
+            "{}\n",
+        );
+        let ctx = fx.ctx();
+        let later = Some(std::time::Instant::now() + Duration::from_secs(60));
+        assert_eq!(rollout_for_until(&ctx, sid, 100, later), Ok(Some(p)));
+        assert_eq!(rollout_for_until(&ctx, "other", 100, later), Ok(None));
+        assert_eq!(rollout_for_until(&ctx, sid, 2, later), Err(WalkGaveUp));
+        let past = Some(std::time::Instant::now());
+        assert_eq!(rollout_for_until(&ctx, sid, 100, past), Err(WalkGaveUp));
     }
 }

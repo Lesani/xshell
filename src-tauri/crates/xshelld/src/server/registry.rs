@@ -108,6 +108,9 @@ pub(crate) struct Registry {
     pub frozen: bool,
     /// Shutting down: no new connections are registered.
     pub closed: bool,
+    /// How many stops or updates are resolving the waiting session reports
+    /// (`session_link::settle_all`): while any is, new reports are refused.
+    pub links_closed: u32,
 }
 
 pub(crate) fn now_ms() -> u64 {
@@ -432,7 +435,16 @@ impl Daemon {
         version: u64,
         prepared: state::Prepared,
     ) -> Result<(), String> {
-        match prepared.commit_staged() {
+        let r = prepared.commit_staged_with_sync_hook(|| {
+            if self.test_point(Uuid::nil(), TestPoint::StateDirectorySync) {
+                Err(std::io::Error::other(
+                    "injected state directory sync failure",
+                ))
+            } else {
+                Ok(())
+            }
+        });
+        match r {
             Ok(()) => {
                 last.version = version;
                 last.durable = true;
@@ -697,6 +709,9 @@ impl Daemon {
                 endpoint.shutdown();
             }
         }
+        // Before the last save: a session an agent reported and the Daemon has not linked
+        // yet (an update froze the registry already: then its own path did this).
+        let _settled = super::session_link::settle_all(self);
         self.push.stop();
         self.last_lines.stop();
         self.prompts.stop();

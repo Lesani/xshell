@@ -295,6 +295,11 @@ impl Env {
                 run,
                 status: s,
                 session_id: None,
+                session_reason: None,
+                session_incarnation: None,
+                session_seq: None,
+                link_only: false,
+                session_cwd: None,
             })
             .unwrap();
     }
@@ -776,6 +781,11 @@ fn report_async(e: &Env, c: &mut Client, t: &Term, s: AgentStatus) -> u64 {
             run: e.run_of(t),
             status: s,
             session_id: None,
+            session_reason: None,
+            session_incarnation: None,
+            session_seq: None,
+            link_only: false,
+            session_cwd: None,
         },
         Some(id),
     );

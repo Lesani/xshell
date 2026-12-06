@@ -917,7 +917,27 @@ impl Conn {
                 run,
                 status,
                 session_id,
-            } => agent::on_event(&d, &self.ob, id, terminal, run, status, session_id),
+                session_reason,
+                session_incarnation,
+                session_seq,
+                link_only,
+                session_cwd,
+            } => agent::on_event(
+                &d,
+                &self.ob,
+                id,
+                terminal,
+                run,
+                status,
+                agent::SessionReport {
+                    session: session_id,
+                    reason: session_reason,
+                    incarnation: session_incarnation,
+                    seq: session_seq,
+                    link_only,
+                    cwd: session_cwd,
+                },
+            ),
             // From the `BROWSER` helper of a Terminal on this Host (#129): never over the
             // Relay (role::check refuses it for a Mobile).
             ClientMsg::TermOpenUrl { terminal, run, url } => {
@@ -987,6 +1007,7 @@ impl Conn {
                         let target = semver::Version::parse(&version).map_err(|e| e.to_string())?;
                         super::staging::check_target_version(who, &target, &current, &build)?;
                         super::staging::authorized(&d, who)?;
+                        let _settled = super::session_link::settle_all(&d);
                         let mut reg = d.reg.lock().unwrap();
                         if reg.frozen || d.exiting.load(std::sync::atomic::Ordering::SeqCst) {
                             return Err("daemon update busy".into());
@@ -1285,6 +1306,7 @@ impl Conn {
                 let who = self.requester();
                 // Off Linux nothing in it can fail; the closure stays for the Linux path.
                 #[cfg_attr(not(target_os = "linux"), allow(clippy::redundant_closure_call))]
+                let _settled = super::session_link::settle_all(&d);
                 let prepared = (|| -> Result<(), String> {
                     let mut reg = d.reg.lock().unwrap();
                     if !reg.frozen {
@@ -1445,6 +1467,7 @@ fn selected_linux(
     d.test_point(Uuid::nil(), TestPoint::UpgradeBeforeCommit);
     super::staging::authorized(d, who)?;
     let ring = super::ring_connected(d);
+    let _settled = super::session_link::settle_all(d);
     let mut reg = d.reg.lock().unwrap();
     if reg.frozen || d.exiting.load(std::sync::atomic::Ordering::SeqCst) {
         return Err("daemon update busy".into());

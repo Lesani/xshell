@@ -407,6 +407,8 @@ pub(crate) fn commit(
     let (owner, ob) = owner_conn(d).ok_or(OWNER_UPDATE_UNAVAILABLE)?;
     let f = super::registry::frame(&ServerMsg::DesktopUpdateCommit { op: id })
         .ok_or("cannot encode the request")?;
+    // Reported sessions are linked before the last word on disk.
+    let _settled = super::session_link::settle_all(d);
     {
         let mut reg = d.reg.lock().unwrap();
         if reg.frozen || d.exiting.load(std::sync::atomic::Ordering::SeqCst) {
@@ -510,7 +512,10 @@ fn give_up(d: &Daemon, id: Uuid) {
 
 fn thaw(d: &Daemon) {
     if !d.exiting.load(std::sync::atomic::Ordering::SeqCst) {
-        d.reg.lock().unwrap().frozen = false;
+        let mut reg = d.reg.lock().unwrap();
+        reg.frozen = false;
+        super::session_link::readmit(d, &reg);
+        drop(reg);
         crate::log!(
             "INFO",
             "owner update ended without installing; serving again"

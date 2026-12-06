@@ -414,6 +414,11 @@ fn mobile_refuses_term_event_desktop_reports() {
         run,
         status: xshell_protocol::msg::AgentStatus::NeedsYou,
         session_id: None,
+        session_reason: None,
+        session_incarnation: None,
+        session_seq: None,
+        link_only: false,
+        session_cwd: None,
     };
     // Hooks report from the Host itself; a phone never does.
     refused(e.mob.request(&ev(0)));

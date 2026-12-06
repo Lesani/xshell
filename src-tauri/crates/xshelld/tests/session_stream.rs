@@ -160,6 +160,11 @@ impl Env {
                 run,
                 status,
                 session_id: None,
+                session_reason: None,
+                session_incarnation: None,
+                session_seq: None,
+                link_only: false,
+                session_cwd: None,
             })
             .unwrap();
     }

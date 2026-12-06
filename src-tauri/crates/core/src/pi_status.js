@@ -1,6 +1,20 @@
-// Per-launch Pi 1.4+ lifecycle reporting. No prompt, input, output or provider data is read.
+// Per-launch Pi 1.4+ lifecycle and session reporting. No prompt, input, output or provider
+// data is read: only session and entry ids and the session file's header. Every report
+// names the session Pi is in, why Pi entered it, a random id of this Pi process and a
+// number that only grows within it (kept on globalThis, so a /reload, which loads this
+// module again, continues them). After a move in the session tree it appends one empty
+// custom entry (`xshell.leaf`) so that Pi loads the branch on screen next time: Pi takes
+// the file's last entry as the leaf. Only for a session whose file really lies in the
+// session directory Pi started with and whose header names the directory Pi started in;
+// when two Pi processes share one file, the last one to write decides which branch both
+// load next. That includes a transcript another Terminal runs that the user resumed inside
+// Pi: the Daemon refuses the link, the leaf is still written (the documented two-writer
+// behaviour).
 import { VERSION } from "@earendil-works/pi-coding-agent";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { closeSync, openSync, readSync, realpathSync } from "node:fs";
+import { dirname } from "node:path";
 
 export default function (pi) {
   const version = typeof VERSION === "string" && /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(VERSION);
@@ -9,6 +23,12 @@ export default function (pi) {
   const exe = env.XSHELL_EVENT_EXE;
   if (!exe || !env.XSHELL_EVENT_SOCKET || !env.XSHELL_TERMINAL_ID) return;
   let session;
+  const real = p => { try { return realpathSync(p); } catch { return undefined; } };
+  const shared = globalThis[Symbol.for("xshell.pi-status")] ??= {
+    seq: 0, dir: undefined, cwd: real(process.cwd()), incarnation: randomUUID(),
+  };
+  const REASONS = ["startup", "reload", "new", "resume", "fork"];
+  const validId = id => typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,199}$/.test(id) ? id : undefined;
 
   function stop(s) {
     if (!s) return;
@@ -38,7 +58,10 @@ export default function (pi) {
       };
       s.cancel = () => finish(false, true);
       try {
-        child = spawn(exe, ["event", "--strict", "-", status], {
+        const report = s.sid
+          ? ["--session", s.sid, "--incarnation", shared.incarnation, "--seq", String(s.seq), ...(s.reason ? ["--reason", s.reason] : [])]
+          : [];
+        child = spawn(exe, ["event", "--strict", ...report, "-", status], {
           shell: false, env, stdio: "ignore", windowsHide: true,
         });
         child.once("error", () => finish(false));
@@ -111,9 +134,16 @@ export default function (pi) {
     }, 250);
   }
 
-  pi.on("session_start", async (_event, ctx) => {
+  pi.on("session_start", async (event, ctx) => {
     stop(session);
     const s = session = { ctx, closed: false, running: false, pending: false, revision: 0, tries: 0 };
+    try {
+      const sm = ctx.sessionManager;
+      s.sid = validId(sm.getSessionId());
+      s.reason = REASONS.includes(event?.reason) ? event.reason : undefined;
+      s.seq = ++shared.seq;
+      shared.dir ??= typeof sm.getSessionDir() === "string" ? sm.getSessionDir() : undefined;
+    } catch { s.sid = undefined; }
     try {
       const status = ctx.isIdle() ? "finished" : "working";
       const sent = desire(s, status);
@@ -137,6 +167,40 @@ export default function (pi) {
     clearTimeout(s.idle);
     s.idle = undefined;
     await desire(s, "finished");
+  });
+  // The header of session file `file` as Pi reads it: blank and malformed lines skipped,
+  // the first parsed entry. Reads at most 64 KiB.
+  function header(file) {
+    const fd = openSync(file, "r");
+    try {
+      const buf = Buffer.alloc(64 * 1024);
+      const n = readSync(fd, buf, 0, buf.length, 0);
+      for (const line of buf.subarray(0, n).toString("utf8").split("\n")) {
+        if (!line.trim()) continue;
+        let entry;
+        try { entry = JSON.parse(line); } catch { continue; }
+        if (!entry) continue;
+        return entry.type === "session" ? entry : undefined;
+      }
+    } finally { closeSync(fd); }
+    return undefined;
+  }
+
+  // A move without a summary changes only the leaf in memory; write it as the last entry.
+  pi.on("session_tree", (_event, ctx) => {
+    try {
+      const sm = ctx.sessionManager;
+      const file = sm.getSessionFile();
+      if (typeof file !== "string" || !shared.dir || !shared.cwd) return;
+      // The transcript itself: persisted, really in the session directory Pi started with,
+      // and run in the directory Pi started in.
+      const path = real(file), dir = real(shared.dir);
+      if (!path || !dir || dirname(path) !== dir) return;
+      const h = header(path);
+      if (!h || typeof h.cwd !== "string" || real(h.cwd) !== shared.cwd) return;
+      const entries = sm.getEntries();
+      if (entries.length && sm.getLeafId() !== entries[entries.length - 1].id) pi.appendEntry("xshell.leaf", {});
+    } catch { /* never disturb Pi */ }
   });
   pi.on("session_shutdown", () => { stop(session); session = undefined; });
 }

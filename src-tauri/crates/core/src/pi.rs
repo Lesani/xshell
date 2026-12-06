@@ -154,6 +154,350 @@ pub fn list_pi_projects(ctx: &HostCtx) -> Vec<CodexProjectInfo> {
     projects.into_values().collect()
 }
 
+// ── The session a Pi report names ─────────────────────────────────────────
+
+/// The name of Pi's default session directory for `cwd` (Pi's `getDefaultSessionDirPath`):
+/// one leading `/` or `\` dropped, every `/`, `\` and `:` replaced with `-`, wrapped in
+/// `--…--`. `cwd` is the resolved path Pi works in; trailing separators are dropped as
+/// Node's `path.resolve` drops them (a root stays). Windows verbatim forms (`\\?\C:\…`,
+/// `\\?\UNC\server\share\…`), which Rust's canonical paths use, are first written the way
+/// Node writes them (`C:\…`, `\\server\share\…`).
+pub fn session_dir_name(cwd: &str) -> String {
+    let unc;
+    let mut p = cwd;
+    if let Some(rest) = p.strip_prefix(r"\\?\UNC\") {
+        unc = format!(r"\\{rest}");
+        p = &unc;
+    } else if let Some(rest) = p.strip_prefix(r"\\?\") {
+        p = rest;
+    }
+    let trimmed = p.trim_end_matches(['/', '\\']);
+    let p = if trimmed.is_empty() {
+        &p[..p.len().min(1)]
+    } else if trimmed.len() == 2 && trimmed.ends_with(':') && p.len() > 2 {
+        // `C:\` stays a root.
+        &p[..3]
+    } else {
+        trimmed
+    };
+    let s = p.strip_prefix(['/', '\\']).unwrap_or(p);
+    format!("--{}--", s.replace(['/', '\\', ':'], "-"))
+}
+
+/// The most of a session file's first lines that is scanned for its header (Pi's limit).
+const HEADER_MAX: u64 = 1 << 20;
+
+/// What one lookup may spend: a deadline, directory entries visited and bytes read. The
+/// Daemon's final resolve (a Relaunch, a stop) shares one budget across its lookups.
+#[derive(Debug, Clone)]
+pub struct LookupBudget {
+    pub deadline: Option<std::time::Instant>,
+    pub entries: usize,
+    pub bytes: u64,
+}
+
+impl LookupBudget {
+    pub fn new(time: std::time::Duration, entries: usize, bytes: u64) -> Self {
+        Self {
+            deadline: Some(std::time::Instant::now() + time),
+            entries,
+            bytes,
+        }
+    }
+
+    /// Spend one directory entry; `false` when the budget is gone.
+    fn entry(&mut self) -> bool {
+        if self.entries == 0 || self.expired() {
+            return false;
+        }
+        self.entries -= 1;
+        true
+    }
+
+    fn read(&mut self, n: u64) -> bool {
+        if self.bytes < n || self.expired() {
+            self.bytes = 0;
+            return false;
+        }
+        self.bytes -= n;
+        true
+    }
+
+    pub fn expired(&self) -> bool {
+        self.deadline
+            .is_some_and(|d| std::time::Instant::now() >= d)
+    }
+}
+
+impl Default for LookupBudget {
+    /// The last-line worker's budget for one lookup.
+    fn default() -> Self {
+        Self::new(std::time::Duration::from_secs(10), 100_000, 64 << 20)
+    }
+}
+
+/// Where Pi keeps the session a report names, as far as xshell can tell. Only Pi's
+/// default storage (`~/.pi/agent/sessions`) is looked at: `PI_CODING_AGENT_DIR`,
+/// `PI_CODING_AGENT_SESSION_DIR` and a `sessionDir` setting are not followed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PiLookup {
+    /// The one regular session file in the Terminal's Project directory whose header names
+    /// the session, in the Terminal's working directory: what `pi --session-id` opens there.
+    Here(PathBuf),
+    /// No file of the Project names it, but a file of another Project's directory does.
+    Elsewhere,
+    /// Every file of Pi's storage was read and none names it: `pi --session-id` starts it
+    /// empty.
+    Absent,
+    /// Two files of the Project name it: which one Pi opens depends on the directory order.
+    Ambiguous,
+    /// It cannot be told: storage missing or not plain, a directory that could not be read,
+    /// the budget ran out, or no file names it but one could not be told (a symlink or
+    /// other non-regular `.jsonl`, an unreadable file, a header not complete within Pi's
+    /// scan limit). Such a file does not hide a session that one regular file names.
+    Unknown(String),
+    /// The file names it but runs in another working directory.
+    Invalid(String),
+}
+
+/// What the start of a session file says.
+enum Header {
+    Session(Value),
+    /// The first entry is not a session header: Pi takes the file for no session.
+    NotSession,
+    Unknown(String),
+}
+
+/// Look up Pi session `sid` for a Terminal working in `cwd`, the way `pi --session-id`
+/// finds it (Pi's `SessionManager.findById`: the header `id` of any `.jsonl` in the
+/// Project's session directory), and whether another Project keeps it. The directory is
+/// named for the real path of `cwd` (Pi's `process.cwd()`), then for `cwd` as written.
+pub fn lookup_session(ctx: &HostCtx, cwd: &str, sid: &str, budget: &mut LookupBudget) -> PiLookup {
+    let Some(home) = ctx.home().and_then(|p| std::path::absolute(p).ok()) else {
+        return PiLookup::Unknown("no home directory".into());
+    };
+    let root = home.join(".pi/agent/sessions");
+    if !confined(&home, &root) || !root.is_dir() {
+        return PiLookup::Unknown("no plain Pi session storage in the home".into());
+    }
+    let mut names = Vec::new();
+    if let Ok(real) = fs::canonicalize(cwd) {
+        names.push(session_dir_name(&real.to_string_lossy()));
+    }
+    let written = session_dir_name(cwd);
+    if !names.contains(&written) {
+        names.push(written);
+    }
+    let mut found: Vec<(PathBuf, String)> = Vec::new();
+    // A file skipped as unclear (empty, unreadable, a symlink...): Pi skips it too, so it
+    // never hides a session found here, but it keeps absence from being proven.
+    let mut unclear: Option<String> = None;
+    for name in &names {
+        let dir = root.join(name);
+        match fs::symlink_metadata(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return PiLookup::Unknown(format!("cannot read {name}: {e}")),
+            Ok(m) if !m.is_dir() => {
+                return PiLookup::Unknown(format!("the session directory {name} is not plain"))
+            }
+            Ok(_) => {}
+        }
+        let r = scan_dir(&root, &dir, budget, &mut |h, path| {
+            if h.get("id").and_then(Value::as_str) == Some(sid) {
+                let c = h
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                found.push((path.to_path_buf(), c));
+            }
+            false
+        });
+        match r {
+            Err(why) => return PiLookup::Unknown(why),
+            Ok(u) => unclear = unclear.or(u),
+        }
+    }
+    match found.as_slice() {
+        [] => {}
+        [(path, header_cwd)] => {
+            return if same_dir(header_cwd, cwd) {
+                PiLookup::Here(path.clone())
+            } else {
+                PiLookup::Invalid(format!(
+                    "its session runs in {header_cwd:?}, the terminal in {cwd:?}"
+                ))
+            }
+        }
+        _ => return PiLookup::Ambiguous,
+    }
+    if let Some(why) = unclear.take() {
+        return PiLookup::Unknown(why);
+    }
+    // Not in the Project: does another Project keep it?
+    let groups = match fs::read_dir(&root) {
+        Ok(g) => g,
+        Err(e) => return PiLookup::Unknown(format!("cannot read the session storage: {e}")),
+    };
+    for group in groups {
+        if !budget.entry() {
+            return PiLookup::Unknown("the lookup ran out of time or budget".into());
+        }
+        let Ok(group) = group else {
+            return PiLookup::Unknown("cannot read the session storage".into());
+        };
+        let gname = group.file_name().to_string_lossy().into_owned();
+        if names.contains(&gname) {
+            continue;
+        }
+        match group.file_type() {
+            Ok(t) if t.is_dir() => {}
+            Ok(t) if t.is_file() => continue,
+            _ => {
+                unclear.get_or_insert(format!("{gname} in the session storage is not plain"));
+                continue;
+            }
+        }
+        let mut elsewhere = false;
+        let r = scan_dir(&root, &group.path(), budget, &mut |h, _| {
+            elsewhere = h.get("id").and_then(Value::as_str) == Some(sid);
+            elsewhere
+        });
+        match r {
+            Err(why) => return PiLookup::Unknown(why),
+            Ok(_) if elsewhere => return PiLookup::Elsewhere,
+            Ok(u) => unclear = unclear.or(u),
+        }
+    }
+    match unclear {
+        Some(why) => PiLookup::Unknown(why),
+        None => PiLookup::Absent,
+    }
+}
+
+/// Read the header of every `.jsonl` in `dir` and hand each session header to `each`; stop
+/// early when it returns `true`. `Ok(Some(why))`: a file could not be told (it is skipped,
+/// as Pi skips it); `Err`: the directory could not be read or the budget ran out.
+fn scan_dir(
+    root: &Path,
+    dir: &Path,
+    budget: &mut LookupBudget,
+    each: &mut dyn FnMut(&Value, &Path) -> bool,
+) -> Result<Option<String>, String> {
+    let mut unclear = None;
+    let shown = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let entries = fs::read_dir(dir).map_err(|e| format!("cannot read {shown}: {e}"))?;
+    for entry in entries {
+        if !budget.entry() {
+            return Err("the lookup ran out of time or budget".into());
+        }
+        let entry = entry.map_err(|e| format!("cannot read {shown}: {e}"))?;
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if !file.ends_with(".jsonl") {
+            continue;
+        }
+        match entry.file_type() {
+            Ok(t) if t.is_file() => {}
+            _ => {
+                unclear.get_or_insert(format!("{shown}/{file} is not a regular file"));
+                continue;
+            }
+        }
+        let path = entry.path();
+        match read_header(root, &path, budget) {
+            Header::Session(h) => {
+                if each(&h, &path) {
+                    return Ok(unclear);
+                }
+            }
+            Header::NotSession => {}
+            Header::Unknown(why) if budget.expired() || budget.bytes == 0 => {
+                return Err(format!("{shown}/{file}: {why}"))
+            }
+            Header::Unknown(why) => {
+                unclear.get_or_insert(format!("{shown}/{file}: {why}"));
+            }
+        }
+    }
+    Ok(unclear)
+}
+
+/// The header of session file `path` inside `root`, as Pi reads it (`readSessionHeader`):
+/// blank lines and lines that are not JSON (or are a falsy JSON value) are skipped; the
+/// first parsed entry is the header when it is a `session` with a string id. Within
+/// [`HEADER_MAX`] bytes; a file that ends before any entry is not complete yet.
+fn read_header(root: &Path, path: &Path, budget: &mut LookupBudget) -> Header {
+    use std::io::Read;
+    let Some(f) = crate::last_line::open_confined(root, path) else {
+        return Header::Unknown("cannot be opened inside storage".into());
+    };
+    let mut r = BufReader::new(f.take(HEADER_MAX + 1));
+    let mut scanned = 0u64;
+    loop {
+        let mut line = Vec::new();
+        let n = match r.read_until(b'\n', &mut line) {
+            Ok(n) => n as u64,
+            Err(e) => return Header::Unknown(format!("cannot be read: {e}")),
+        };
+        if !budget.read(n) {
+            return Header::Unknown("the lookup ran out of time or budget".into());
+        }
+        if n == 0 {
+            return Header::Unknown("no entry yet".into());
+        }
+        scanned += n;
+        let ended = line.last() == Some(&b'\n');
+        if scanned > HEADER_MAX {
+            return Header::Unknown("no header within Pi's scan limit".into());
+        }
+        if ended {
+            line.pop();
+        }
+        let text = String::from_utf8_lossy(&line);
+        if text.trim().is_empty() {
+            continue;
+        }
+        let v: Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(_) if !ended => return Header::Unknown("its first entry is incomplete".into()),
+            Err(_) => continue,
+        };
+        let falsy = match &v {
+            Value::Null | Value::Bool(false) => true,
+            Value::Number(n) => n.as_f64() == Some(0.0),
+            Value::String(s) => s.is_empty(),
+            _ => false,
+        };
+        if falsy {
+            continue;
+        }
+        let session = v.get("type").and_then(Value::as_str) == Some("session")
+            && v.get("id").is_some_and(Value::is_string);
+        return if session {
+            Header::Session(v)
+        } else {
+            Header::NotSession
+        };
+    }
+}
+
+/// The same directory: the same path, the same Project key, or the same real path.
+fn same_dir(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b || project_key(a) == project_key(b) {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
 fn timestamp(v: &Value) -> Option<u64> {
     v["timestamp"]
         .as_str()
@@ -1084,5 +1428,251 @@ mod tests {
             fs::read_to_string(fx.home().join(".pi/agent/auth.json")).unwrap(),
             "secret"
         );
+    }
+
+    // ── lookup_session ────────────────────────────────────────────────────
+
+    /// Golden pairs computed with Pi 1.8.0's own `getDefaultSessionDirPath` rule under
+    /// Node's `path.posix` and `path.win32`.
+    #[test]
+    fn pi_session_dir_name_matches_pi() {
+        for (cwd, name) in [
+            ("/scratch/a b/proj", "--scratch-a b-proj--"),
+            ("/a/b/", "--a-b--"),
+            ("/", "----"),
+            (r"C:\Users\x\proj", "--C--Users-x-proj--"),
+            ("C:/Users/x/proj", "--C--Users-x-proj--"),
+            (r"C:\Users\x\proj\", "--C--Users-x-proj--"),
+            (r"C:\", "--C----"),
+            (r"\\server\share\proj", "---server-share-proj--"),
+            // Rust's canonical Windows forms are written as Node writes them first.
+            (r"\\?\C:\Users\x\proj", "--C--Users-x-proj--"),
+            (r"\\?\UNC\server\share\proj", "---server-share-proj--"),
+        ] {
+            assert_eq!(session_dir_name(cwd), name, "{cwd}");
+        }
+    }
+
+    const PSID: &str = "01a24af8-817a-754e-8000-000000000001";
+
+    /// A project directory under the fixture and its Pi session directory (relative).
+    fn pi_project(fx: &Fixture, name: &str) -> (String, String) {
+        let cwd = fx.dir.path().join(name);
+        fs::create_dir_all(&cwd).unwrap();
+        let cwd = cwd.to_string_lossy().into_owned();
+        let dir = format!("home/.pi/agent/sessions/{}", session_dir_name(&cwd));
+        (cwd, dir)
+    }
+
+    fn pi_file(fx: &Fixture, dir: &str, file: &str, header_cwd: &str, id: &str) -> PathBuf {
+        fx.write_jsonl(format!("{dir}/{file}"), &[header(header_cwd, id)])
+    }
+
+    fn look(fx: &Fixture, cwd: &str) -> PiLookup {
+        lookup_session(&fx.ctx(), cwd, PSID, &mut LookupBudget::default())
+    }
+
+    #[test]
+    fn pi_session_file_found_by_name_and_header() {
+        let fx = Fixture::new();
+        let (cwd, dir) = pi_project(&fx, "proj");
+        let p = pi_file(
+            &fx,
+            &dir,
+            &format!("2026-01-01T00-00-00-000Z_{PSID}.jsonl"),
+            &cwd,
+            PSID,
+        );
+        assert_eq!(look(&fx, &cwd), PiLookup::Here(p));
+        // Pi reads the header of any file: a renamed transcript is found too.
+        let fx = Fixture::new();
+        let (cwd, dir) = pi_project(&fx, "proj");
+        let p = pi_file(&fx, &dir, "renamed.jsonl", &cwd, PSID);
+        assert_eq!(look(&fx, &cwd), PiLookup::Here(p));
+    }
+
+    /// Pi skips leading blank lines, lines that are not JSON and falsy JSON values.
+    #[test]
+    fn pi_header_reader_skips_what_pi_skips() {
+        let fx = Fixture::new();
+        let (cwd, dir) = pi_project(&fx, "proj");
+        let h = header(&cwd, PSID);
+        let p = fx.write(
+            format!("{dir}/a.jsonl"),
+            format!("\n  \nnot json\n0\nnull\n{h}\n"),
+        );
+        assert_eq!(look(&fx, &cwd), PiLookup::Here(p));
+        // The first parsed entry is not a header: no session (Pi's rule), so absent.
+        let fx = Fixture::new();
+        let (cwd, dir) = pi_project(&fx, "proj");
+        fx.write(
+            format!("{dir}/a.jsonl"),
+            format!("{{\"type\":\"message\"}}\n{h}\n"),
+        );
+        assert_eq!(look(&fx, &cwd), PiLookup::Absent);
+        // A header at the end of the file without a newline counts.
+        let fx = Fixture::new();
+        let (cwd, dir) = pi_project(&fx, "proj");
+        let p = fx.write(format!("{dir}/a.jsonl"), header(&cwd, PSID).to_string());
+        assert_eq!(look(&fx, &cwd), PiLookup::Here(p));
+    }
+
+    #[test]
+    fn pi_session_file_absent_elsewhere_and_unknown() {
+        let fx = Fixture::new();
+        let (cwd, dir) = pi_project(&fx, "proj");
+        // No storage at all: cannot be told.
+        assert!(matches!(look(&fx, &cwd), PiLookup::Unknown(_)));
+        // Storage, no Project directory yet: absent.
+        fs::create_dir_all(fx.home().join(".pi/agent/sessions")).unwrap();
+        assert_eq!(look(&fx, &cwd), PiLookup::Absent);
+        // Other sessions in the Project, none of this id: absent.
+        pi_file(&fx, &dir, "a_other.jsonl", &cwd, "other");
+        assert_eq!(look(&fx, &cwd), PiLookup::Absent);
+        // A file named for it whose header names another id: Pi does not find it either.
+        pi_file(&fx, &dir, &format!("x_{PSID}.jsonl"), &cwd, "another");
+        assert_eq!(look(&fx, &cwd), PiLookup::Absent);
+        // Another Project keeps it, under any name.
+        let (other_cwd, other_dir) = pi_project(&fx, "other");
+        pi_file(&fx, &other_dir, "renamed.jsonl", &other_cwd, PSID);
+        assert_eq!(look(&fx, &cwd), PiLookup::Elsewhere);
+    }
+
+    #[test]
+    fn pi_session_file_partial_ambiguous_and_budget() {
+        // An empty file (Pi may be writing it) or a cut first entry: cannot be told.
+        for body in ["", "{\"type\":\"session\",\"id\":"] {
+            let fx = Fixture::new();
+            let (cwd, dir) = pi_project(&fx, "proj");
+            fx.write(format!("{dir}/a.jsonl"), body);
+            assert!(matches!(look(&fx, &cwd), PiLookup::Unknown(_)), "{body:?}");
+        }
+        // Two files name it.
+        let fx = Fixture::new();
+        let (cwd, dir) = pi_project(&fx, "proj");
+        pi_file(&fx, &dir, "a.jsonl", &cwd, PSID);
+        pi_file(&fx, &dir, "b.jsonl", &cwd, PSID);
+        assert_eq!(look(&fx, &cwd), PiLookup::Ambiguous);
+        // The budget runs out: cannot be told.
+        let fx = Fixture::new();
+        let (cwd, dir) = pi_project(&fx, "proj");
+        for i in 0..5 {
+            pi_file(&fx, &dir, &format!("{i}.jsonl"), &cwd, &format!("s{i}"));
+        }
+        let mut few = LookupBudget {
+            entries: 3,
+            ..Default::default()
+        };
+        assert!(matches!(
+            lookup_session(&fx.ctx(), &cwd, PSID, &mut few),
+            PiLookup::Unknown(_)
+        ));
+        let mut no_bytes = LookupBudget {
+            bytes: 10,
+            ..Default::default()
+        };
+        assert!(matches!(
+            lookup_session(&fx.ctx(), &cwd, PSID, &mut no_bytes),
+            PiLookup::Unknown(_)
+        ));
+        let mut late = LookupBudget::new(std::time::Duration::ZERO, 100, 1 << 20);
+        assert!(matches!(
+            lookup_session(&fx.ctx(), &cwd, PSID, &mut late),
+            PiLookup::Unknown(_)
+        ));
+    }
+
+    #[test]
+    fn pi_session_file_refuses_other_cwd_and_truncated_header() {
+        let fx = Fixture::new();
+        let (cwd, dir) = pi_project(&fx, "proj");
+        let (other, _) = pi_project(&fx, "other");
+        pi_file(&fx, &dir, &format!("a_{PSID}.jsonl"), &other, PSID);
+        assert!(matches!(look(&fx, &cwd), PiLookup::Invalid(_)));
+        // A first line longer than Pi's scan limit: cannot be told.
+        let fx = Fixture::new();
+        let (cwd, dir) = pi_project(&fx, "proj");
+        let long = format!(
+            r#"{{"type":"session","id":"{PSID}","cwd":{},"pad":"{}"}}"#,
+            Value::from(cwd.clone()),
+            "x".repeat(HEADER_MAX as usize)
+        );
+        fx.write(format!("{dir}/a_{PSID}.jsonl"), format!("{long}\n"));
+        assert!(matches!(look(&fx, &cwd), PiLookup::Unknown(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pi_session_file_symlinks_cannot_be_told() {
+        let fx = Fixture::new();
+        let (cwd, dir) = pi_project(&fx, "proj");
+        let real = pi_file(&fx, "elsewhere", "a.jsonl", &cwd, PSID);
+        fs::create_dir_all(fx.dir.path().join(&dir)).unwrap();
+        // Any name: Pi would follow it.
+        std::os::unix::fs::symlink(&real, fx.dir.path().join(&dir).join("renamed.jsonl")).unwrap();
+        assert!(matches!(look(&fx, &cwd), PiLookup::Unknown(_)));
+        // The Project directory itself a symlink.
+        let fx = Fixture::new();
+        let (cwd, dir) = pi_project(&fx, "proj");
+        pi_file(&fx, "real-dir", &format!("a_{PSID}.jsonl"), &cwd, PSID);
+        fs::create_dir_all(fx.home().join(".pi/agent/sessions")).unwrap();
+        std::os::unix::fs::symlink(fx.dir.path().join("real-dir"), fx.dir.path().join(&dir))
+            .unwrap();
+        assert!(matches!(look(&fx, &cwd), PiLookup::Unknown(_)));
+        // The storage a symlink.
+        let fx = Fixture::new();
+        let (cwd, _) = pi_project(&fx, "proj");
+        fs::create_dir_all(fx.dir.path().join("store")).unwrap();
+        fs::create_dir_all(fx.home().join(".pi/agent")).unwrap();
+        std::os::unix::fs::symlink(
+            fx.dir.path().join("store"),
+            fx.home().join(".pi/agent/sessions"),
+        )
+        .unwrap();
+        assert!(matches!(look(&fx, &cwd), PiLookup::Unknown(_)));
+    }
+
+    /// Files Pi skips (empty, unreadable, a symlink, a cut first line) never hide a session
+    /// that one regular file names; they only keep absence from being proven.
+    #[cfg(unix)]
+    #[test]
+    fn pi_unclear_files_matter_only_for_absence() {
+        use std::os::unix::fs::PermissionsExt;
+        let fx = Fixture::new();
+        let (cwd, dir) = pi_project(&fx, "proj");
+        let real = pi_file(&fx, "elsewhere", "x.jsonl", &cwd, "someone-else");
+        fx.write(format!("{dir}/empty.jsonl"), "");
+        fx.write(format!("{dir}/cut.jsonl"), "{\"type\":\"session\",\"id\":");
+        let locked = fx.write(format!("{dir}/locked.jsonl"), "{}\n");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        std::os::unix::fs::symlink(&real, fx.dir.path().join(&dir).join("link.jsonl")).unwrap();
+        // No file names it: cannot be told (not absent).
+        assert!(matches!(look(&fx, &cwd), PiLookup::Unknown(_)));
+        // One regular file names it: found, whatever else is there.
+        let p = pi_file(&fx, &dir, "mine.jsonl", &cwd, PSID);
+        assert_eq!(look(&fx, &cwd), PiLookup::Here(p));
+        // Two still are ambiguous.
+        pi_file(&fx, &dir, "copy.jsonl", &cwd, PSID);
+        assert_eq!(look(&fx, &cwd), PiLookup::Ambiguous);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o600)).unwrap();
+        // An unclear file in another Project's directory also keeps absence unproven.
+        let fx = Fixture::new();
+        let (cwd, _) = pi_project(&fx, "proj");
+        let (_, other_dir) = pi_project(&fx, "other");
+        fs::create_dir_all(fx.home().join(".pi/agent/sessions")).unwrap();
+        assert_eq!(look(&fx, &cwd), PiLookup::Absent);
+        fx.write(format!("{other_dir}/empty.jsonl"), "");
+        assert!(matches!(look(&fx, &cwd), PiLookup::Unknown(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pi_session_file_finds_canonical_cwd_of_symlinked_project() {
+        let fx = Fixture::new();
+        let (real, dir) = pi_project(&fx, "proj");
+        let link = fx.dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let p = pi_file(&fx, &dir, &format!("a_{PSID}.jsonl"), &real, PSID);
+        assert_eq!(look(&fx, &link.to_string_lossy()), PiLookup::Here(p));
     }
 }

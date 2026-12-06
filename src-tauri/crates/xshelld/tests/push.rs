@@ -206,6 +206,11 @@ impl P {
                 run,
                 status,
                 session_id: None,
+                session_reason: None,
+                session_incarnation: None,
+                session_seq: None,
+                link_only: false,
+                session_cwd: None,
             })
             .expect("term.event");
     }
@@ -309,6 +314,31 @@ fn status_change_sends_one_push_only_the_mobile_opens() {
     let (_, session_secret) = p.phone.keys.seeds();
     assert!(push::open(&session_secret, &p.ring_id(), sealed).is_err());
     assert!(push::open(&[0x55; 32], &p.ring_id(), sealed).is_err());
+}
+
+/// Claude Code's `SessionStart` is a link-only report: it never pushes, whatever status it
+/// carries; the turn's real `Stop` still does.
+#[test]
+fn link_only_report_never_pushes() {
+    let mut p = harness();
+    let t = p.open("app", "claude");
+    p.event(t, Working);
+    p.desk
+        .request(&ClientMsg::TermEvent {
+            terminal: t.0,
+            run: t.1,
+            status: Finished,
+            session_id: Some(Uuid::new_v4().to_string()),
+            session_reason: None,
+            session_incarnation: None,
+            session_seq: None,
+            link_only: true,
+            session_cwd: Some(p.cwd("app")),
+        })
+        .expect("term.event");
+    p.exactly(0);
+    p.event(t, Finished);
+    p.exactly(1);
 }
 
 #[test]
@@ -616,6 +646,11 @@ fn registration_survives_restart_mode_0600() {
         run,
         status: NeedsYou,
         session_id: None,
+        session_reason: None,
+        session_incarnation: None,
+        session_seq: None,
+        link_only: false,
+        session_cwd: None,
     })
     .unwrap();
     let got = gw.wait_requests(2, T);
@@ -784,6 +819,11 @@ fn relay_without_push_cap_gets_no_push_frames() {
         run,
         status: NeedsYou,
         session_id: None,
+        session_reason: None,
+        session_incarnation: None,
+        session_seq: None,
+        link_only: false,
+        session_cwd: None,
     })
     .unwrap();
     std::thread::sleep(QUIET);
@@ -1095,6 +1135,11 @@ fn a_seq_that_cannot_be_saved_is_never_sent() {
         run,
         status: NeedsYou,
         session_id: None,
+        session_reason: None,
+        session_incarnation: None,
+        session_seq: None,
+        link_only: false,
+        session_cwd: None,
     })
     .unwrap();
     let got = gw.wait_requests(2, T);
@@ -1151,6 +1196,11 @@ fn shutdown_waits_for_a_held_save() {
         run,
         status: NeedsYou,
         session_id: None,
+        session_reason: None,
+        session_incarnation: None,
+        session_seq: None,
+        link_only: false,
+        session_cwd: None,
     })
     .unwrap();
     assert_eq!(gw.wait_requests(1, T).len(), 1);

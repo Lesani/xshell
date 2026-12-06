@@ -1221,6 +1221,11 @@ fn refused_while_needs_you_by_hook() {
         run,
         status: AgentStatus::NeedsYou,
         session_id: None,
+        session_reason: None,
+        session_incarnation: None,
+        session_seq: None,
+        link_only: false,
+        session_cwd: None,
     })
     .unwrap();
     p.c.terminals_where(|l| {
@@ -1860,6 +1865,11 @@ fn still_answers(p: &mut Probe, f: &Fake) -> String {
         run: run_of(f),
         status: AgentStatus::Working,
         session_id: None,
+        session_reason: None,
+        session_incarnation: None,
+        session_seq: None,
+        link_only: false,
+        session_cwd: None,
     })
     .unwrap();
     let event = t0.elapsed();

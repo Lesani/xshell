@@ -357,6 +357,13 @@ pub enum TestPoint {
     /// The last-line worker linked, kept or dropped that report, or found it replaced (no
     /// lock held). Follows every [`TestPoint::LinkChecked`].
     LinkDone,
+    /// A stop or an update (terminal nil), or a Relaunch (its Terminal), closed session
+    /// reports and is about to resolve the waiting ones (no lock held).
+    LinksClosed,
+    /// A save of the state file put the new file in place and is about to sync its
+    /// directory (`saves` held; terminal nil): `true` fails the sync (installed, not
+    /// durable).
+    StateDirectorySync,
     /// The session-stream worker read this Terminal's session file (a page, a reset or an
     /// append) and is about to check and queue the result (no lock held).
     SessionRead,

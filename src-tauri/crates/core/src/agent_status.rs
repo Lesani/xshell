@@ -6,7 +6,10 @@
 //! - [`AgentHooks`]: what a launch adds so the agent reports. Claude Code gets a
 //!   `--settings` file with hooks; Codex gets `-c` overrides (`notify` for a finished turn,
 //!   OSC 9 TUI notifications for approvals, which [`Tracker::on_output`] scans for).
-//!   Pi gets a per-launch lifecycle extension and never uses input/output heuristics.
+//!   Pi gets a per-launch lifecycle extension and never uses input/output heuristics; it
+//!   names the session it is in with every report (`--session`, `--reason`, `--seq`).
+//!   Claude Code's `SessionStart` (an in-app `/resume`, `/clear`, `/branch`) names the new
+//!   session at once, as a link-only report that never changes the Agent Status.
 //! - [`event_main`]: the hook client (`xshelld event …`, or the Desktop executable's
 //!   `xshell event …`), which sends one `term.event` over the event socket.
 //! - [`serve_event_conn`]: the Desktop's side of one event-socket connection.
@@ -312,8 +315,21 @@ pub fn hook_command(exe: &Path, status: AgentStatus) -> String {
 pub const CLAUDE_NEEDS_YOU_MATCHER: &str =
     "permission_prompt|elicitation_dialog|elicitation_url_dialog";
 
+/// The Claude Code `SessionStart` hook command: link-only and fail-closed. Without a valid
+/// `SessionStart` input on stdin it sends nothing, never a status.
+pub fn link_only_command(exe: &Path) -> String {
+    format!("{} event --link-only - --stdin", shell_word(exe))
+}
+
+/// Claude Code `SessionStart` sources after which the Terminal runs another session: an
+/// in-app `/resume`, `/clear` and `/branch` (`fork`). Each fires at once with the new
+/// `session_id`, and Claude Code writes the session file at once. Verified against Claude
+/// Code 2.1.337. `startup` is left out: a start runs the Terminal's own session.
+pub const CLAUDE_SESSION_START_MATCHER: &str = "resume|clear|fork";
+
 /// The Claude Code settings passed with `--settings`: only hooks. The hook events and their
-/// shape are verified against Claude Code 2.1.295.
+/// shape are verified against Claude Code 2.1.295; `SessionStart` against 2.1.337. Its
+/// command is [`link_only_command`].
 pub fn claude_settings_json(exe: &Path) -> String {
     let cmd = |s: AgentStatus| serde_json::json!([{ "type": "command", "command": hook_command(exe, s), "timeout": 5 }]);
     let v = serde_json::json!({
@@ -324,6 +340,7 @@ pub fn claude_settings_json(exe: &Path) -> String {
             "Notification": [{ "matcher": CLAUDE_NEEDS_YOU_MATCHER, "hooks": cmd(AgentStatus::NeedsYou) }],
             "Stop": [{ "hooks": cmd(AgentStatus::Finished) }],
             "SessionEnd": [{ "hooks": cmd(AgentStatus::Ended) }],
+            "SessionStart": [{ "matcher": CLAUDE_SESSION_START_MATCHER, "hooks": [{ "type": "command", "command": link_only_command(exe), "timeout": 5 }] }],
         }
     });
     serde_json::to_string_pretty(&v).expect("settings serialize")
@@ -453,12 +470,22 @@ struct EventArgs {
     terminal: String,
     status: String,
     payload: Option<String>,
+    /// The session the agent is in (Pi's extension), its reason and sequence number.
+    session: Option<String>,
+    reason: Option<String>,
+    seq: Option<String>,
+    /// The random id of the Pi process (with `--seq`).
+    incarnation: Option<String>,
+    /// Claude Code's `SessionStart`: only a valid hook input on stdin is sent, link-only.
+    link_only: bool,
 }
 
 fn parse_event_args(args: &[OsString]) -> Result<EventArgs, String> {
     let mut socket = None;
     let mut verbose = false;
     let mut stdin = false;
+    let (mut session, mut reason, mut seq, mut incarnation) = (None, None, None, None);
+    let mut link_only = false;
     let mut pos: Vec<String> = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -469,10 +496,32 @@ fn parse_event_args(args: &[OsString]) -> Result<EventArgs, String> {
             socket = Some(PathBuf::from(it.next().ok_or("--socket needs a value")?));
         } else if let Some(v) = s.strip_prefix("--socket=") {
             socket = Some(PathBuf::from(v));
+        } else if let Some(slot) = match s.as_str() {
+            "--session" => Some(&mut session),
+            "--reason" => Some(&mut reason),
+            "--seq" => Some(&mut seq),
+            "--incarnation" => Some(&mut incarnation),
+            _ => None,
+        } {
+            let v = it.next().ok_or_else(|| format!("{s} needs a value"))?;
+            *slot = Some(v.to_string_lossy().into_owned());
+        } else if let Some((k, v)) = s
+            .split_once('=')
+            .filter(|(k, _)| matches!(*k, "--session" | "--reason" | "--seq" | "--incarnation"))
+        {
+            let slot = match k {
+                "--session" => &mut session,
+                "--reason" => &mut reason,
+                "--seq" => &mut seq,
+                _ => &mut incarnation,
+            };
+            *slot = Some(v.to_string());
         } else if s == "--strict" {
             // Exit handling is opt-in; not a positional argument.
         } else if s == "--stdin" {
             stdin = true;
+        } else if s == "--link-only" {
+            link_only = true;
         } else if s == "-v" || s == "--verbose" {
             verbose = true;
         } else {
@@ -480,7 +529,15 @@ fn parse_event_args(args: &[OsString]) -> Result<EventArgs, String> {
         }
     }
     let mut pos = pos.into_iter();
-    let (Some(terminal), Some(status)) = (pos.next(), pos.next()) else {
+    // `--link-only` names a session and never a status: it takes none.
+    let (Some(terminal), Some(status)) = (
+        pos.next(),
+        if link_only {
+            Some(AgentStatus::Finished.as_str().to_string())
+        } else {
+            pos.next()
+        },
+    ) else {
         return Err("usage: event <terminal|-> <status> [payload]".into());
     };
     Ok(EventArgs {
@@ -490,6 +547,11 @@ fn parse_event_args(args: &[OsString]) -> Result<EventArgs, String> {
         terminal,
         status,
         payload: pos.next(),
+        session,
+        reason,
+        seq,
+        incarnation,
+        link_only,
     })
 }
 
@@ -545,6 +607,37 @@ fn hook_input_session(input: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// What a Claude Code `SessionStart` input says: `None` when the input is not a
+/// `SessionStart`; `Some(None)` when it is one that must not be sent (another source, no
+/// valid session, a transcript that is not the top-level session of its `cwd`, such as a
+/// subagent's); else the session it starts. The Daemon checks the session against the
+/// Terminal's working directory again.
+fn hook_input_session_start(input: &str) -> Option<Option<(String, String)>> {
+    let v = serde_json::from_str::<serde_json::Value>(input).ok()?;
+    if v.get("hook_event_name").and_then(|t| t.as_str()) != Some("SessionStart") {
+        return None;
+    }
+    let get = |k: &str| v.get(k).and_then(|t| t.as_str());
+    let sid = get("session_id").filter(|s| s.len() <= SESSION_ID_MAX && valid_session_id(s));
+    let source_ok = get("source").is_some_and(|s| matches!(s, "resume" | "clear" | "fork"));
+    let (Some(sid), true, Some(cwd), Some(transcript)) =
+        (sid, source_ok, get("cwd"), get("transcript_path"))
+    else {
+        return Some(None);
+    };
+    // `~/.claude/projects/<encoded cwd>/<session>.jsonl`; a subagent's transcript lies
+    // below `<session>/subagents/`.
+    let t = Path::new(transcript);
+    let named = t.file_name().is_some_and(|n| *n == *format!("{sid}.jsonl"));
+    let dir = t.parent().and_then(Path::file_name);
+    let top = dir.is_some_and(|d| *d == *crate::claude::encode_project_name(cwd))
+        && t.parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .is_some_and(|p| p == "projects");
+    Some((named && top).then(|| (sid.to_owned(), cwd.to_owned())))
+}
+
 /// Whether a Claude Code hook input is a `SessionEnd` after which the same process goes on
 /// in another session (`/new`, `/clear`, `/resume`): the agent has not ended, and ended is
 /// final for a run. Any other end is reported; the process's exit says ended as well.
@@ -589,7 +682,15 @@ struct PlannedEvent {
     run: u64,
     status: AgentStatus,
     session: Option<String>,
+    reason: Option<String>,
+    incarnation: Option<String>,
+    seq: Option<u64>,
+    link_only: bool,
+    cwd: Option<String>,
 }
+
+/// Pi's reasons for entering a session (`session_start`'s `reason`).
+const PI_REASONS: &[&str] = &["startup", "reload", "new", "resume", "fork"];
 
 /// What one `event` command does: `Ok(None)` when there is nothing to send.
 fn plan_event(
@@ -600,8 +701,27 @@ fn plan_event(
     let session = match a.payload.as_deref().map(payload_turn_end) {
         Some(None) => return Ok(None),
         Some(Some(s)) => s,
-        None => None,
+        // An invalid `--session` is dropped: the status is still sent.
+        None => a
+            .session
+            .clone()
+            .filter(|s| s.len() <= SESSION_ID_MAX && valid_session_id(s)),
     };
+    let reason = a
+        .reason
+        .clone()
+        .filter(|r| session.is_some() && PI_REASONS.contains(&r.as_str()));
+    let seq = match &a.seq {
+        Some(n) => Some(n.parse::<u64>().map_err(|_| format!("bad --seq {n:?}"))?),
+        None => None,
+    }
+    .filter(|_| session.is_some());
+    let incarnation = a.incarnation.clone().filter(|i| {
+        session.is_some()
+            && !i.is_empty()
+            && i.len() <= 64
+            && i.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    });
     let status =
         AgentStatus::parse(&a.status).ok_or_else(|| format!("unknown status {:?}", a.status))?;
     let id = if a.terminal == "-" {
@@ -625,6 +745,11 @@ fn plan_event(
         run,
         status,
         session,
+        reason,
+        incarnation,
+        seq,
+        link_only: false,
+        cwd: None,
     }))
 }
 
@@ -642,13 +767,33 @@ pub fn send_event(
     status: AgentStatus,
     session: Option<String>,
 ) -> Result<(), String> {
-    let ev = ClientMsg::TermEvent {
+    send_planned(&PlannedEvent {
+        socket: socket.to_path_buf(),
         terminal,
         run,
         status,
-        session_id: session,
+        session,
+        reason: None,
+        incarnation: None,
+        seq: None,
+        link_only: false,
+        cwd: None,
+    })
+}
+
+fn send_planned(e: &PlannedEvent) -> Result<(), String> {
+    let ev = ClientMsg::TermEvent {
+        terminal: e.terminal,
+        run: e.run,
+        status: e.status,
+        session_id: e.session.clone(),
+        session_reason: e.reason.clone(),
+        session_incarnation: e.incarnation.clone(),
+        session_seq: e.seq,
+        link_only: e.link_only,
+        session_cwd: e.cwd.clone(),
     };
-    send_request(socket, ev, CLIENT_TIMEOUT).map(drop)
+    send_request(&e.socket, ev, CLIENT_TIMEOUT).map(drop)
 }
 
 /// Send one request over the Daemon's local socket and wait for its `res`, all within
@@ -963,11 +1108,14 @@ fn exchange(
     }
 }
 
-/// The hook client: `event <terminal|-> <status> [payload] [--socket PATH] [-v]`.
+/// The hook client: `event <terminal|-> <status> [payload] [--socket PATH] [--stdin]
+/// [--session ID [--reason R] [--seq N]] [-v]`.
 ///
 /// `-` reads `<terminal>.<run>` from [`TERMINAL_ID_ENV`]; the socket comes from `--socket`,
 /// [`EVENT_SOCKET_ENV`], then `default_socket`. A Codex payload that is not a turn end sends
-/// nothing. Never reads stdin, gives up within seconds, and by default exits 0: a failing
+/// nothing. `--session` names the session the agent is in (Pi), with the reason it entered
+/// it and a sequence number. `--stdin` reads a Claude Code hook input (bounded); a
+/// `SessionStart` input is sent link-only. Gives up within seconds, and by default exits 0: a failing
 /// Claude Code `Stop` hook (exit 2) would keep the turn from ending. `-v` prints why
 /// nothing was recorded. `--strict` instead exits 1 on any reporting failure.
 pub fn event_main(
@@ -977,17 +1125,30 @@ pub fn event_main(
 ) -> i32 {
     let verbose = args.iter().any(|a| a == "-v" || a == "--verbose");
     let r = parse_event_args(args).and_then(|a| match plan_event(&a, env, default_socket)? {
-        Some(e) => {
+        Some(mut e) => {
             // Read only once there is something to send it with.
             let input = a.stdin.then(read_hook_input).flatten();
             if e.status == AgentStatus::Ended && input.as_deref().is_some_and(hook_input_continues)
             {
                 return Ok(());
             }
-            let session = e
-                .session
-                .or_else(|| input.as_deref().and_then(hook_input_session));
-            send_event(&e.socket, e.terminal, e.run, e.status, session)
+            match input.as_deref().and_then(hook_input_session_start) {
+                // A `SessionStart` only names the session: never a status.
+                Some(Some((sid, cwd))) => {
+                    e.session = Some(sid);
+                    e.cwd = Some(cwd);
+                    e.link_only = true;
+                }
+                Some(None) => return Ok(()),
+                // `--link-only` fails closed: no valid `SessionStart` input, nothing sent.
+                None if a.link_only => return Ok(()),
+                None => {
+                    e.session = e
+                        .session
+                        .or_else(|| input.as_deref().and_then(hook_input_session));
+                }
+            }
+            send_planned(&e)
         }
         None => Ok(()),
     });
@@ -1046,6 +1207,10 @@ pub fn serve_event_conn(
         };
         let (id, r) = match decode_inbound(&j) {
             Ok(m) => match m.msg {
+                // A link-only report names a session; the Desktop links none.
+                ClientMsg::TermEvent {
+                    link_only: true, ..
+                } => (m.id, Ok(())),
                 ClientMsg::TermEvent {
                     terminal,
                     run,
@@ -1417,6 +1582,8 @@ mod tests {
                     "hooks":cmd("needs-you")}],
                 "Stop":[{"hooks":cmd("finished")}],
                 "SessionEnd":[{"hooks":cmd("ended")}],
+                "SessionStart":[{"matcher":"resume|clear|fork","hooks":[{"type":"command",
+                    "command":"'/opt/xshell/xshelld' event --link-only - --stdin","timeout":5}]}],
             }})
         );
         // Only hooks: nothing else of the user's settings is overridden.
@@ -1558,6 +1725,11 @@ mod tests {
                 run,
                 status,
                 session: session.map(str::to_owned),
+                reason: None,
+                incarnation: None,
+                seq: None,
+                link_only: false,
+                cwd: None,
             })
         };
         let want = ev("/s.sock", 7, Finished, None);
@@ -1788,6 +1960,11 @@ mod tests {
             terminal: "-".into(),
             status: "finished".into(),
             payload: None,
+            session: None,
+            reason: None,
+            seq: None,
+            incarnation: None,
+            link_only: false,
         };
         assert_eq!(p(&["-", "finished", "--socket", "/s.sock", "-v"]), want);
         assert_eq!(p(&["-", "--socket=/s.sock", "finished", "--verbose"]), want);
@@ -1806,6 +1983,206 @@ mod tests {
         assert!(parse_event_args(&args(&["-", "finished", "--socket"])).is_err());
     }
 
+    #[test]
+    fn event_args_session_option_anywhere() {
+        let p = |v: &[&str]| parse_event_args(&args(v)).unwrap();
+        let a = p(&[
+            "--session",
+            "S1",
+            "-",
+            "finished",
+            "--reason=new",
+            "--seq",
+            "4",
+        ]);
+        assert_eq!(
+            (a.session.as_deref(), a.reason.as_deref(), a.seq.as_deref()),
+            (Some("S1"), Some("new"), Some("4"))
+        );
+        assert_eq!((a.terminal.as_str(), a.status.as_str()), ("-", "finished"));
+        let b = p(&["-", "--session=S2", "working"]);
+        assert_eq!(
+            (b.session.as_deref(), b.status.as_str()),
+            (Some("S2"), "working")
+        );
+        for missing in ["--session", "--reason", "--seq"] {
+            let e = parse_event_args(&args(&["-", "finished", missing])).unwrap_err();
+            assert_eq!(e, format!("{missing} needs a value"));
+        }
+    }
+
+    #[test]
+    fn plan_event_session_sources() {
+        let id = Uuid::new_v4();
+        let env = envmap(&[
+            (TERMINAL_ID_ENV, &format!("{id}.7")),
+            (EVENT_SOCKET_ENV, "/s.sock"),
+        ]);
+        let plan = |v: &[&str]| {
+            plan_event(&parse_event_args(&args(v)).unwrap(), &env, None)
+                .unwrap()
+                .unwrap()
+        };
+        let e = plan(&[
+            "-",
+            "finished",
+            "--session",
+            "S1",
+            "--reason",
+            "new",
+            "--seq",
+            "3",
+        ]);
+        assert_eq!(
+            (
+                e.session.as_deref(),
+                e.reason.as_deref(),
+                e.seq,
+                e.link_only
+            ),
+            (Some("S1"), Some("new"), Some(3), false)
+        );
+        // The Codex payload wins over `--session`.
+        let e = plan(&[
+            "-",
+            "finished",
+            "--session",
+            "S1",
+            r#"{"type":"agent-turn-complete","thread-id":"T"}"#,
+        ]);
+        assert_eq!(e.session.as_deref(), Some("T"));
+        // An invalid id, reason or one without a session is dropped; the status still goes.
+        for bad in ["--x", "../a", &"a".repeat(201)] {
+            let e = plan(&[
+                "-",
+                "working",
+                "--session",
+                bad,
+                "--reason",
+                "new",
+                "--seq",
+                "1",
+            ]);
+            assert_eq!(
+                (e.session, e.reason, e.seq, e.status),
+                (None, None, None, Working)
+            );
+        }
+        let e = plan(&["-", "working", "--session", "S", "--reason", "bogus"]);
+        assert_eq!((e.session.as_deref(), e.reason), (Some("S"), None));
+        assert!(plan_event(
+            &parse_event_args(&args(&["-", "working", "--session", "S", "--seq", "x"])).unwrap(),
+            &env,
+            None
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn link_only_and_incarnation_options() {
+        let a = parse_event_args(&args(&["--link-only", "-", "--stdin"])).unwrap();
+        assert!(a.link_only && a.stdin && a.terminal == "-" && a.payload.is_none());
+        let id = Uuid::new_v4();
+        let env = envmap(&[
+            (TERMINAL_ID_ENV, &format!("{id}.7")),
+            (EVENT_SOCKET_ENV, "/s.sock"),
+        ]);
+        let plan = |v: &[&str]| {
+            plan_event(&parse_event_args(&args(v)).unwrap(), &env, None)
+                .unwrap()
+                .unwrap()
+        };
+        let e = plan(&[
+            "-",
+            "working",
+            "--session",
+            "S",
+            "--incarnation",
+            "ab12-cd",
+            "--seq",
+            "2",
+        ]);
+        assert_eq!(
+            (e.incarnation.as_deref(), e.seq),
+            (Some("ab12-cd"), Some(2))
+        );
+        for bad in ["", "a b", "../x", &"a".repeat(65)] {
+            let e = plan(&["-", "working", "--session", "S", "--incarnation", bad]);
+            assert_eq!(e.incarnation, None, "{bad:?}");
+        }
+        // Without a session, no incarnation either.
+        let e = plan(&["-", "working", "--incarnation", "ab"]);
+        assert_eq!(e.incarnation, None);
+    }
+
+    #[test]
+    fn hook_input_session_start_is_validated() {
+        let sid = "089c83d6-0000-4000-8000-000000000001";
+        let cwd = "/work/app";
+        let top = format!(
+            "/h/.claude/projects/{}/{sid}.jsonl",
+            crate::claude::encode_project_name(cwd)
+        );
+        let input = |source: &str, cwd: &str, transcript: &str| {
+            serde_json::json!({"hook_event_name":"SessionStart","session_id":sid,"source":source,
+                "cwd":cwd,"transcript_path":transcript})
+            .to_string()
+        };
+        for source in ["resume", "clear", "fork"] {
+            assert_eq!(
+                hook_input_session_start(&input(source, cwd, &top)),
+                Some(Some((sid.to_string(), cwd.to_string())))
+            );
+        }
+        // Not a SessionStart: not this rule.
+        assert_eq!(
+            hook_input_session_start(r#"{"hook_event_name":"Stop"}"#),
+            None
+        );
+        assert_eq!(hook_input_session_start("not json"), None);
+        // Another source, a foreign cwd, a subagent-shaped transcript: nothing is sent.
+        assert_eq!(
+            hook_input_session_start(&input("startup", cwd, &top)),
+            Some(None)
+        );
+        assert_eq!(
+            hook_input_session_start(&input("compact", cwd, &top)),
+            Some(None)
+        );
+        assert_eq!(
+            hook_input_session_start(&input("resume", "/other", &top)),
+            Some(None)
+        );
+        let sub = format!(
+            "/h/.claude/projects/{}/{sid}/subagents/{sid}.jsonl",
+            crate::claude::encode_project_name(cwd)
+        );
+        assert_eq!(
+            hook_input_session_start(&input("resume", cwd, &sub)),
+            Some(None)
+        );
+        let other_name = top.replace(sid, "other");
+        assert_eq!(
+            hook_input_session_start(&input("resume", cwd, &other_name)),
+            Some(None)
+        );
+        let no_session = r#"{"hook_event_name":"SessionStart","source":"resume"}"#;
+        assert_eq!(hook_input_session_start(no_session), Some(None));
+    }
+
+    /// The `SessionStart` hook prints nothing on stdout (Claude Code adds a `SessionStart`
+    /// hook's stdout to the model's context): no `-v`.
+    #[test]
+    fn claude_session_start_hook_is_quiet() {
+        let v: serde_json::Value =
+            serde_json::from_str(&claude_settings_json(Path::new("/x/xshelld"))).unwrap();
+        let g = &v["hooks"]["SessionStart"][0];
+        assert_eq!(g["matcher"], CLAUDE_SESSION_START_MATCHER);
+        let cmd = g["hooks"][0]["command"].as_str().unwrap();
+        assert!(cmd.ends_with("event --link-only - --stdin"), "{cmd}");
+        assert!(!cmd.contains(" -v"), "{cmd}");
+    }
+
     #[cfg(unix)]
     fn ev(terminal: Uuid, run: u64, status: AgentStatus) -> ClientMsg {
         ClientMsg::TermEvent {
@@ -1813,7 +2190,44 @@ mod tests {
             run,
             status,
             session_id: None,
+            session_reason: None,
+            session_incarnation: None,
+            session_seq: None,
+            link_only: false,
+            session_cwd: None,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desktop_event_socket_answers_link_only_without_a_status() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::{Arc, Mutex};
+        let (mut a, b) = UnixStream::pair().unwrap();
+        let got: Arc<Mutex<Vec<AgentStatus>>> = Arc::default();
+        let g = got.clone();
+        let server = std::thread::spawn(move || {
+            serve_event_conn(b, "1.0", move |_, _, s| {
+                g.lock().unwrap().push(s);
+                Ok(())
+            })
+        });
+        let t = Uuid::new_v4();
+        let link = ClientMsg::TermEvent {
+            terminal: t,
+            run: 1,
+            status: Finished,
+            session_id: Some("S".into()),
+            session_reason: None,
+            session_incarnation: None,
+            session_seq: None,
+            link_only: true,
+            session_cwd: None,
+        };
+        assert_eq!(exchange(&mut a, link, None), Ok(serde_json::Value::Null));
+        drop(a);
+        server.join().unwrap();
+        assert!(got.lock().unwrap().is_empty());
     }
 
     #[cfg(unix)]

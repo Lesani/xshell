@@ -110,6 +110,11 @@ fn run(
     d.test_point(t.id, TestPoint::Signalled);
     let exited = t.wait_exited(deadline);
     let timed_out = d.test_point(t.id, TestPoint::Waited { exited }) || !exited;
+    if !timed_out {
+        // The old process reports no more: a session it reported and the Daemon has not
+        // checked yet is resolved now, so the replacement resumes it.
+        super::session_link::finish_for_relaunch(d, t);
+    }
 
     let mut reg = d.reg.lock().unwrap();
     if timed_out {

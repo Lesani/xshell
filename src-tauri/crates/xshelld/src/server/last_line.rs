@@ -30,11 +30,17 @@ struct Queue {
 }
 
 struct Inner {
+    /// Set when the worker's loop has ended.
+    done: Mutex<bool>,
+    done_cv: Condvar,
     retry: Duration,
     queue: Mutex<Queue>,
     cv: Condvar,
     daemon: OnceLock<Weak<Daemon>>,
 }
+
+/// How long [`LastLines::stop`] waits for the worker.
+const STOP_WAIT: Duration = Duration::from_secs(3);
 
 pub(crate) struct LastLines {
     inner: Arc<Inner>,
@@ -49,6 +55,8 @@ impl LastLines {
     pub fn new(retry: Duration) -> LastLines {
         LastLines {
             inner: Arc::new(Inner {
+                done: Mutex::new(false),
+                done_cv: Condvar::new(),
                 retry,
                 queue: Mutex::new(Queue::default()),
                 cv: Condvar::new(),
@@ -66,8 +74,11 @@ impl LastLines {
         let inner = self.inner.clone();
         match std::thread::Builder::new()
             .name("last-line".into())
-            .spawn(move || inner.run())
-        {
+            .spawn(move || {
+                inner.run();
+                *inner.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                inner.done_cv.notify_all();
+            }) {
             Ok(h) => *self.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(h),
             Err(e) => crate::log!("ERROR", "cannot start the last-line worker: {e}"),
         }
@@ -87,7 +98,9 @@ impl LastLines {
         self.inner.cv.notify_all();
     }
 
-    /// Stops the worker and waits for it: a read in progress finishes first.
+    /// Stops the worker and waits for it, at most [`STOP_WAIT`]: a read in progress
+    /// finishes first. A read stuck on the filesystem is left behind (it can change nothing
+    /// once the registry is frozen).
     pub fn stop(&self) {
         {
             let mut q = lock(&self.inner.queue);
@@ -96,9 +109,29 @@ impl LastLines {
         }
         self.inner.cv.notify_all();
         let worker = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(h) = worker {
-            let _ = h.join();
+        let Some(h) = worker else {
+            return;
+        };
+        let until = Instant::now() + STOP_WAIT;
+        let mut done = self.inner.done.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                crate::log!(
+                    "WARN",
+                    "the last-line worker did not stop in time; left behind"
+                );
+                return;
+            }
+            done = self
+                .inner
+                .done_cv
+                .wait_timeout(done, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
+        drop(done);
+        let _ = h.join();
     }
 }
 

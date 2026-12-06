@@ -181,9 +181,30 @@ pub fn claude_session_file(ctx: &HostCtx, cwd: &str, sid: &str) -> Option<PathBu
     })
 }
 
-/// Whether Claude Code has a session file for `sid` in the Project `cwd`.
+/// Where Claude Code may keep session `sid` of a Terminal working in `cwd`: under the
+/// Project key of `cwd` as given, then of its real path when that differs (Claude Code
+/// works in the real directory of a Terminal started through a symlink).
+pub fn claude_session_files(ctx: &HostCtx, cwd: &str, sid: &str) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = claude_session_file(ctx, cwd, sid).into_iter().collect();
+    if let Ok(real) = std::fs::canonicalize(cwd) {
+        let real = real.to_string_lossy();
+        if real != cwd {
+            if let Some(p) = claude_session_file(ctx, &real, sid) {
+                if !v.contains(&p) {
+                    v.push(p);
+                }
+            }
+        }
+    }
+    v
+}
+
+/// Whether Claude Code has a session file for `sid` in the Project `cwd` (as given or its
+/// real path).
 fn claude_jsonl_exists(ctx: &HostCtx, cwd: &str, sid: &str) -> bool {
-    claude_session_file(ctx, cwd, sid).is_some_and(|p| p.exists())
+    claude_session_files(ctx, cwd, sid)
+        .iter()
+        .any(|p| p.exists())
 }
 
 /// [`resume_args`], asking `jsonl_exists(cwd, sid)` whether a Claude session file exists.
@@ -2426,5 +2447,35 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
         let (_, expected) = os_default("pi", &[]);
         assert_eq!(p.args, expected);
         assert!(relaunch_spec(&s, true).is_err());
+    }
+
+    /// A Terminal started through a symlink: Claude Code keeps its sessions under the real
+    /// directory's Project key, and the resume decision looks there too.
+    #[cfg(unix)]
+    #[test]
+    fn claude_session_under_the_real_directory_of_a_symlinked_cwd() {
+        let fx = Fixture::new();
+        let real = fx.dir.path().join("proj");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = fx.dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let (real, link) = (
+            real.to_string_lossy().into_owned(),
+            link.to_string_lossy().into_owned(),
+        );
+        let sid = "aaaaaaaa-0000-4000-8000-000000000001";
+        assert!(!claude_jsonl_exists(&fx.ctx(), &link, sid));
+        let files = claude_session_files(&fx.ctx(), &link, sid);
+        assert_eq!(files.len(), 2);
+        let under_real = claude_session_file(&fx.ctx(), &real, sid).unwrap();
+        assert_eq!(files[1], under_real);
+        std::fs::create_dir_all(under_real.parent().unwrap()).unwrap();
+        std::fs::write(&under_real, "{}\n").unwrap();
+        assert!(claude_jsonl_exists(&fx.ctx(), &link, sid));
+        // A plain directory has one place.
+        assert_eq!(
+            claude_session_files(&fx.ctx(), &real, sid),
+            vec![under_real]
+        );
     }
 }

@@ -424,13 +424,14 @@ fn claude_hook_settings_match_the_verified_shape() {
     let hooks = v["hooks"].as_object().unwrap();
     let mut events: Vec<&str> = hooks.keys().map(String::as_str).collect();
     events.sort();
-    // Claude Code 2.1.295's hook events.
+    // Claude Code 2.1.295's hook events; `SessionStart` checked against 2.1.337.
     assert_eq!(
         events,
         [
             "Notification",
             "PostToolUse",
             "SessionEnd",
+            "SessionStart",
             "Stop",
             "UserPromptSubmit"
         ]
@@ -439,6 +440,7 @@ fn claude_hook_settings_match_the_verified_shape() {
         hooks["Notification"][0]["matcher"],
         "permission_prompt|elicitation_dialog|elicitation_url_dialog"
     );
+    assert_eq!(hooks["SessionStart"][0]["matcher"], "resume|clear|fork");
     let path = e.argv()[e.argv().iter().position(|a| a == "--settings").unwrap() + 1].clone();
     assert_eq!(PathBuf::from(&path), e.h.paths().claude_hooks);
     assert_eq!(
@@ -586,6 +588,11 @@ fn event_for_raw_shell_rejected() {
         run: 0,
         status: Working,
         session_id: None,
+        session_reason: None,
+        session_incarnation: None,
+        session_seq: None,
+        link_only: false,
+        session_cwd: None,
     });
     assert_eq!(r, Err("not an agent terminal".into()));
     // The default socket is the Daemon's: no --socket needed.
@@ -623,6 +630,11 @@ fn relaunch_resets_status() {
             run: old_run,
             status: Ended,
             session_id: None,
+            session_reason: None,
+            session_incarnation: None,
+            session_seq: None,
+            link_only: false,
+            session_cwd: None,
         }),
         Err("stale run".into())
     );
@@ -1395,6 +1407,11 @@ impl Env {
             run,
             status: Finished,
             session_id: Some(sid.into()),
+            session_reason: None,
+            session_incarnation: None,
+            session_seq: None,
+            link_only: false,
+            session_cwd: None,
         })
     }
 
@@ -1811,6 +1828,11 @@ impl Env {
                 run: self.run_id(),
                 status,
                 session_id: None,
+                session_reason: None,
+                session_incarnation: None,
+                session_seq: None,
+                link_only: false,
+                session_cwd: None,
             })
             .unwrap();
     }
@@ -2199,4 +2221,648 @@ fn claude_hook_session_written_after_the_hook_links_on_retry() {
     let i = Env::wait_session(&mut e.c, t, CLAUDE_NEW);
     assert_eq!(i.agent_status, Some(Working));
     assert_eq!(links.count(t), 2, "the first check, then the retry");
+}
+
+// ── A Terminal comes back where the user left it (xshell#140) ─────────────────
+
+const PI_OLD: &str = "01a24af8-0000-7000-8000-00000000000a";
+const PI_NEW: &str = "01a24af8-0000-7000-8000-00000000000b";
+const PI_OTHER: &str = "01a24af8-0000-7000-8000-00000000000c";
+
+/// Pi's session file of `sid` for a Terminal in `cwd`, whose header names `header_cwd`.
+fn make_pi_session(h: &TestHome, cwd: &Path, sid: &str, header_cwd: &Path) -> PathBuf {
+    let dir = h
+        .home()
+        .join(".pi/agent/sessions")
+        .join(xshell_core::pi::session_dir_name(&cwd.to_string_lossy()));
+    fs::create_dir_all(&dir).unwrap();
+    let p = dir.join(format!("2026-01-01T00-00-00-000Z_{sid}.jsonl"));
+    let header = serde_json::json!({"type": "session", "version": 3, "id": sid,
+        "timestamp": "2026-01-01T00:00:00.000Z", "cwd": header_cwd});
+    fs::write(&p, format!("{header}\n")).unwrap();
+    p
+}
+
+/// Pi's storage exists (Pi creates its Project directory at every start).
+fn pi_storage(h: &TestHome) {
+    fs::create_dir_all(h.home().join(".pi/agent/sessions")).unwrap();
+}
+
+impl Env {
+    /// The Pi extension's report of session `sid` (entered for `reason`, sequence `seq`)
+    /// with `status`, through the real hook client. Returns the client's exit code.
+    fn pi_report(&self, status: &str, sid: &str, reason: &str, seq: u64) -> i32 {
+        self.pi_report_from("inc-a", status, sid, reason, seq)
+    }
+
+    /// [`Env::pi_report`] from Pi process `incarnation` (empty: none and no sequence).
+    fn pi_report_from(
+        &self,
+        incarnation: &str,
+        status: &str,
+        sid: &str,
+        reason: &str,
+        seq: u64,
+    ) -> i32 {
+        let order = if incarnation.is_empty() {
+            String::new()
+        } else {
+            format!("--incarnation {incarnation} --seq {seq}")
+        };
+        self.run(&format!(
+            "\"$XSHELL_EVENT_EXE\" event --strict --session {} --reason {reason} {order} - {status}; \
+             printf '%s' \"$?\" > pi-exit",
+            posix_quote(sid)
+        ));
+        fs::read_to_string(self.cwd.join("pi-exit"))
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    /// The `--session-id` the newest launch got.
+    fn pi_session_arg(&self) -> String {
+        let argv = self.argv();
+        let i = argv
+            .iter()
+            .position(|a| a == "--session-id")
+            .unwrap_or_else(|| panic!("--session-id in {argv:?}"));
+        argv[i + 1].clone()
+    }
+
+    /// Stop the Daemon gracefully and start it again; wait for the restored launch.
+    fn restart(&mut self, tweak: impl FnOnce(&mut xshelld::server::Config)) {
+        let n = self.fake.pids().len();
+        self.srv.stopper().shutdown();
+        assert!(self.srv.wait_timeout(T).is_some());
+        self.srv = start(&self.h, tweak);
+        self.fake.wait_pids(n + 1);
+        self.c = Client::connect(&self.srv.socket);
+        self.c.hello(range(1, 1));
+    }
+
+    /// Claude Code's `SessionStart` hook as it fires for `source` in session `sid`, in
+    /// `cwd` with the transcript where Claude Code keeps it.
+    fn claude_session_start(&self, sid: &str, source: &str, cwd: &Path, transcript: &Path) {
+        let v = self.claude_settings();
+        let cmd = v["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let input = serde_json::json!({"session_id": sid, "hook_event_name": "SessionStart",
+            "source": source, "cwd": cwd, "transcript_path": transcript});
+        self.run(&format!(
+            "printf '%s' {} | {cmd}",
+            posix_quote(&input.to_string())
+        ));
+    }
+}
+
+/// Pi's `/resume` (or `/fork`) in a Pi Terminal: the extension's report links the Terminal
+/// to the session, a Desktop cannot move it back, and a restore resumes it.
+#[test]
+fn pi_session_report_moves_the_terminal() {
+    let mut e = env();
+    let t = e.open("pi", Some(PI_OLD));
+    make_pi_session(&e.h, &e.cwd, PI_NEW, &e.cwd);
+    e.pi_report("finished", PI_NEW, "resume", 2);
+    Env::wait_session(&mut e.c, t, PI_NEW);
+    assert!(fs::read_to_string(e.h.paths().state)
+        .unwrap()
+        .contains(PI_NEW));
+    assert!(e.update(t, Some(PI_OLD), None).is_err());
+    e.restart(|_| {});
+    assert_eq!(e.pi_session_arg(), PI_NEW);
+}
+
+/// A Pi report of a session without a file (reason other than `new`) is checked, checked
+/// again at the retry and dropped. Once the file exists, the next report links.
+#[test]
+fn pi_session_report_without_a_file_is_not_linked() {
+    let (mut e, links) = env_links();
+    pi_storage(&e.h);
+    let t = e.open("pi", Some(PI_OLD));
+    e.pi_report("finished", PI_NEW, "resume", 2);
+    links.wait_done(t, 2);
+    assert_eq!(e.session(t).as_deref(), Some(PI_OLD));
+    make_pi_session(&e.h, &e.cwd, PI_NEW, &e.cwd);
+    e.pi_report("working", PI_NEW, "resume", 2);
+    Env::wait_session(&mut e.c, t, PI_NEW);
+}
+
+/// The file written after the report (Pi writes it with the first message) is found at the
+/// retry.
+#[test]
+fn pi_session_report_written_after_the_report_links_on_retry() {
+    let (mut e, links) = env_links();
+    pi_storage(&e.h);
+    let t = e.open("pi", Some(PI_OLD));
+    let (held, release) = links.arm();
+    e.pi_report("working", PI_NEW, "fork", 2);
+    held.recv_timeout(T).unwrap();
+    make_pi_session(&e.h, &e.cwd, PI_NEW, &e.cwd);
+    release.send(()).unwrap();
+    Env::wait_session(&mut e.c, t, PI_NEW);
+}
+
+/// Pi's `/new` before its first message: no file anywhere. The report with reason `new`
+/// links once the retry is over, and a restart starts that empty chat, not the old session.
+#[test]
+fn pi_new_session_without_a_file_links_after_the_retry() {
+    let (mut e, links) = env_links();
+    pi_storage(&e.h);
+    make_pi_session(&e.h, &e.cwd, PI_OLD, &e.cwd);
+    let t = e.open("pi", Some(PI_OLD));
+    e.pi_report("finished", PI_NEW, "new", 2);
+    links.wait_done(t, 1);
+    // Still within the retry: not yet.
+    assert_eq!(e.session(t).as_deref(), Some(PI_OLD));
+    Env::wait_session(&mut e.c, t, PI_NEW);
+    assert_eq!(
+        e.info(t).agent_status,
+        None,
+        "a report of a new chat is no turn"
+    );
+    e.restart(|_| {});
+    assert_eq!(e.pi_session_arg(), PI_NEW);
+}
+
+/// A `new` report fails closed when Pi's storage keeps the id in another Project, when
+/// another Terminal runs it, or when the storage cannot be read.
+#[test]
+fn pi_new_session_refused_elsewhere_held_or_unknown() {
+    // No storage at all: cannot be told.
+    let (mut e, links) = env_links();
+    let t = e.open("pi", Some(PI_OLD));
+    e.pi_report("finished", PI_NEW, "new", 2);
+    links.wait_done(t, 2);
+    assert_eq!(e.session(t).as_deref(), Some(PI_OLD));
+    // Another Project keeps it.
+    let other = e.h.project("other");
+    make_pi_session(&e.h, &other, PI_NEW, &other);
+    e.pi_report("finished", PI_NEW, "new", 3);
+    // Refused at once: no retry.
+    links.wait_done(t, 3);
+    assert_eq!(e.session(t).as_deref(), Some(PI_OLD));
+    // Another Terminal runs it.
+    let u = e.open("pi", Some(PI_OTHER));
+    e.pi_report("finished", PI_OLD, "new", 2);
+    links.wait_done(u, 2);
+    assert_eq!(e.session(u).as_deref(), Some(PI_OTHER));
+}
+
+/// A report older (lower sequence) than one accepted from the same Pi process is refused
+/// before it changes anything, also the status; a report of an earlier Pi process of the
+/// same run is refused; a new Pi process in the run starts its own order.
+#[test]
+fn pi_older_report_is_refused() {
+    let (mut e, links) = env_links();
+    let t = e.open("pi", Some(PI_OLD));
+    make_pi_session(&e.h, &e.cwd, PI_NEW, &e.cwd);
+    make_pi_session(&e.h, &e.cwd, PI_OTHER, &e.cwd);
+    assert_eq!(e.pi_report("working", PI_NEW, "resume", 5), 0);
+    Env::wait_session(&mut e.c, t, PI_NEW);
+    assert_eq!(e.pi_report("finished", PI_NEW, "resume", 5), 0);
+    e.wait(t, Some(Finished));
+    let checked = links.count(t);
+    // Older: refused, no status change, not even checked.
+    assert_eq!(e.pi_report("working", PI_OTHER, "resume", 4), 1);
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(e.now(t), Some(Finished));
+    assert_eq!(links.count(t), checked);
+    assert_eq!(e.session(t).as_deref(), Some(PI_NEW));
+    // A new Pi process in the same run (a wrapper started Pi again) starts fresh.
+    assert_eq!(
+        e.pi_report_from("inc-b", "finished", PI_OTHER, "resume", 1),
+        0
+    );
+    Env::wait_session(&mut e.c, t, PI_OTHER);
+    // The earlier process is refused from now on, whatever its number.
+    assert_eq!(
+        e.pi_report_from("inc-a", "working", PI_NEW, "resume", 99),
+        1
+    );
+    assert_eq!(e.now(t), Some(Finished));
+    assert_eq!(e.session(t).as_deref(), Some(PI_OTHER));
+}
+
+/// A Pi report without incarnation and sequence never moves the Terminal (its status still
+/// counts), and never links a file-less `new`.
+#[test]
+fn pi_session_change_needs_incarnation_and_sequence() {
+    let (mut e, links) = env_links();
+    pi_storage(&e.h);
+    let t = e.open("pi", Some(PI_OLD));
+    make_pi_session(&e.h, &e.cwd, PI_NEW, &e.cwd);
+    assert_eq!(e.pi_report_from("", "working", PI_NEW, "resume", 0), 0);
+    e.wait(t, Some(Working));
+    links.wait_done(t, 1);
+    assert_eq!(e.pi_report_from("", "finished", PI_OTHER, "new", 0), 0);
+    links.wait_done(t, 2);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(e.session(t).as_deref(), Some(PI_OLD));
+}
+
+/// A session another Terminal runs is not linked, file or no file; neither is one that two
+/// files of the Project name.
+#[test]
+fn pi_link_refused_when_held_or_ambiguous() {
+    let (mut e, links) = env_links();
+    let u = e.open("pi", Some(PI_NEW));
+    let t = e.open("pi", Some(PI_OLD));
+    make_pi_session(&e.h, &e.cwd, PI_NEW, &e.cwd);
+    assert_eq!(e.pi_report("finished", PI_NEW, "resume", 2), 0);
+    links.wait_done(t, 1);
+    assert_eq!(e.session(t).as_deref(), Some(PI_OLD));
+    assert_eq!(e.session(u).as_deref(), Some(PI_NEW));
+    let p = make_pi_session(&e.h, &e.cwd, PI_OTHER, &e.cwd);
+    fs::copy(&p, p.with_file_name("copy.jsonl")).unwrap();
+    assert_eq!(e.pi_report("finished", PI_OTHER, "resume", 3), 0);
+    links.wait_done(t, 2);
+    assert_eq!(e.session(t).as_deref(), Some(PI_OLD));
+}
+
+/// Files Pi would not open for this Terminal never link it.
+#[test]
+fn pi_session_report_validation() {
+    let (mut e, links) = env_links();
+    let t = e.open("pi", Some(PI_OLD));
+    let other = e.h.project("other");
+    // Its header names another directory.
+    make_pi_session(&e.h, &e.cwd, PI_NEW, &other);
+    e.pi_report("finished", PI_NEW, "resume", 2);
+    links.wait_done(t, 1);
+    // A symlinked file.
+    let real = make_pi_session(&e.h, &other, PI_OTHER, &e.cwd);
+    let dir =
+        e.h.home()
+            .join(".pi/agent/sessions")
+            .join(xshell_core::pi::session_dir_name(&e.cwd.to_string_lossy()));
+    std::os::unix::fs::symlink(&real, dir.join(format!("x_{PI_OTHER}.jsonl"))).unwrap();
+    e.pi_report("finished", PI_OTHER, "resume", 3);
+    // A symlink cannot be told: looked for again at the retry, then dropped.
+    links.wait_done(t, 3);
+    // An id that is no session id: dropped by the client, the status still counts.
+    e.pi_report("working", "../x", "resume", 4);
+    e.wait(t, Some(Working));
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(e.session(t).as_deref(), Some(PI_OLD));
+    // A Desktop's update still works: no report was the agent's.
+    e.update(t, Some(PI_NEW), None).unwrap();
+}
+
+/// The session the Terminal runs needs no file: the start's own report makes it the
+/// agent's, and a Desktop then cannot move the Terminal elsewhere.
+#[test]
+fn pi_current_session_needs_no_file() {
+    let (mut e, links) = env_links();
+    let t = e.open("pi", Some(PI_OLD));
+    e.pi_report("finished", PI_OLD, "startup", 1);
+    links.wait_done(t, 1);
+    assert!(e.update(t, Some(PI_NEW), None).is_err());
+}
+
+/// A Terminal whose directory is a symlink to the Project: Pi works in the real path and
+/// keeps the session under its name.
+#[test]
+fn pi_link_follows_a_symlinked_project() {
+    let mut e = env();
+    let link = e.h.home().join("proj-link");
+    std::os::unix::fs::symlink(&e.cwd, &link).unwrap();
+    let mut s = spec(&link, "pi", Some(PI_OLD));
+    s.cwd = link.to_string_lossy().into_owned();
+    let t = e.open_spec(s);
+    make_pi_session(&e.h, &e.cwd, PI_NEW, &e.cwd);
+    e.pi_report("finished", PI_NEW, "resume", 2);
+    Env::wait_session(&mut e.c, t, PI_NEW);
+}
+
+/// C6: a report still waiting when the Daemon stops gracefully is resolved before the last
+/// save: Pi's `/new` right before a restart comes back as the new chat.
+#[test]
+fn pi_new_report_waiting_at_a_graceful_stop_is_resolved() {
+    let (mut e, links) = env_links_with(|c| c.last_line_retry = Duration::from_secs(60));
+    pi_storage(&e.h);
+    let t = e.open("pi", Some(PI_OLD));
+    e.pi_report("finished", PI_NEW, "new", 2);
+    links.wait_done(t, 1);
+    assert_eq!(e.session(t).as_deref(), Some(PI_OLD));
+    e.restart(|_| {});
+    assert_eq!(e.pi_session_arg(), PI_NEW);
+}
+
+/// C6: a Relaunch resolves the Terminal's waiting report before it starts the replacement,
+/// also while the worker's own check of it is held.
+#[test]
+fn relaunch_resolves_a_waiting_report_first() {
+    let (mut e, links) = env_links_with(|c| c.last_line_retry = Duration::from_secs(60));
+    make_jsonl(&e.h, &e.cwd, SID);
+    let t = e.open("claude", Some(SID));
+    make_jsonl(&e.h, &e.cwd, CLAUDE_NEW);
+    let (held, release) = links.arm();
+    let transcript = e.claude_file(CLAUDE_NEW);
+    e.claude_session_start(CLAUDE_NEW, "resume", &e.cwd.clone(), &transcript);
+    held.recv_timeout(T).unwrap();
+    assert_eq!(e.session(t).as_deref(), Some(SID));
+    let n = e.fake.pids().len();
+    e.c.request(&ClientMsg::TermRelaunch {
+        terminal: t,
+        skip_permissions: true,
+    })
+    .unwrap();
+    e.fake.wait_pids(n + 1);
+    release.send(()).unwrap();
+    let argv = e.argv();
+    let i = argv.iter().position(|a| a == "--resume").expect("--resume");
+    assert_eq!(argv[i + 1], CLAUDE_NEW, "{argv:?}");
+}
+
+/// A link whose save fails is undone and is not the agent's.
+#[test]
+fn a_link_that_cannot_be_saved_is_not_linked() {
+    let (mut e, links) = env_links();
+    let t = e.open("pi", Some(PI_OLD));
+    make_pi_session(&e.h, &e.cwd, PI_NEW, &e.cwd);
+    let dir = e.h.paths().state.parent().unwrap().to_path_buf();
+    let mode = fs::metadata(&dir).unwrap().permissions().mode();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+    e.pi_report("finished", PI_NEW, "resume", 2);
+    links.wait_done(t, 1);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+    assert_eq!(e.session(t).as_deref(), Some(PI_OLD));
+    // Not the agent's: a Desktop's update still works.
+    e.update(t, Some(PI_OTHER), None).unwrap();
+}
+
+/// Claude Code's `SessionStart` after an in-app `/resume`, `/clear` or `/branch` links the
+/// Terminal at once, before any prompt, and never changes its status, attention or push
+/// state, whatever the status is.
+#[test]
+fn claude_session_start_moves_the_terminal_without_a_prompt() {
+    for status in [None, Some(Working), Some(NeedsYou), Some(Finished)] {
+        let mut e = env();
+        make_jsonl(&e.h, &e.cwd, SID);
+        let t = e.open("claude", Some(SID));
+        match status {
+            None => {}
+            Some(Working) => e.claude_hook_in("UserPromptSubmit", SID),
+            Some(NeedsYou) => e.claude_hook_in("Notification", SID),
+            Some(_) => {
+                e.claude_hook_in("UserPromptSubmit", SID);
+                e.wait(t, Some(Working));
+                e.claude_hook_in("Stop", SID);
+            }
+        }
+        let before = e.wait(t, status);
+        let attention = e.attention_info(t).completion_attention;
+        for (i, source) in ["resume", "clear", "fork"].iter().enumerate() {
+            let sid = format!("aaaaaaaa-bbbb-4ccc-8ddd-00000000000{i}");
+            make_jsonl(&e.h, &e.cwd, &sid);
+            let transcript = e.claude_file(&sid);
+            e.claude_session_start(&sid, source, &e.cwd.clone(), &transcript);
+            Env::wait_session(&mut e.c, t, &sid);
+        }
+        let after = e.info(t);
+        assert_eq!(
+            (after.agent_status, after.status_at_ms),
+            (before.agent_status, before.status_at_ms),
+            "{status:?}"
+        );
+        assert_eq!(e.attention_info(t).completion_attention, attention);
+    }
+}
+
+/// A `SessionStart` whose input is not this Terminal's top-level session links nothing: a
+/// foreign working directory, a subagent's transcript, the `startup` source.
+#[test]
+fn claude_session_start_validation() {
+    let (mut e, links) = env_links();
+    make_jsonl(&e.h, &e.cwd, SID);
+    let t = e.open("claude", Some(SID));
+    // Another Project's session (its file lives there, not here).
+    let other = e.h.project("other");
+    make_jsonl(&e.h, &other, CLAUDE_NEW);
+    let foreign =
+        e.h.home()
+            .join(".claude/projects")
+            .join(encode_project_name(&other.to_string_lossy()))
+            .join(format!("{CLAUDE_NEW}.jsonl"));
+    e.claude_session_start(CLAUDE_NEW, "resume", &other, &foreign);
+    // Its working directory is not the Terminal's: refused at once.
+    links.wait_done(t, 1);
+    assert_eq!(e.session(t).as_deref(), Some(SID));
+    // A subagent-shaped transcript and the startup source: the client sends nothing.
+    make_jsonl(&e.h, &e.cwd, CLAUDE_NEW);
+    let sub = e
+        .claude_file(SID)
+        .with_extension("")
+        .join("subagents")
+        .join(format!("{CLAUDE_NEW}.jsonl"));
+    e.claude_session_start(CLAUDE_NEW, "resume", &e.cwd.clone(), &sub);
+    let transcript = e.claude_file(CLAUDE_NEW);
+    e.claude_session_start(CLAUDE_NEW, "startup", &e.cwd.clone(), &transcript);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(links.count(t), 1);
+    assert_eq!(e.session(t).as_deref(), Some(SID));
+    assert_eq!(e.info(t).agent_status, None);
+}
+
+/// The `SessionStart` command fails closed: no input, input that is not JSON, or another
+/// hook's input sends nothing at all (never a finished), so no status, attention or link.
+#[test]
+fn claude_session_start_command_fails_closed() {
+    let (mut e, links) = env_links();
+    make_jsonl(&e.h, &e.cwd, SID);
+    let t = e.open("claude", Some(SID));
+    e.claude_hook_in("UserPromptSubmit", SID);
+    let before = e.wait(t, Some(Working));
+    links.wait_done(t, 1); // the prompt's own report of its session
+    let attention = e.attention_info(t).completion_attention;
+    let cmd = e.claude_settings()["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let stop = serde_json::json!({"session_id": SID, "hook_event_name": "Stop", "cwd": e.cwd});
+    for input in ["", "not json", "{}", &stop.to_string()] {
+        e.run(&format!("printf '%s' {} | {cmd}", posix_quote(input)));
+    }
+    // And with no stdin at all.
+    e.run(&format!("{cmd} < /dev/null"));
+    std::thread::sleep(Duration::from_millis(500));
+    let after = e.info(t);
+    assert_eq!(
+        (after.agent_status, after.status_at_ms),
+        (before.agent_status, before.status_at_ms)
+    );
+    assert_eq!(e.attention_info(t).completion_attention, attention);
+    assert_eq!(links.count(t), 1);
+}
+
+/// C6: a report that arrives while a stop resolves the waiting reports is refused (the hook
+/// client sees the refusal), never acknowledged and then lost.
+#[test]
+fn a_report_after_a_stop_closed_reports_is_refused() {
+    let late: Arc<Mutex<Option<Vec<String>>>> = Arc::default();
+    let code: Arc<Mutex<Option<Option<i32>>>> = Arc::default();
+    let (l, c) = (late.clone(), code.clone());
+    let hook = TestHook(Arc::new(move |_, p| {
+        if p == TestPoint::LinksClosed {
+            if let Some(args) = l.lock().unwrap().take() {
+                let st = std::process::Command::new(bin())
+                    .args(args)
+                    .status()
+                    .unwrap();
+                *c.lock().unwrap() = Some(st.code());
+            }
+        }
+        false
+    }));
+    let mut e = env_with(|c| c.test_hook = Some(hook));
+    let t = e.open("pi", Some(PI_OLD));
+    make_pi_session(&e.h, &e.cwd, PI_NEW, &e.cwd);
+    let id = format!("{t}.{}", e.run_id());
+    *late.lock().unwrap() = Some(
+        [
+            "event",
+            "--strict",
+            "--socket",
+            &e.srv.socket.to_string_lossy(),
+            &id,
+            "finished",
+            "--session",
+            PI_NEW,
+            "--incarnation",
+            "inc-a",
+            "--seq",
+            "2",
+        ]
+        .map(String::from)
+        .to_vec(),
+    );
+    e.restart(|_| {});
+    assert_eq!(
+        *code.lock().unwrap(),
+        Some(Some(1)),
+        "the late report is refused"
+    );
+    assert_eq!(e.pi_session_arg(), PI_OLD);
+}
+
+/// A link whose saves put the new state file in place but cannot make it durable (the
+/// directory sync after the rename fails) is undone: not the agent's, and the state file
+/// is written back. Open (slice P1): the record was published before the save was known.
+#[test]
+fn a_link_whose_save_is_not_durable_is_undone() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let links = Links::default();
+    let lh = links.hook();
+    let fail = Arc::new(AtomicUsize::new(0));
+    let f = fail.clone();
+    let hook = TestHook(Arc::new(move |id, p| {
+        if p == TestPoint::StateDirectorySync {
+            return f
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok();
+        }
+        (lh.0)(id, p)
+    }));
+    let mut e = env_with(|c| {
+        c.last_line_retry = Duration::from_millis(300);
+        c.test_hook = Some(hook);
+    });
+    let t = e.open("pi", Some(PI_OLD));
+    make_pi_session(&e.h, &e.cwd, PI_NEW, &e.cwd);
+    // apply_record's save and the link's own save both fail after the rename.
+    fail.store(2, Ordering::SeqCst);
+    e.pi_report("finished", PI_NEW, "resume", 2);
+    links.wait_done(t, 1);
+    assert_eq!(fail.load(Ordering::SeqCst), 0);
+    assert_eq!(e.session(t).as_deref(), Some(PI_OLD));
+    assert!(!fs::read_to_string(e.h.paths().state)
+        .unwrap()
+        .contains(PI_NEW));
+    e.update(t, Some(PI_OTHER), None).unwrap();
+    e.restart(|_| {});
+    assert_eq!(e.pi_session_arg(), PI_OTHER);
+}
+
+/// A report refused while a Relaunch had reports closed is taken when the Relaunch fails,
+/// so the Terminal does not stay on the old session.
+#[test]
+fn a_report_refused_during_a_failed_relaunch_is_taken_afterwards() {
+    type Late = Arc<Mutex<Option<(Uuid, Vec<String>)>>>;
+    let late: Late = Arc::default();
+    let code: Arc<Mutex<Option<Option<i32>>>> = Arc::default();
+    let links = Links::default();
+    let lh = links.hook();
+    let (l, c) = (late.clone(), code.clone());
+    let hook = TestHook(Arc::new(move |id, p| {
+        if p == TestPoint::LinksClosed {
+            let mut g = l.lock().unwrap();
+            if g.as_ref().is_some_and(|(t, _)| *t == id) {
+                let (_, args) = g.take().unwrap();
+                let st = std::process::Command::new(bin())
+                    .args(args)
+                    .status()
+                    .unwrap();
+                *c.lock().unwrap() = Some(st.code());
+            }
+        }
+        (lh.0)(id, p)
+    }));
+    let mut e = env_with(|c| {
+        c.last_line_retry = Duration::from_millis(300);
+        c.test_hook = Some(hook);
+    });
+    make_jsonl(&e.h, &e.cwd, SID);
+    let t = e.open("claude", Some(SID));
+    make_jsonl(&e.h, &e.cwd, CLAUDE_NEW);
+    let id = format!("{t}.{}", e.run_id());
+    *late.lock().unwrap() = Some((
+        t,
+        [
+            "event",
+            "--strict",
+            "--socket",
+            &e.srv.socket.to_string_lossy(),
+            &id,
+            "working",
+            "--session",
+            CLAUDE_NEW,
+        ]
+        .map(String::from)
+        .to_vec(),
+    ));
+    // The replacement cannot start: its working directory is gone.
+    fs::remove_dir_all(&e.cwd).unwrap();
+    let r = e.c.request(&ClientMsg::TermRelaunch {
+        terminal: t,
+        skip_permissions: true,
+    });
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(*code.lock().unwrap(), Some(Some(1)), "refused while closed");
+    Env::wait_session(&mut e.c, t, CLAUDE_NEW);
+}
+
+/// A Claude Terminal started through a symlink: Claude Code works in the real directory and
+/// keeps its sessions under that Project key. The resume decision and the link look there.
+#[test]
+fn claude_through_a_symlinked_cwd_resumes_and_links_under_the_real_key() {
+    let mut e = env();
+    let link = e.h.home().join("app-link");
+    std::os::unix::fs::symlink(&e.cwd, &link).unwrap();
+    make_jsonl(&e.h, &e.cwd, SID);
+    let t = e.open_spec(spec(&link, "claude", Some(SID)));
+    let argv = e.argv();
+    let i = argv.iter().position(|a| a == "--resume").expect("--resume");
+    assert_eq!(argv[i + 1], SID, "{argv:?}");
+    // `/resume` inside Claude Code: its SessionStart names the real directory.
+    make_jsonl(&e.h, &e.cwd, CLAUDE_NEW);
+    let transcript = e.claude_file(CLAUDE_NEW);
+    e.claude_session_start(CLAUDE_NEW, "resume", &e.cwd.clone(), &transcript);
+    Env::wait_session(&mut e.c, t, CLAUDE_NEW);
+    e.restart(|_| {});
+    let argv = e.argv();
+    let i = argv.iter().position(|a| a == "--resume").expect("--resume");
+    assert_eq!(argv[i + 1], CLAUDE_NEW, "{argv:?}");
 }

@@ -4,7 +4,7 @@
 use super::conn::reply;
 use super::outbox::Outbox;
 use super::registry::Daemon;
-use super::terminal::Terminal;
+use super::terminal::{Report, Terminal};
 use super::Config;
 use serde_json::Value;
 use std::sync::Arc;
@@ -161,10 +161,25 @@ pub(crate) fn open_url(d: &Arc<Daemon>, terminal: Uuid, run: u64, url: &str) -> 
 pub(crate) const NOBODY_ATTENDS: &str =
     "no xshell Desktop that opens links is attending this Terminal";
 
+/// A session a hook names with its report (`term.event`): the id, Pi's reason, process
+/// incarnation and sequence number, whether the report only names the session (no status),
+/// and the working directory a link-only report named.
+pub(crate) struct SessionReport {
+    pub session: Option<String>,
+    pub reason: Option<String>,
+    pub incarnation: Option<String>,
+    pub seq: Option<u64>,
+    pub link_only: bool,
+    pub cwd: Option<String>,
+}
+
 /// `term.event`: a hook reports `status` for `terminal`'s process `run`. Refused for an
-/// unknown Terminal, an older run and a Terminal whose agent reports none. A `session` it
+/// unknown Terminal, an older run and a Terminal whose agent reports none. A session it
 /// names is checked and linked later, by the last-line worker (`session_link`): no file is
-/// read here, the hook client is waiting.
+/// read here, the hook client is waiting. A report that names a session is refused, with no
+/// effect at all, while a stop or update resolves the waiting reports, while a Relaunch
+/// replaces the run, and when it is older than one accepted from the same Pi process. A
+/// link-only report changes no status, attention or push.
 pub(crate) fn on_event(
     d: &Arc<Daemon>,
     ob: &Outbox,
@@ -172,31 +187,62 @@ pub(crate) fn on_event(
     terminal: Uuid,
     run: u64,
     status: AgentStatus,
-    session: Option<String>,
+    report: SessionReport,
 ) {
     let reg = d.reg.lock().unwrap();
+    let SessionReport {
+        session,
+        reason,
+        incarnation,
+        seq,
+        link_only,
+        cwd,
+    } = report;
+    let link = session.map(|sid| Report {
+        sid,
+        reason,
+        incarnation,
+        seq,
+        cwd,
+    });
+    let admitted = |t: &Terminal| -> Result<(), String> {
+        match &link {
+            Some(l) => super::session_link::admit(&reg, t, run, l),
+            None => Ok(()),
+        }
+    };
     let r = match reg.terminals.get(&terminal) {
         None => Err(format!("unknown terminal {terminal}")),
-        Some(t) => t
-            .on_agent_event(d, run, status)
-            .inspect(|_| {
-                if let Some(sid) = session {
-                    // Before the request below: its read checks the link first.
-                    t.request_link(sid);
-                }
-                // Accepted: the agent's session has a new message, also when the status
-                // repeats (another turn finished).
-                d.last_lines.request(terminal);
-                d.session_streams.wake(terminal);
-            })
-            .map(|changed| {
-                if changed && !reg.frozen {
-                    d.broadcast_terminals(&reg);
-                    // The agent reported it itself: a push may go out (input never pushes).
-                    d.push.notify(terminal, run, status);
+        Some(t) => match admitted(t) {
+            Err(e) => Err(e),
+            Ok(()) if link_only => t.check_agent_report(run).map(|()| {
+                if let Some(l) = link {
+                    t.request_link(l);
+                    d.last_lines.request(terminal);
                 }
                 Value::Null
             }),
+            Ok(()) => t
+                .on_agent_event(d, run, status)
+                .inspect(|_| {
+                    if let Some(l) = link {
+                        // Before the request below: its read checks the link first.
+                        t.request_link(l);
+                    }
+                    // Accepted: the agent's session has a new message, also when the status
+                    // repeats (another turn finished).
+                    d.last_lines.request(terminal);
+                    d.session_streams.wake(terminal);
+                })
+                .map(|changed| {
+                    if changed && !reg.frozen {
+                        d.broadcast_terminals(&reg);
+                        // The agent reported it itself: a push may go out (input never pushes).
+                        d.push.notify(terminal, run, status);
+                    }
+                    Value::Null
+                }),
+        },
     };
     drop(reg);
     reply(ob, id, r);

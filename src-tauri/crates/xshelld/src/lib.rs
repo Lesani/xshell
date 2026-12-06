@@ -281,6 +281,14 @@ pub fn main_entry() -> i32 {
     cfg.supports_selected_restart = cfg!(windows) && opts.supports_selected_restart;
     cfg.owner_updates = cfg!(windows) && opts.owner_updates;
     cfg.test_hook = test_hook();
+    // Test hook: `XSHELLD_TEST_LAST_LINE_RETRY_MS=<ms>` sets the last-line (and session
+    // report) retry delay, so an end-to-end run can stop the Daemon while a report waits.
+    if let Some(ms) = std::env::var("XSHELLD_TEST_LAST_LINE_RETRY_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        cfg.last_line_retry = std::time::Duration::from_millis(ms.clamp(100, 600_000));
+    }
     // Test hook (Windows): `XSHELLD_TEST_JOB_LAUNCHER=<path>` starts Terminals through that
     // launcher instead of this executable (a missing one makes every start fail).
     if cfg!(windows) {

@@ -275,8 +275,17 @@ pub enum ClientMsg {
     /// `agent.status` capability.
     ///
     /// `sessionId` is the agent's own session id when its hook reports one (Codex's
-    /// `thread-id` from its notify payload). The Daemon validates it against the agent's
-    /// session storage and links the Terminal to it. Additive: older senders omit it.
+    /// `thread-id` from its notify payload, Claude Code's `session_id`, the session Pi is
+    /// in). The Daemon validates it against the agent's session storage and links the
+    /// Terminal to it. Additive: older senders omit it.
+    ///
+    /// `sessionReason`, `sessionIncarnation` and `sessionSeq` come with Pi's reports: why Pi
+    /// entered the session (`startup`, `reload`, `new`, `resume`, `fork`), a random id of the
+    /// Pi process and a number that only grows within it, so the Daemon refuses a report
+    /// older than one it accepted from that process. `linkOnly`: the report names the
+    /// session only and never changes the Agent Status (Claude Code's `SessionStart`);
+    /// `status` is then ignored. `sessionCwd`: the working directory the agent reported with
+    /// a link-only report; the Daemon requires it to be the Terminal's.
     #[serde(rename = "term.event", rename_all = "camelCase")]
     TermEvent {
         terminal: Uuid,
@@ -285,6 +294,16 @@ pub enum ClientMsg {
         status: AgentStatus,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_incarnation: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_seq: Option<u64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        link_only: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_cwd: Option<String>,
     },
     /// A program in Terminal `terminal` (process `run`) asks to open `url` (capability
     /// `term.open-url`, #129). Sent by the Daemon's `BROWSER` helper (`xshelld open-url`)
@@ -2252,6 +2271,11 @@ mod tests {
             run: 3,
             status: AgentStatus::NeedsYou,
             session_id: None,
+            session_reason: None,
+            session_incarnation: None,
+            session_seq: None,
+            link_only: false,
+            session_cwd: None,
         };
         let b = body(encode_msg(&msg, Some(1)).unwrap());
         assert_eq!(
@@ -2270,6 +2294,11 @@ mod tests {
                 run: 0,
                 status: AgentStatus::Working,
                 session_id: None,
+                session_reason: None,
+                session_incarnation: None,
+                session_seq: None,
+                link_only: false,
+                session_cwd: None,
             }
         );
     }
@@ -2282,6 +2311,11 @@ mod tests {
             run: 2,
             status: AgentStatus::Finished,
             session_id: Some("019a-thread".into()),
+            session_reason: None,
+            session_incarnation: None,
+            session_seq: None,
+            link_only: false,
+            session_cwd: None,
         };
         let b = body(encode_msg(&msg, Some(4)).unwrap());
         assert_eq!(
@@ -2297,6 +2331,11 @@ mod tests {
             run: 2,
             status: AgentStatus::Finished,
             session_id: None,
+            session_reason: None,
+            session_incarnation: None,
+            session_seq: None,
+            link_only: false,
+            session_cwd: None,
         };
         let b = body(encode_msg(&none, None).unwrap());
         assert!(!String::from_utf8_lossy(&b).contains("sessionId"));
@@ -2374,6 +2413,45 @@ mod tests {
         assert_eq!(list[0].agent_status, None);
         assert_eq!(list[1].agent_status, Some(AgentStatus::Finished));
         assert_eq!(list[2].agent_status, None);
+    }
+
+    #[test]
+    fn term_event_session_report_fields_roundtrip() {
+        let id = Uuid::new_v4();
+        let msg = ClientMsg::TermEvent {
+            terminal: id,
+            run: 2,
+            status: AgentStatus::Finished,
+            session_id: Some("01a24af8-817a".into()),
+            session_reason: Some("new".into()),
+            session_incarnation: Some("a1b2".into()),
+            session_seq: Some(7),
+            link_only: true,
+            session_cwd: Some("/w".into()),
+        };
+        let b = body(encode_msg(&msg, Some(5)).unwrap());
+        assert_eq!(
+            String::from_utf8(b.clone()).unwrap(),
+            format!(
+                r#"{{"id":5,"t":"term.event","terminal":"{id}","run":2,"status":"finished","sessionId":"01a24af8-817a","sessionReason":"new","sessionIncarnation":"a1b2","sessionSeq":7,"linkOnly":true,"sessionCwd":"/w"}}"#
+            )
+        );
+        assert_eq!(decode_inbound(&b).unwrap(), Inbound { id: Some(5), msg });
+        // Absent: the earlier shape, `linkOnly` false.
+        let raw =
+            json!({"t":"term.event","terminal":id,"run":2,"status":"finished","sessionId":"x"});
+        match decode_inbound(raw.to_string().as_bytes()).unwrap().msg {
+            ClientMsg::TermEvent {
+                session_reason,
+                session_seq,
+                link_only,
+                ..
+            } => assert_eq!(
+                (session_reason, session_seq, link_only),
+                (None, None, false)
+            ),
+            m => panic!("{m:?}"),
+        }
     }
 
     #[test]
