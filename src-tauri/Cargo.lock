@@ -6020,7 +6020,7 @@ dependencies = [
 
 [[package]]
 name = "xshell"
-version = "1.6.0-rjw.14"
+version = "1.6.0-rjw.15"
 dependencies = [
  "base64 0.22.1",
  "dirs 6.0.0",
@@ -6162,7 +6162,7 @@ dependencies = [
 
 [[package]]
 name = "xshelld"
-version = "1.6.0-rjw.14"
+version = "1.6.0-rjw.15"
 dependencies = [
  "base64 0.22.1",
  "dirs 6.0.0",

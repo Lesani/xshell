@@ -35,7 +35,7 @@
   $ProgressPreference = 'SilentlyContinue'
 
   # Pinned by publish-release.sh: the release this script belongs to.
-  $TAG = "v1.6.0-rjw.14"
+  $TAG = "v1.6.0-rjw.15"
   $REPO_BASE = "https://github.com/Lesani/xshell/releases/download"
   $SETUP = "xshell-windows-x86_64-setup.exe"
   $UNINSTALL_KEY = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\xshell'
