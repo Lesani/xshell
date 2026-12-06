@@ -349,6 +349,16 @@ fn protected_stdio() -> bool {
                 let stat = unsafe { stat.assume_init() };
                 let mode = stat.st_mode & libc::S_IFMT;
                 if mode == libc::S_IFIFO {
+                    // macOS reports every anonymous pipe as mode 0660, on device 0 with no
+                    // link, and as owned by whoever calls `fstat`, not by its creator (a
+                    // named FIFO is on a real device). So this establishes only "an
+                    // anonymous pipe". Who holds its other end rests on the launcher
+                    // creating and privately inheriting these descriptors, as on Windows
+                    // below (xshell#145 item 4).
+                    #[cfg(target_os = "macos")]
+                    if stat.st_nlink == 0 && stat.st_dev == 0 {
+                        return true;
+                    }
                     return stat.st_uid == unsafe { libc::geteuid() } && stat.st_mode & 0o077 == 0;
                 }
                 if mode != libc::S_IFSOCK {

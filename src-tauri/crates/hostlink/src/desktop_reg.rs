@@ -74,6 +74,7 @@ impl DesktopInstall {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     fn env<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
         move |k| {
             vars.iter()

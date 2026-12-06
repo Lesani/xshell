@@ -1,4 +1,5 @@
 use std::process::{Command, Stdio};
+#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 use xshell_pairing_access::{now, tls, Controller, HelperInput, HelperOutput};
 use xshell_protocol::pairing_access::*;

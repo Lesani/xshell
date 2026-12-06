@@ -942,7 +942,11 @@ mod tests {
         let fake = non_exec_script(dir.path(), Some(&words));
         let script = cancellable(&sh_quote(&fake.display().to_string()));
         let started = Instant::now();
+        let inner = dir.path().join("inner");
         let e = drive(spawn(&script), quick(), |_| {
+            // The words come before the script starts its descendant: cancel once that runs
+            // (a slow start, as on macOS, would otherwise be cancelled before it).
+            pid_in(&inner);
             Err::<(), _>("not_found: nobody waits".into())
         })
         .unwrap_err();
@@ -1195,7 +1199,9 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(bin.join("xshelld"), std::fs::Permissions::from_mode(0o755))
             .unwrap();
-        let out = std::process::Command::new("sh")
+        // The input stays open until the command has ended, as an SSH session's does: at
+        // its end the wrapper ends the command, which may be before a script has started.
+        let mut child = std::process::Command::new("sh")
             .arg("-c")
             .arg(remote_pair_command(
                 &PairBinary::Managed("9.9.9".into()),
@@ -1203,13 +1209,37 @@ mod tests {
                 "n",
             ))
             .env("HOME", home.path())
-            .stdin(std::process::Stdio::null())
-            .output()
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
             .unwrap();
-        assert_eq!(
-            String::from_utf8(out.stdout).unwrap(),
-            "pair|--relay|ws://l|--name|n|"
-        );
+        let input = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut out = String::new();
+            let _ = std::io::Read::read_to_string(&mut stdout, &mut out);
+            let _ = tx.send(out);
+        });
+        // A stuck wrapper fails the test: it is killed and reaped at the deadline.
+        let until = Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= until {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the wrapper did not end");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        drop(input);
+        assert!(status.success(), "{status:?}");
+        let out = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the wrapper's output stays open after it ended");
+        assert_eq!(out, "pair|--relay|ws://l|--name|n|");
     }
 
     #[test]

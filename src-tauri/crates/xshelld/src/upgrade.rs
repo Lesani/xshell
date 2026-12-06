@@ -20,7 +20,9 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
-use xshell_hostlink::trial::{self, Trial};
+use xshell_hostlink::trial;
+#[cfg(target_os = "linux")]
+use xshell_hostlink::trial::Trial;
 
 /// This build's install directory name.
 pub fn own_dir() -> String {

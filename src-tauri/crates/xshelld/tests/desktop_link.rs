@@ -426,17 +426,22 @@ fn upgrade_restores_same_uuid_new_pid() {
             Some(current),
         ))
         .join("xshelld");
-    let until = Instant::now() + Duration::from_secs(10);
-    while std::fs::read_link(format!("/proc/{old_daemon}/exe"))
-        .ok()
-        .as_ref()
-        != Some(&ours)
+    // Not Linux: no in-place update (`upgrade::in_place`); the Daemon exits and this
+    // Desktop starts the installed build as a new process.
+    #[cfg(target_os = "linux")]
     {
-        assert!(
-            Instant::now() < until,
-            "the Daemon did not re-execute into {ours:?}"
-        );
-        std::thread::sleep(Duration::from_millis(20));
+        let until = Instant::now() + Duration::from_secs(10);
+        while std::fs::read_link(format!("/proc/{old_daemon}/exe"))
+            .ok()
+            .as_ref()
+            != Some(&ours)
+        {
+            assert!(
+                Instant::now() < until,
+                "the Daemon did not re-execute into {ours:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
     let (c, s) =
         fx.a.rec
@@ -445,6 +450,14 @@ fn upgrade_restores_same_uuid_new_pid() {
             });
     assert_eq!(s.status, StatusKind::Connected);
     assert_eq!(s.phase, None);
+    // The Daemon that answers now reports this Desktop's build, not the initial one (an
+    // older version with another build stamp).
+    assert_eq!(s.daemon_version.as_deref(), Some(VERSION));
+    assert!(
+        s.daemon_build.as_ref().is_some_and(|b| b.same(current)),
+        "{:?}",
+        s.daemon_build
+    );
     let during = fx.a.rec.statuses.lock().unwrap()[n..c].to_vec();
     assert!(!during.is_empty());
     assert!(
@@ -455,7 +468,23 @@ fn upgrade_restores_same_uuid_new_pid() {
     );
     assert!(during.iter().any(|s| s.status == StatusKind::Reconnecting));
     let new_daemon = fx.daemon_pid().expect("new daemon pid");
-    assert_eq!(new_daemon, old_daemon, "updated in place");
+    if cfg!(target_os = "linux") {
+        assert_eq!(new_daemon, old_daemon, "updated in place");
+    } else {
+        assert_ne!(
+            new_daemon, old_daemon,
+            "a new process, not an in-place update"
+        );
+        // No `/proc/<pid>/exe`: `ps` names the executable the new process runs.
+        let ps = std::process::Command::new("ps")
+            .args(["-o", "comm=", "-p", &new_daemon.to_string()])
+            .output()
+            .unwrap();
+        assert_eq!(
+            std::path::Path::new(String::from_utf8_lossy(&ps.stdout).trim()),
+            ours
+        );
+    }
     let list = fx.a.rec.wait_list("restored", |l| {
         l.iter()
             .any(|i| i.terminal == t && i.pid.is_some() && i.pid != Some(pid))

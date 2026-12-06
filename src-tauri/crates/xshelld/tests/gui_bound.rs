@@ -609,6 +609,8 @@ fn handover_gui_bound_to_persistent_restores_terminals() {
 /// GUI-bound Daemon. A current Linux Daemon is always on (ADR-0017): it restarts in place
 /// (S4 P2-9), the same process restores the Terminals, and the older Desktop's GUI-bound
 /// Daemon finds it serving and gives up, so the Terminals do not end with that app.
+// Linux only: elsewhere the Daemon does not restart in place (`upgrade::in_place`).
+#[cfg(target_os = "linux")]
 #[test]
 fn handover_request_from_older_desktop_restarts_always_on_in_place() {
     let h = TestHome::new();

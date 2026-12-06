@@ -71,6 +71,8 @@ pub(crate) struct Requester {
 /// `current` runs: never older, never the running build; from outside (amendment 16) only a
 /// strictly newer version (builds of one version are never compared, D17). Rollback is an
 /// internal path and never comes through here.
+// Used by the machine update, which macOS does not have yet (xshell#138).
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) fn check_target_version(
     who: Requester,
     target: &semver::Version,
@@ -989,6 +991,8 @@ fn store_signature(file: &Path, signature: &str) -> io::Result<()> {
 }
 
 /// The signature kept beside installed build `file`, if there is a plausible one.
+// Used by the machine update, which macOS does not have yet (xshell#138).
+#[cfg(any(target_os = "linux", windows))]
 fn read_signature(file: &Path) -> Option<String> {
     let path = signature_path(file);
     let m = fs::symlink_metadata(&path).ok()?;
@@ -1002,6 +1006,8 @@ fn read_signature(file: &Path) -> Option<String> {
 
 /// Amendment 9: a selection over the Relay names only a build whose kept signature verifies
 /// over the installed file with this Daemon's key.
+// Used by the machine update, which macOS does not have yet (xshell#138).
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) fn verify_installed(d: &Daemon, file: &Path) -> Result<(), String> {
     let sig = read_signature(file).ok_or(
         "the installed build has no signature; it cannot be selected from outside this machine",

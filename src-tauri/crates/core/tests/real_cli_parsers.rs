@@ -39,8 +39,22 @@ fn installed(bin: &str) -> bool {
 /// Run `bin` with `args` where it starts nothing, and classify its parse.
 fn parse(bin: &str, args: &[String]) -> Parse {
     let home = tempfile::tempdir().unwrap();
-    let out = Command::new("timeout")
-        .arg("20")
+    // GNU `timeout` where there is one; macOS has none, so perl's alarm bounds the run.
+    let has_timeout = Command::new("sh")
+        .args(["-c", "command -v timeout"])
+        .stdout(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    let mut bounded = if has_timeout {
+        let mut c = Command::new("timeout");
+        c.arg("20");
+        c
+    } else {
+        let mut c = Command::new("perl");
+        c.args(["-e", "alarm shift; exec @ARGV or die", "20"]);
+        c
+    };
+    let out = bounded
         .arg(bin)
         .args(args)
         .env("HOME", home.path())

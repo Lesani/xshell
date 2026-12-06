@@ -39,9 +39,9 @@ fn json_out(c: &mut Command) -> Value {
     serde_json::from_str(s.trim()).unwrap_or_else(|e| panic!("{e}: {s}"))
 }
 
-/// The processes (pid, argv) whose command line mentions `needle` and `word`.
-fn procs(needle: &Path, word: &str) -> Vec<(i32, Vec<String>)> {
-    let needle = needle.to_string_lossy().into_owned();
+/// Every process's pid and argv.
+#[cfg(target_os = "linux")]
+fn all_procs() -> Vec<(i32, Vec<String>)> {
     let mut v = Vec::new();
     for e in fs::read_dir("/proc").unwrap().flatten() {
         let Ok(pid) = e.file_name().to_string_lossy().parse::<i32>() else {
@@ -55,6 +55,45 @@ fn procs(needle: &Path, word: &str) -> Vec<(i32, Vec<String>)> {
             .filter(|a| !a.is_empty())
             .map(|a| String::from_utf8_lossy(a).into_owned())
             .collect();
+        v.push((pid, argv));
+    }
+    v
+}
+
+/// Every process's pid and argv. No `/proc` (macOS): from `ps`, which joins the arguments
+/// with spaces; the scratch paths and words these tests look for contain none.
+#[cfg(not(target_os = "linux"))]
+fn all_procs() -> Vec<(i32, Vec<String>)> {
+    let out = Command::new("ps")
+        .args(["-axww", "-o", "pid=", "-o", "command="])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "ps: {:?}", out.status);
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let pid = words.next()?.parse::<i32>().ok()?;
+            Some((pid, words.map(str::to_string).collect()))
+        })
+        .collect()
+}
+
+/// The argv of `pid`, joined with spaces.
+fn argv_of(pid: i32) -> String {
+    let (_, argv) = all_procs()
+        .into_iter()
+        .find(|(p, _)| *p == pid)
+        .unwrap_or_else(|| panic!("no process {pid}"));
+    argv.join(" ")
+}
+
+/// The processes (pid, argv) whose command line mentions `needle` and `word`.
+fn procs(needle: &Path, word: &str) -> Vec<(i32, Vec<String>)> {
+    let needle = needle.to_string_lossy().into_owned();
+    let mut v = Vec::new();
+    for (pid, argv) in all_procs() {
         if argv.iter().any(|a| a.contains(&needle)) && argv.iter().any(|a| a == word) && alive(pid)
         {
             v.push((pid, argv));
@@ -91,6 +130,7 @@ impl Drop for Reap {
 }
 
 /// The processes that have the home's owner or start lock file open (diagnostics).
+#[cfg(target_os = "linux")]
 fn lock_holders(home: &Path) -> Vec<(i32, String, Vec<String>)> {
     let locks = [
         home.join(".xshell/run/daemon.owner"),
@@ -115,6 +155,13 @@ fn lock_holders(home: &Path) -> Vec<(i32, String, Vec<String>)> {
         }
     }
     v
+}
+
+/// No `/proc/<pid>/fd` (macOS): the holders are not known. The assertions that nobody holds
+/// a lock are then only as strong as `lock_held`, which each of them checks first.
+#[cfg(not(target_os = "linux"))]
+fn lock_holders(_home: &Path) -> Vec<(i32, String, Vec<String>)> {
+    Vec::new()
 }
 
 /// SIGKILL `pid` (a Daemon of `home`) and wait until it is really gone. A SIGKILLed
@@ -292,8 +339,7 @@ fn service_run_waits_for_lock_then_serves() {
         == Some(run.id() as i32)
         && std::os::unix::net::UnixStream::connect(h.paths().socket)
             .is_ok()));
-    let argv = fs::read(format!("/proc/{}/cmdline", run.id())).unwrap();
-    let argv = String::from_utf8_lossy(&argv).replace('\0', " ");
+    let argv = argv_of(run.id() as i32);
     assert!(argv.contains(" serve --interactive-env"), "{argv}");
     unsafe { libc::kill(run.id() as i32, libc::SIGTERM) };
     let _ = run.wait();
@@ -507,9 +553,15 @@ fn stale_endpoint_after_kill_is_ignored() {
     let second = serves[0].0;
     let mut c = Client::connect(&home_sock);
     c.hello(range(1, 1));
-    let hupless = h.script("hupless", "trap '' HUP\nexec sleep 60");
+    let ignoring = h.root().join("hupless-ready");
+    let hupless = h.script(
+        "hupless",
+        &format!("trap '' HUP\n: > '{}'\nexec sleep 60", ignoring.display()),
+    );
     let term = ok_pid(&c.open(uuid::Uuid::new_v4(), raw_spec(&h.project("p"), &hupless)));
     let _term = PidReaper(vec![term]);
+    // Not before the script ignores the hangup (a slow start, as on macOS, loses that race).
+    assert!(wait_until(SLOW, || ignoring.exists()));
     drop(c);
     kill9(second, &h.home());
     assert!(alive(term), "the Terminal did not outlive the Daemon");
@@ -635,8 +687,7 @@ fn serve_first_registration_starts_serve_not_helper() {
     assert!(ran);
     assert!(std::os::unix::net::UnixStream::connect(&socket).is_ok());
     let pid = fs::read_to_string(run.join("xshell/daemon.pid")).unwrap();
-    let argv = fs::read(format!("/proc/{}/cmdline", pid.trim())).unwrap();
-    let argv = String::from_utf8_lossy(&argv).replace('\0', " ");
+    let argv = argv_of(pid.trim().parse().unwrap());
     assert!(argv.contains(" serve --interactive-env"), "{argv}");
     assert!(procs(&root, "companion-registration").is_empty());
     local.hang_up();
@@ -666,6 +717,10 @@ fn new_desktop(h: &TestHome) -> xshell_hostlink::LocalDaemon {
 /// listening when its parent dies, as one still ending its Terminals or stuck would be) is
 /// taken over by the new Desktop without any user action; the "older window" error is only
 /// for an old Desktop that still runs.
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "xshell#145 item 2: macOS cannot tell an orphaned GUI-bound Daemon yet (gui_bound_orphan reads /proc)"
+)]
 #[test]
 fn orphaned_gui_bound_daemon_is_taken_over() {
     let h = TestHome::new();

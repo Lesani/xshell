@@ -909,6 +909,8 @@ mod tests {
         data: Mutex<Vec<u8>>,
         exits: Mutex<Vec<i32>>,
         cv: Condvar,
+        /// For `exits`: a condition variable serves one mutex (macOS panics on a second).
+        exit_cv: Condvar,
     }
 
     impl Sink for VecSink {
@@ -919,7 +921,7 @@ mod tests {
         }
         fn exit(&self, code: i32) {
             self.exits.lock().unwrap().push(code);
-            self.cv.notify_all();
+            self.exit_cv.notify_all();
         }
     }
 
@@ -949,7 +951,7 @@ mod tests {
             while g.is_empty() {
                 let left = deadline.saturating_duration_since(Instant::now());
                 assert!(!left.is_zero(), "no exit");
-                g = self.cv.wait_timeout(g, left).unwrap().0;
+                g = self.exit_cv.wait_timeout(g, left).unwrap().0;
             }
             g.clone()
         }
@@ -1210,6 +1212,10 @@ mod tests {
 
     /// A process outside the killed groups keeps the PTY open, so the output never drains:
     /// nothing replaces the run, and its exit comes once, when it really ends.
+    // Not macOS: there the terminal is revoked when the session leader ends, the output
+    // drains although the background process still has the PTY open, and the Relaunch
+    // succeeds (xshell#145 item 1 tracks that).
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn local_relaunch_timeout_rolls_back() {
         const HOLDS_PTY: &str =
@@ -1383,8 +1389,18 @@ mod tests {
             f.relaunch(false, "claude", Some(SID)),
             Err("terminal has exited".into())
         );
-        // Every lock still works.
-        f.ptys.write("t", b"x").unwrap();
+        // Every lock still works. (macOS refuses a write to a PTY whose process has ended.)
+        let written = f.ptys.write("t", b"x");
+        if cfg!(target_os = "macos") {
+            assert!(
+                written
+                    .as_ref()
+                    .map_or_else(|e| e.starts_with("Write failed"), |_| true),
+                "{written:?}"
+            );
+        } else {
+            written.unwrap();
+        }
         f.ptys.resize("t", 90, 20).unwrap();
         f.ptys.close("t");
         f.spawn("claude", Some(SID));

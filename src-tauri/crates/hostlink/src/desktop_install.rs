@@ -495,7 +495,9 @@ mod imp {
 
         pub(super) fn id(&self, name: &CStr) -> io::Result<Option<FileId>> {
             Ok(self.stat(name)?.map(|st| FileId {
-                dev: st.st_dev,
+                // `dev_t` is u64 on Linux and i32 on macOS.
+                #[allow(clippy::unnecessary_cast)]
+                dev: st.st_dev as u64,
                 ino: st.st_ino,
             }))
         }
@@ -586,7 +588,9 @@ mod imp {
                 return Err(invalid("the file is not an AppImage"));
             }
             Ok(FileId {
-                dev: st.st_dev,
+                // `dev_t` is u64 on Linux and i32 on macOS.
+                #[allow(clippy::unnecessary_cast)]
+                dev: st.st_dev as u64,
                 ino: st.st_ino,
             })
         }
@@ -680,7 +684,9 @@ mod imp {
         }
 
         /// Copy `src` to `.next` (through a temporary name), with the AppImage's mode.
-        fn write_next(&self, src: &Path, mode: u32) -> io::Result<FileId> {
+        // `mode_t` is u32 on Linux and u16 on macOS.
+        #[allow(clippy::useless_conversion)]
+        fn write_next(&self, src: &Path, mode: libc::mode_t) -> io::Result<FileId> {
             let tmp = self.hidden(&format!(".next-{}", std::process::id()));
             let _ = self.unlink(&tmp);
             let r = (|| {
@@ -691,7 +697,7 @@ mod imp {
                 let mut to = self.create_new(&tmp, 0o600)?;
                 io::copy(&mut from, &mut to)?;
                 use std::os::unix::fs::PermissionsExt;
-                to.set_permissions(fs::Permissions::from_mode(mode & 0o755))?;
+                to.set_permissions(fs::Permissions::from_mode(u32::from(mode) & 0o755))?;
                 to.sync_all()?;
                 drop(to);
                 self.rename(&tmp, &self.next())?;

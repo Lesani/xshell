@@ -101,6 +101,9 @@ pub fn older_desktop_running(socket_dirs: &[PathBuf], presence_dir: &Path, me: u
 }
 
 /// Whether `pid` is a live xshell Desktop process.
+// Without `/proc` (macOS) the unix branch is the `kill` probe alone, which trusts a reused
+// pid (xshell#145 item 3).
+#[cfg_attr(all(unix, not(target_os = "linux")), allow(clippy::needless_bool))]
 fn desktop_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
