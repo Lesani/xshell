@@ -10,13 +10,42 @@
 //! - the Relay reports the peer offline, or refuses an envelope to it (any `error` with `to`);
 //! - the connection leaves `Connected`, or becomes limited (envelopes may have been lost);
 //! - a message fails to decrypt, or is not the next one;
-//! - a newer handshake from the same peer replaces it;
+//! - a newer session with the same peer is confirmed (see below);
 //! - either side closes it.
 //!
 //! One session per peer. A responder accepts a first message only if its timestamp is newer
 //! than any it accepted from that peer ([`Freshness`]), so a replayed one never replaces a
 //! live session. An initiator retries with a new session id every `hs_timeout` until
 //! `open_timeout`, which covers a responder that has not seen the head listing it yet.
+//!
+//! **Confirmation** (xshell #132): a responder keeps the peer's session it has (the
+//! *confirmed* one) while it answers a new first message. The new session is a *candidate*
+//! until the peer's first message on it authenticates: only then is it confirmed, handed to
+//! the [`Acceptor`] (that message is the first its stream delivers), and the old session
+//! killed. DATA is routed by session id, so during the overlap both sessions carry their own
+//! traffic, each with its own nonce order. An answer the Relay loses, or that cannot be
+//! queued, therefore costs only the candidate, never the session the initiator still uses.
+//! - At most one candidate per peer: a newer one replaces it. A first message whose session
+//!   id the peer already has (confirmed, candidate or expired) gets no answer.
+//! - A candidate with no authenticated message within `candidate_timeout` of its answer
+//!   expires: one expiry worker per [`Sessions`] watches the deadlines. The responder then
+//!   sends an authenticated close on it (best effort), so an initiator that did get the
+//!   answer sees its stream end and opens again instead of waiting on a dead session. It
+//!   keeps the expired candidate's keys (one per peer, for another `candidate_timeout`) and
+//!   answers its first authenticated late DATA (a first message that lost the race with the
+//!   deadline included) with one more close, then drops them; it never delivers anything on
+//!   it. Nothing is sent to a peer no longer authorized.
+//! - The initiator speaks first (every shipped one does), so nothing waits for the
+//!   responder; the responder cannot write on a candidate, it has no stream yet.
+//! - Retiring the old session ends its stream; the bridge that served it shuts down
+//!   asynchronously, as it always did when a session was replaced.
+//! - A Relay that withholds the new session's DATA keeps the old session alive; it cannot
+//!   create authenticated traffic on either.
+//! - Every kill path (removal, offline, a refused envelope, link loss, stop) ends both. A
+//!   Relay `error` names only the peer, not the envelope (it may have been confirmed DATA),
+//!   so it still kills both: the guarantee covers a silently lost answer and a failed local
+//!   enqueue, not a refusal.
+//! - An initiator has no candidates: it installs a session when the answer arrives.
 //!
 //! **Versions** (ADR-0021): a responder answers v1 and v2 first messages alike, under one
 //! Freshness fence per peer. An initiator opens [`SessionsConfig::open_version`] on every
@@ -42,6 +71,10 @@ pub struct SessionsConfig {
     pub keys: Arc<DeviceKeys>,
     /// An initiator waits this long for an answer before it tries again with a new id.
     pub hs_timeout: Duration,
+    /// A responder waits this long after its answer for the first message on the new
+    /// session; then the candidate expires (see the module docs). As long as the Daemon
+    /// waits for a client's Hello.
+    pub candidate_timeout: Duration,
     /// [`Sessions::open`] gives up after this long.
     pub open_timeout: Duration,
     /// Received messages a stream may hold unread; more kills the session.
@@ -61,6 +94,7 @@ impl SessionsConfig {
         SessionsConfig {
             keys,
             hs_timeout: Duration::from_secs(5),
+            candidate_timeout: Duration::from_secs(30),
             open_timeout: Duration::from_secs(15),
             queue_messages: 64,
             queue_bytes: 4 * 1024 * 1024,
@@ -79,7 +113,9 @@ pub struct Incoming {
     pub role: Role,
 }
 
-/// Takes accepted sessions. Called on the Relay's IO thread: it must not block.
+/// Takes accepted sessions once confirmed: the peer's first message on the session has
+/// authenticated, and is the first the stream delivers. Called on the Relay's IO thread: it
+/// must not block.
 pub type Acceptor = Arc<dyn Fn(Incoming) + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,9 +239,102 @@ struct Pending {
     done: Option<Result<Arc<Shared>, SessionError>>,
 }
 
+/// A responder's answered session, not yet confirmed by the peer's first message.
+struct Candidate {
+    s: Arc<Shared>,
+    /// Confirmed by then, or it dies.
+    until: Instant,
+}
+
+/// A candidate that expired: its keys, kept to answer its late first DATA with one more
+/// close. Dropped once that close is spent, or at `until`.
+struct Expired {
+    s: Arc<Shared>,
+    until: Instant,
+}
+
+/// One peer's sessions: the one in use and, on a responder, the one that may replace it.
+#[derive(Default)]
+struct Slot {
+    confirmed: Option<Arc<Shared>>,
+    candidate: Option<Candidate>,
+    expired: Option<Expired>,
+}
+
+/// Where a DATA envelope goes.
+enum Route {
+    Confirmed(Arc<Shared>),
+    Candidate(Arc<Shared>),
+    Expired(Arc<Shared>),
+}
+
+impl Slot {
+    fn is_empty(&self) -> bool {
+        self.confirmed.is_none() && self.candidate.is_none() && self.expired.is_none()
+    }
+
+    /// Whether any session of this peer, expired ones included, has this id.
+    fn holds_sid(&self, sid: &Sid) -> bool {
+        self.route(sid).is_some()
+    }
+
+    /// The session with this id.
+    fn route(&self, sid: &Sid) -> Option<Route> {
+        if let Some(c) = self.candidate.as_ref().filter(|c| c.s.sid == *sid) {
+            return Some(Route::Candidate(c.s.clone()));
+        }
+        if let Some(s) = self.confirmed.as_ref().filter(|s| s.sid == *sid) {
+            return Some(Route::Confirmed(s.clone()));
+        }
+        self.expired
+            .as_ref()
+            .filter(|e| e.s.sid == *sid)
+            .map(|e| Route::Expired(e.s.clone()))
+    }
+
+    /// Moves the candidate, if it is `s` (or any, for `None`), to `expired` until `until`.
+    fn expire(&mut self, s: Option<&Arc<Shared>>, until: Instant) -> Option<Arc<Shared>> {
+        if !s.is_none_or(|s| self.is_candidate(s)) {
+            return None;
+        }
+        let c = self.candidate.take()?;
+        self.expired = Some(Expired {
+            s: c.s.clone(),
+            until,
+        });
+        Some(c.s)
+    }
+
+    fn is_expired(&self, s: &Arc<Shared>) -> bool {
+        self.expired.as_ref().is_some_and(|e| Arc::ptr_eq(&e.s, s))
+    }
+
+    fn is_candidate(&self, s: &Arc<Shared>) -> bool {
+        self.candidate
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(&c.s, s))
+    }
+
+    fn all(&self) -> impl Iterator<Item = &Arc<Shared>> {
+        self.confirmed
+            .iter()
+            .chain(self.candidate.as_ref().map(|c| &c.s))
+    }
+
+    /// The live sessions (an expired candidate's keys are dropped with it).
+    fn into_all(self) -> Vec<Arc<Shared>> {
+        self.confirmed
+            .into_iter()
+            .chain(self.candidate.map(|c| c.s))
+            .collect()
+    }
+}
+
+const EXPIRED: &str = "the new session was not confirmed in time";
+
 #[derive(Default)]
 struct St {
-    live: HashMap<SignKey, Arc<Shared>>,
+    live: HashMap<SignKey, Slot>,
     pending: HashMap<SignKey, Pending>,
     fresh_in: Freshness,
     fresh_out: Freshness,
@@ -214,6 +343,8 @@ struct St {
     /// (and the Connector's) still lists its peer as the handshake found it.
     swept: Option<SignedRoster>,
     terminal: std::collections::HashSet<String>,
+    /// The candidate expiry worker is running.
+    worker: bool,
 }
 
 /// Whether `head` lists `m` with the same keys and role.
@@ -243,7 +374,21 @@ struct Inner {
     transport: Mutex<Weak<Connector>>,
     st: Mutex<St>,
     cv: Condvar,
+    /// Wakes the expiry worker (paired with `st`): a candidate came, went, or these
+    /// sessions stopped.
+    expiry: Condvar,
+    /// Expiry workers started (one per [`Sessions`], unless one could not start).
+    workers_started: std::sync::atomic::AtomicUsize,
+    /// Test only: runs in [`Inner::promote`] between the swap and the Acceptor.
+    #[cfg(test)]
+    before_accept: Mutex<Option<TestHook>>,
 }
+
+#[cfg(test)]
+type TestHook = Box<dyn Fn(&Inner) + Send + Sync>;
+
+/// How long the expiry worker waits at most, so it notices its [`Sessions`] dropped.
+const WORKER_IDLE: Duration = Duration::from_secs(1);
 
 /// The sessions of one device over one [`Connector`]; see the module docs.
 #[derive(Clone)]
@@ -313,16 +458,160 @@ impl Inner {
         s.end(End::Killed(why.to_string()));
     }
 
-    /// Removes `s` from the live sessions, if it is still the peer's.
+    /// Removes `s` from the live sessions, if it is still one of the peer's.
     fn forget(&self, s: &Arc<Shared>) {
+        let key = s.member.sign_key;
         let mut st = lk(&self.st);
-        if st
-            .live
-            .get(&s.member.sign_key)
-            .is_some_and(|cur| Arc::ptr_eq(cur, s))
-        {
-            st.live.remove(&s.member.sign_key);
+        let Some(slot) = st.live.get_mut(&key) else {
+            return;
+        };
+        if slot.confirmed.as_ref().is_some_and(|c| Arc::ptr_eq(c, s)) {
+            slot.confirmed = None;
         }
+        if slot.is_candidate(s) {
+            slot.candidate = None;
+        }
+        if slot.is_empty() {
+            st.live.remove(&key);
+        }
+    }
+
+    /// Sends `s` an authenticated close, without waiting: tells an initiator that installed
+    /// a candidate which expired that its session is gone. Best effort.
+    fn send_close(&self, s: &Shared) {
+        s.closing.store(true, std::sync::atomic::Ordering::Release);
+        let Ok(env) = lk(&s.sealer).seal_close(EXPIRED) else {
+            return;
+        };
+        if let Some(c) = self.connector() {
+            let _ = c.send(&s.member.sign_key, &env);
+        }
+    }
+
+    /// Closes the expired candidate `s`, under the state lock, only while it is still its
+    /// slot's expired entry and the peer still authorized: nothing is sent after a drain or
+    /// a removal. `reply`: the one close for its late first DATA, which also drops the
+    /// entry (and its keys).
+    fn close_expired(&self, s: &Arc<Shared>, reply: bool) {
+        let key = s.member.sign_key;
+        let mut st = lk(&self.st);
+        if !st.live.get(&key).is_some_and(|slot| slot.is_expired(s)) {
+            return;
+        }
+        let authorized = !st.detached && self.may_install(&st, &s.member);
+        if reply {
+            let slot = st.live.get_mut(&key).expect("checked");
+            slot.expired = None;
+            if slot.is_empty() {
+                st.live.remove(&key);
+            }
+        }
+        if authorized {
+            self.send_close(s);
+        }
+    }
+
+    /// An expired candidate (already moved to its slot's `expired`): told and ended.
+    fn retire_expired(&self, s: &Arc<Shared>) {
+        self.close_expired(s, false);
+        s.end(End::Killed(EXPIRED.into()));
+    }
+
+    /// Under the state lock: the expiry worker runs, or is started now. False if it cannot
+    /// start: then no candidate may be installed (it would never expire).
+    fn ensure_worker(self: &Arc<Self>, st: &mut St) -> bool {
+        if st.worker {
+            return true;
+        }
+        let hub = Arc::downgrade(self);
+        let started = std::thread::Builder::new()
+            .name("session-expiry".into())
+            .spawn(move || expiry_worker(hub));
+        if started.is_ok() {
+            st.worker = true;
+            self.workers_started
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        started.is_ok()
+    }
+
+    /// The candidate `s` carried its first authenticated message: under the state lock,
+    /// if it is still the peer's candidate, its deadline not passed, not ended, the peer
+    /// still authorized and these sessions not stopped, it becomes the confirmed session and
+    /// the old one dies. Then, if it is still confirmed (a stop or kill may have drained it
+    /// meanwhile), the Acceptor gets its stream. Otherwise false, and the message is
+    /// dropped; if the candidate expired (now, or by the worker just before), the message
+    /// spends the one close for late DATA, so a lost expiry close gets one more chance.
+    fn promote(self: &Arc<Self>, s: &Arc<Shared>) -> bool {
+        enum Lost {
+            Expired { now: bool },
+            Refused,
+        }
+        let key = s.member.sign_key;
+        let grace = self.cfg.candidate_timeout;
+        let outcome = {
+            let mut st = lk(&self.st);
+            let now = Instant::now();
+            let ok = !st.detached && !s.ended() && self.may_install(&st, &s.member);
+            match st.live.get_mut(&key) {
+                Some(slot)
+                    if slot.is_candidate(s)
+                        && slot.candidate.as_ref().is_some_and(|c| c.until <= now) =>
+                {
+                    slot.expire(Some(s), now + grace);
+                    Err(Lost::Expired { now: true })
+                }
+                Some(slot) if slot.is_expired(s) => Err(Lost::Expired { now: false }),
+                Some(slot) if ok && slot.is_candidate(s) => {
+                    slot.candidate = None;
+                    slot.expired = None;
+                    Ok(slot.confirmed.replace(s.clone()))
+                }
+                _ => Err(Lost::Refused),
+            }
+        };
+        let old = match outcome {
+            Ok(old) => old,
+            Err(Lost::Expired { now }) => {
+                if now {
+                    self.retire_expired(s);
+                }
+                self.close_expired(s, true);
+                return false;
+            }
+            Err(Lost::Refused) => {
+                self.kill(s, "the new session cannot be confirmed");
+                return false;
+            }
+        };
+        self.expiry.notify_all();
+        if let Some(old) = old {
+            old.end(End::Killed("replaced by a newer session".into()));
+        }
+        #[cfg(test)]
+        if let Some(hook) = lk(&self.before_accept).as_ref() {
+            hook(self);
+        }
+        let still = {
+            let st = lk(&self.st);
+            !st.detached
+                && st
+                    .live
+                    .get(&key)
+                    .and_then(|slot| slot.confirmed.as_ref())
+                    .is_some_and(|c| Arc::ptr_eq(c, s))
+        };
+        if !still || s.ended() {
+            return false;
+        }
+        if let Some(accept) = &self.accept {
+            accept(Incoming {
+                stream: self.stream(s.clone()),
+                member: s.member.clone(),
+                role: s.role,
+            });
+        }
+        true
     }
 
     fn kill_peer(&self, peer: &SignKey, why: &str) {
@@ -334,12 +623,12 @@ impl Inner {
                     p.done = Some(Err(SessionError::Timeout));
                 }
             });
-            (st.live.remove(peer), p.is_some())
+            (st.live.remove(peer).map(Slot::into_all), p.is_some())
         };
         if pending {
             self.cv.notify_all();
         }
-        if let Some(s) = s {
+        for s in s.into_iter().flatten() {
             s.end(End::Killed(why.to_string()));
         }
     }
@@ -353,9 +642,13 @@ impl Inner {
                     p.done = Some(Err(SessionError::Timeout));
                 }
             }
-            st.live.drain().map(|(_, s)| s).collect()
+            st.live
+                .drain()
+                .flat_map(|(_, slot)| slot.into_all())
+                .collect()
         };
         self.cv.notify_all();
+        self.expiry.notify_all();
         for s in all {
             s.end(End::Killed(why.to_string()));
         }
@@ -371,9 +664,10 @@ impl Inner {
     }
 
     fn on_hello(self: &Arc<Self>, from: SignKey, env: &[u8]) {
-        let Some(accept) = self.accept.clone() else {
+        // Only a responder (one with an Acceptor) answers.
+        if self.accept.is_none() {
             return;
-        };
+        }
         let Some(c) = self.connector() else {
             return;
         };
@@ -396,12 +690,21 @@ impl Inner {
             return;
         }
         let member = hello.member().clone();
-        let (old, s, reply, role) = {
+        let (previous, s, reply) = {
             let mut st = lk(&self.st);
             if st.detached || !st.fresh_in.fresh(&from, hello.ts()) {
                 return;
             }
             if !self.may_install(&st, &member) {
+                return;
+            }
+            // A session id this peer already has: never a second session under it (DATA is
+            // routed by it). No answer, and the fence stays where it was.
+            if st
+                .live
+                .get(&from)
+                .is_some_and(|slot| slot.holds_sid(&hello.sid()))
+            {
                 return;
             }
             let ts = hello.ts();
@@ -418,26 +721,50 @@ impl Inner {
                 let _ = self.send(&from, &reply, Instant::now());
                 return;
             };
+            // Every candidate expires: without the worker, none is made (and none answered).
+            if !self.ensure_worker(&mut st) {
+                return;
+            }
             let Ok((session, reply)) = hello.accept() else {
                 return;
             };
             st.fresh_in.accept(from, ts);
-            let s = Shared::new(member.clone(), role, session);
-            (st.live.insert(from, s.clone()), s, reply, role)
+            // A candidate: the confirmed session, if any, stays until the peer's first
+            // message on this one (see the module docs).
+            let s = Shared::new(member, role, session);
+            let until = Instant::now() + self.cfg.candidate_timeout;
+            let previous = st
+                .live
+                .entry(from)
+                .or_default()
+                .candidate
+                .replace(Candidate {
+                    s: s.clone(),
+                    until,
+                });
+            (previous, s, reply)
         };
-        if let Some(old) = old {
-            old.end(End::Killed("replaced by a newer session".into()));
+        self.expiry.notify_all();
+        if let Some(previous) = previous {
+            previous
+                .s
+                .end(End::Killed("replaced by a newer handshake".into()));
         }
         if self.send(&from, &reply, Instant::now()).is_err() {
+            // Only the candidate: the confirmed session never depended on this answer.
             self.kill(&s, "could not answer");
-            return;
         }
-        let stream = self.stream(s);
-        accept(Incoming {
-            stream,
-            member,
-            role,
-        });
+    }
+
+    /// DATA on an expired candidate: if it authenticates, the initiator installed that
+    /// session after all; it gets one more close (the first may have been lost), nothing
+    /// is delivered.
+    /// A forged or reordered envelope leaves the retained opener as it was, so a genuine
+    /// one after it still gets the close.
+    fn late_data(&self, s: &Arc<Shared>, env: &[u8]) {
+        if lk(&s.opener).open_or_keep(env).is_ok() {
+            self.close_expired(s, true);
+        }
     }
 
     fn on_answer(&self, from: SignKey, env: &[u8]) {
@@ -471,8 +798,14 @@ impl Inner {
             Err(e) => Err(SessionError::Noise(e)),
         };
         // Live at once, on this (the IO) thread: the responder's first DATA may be next.
+        // An initiator never has a candidate: the answer itself confirms.
         let old = match &r {
-            Ok(s) => st.live.insert(from, s.clone()),
+            Ok(s) => st
+                .live
+                .entry(from)
+                .or_default()
+                .confirmed
+                .replace(s.clone()),
             Err(_) => None,
         };
         if let Some(p) = st.pending.get_mut(&from) {
@@ -485,11 +818,40 @@ impl Inner {
         self.cv.notify_all();
     }
 
-    fn on_data(&self, from: SignKey, env: &[u8]) {
-        let Some(s) = lk(&self.st).live.get(&from).cloned() else {
+    fn on_data(self: &Arc<Self>, from: SignKey, env: &[u8]) {
+        let Ok((h, _)) = Header::parse(env) else {
             return;
         };
+        // Routed by peer and session id; a message of another version than its session's
+        // touches neither session.
+        let Some(route) = lk(&self.st)
+            .live
+            .get(&from)
+            .and_then(|slot| slot.route(&h.sid))
+        else {
+            return;
+        };
+        let (s, candidate) = match route {
+            Route::Confirmed(s) => (s, false),
+            // Its deadline is checked when it would be confirmed (`promote`).
+            Route::Candidate(s) => (s, true),
+            Route::Expired(s) => {
+                if h.ver == s.version {
+                    self.late_data(&s, env);
+                }
+                return;
+            }
+        };
+        if h.ver != s.version {
+            return;
+        }
         let r = lk(&s.opener).open(env);
+        // The first authenticated message on a candidate (any type, a close too) confirms
+        // it, and reaches its stream after the Acceptor took it, in order: every DATA is
+        // handled on this one thread.
+        if candidate && r.is_ok() && !self.promote(&s) {
+            return;
+        }
         match r {
             Ok((inner::STREAM, body)) => {
                 if body.is_empty() {
@@ -532,6 +894,10 @@ impl Sessions {
                 transport: Mutex::new(Weak::new()),
                 st: Mutex::new(St::default()),
                 cv: Condvar::new(),
+                expiry: Condvar::new(),
+                workers_started: std::sync::atomic::AtomicUsize::new(0),
+                #[cfg(test)]
+                before_accept: Mutex::new(None),
             }),
         }
     }
@@ -547,9 +913,24 @@ impl Sessions {
         self.inner.kill_all("stopped");
     }
 
-    /// The peers with a live session.
+    /// The peers with a live (confirmed) session.
     pub fn peers(&self) -> Vec<SignKey> {
-        lk(&self.inner.st).live.keys().copied().collect()
+        lk(&self.inner.st)
+            .live
+            .iter()
+            .filter(|(_, slot)| slot.confirmed.is_some())
+            .map(|(k, _)| *k)
+            .collect()
+    }
+
+    /// The session id of `peer`'s unconfirmed candidate, if it has one (tests).
+    #[doc(hidden)]
+    pub fn candidate_sid(&self, peer: &SignKey) -> Option<Sid> {
+        lk(&self.inner.st)
+            .live
+            .get(peer)
+            .and_then(|slot| slot.candidate.as_ref())
+            .map(|c| c.s.sid)
     }
 
     /// An envelope from the Connector.
@@ -565,8 +946,8 @@ impl Sessions {
     }
 
     /// An `error` from the Relay: a refused envelope (any code, with `to`) kills that
-    /// peer's session, since one of its messages may be lost; `entitlement_required` kills
-    /// all of them.
+    /// peer's sessions, confirmed and candidate, since one of its messages may be lost and
+    /// the error does not say which; `entitlement_required` kills all of them.
     pub fn error(&self, code: &ErrorCode, to: Option<SignKey>) {
         if *code == ErrorCode::EntitlementRequired {
             self.inner
@@ -628,11 +1009,25 @@ impl Sessions {
                     p.done = Some(Err(SessionError::NotMember));
                 }
             }
-            st.live
+            let dead = st
+                .live
                 .values()
+                .flat_map(Slot::all)
                 .filter(|s| !effective_member(head, &s.member, &terminal))
                 .cloned()
-                .collect()
+                .collect();
+            // Nor does an expired candidate keep its keys.
+            st.live.retain(|_, slot| {
+                if slot
+                    .expired
+                    .as_ref()
+                    .is_some_and(|e| !effective_member(head, &e.s.member, &terminal))
+                {
+                    slot.expired = None;
+                }
+                !slot.is_empty()
+            });
+            dead
         };
         self.inner.cv.notify_all();
         for s in dead {
@@ -1032,6 +1427,55 @@ impl io::Write for SessionStream {
     }
 }
 
+/// The one expiry worker of a [`Sessions`]: expires each candidate at its deadline. It
+/// works on the slots themselves, under the state lock, so a candidate confirmed or replaced
+/// meanwhile is not there to expire. It ends when the sessions stop or are dropped.
+fn expiry_worker(hub: Weak<Inner>) {
+    loop {
+        let Some(inner) = hub.upgrade() else {
+            return;
+        };
+        let due: Vec<Arc<Shared>> = {
+            let mut st = lk(&inner.st);
+            if st.detached {
+                st.worker = false;
+                return;
+            }
+            let now = Instant::now();
+            let grace = now + inner.cfg.candidate_timeout;
+            let mut due = Vec::new();
+            let mut next = now + WORKER_IDLE;
+            for slot in st.live.values_mut() {
+                // An expired entry's grace period ends: its keys go.
+                match slot.expired.as_ref().map(|e| e.until) {
+                    Some(until) if until <= now => slot.expired = None,
+                    Some(until) => next = next.min(until),
+                    None => {}
+                }
+                match slot.candidate.as_ref().map(|c| c.until) {
+                    Some(until) if until <= now => due.extend(slot.expire(None, grace)),
+                    Some(until) => next = next.min(until),
+                    None => {}
+                }
+            }
+            st.live.retain(|_, slot| !slot.is_empty());
+            if due.is_empty() {
+                drop(
+                    inner
+                        .expiry
+                        .wait_timeout(st, next.saturating_duration_since(now))
+                        .unwrap_or_else(|e| e.into_inner()),
+                );
+                continue;
+            }
+            due
+        };
+        for s in due {
+            inner.retire_expired(&s);
+        }
+    }
+}
+
 /// [`ConnectorEvents`] that feed a [`Sessions`] and then pass everything on to `next`.
 pub struct SessionEvents {
     pub sessions: Sessions,
@@ -1107,5 +1551,644 @@ impl ConnectorEvents for SessionEvents {
         if let Some(n) = &self.next {
             n.entitlement(token);
         }
+    }
+}
+
+#[cfg(all(test, feature = "test-relay"))]
+mod tests {
+    //! The responder's confirmation rule, driven envelope by envelope: a Daemon's sessions
+    //! on a real Connector whose events go nowhere (the test feeds envelopes as the IO
+    //! thread would), and a Mobile client that receives the answers.
+    use super::*;
+    use crate::ring::relay::contract::{self, Recorder, TestRing, WAIT};
+    use crate::ring::relay::test_relay::TestRelay;
+    use crate::ring::relay::{ConnectorConfig, RingClient};
+    use std::io::Read;
+
+    struct Quiet;
+    impl ConnectorEvents for Quiet {}
+
+    struct Rig {
+        _relay: TestRelay,
+        ring: TestRing,
+        sessions: Sessions,
+        _connector: Arc<Connector>,
+        accepted: Arc<Mutex<Vec<SessionStream>>>,
+        _mobile: RingClient,
+        answers: Arc<Recorder>,
+        ts: u64,
+    }
+
+    fn wait_until(what: &str, f: impl Fn() -> bool) {
+        let deadline = Instant::now() + WAIT;
+        while !f() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn rig(candidate_timeout: Duration) -> Rig {
+        let relay = TestRelay::start();
+        let ring = TestRing::new(&relay.url());
+        let accepted: Arc<Mutex<Vec<SessionStream>>> = Arc::default();
+        let acc = accepted.clone();
+        let mut cfg = SessionsConfig::new(ring.daemon.clone());
+        cfg.candidate_timeout = candidate_timeout;
+        let sessions = Sessions::new(
+            cfg,
+            Some(Arc::new(move |inc: Incoming| {
+                acc.lock().unwrap().push(inc.stream)
+            })),
+        );
+        let connector = Arc::new(
+            Connector::start(
+                ConnectorConfig::new(contract::config(
+                    &relay.target(),
+                    &ring.chain,
+                    ring.daemon.clone(),
+                )),
+                Arc::new(Quiet),
+            )
+            .unwrap(),
+        );
+        sessions.attach(&connector);
+        wait_until("routing", || connector.routing());
+        let (mobile, answers) =
+            contract::connect(&relay.target(), &ring.chain, ring.mobile.clone());
+        Rig {
+            _relay: relay,
+            ring,
+            sessions,
+            _connector: connector,
+            accepted,
+            _mobile: mobile,
+            answers,
+            ts: contract::now_ms(),
+        }
+    }
+
+    impl Rig {
+        fn mobile(&self) -> SignKey {
+            self.ring.mobile.sign_key()
+        }
+
+        /// A fresh v1 first message from the Mobile (`sid`: a given session id).
+        fn hs1(&mut self, sid: Option<Sid>) -> (Initiator, Vec<u8>) {
+            self.ts += 1;
+            let member = self
+                .ring
+                .chain
+                .head()
+                .member(&self.ring.daemon.sign_key())
+                .unwrap()
+                .clone();
+            let (keys, rid) = (&self.ring.mobile, &self.ring.ring_id());
+            match sid {
+                None => Initiator::start_version(keys, rid, &member, self.ts, Version::V1),
+                Some(sid) => Initiator::start_with(keys, rid, &member, self.ts, sid, None, None),
+            }
+            .unwrap()
+        }
+
+        /// What the Daemon sent the Mobile under `sid`, of `kind`.
+        fn sent(&self, sid: &Sid, kind: Kind) -> Vec<Vec<u8>> {
+            self.answers
+                .envelopes()
+                .into_iter()
+                .filter(|(_, p)| {
+                    Header::parse(p).is_ok_and(|(h, _)| h.kind == kind && h.sid == *sid)
+                })
+                .map(|(_, p)| p)
+                .collect()
+        }
+
+        /// The Mobile opens a session: its first message to the Daemon, the Daemon's answer
+        /// back over the Relay. Both halves of the Mobile's session.
+        fn open(&mut self) -> (Sealer, Opener) {
+            let (mut init, hs1) = self.hs1(None);
+            let sid = init.sid();
+            self.feed(&hs1);
+            let deadline = Instant::now() + WAIT;
+            loop {
+                if let Some(answer) = self.sent(&sid, Kind::Hs2).pop() {
+                    return init.finish(&answer).unwrap().split();
+                }
+                assert!(Instant::now() < deadline, "no answer");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn hello(&mut self) -> Sealer {
+            self.open().0
+        }
+
+        fn feed(&self, env: &[u8]) {
+            self.sessions.envelope(self.mobile(), env);
+        }
+
+        fn count(&self) -> usize {
+            self.accepted.lock().unwrap().len()
+        }
+
+        fn accepted(&self, i: usize) -> SessionStream {
+            self.accepted.lock().unwrap()[i].try_clone()
+        }
+    }
+
+    fn data(s: &mut Sealer, body: &[u8]) -> Vec<u8> {
+        s.seal(inner::STREAM, body).unwrap()
+    }
+
+    /// What `s` received and nobody read yet.
+    fn queued(s: &SessionStream) -> Vec<Vec<u8>> {
+        lk(&s.s.rx).queue.iter().cloned().collect()
+    }
+
+    fn v(b: &[u8]) -> Vec<u8> {
+        b.to_vec()
+    }
+
+    #[test]
+    fn old_session_retires_on_first_new_data_and_is_unusable_after() {
+        let mut rig = rig(Duration::from_secs(5));
+        let mut a = rig.hello();
+        rig.feed(&data(&mut a, b"a0"));
+        assert_eq!(rig.count(), 1);
+        let old = rig.accepted(0);
+        let mut b = rig.hello();
+        // Answered, not confirmed: the old session is still the peer's only stream.
+        assert_eq!(
+            rig.count(),
+            1,
+            "a session handed out before it was confirmed"
+        );
+        rig.feed(&data(&mut a, b"a1"));
+        assert_eq!(queued(&old), vec![v(b"a0"), v(b"a1")]);
+        assert!(old.is_open());
+        // The first message on the new session confirms it and ends the old one.
+        rig.feed(&data(&mut b, b"b0"));
+        assert_eq!(rig.count(), 2);
+        let new = rig.accepted(1);
+        assert_eq!(queued(&new), vec![v(b"b0")]);
+        assert!(old.is_killed());
+        assert_eq!(old.ended().as_deref(), Some("replaced by a newer session"));
+        // The old session's next message, valid and in order, is dropped.
+        rig.feed(&data(&mut a, b"a2"));
+        assert!(queued(&old).is_empty());
+        let mut r = old.try_clone();
+        let e = r.read(&mut [0u8; 4]).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(rig.count(), 2);
+        assert!(new.is_open());
+        assert_eq!(queued(&new), vec![v(b"b0")]);
+        assert_eq!(rig.sessions.peers(), vec![rig.mobile()]);
+    }
+
+    fn slot(rig: &Rig) -> (bool, bool) {
+        lk(&rig.sessions.inner.st)
+            .live
+            .get(&rig.mobile())
+            .map_or((false, false), |s| {
+                (s.confirmed.is_some(), s.candidate.is_some())
+            })
+    }
+
+    /// A confirmed session `a` (stream 0) and a candidate `b`.
+    fn overlap(hs_timeout: Duration) -> (Rig, Sealer, Sealer) {
+        let mut rig = rig(hs_timeout);
+        let mut a = rig.hello();
+        rig.feed(&data(&mut a, b"a0"));
+        let b = rig.hello();
+        assert_eq!(slot(&rig), (true, true));
+        (rig, a, b)
+    }
+
+    #[test]
+    fn interleaved_data_is_routed_by_session_and_version() {
+        let (rig, mut a, mut b) = overlap(Duration::from_secs(5));
+        let old = rig.accepted(0);
+        rig.feed(&data(&mut a, b"a1"));
+        // The candidate's message in the other version: neither session moves.
+        let mut wrong = data(&mut b, b"b0");
+        let right = wrong.clone();
+        wrong[0] = match Version::V1 {
+            Version::V1 => 2,
+            Version::V2 => 1,
+        };
+        rig.feed(&wrong);
+        assert_eq!(slot(&rig), (true, true));
+        assert_eq!(rig.count(), 1);
+        rig.feed(&data(&mut a, b"a2"));
+        assert_eq!(queued(&old), vec![v(b"a0"), v(b"a1"), v(b"a2")]);
+        // The genuine one confirms; the new stream gets it first, then what follows.
+        rig.feed(&right);
+        rig.feed(&data(&mut b, b"b1"));
+        assert_eq!(slot(&rig), (true, false));
+        let new = rig.accepted(1);
+        assert_eq!(queued(&new), vec![v(b"b0"), v(b"b1")]);
+        assert!(old.is_killed());
+    }
+
+    #[test]
+    fn a_close_as_first_message_confirms_and_ends_cleanly() {
+        let (rig, _a, mut b) = overlap(Duration::from_secs(5));
+        let old = rig.accepted(0);
+        rig.feed(&b.seal_close("bye").unwrap());
+        assert_eq!(rig.count(), 2);
+        assert!(old.is_killed());
+        let new = rig.accepted(1);
+        assert_eq!(new.ended().as_deref(), Some("bye"));
+        assert!(!new.is_killed());
+        assert_eq!(slot(&rig), (false, false));
+    }
+
+    #[test]
+    fn replay_and_forgery_touch_only_their_own_session() {
+        // A replayed message on the old session kills it, not the candidate.
+        let (rig, mut a, mut b) = overlap(Duration::from_secs(5));
+        let a1 = data(&mut a, b"a1");
+        rig.feed(&a1);
+        rig.feed(&a1);
+        assert!(rig.accepted(0).is_killed());
+        assert_eq!(slot(&rig), (false, true));
+        rig.feed(&data(&mut b, b"b0"));
+        assert_eq!(rig.count(), 2);
+        assert_eq!(queued(&rig.accepted(1)), vec![v(b"b0")]);
+
+        // A forged candidate message kills the candidate, not the old session.
+        let (rig, mut a, mut b) = overlap(Duration::from_secs(5));
+        let mut forged = data(&mut b, b"b0");
+        let last = forged.len() - 1;
+        forged[last] ^= 1;
+        rig.feed(&forged);
+        assert_eq!(slot(&rig), (true, false));
+        assert_eq!(rig.count(), 1);
+        rig.feed(&data(&mut a, b"a1"));
+        assert_eq!(queued(&rig.accepted(0)), vec![v(b"a0"), v(b"a1")]);
+        // The genuine message after the forgery is too late: that session is gone.
+        rig.feed(&data(&mut b, b"b1"));
+        assert_eq!(rig.count(), 1);
+
+        // A replayed first message on the now confirmed session kills it (nonce order).
+        let (rig, _a, mut b) = overlap(Duration::from_secs(5));
+        let b0 = data(&mut b, b"b0");
+        rig.feed(&b0);
+        rig.feed(&b0);
+        assert!(rig.accepted(1).is_killed());
+        assert_eq!(slot(&rig), (false, false));
+        assert_eq!(rig.count(), 2);
+    }
+
+    #[test]
+    fn a_relay_error_naming_the_peer_kills_both() {
+        let (rig, mut a, mut b) = overlap(Duration::from_secs(5));
+        rig.sessions
+            .error(&ErrorCode::Quota, Some(rig.ring.mobile.sign_key()));
+        assert_eq!(slot(&rig), (false, false));
+        assert!(rig.accepted(0).is_killed());
+        rig.feed(&data(&mut b, b"b0"));
+        rig.feed(&data(&mut a, b"a1"));
+        assert_eq!(rig.count(), 1, "the candidate died too");
+    }
+
+    #[test]
+    fn both_die_on_removal_offline_stop_and_link_loss() {
+        type Ending = (&'static str, fn(&mut Rig));
+        let ends: [Ending; 4] = [
+            ("removal", |rig| {
+                let m = rig.mobile();
+                let next = rig.ring.next(|d| {
+                    d.remove(&m);
+                });
+                rig.sessions.sweep(&next);
+            }),
+            ("offline", |rig| {
+                rig.sessions
+                    .presence(rig.mobile(), &MemberPresence::NeverConnected)
+            }),
+            ("stop", |rig| rig.sessions.stop()),
+            ("link loss", |rig| {
+                rig.sessions.state(&LinkState::Waiting {
+                    retry_in: Duration::from_secs(1),
+                    error: "gone".into(),
+                })
+            }),
+        ];
+        for (what, end) in ends {
+            let (mut rig, _a, mut b) = overlap(Duration::from_secs(5));
+            end(&mut rig);
+            assert_eq!(slot(&rig), (false, false), "{what}");
+            assert!(rig.accepted(0).is_killed(), "{what}");
+            rig.feed(&data(&mut b, b"b0"));
+            assert_eq!(rig.count(), 1, "{what}: a dead candidate was confirmed");
+        }
+    }
+
+    #[test]
+    fn an_unconfirmed_candidate_expires_with_a_close_and_late_data_gets_one_more() {
+        let mut rig = rig(Duration::from_secs(5));
+        let mut a = rig.hello();
+        rig.feed(&data(&mut a, b"a0"));
+        let (mut b, mut b_in) = rig.open();
+        let sid = rig.sessions.candidate_sid(&rig.mobile()).unwrap();
+        // Expire it now (as the worker does at its deadline).
+        {
+            let mut st = lk(&rig.sessions.inner.st);
+            st.live
+                .get_mut(&rig.mobile())
+                .unwrap()
+                .candidate
+                .as_mut()
+                .unwrap()
+                .until = Instant::now();
+        }
+        rig.sessions.inner.expiry.notify_all();
+        wait_until("the candidate expired", || slot(&rig) == (true, false));
+        // The initiator is told, inside the encryption.
+        wait_until("the close", || rig.sent(&sid, Kind::Data).len() == 1);
+        let close = rig.sent(&sid, Kind::Data).remove(0);
+        assert_eq!(
+            b_in.open(&close).unwrap(),
+            (inner::CLOSE, EXPIRED.as_bytes().to_vec())
+        );
+        // The old session never noticed.
+        rig.feed(&data(&mut a, b"a1"));
+        assert_eq!(queued(&rig.accepted(0)), vec![v(b"a0"), v(b"a1")]);
+        // The genuine late message gets one more close and confirms nothing; the next one
+        // and a forged one get nothing.
+        rig.feed(&data(&mut b, b"b0"));
+        rig.feed(&data(&mut b, b"b1"));
+        let mut forged = data(&mut b, b"b2");
+        let last = forged.len() - 1;
+        forged[last] ^= 1;
+        rig.feed(&forged);
+        assert_eq!(rig.count(), 1);
+        assert!(rig.accepted(0).is_open());
+        // Barrier: a later answer to the Mobile arrives after anything sent before it.
+        let _c = rig.hello();
+        let closes = rig.sent(&sid, Kind::Data);
+        assert_eq!(
+            closes.len(),
+            2,
+            "one close at expiry, one for the late message"
+        );
+    }
+
+    #[test]
+    fn promotion_rechecks_authorisation() {
+        let (mut rig, _a, mut b) = overlap(Duration::from_secs(5));
+        // The peer loses its authorization without a sweep reaching the sessions yet.
+        let m = rig.mobile();
+        let next = rig.ring.next(|d| {
+            d.remove(&m);
+        });
+        lk(&rig.sessions.inner.st).swept = Some(next);
+        rig.feed(&data(&mut b, b"b0"));
+        assert_eq!(rig.count(), 1, "confirmed for a peer no longer authorized");
+        assert!(!slot(&rig).1);
+    }
+
+    #[test]
+    fn a_newer_candidate_replaces_the_older() {
+        let (mut rig, _a, mut b) = overlap(Duration::from_secs(5));
+        let mut c = rig.hello();
+        rig.feed(&data(&mut b, b"b0"));
+        assert_eq!(rig.count(), 1, "the replaced candidate was confirmed");
+        rig.feed(&data(&mut c, b"c0"));
+        assert_eq!(rig.count(), 2);
+        assert_eq!(queued(&rig.accepted(1)), vec![v(b"c0")]);
+        assert!(rig.accepted(0).is_killed());
+    }
+
+    /// Moves the Mobile's candidate's deadline to now and wakes the worker.
+    fn due_now(rig: &Rig) {
+        lk(&rig.sessions.inner.st)
+            .live
+            .get_mut(&rig.mobile())
+            .unwrap()
+            .candidate
+            .as_mut()
+            .unwrap()
+            .until = Instant::now();
+    }
+
+    fn has_expired(rig: &Rig) -> bool {
+        lk(&rig.sessions.inner.st)
+            .live
+            .get(&rig.mobile())
+            .is_some_and(|s| s.expired.is_some())
+    }
+
+    /// A confirmed `a` and a candidate `b` (its sid) that expires now; its close is out.
+    fn expired(rig: &mut Rig) -> (Sealer, Sid) {
+        let mut a = rig.hello();
+        rig.feed(&data(&mut a, b"a0"));
+        let b = rig.hello();
+        let sid = rig.sessions.candidate_sid(&rig.mobile()).unwrap();
+        due_now(rig);
+        rig.sessions.inner.expiry.notify_all();
+        wait_until("the expiry close", || rig.sent(&sid, Kind::Data).len() == 1);
+        (b, sid)
+    }
+
+    #[test]
+    fn a_forged_late_message_gets_no_close() {
+        let mut rig = rig(Duration::from_secs(30));
+        let (mut b, sid) = expired(&mut rig);
+        let mut forged = data(&mut b, b"b0");
+        let last = forged.len() - 1;
+        forged[last] ^= 1;
+        rig.feed(&forged);
+        let _c = rig.hello();
+        assert_eq!(rig.sent(&sid, Kind::Data).len(), 1, "only the expiry close");
+    }
+
+    #[test]
+    fn a_forged_late_message_leaves_the_close_for_the_genuine_one() {
+        let mut rig = rig(Duration::from_secs(30));
+        let (mut b, sid) = expired(&mut rig);
+        let genuine = data(&mut b, b"b0");
+        let mut forged = genuine.clone();
+        let last = forged.len() - 1;
+        forged[last] ^= 1;
+        let reordered = data(&mut b, b"b1");
+        rig.feed(&forged);
+        rig.feed(&reordered);
+        rig.feed(&genuine);
+        let _c = rig.hello();
+        assert_eq!(rig.sent(&sid, Kind::Data).len(), 2, "one more close");
+        assert!(!has_expired(&rig), "the keys go once the close is spent");
+    }
+
+    #[test]
+    fn a_first_message_at_its_deadline_spends_the_reply_close() {
+        // The deadline passed and the message comes before or after the worker: either
+        // way nothing is confirmed, and the initiator gets a close more than the expiry's.
+        let mut rig = rig(Duration::from_secs(30));
+        let mut a = rig.hello();
+        rig.feed(&data(&mut a, b"a0"));
+        let mut b = rig.hello();
+        let sid = rig.sessions.candidate_sid(&rig.mobile()).unwrap();
+        due_now(&rig);
+        rig.feed(&data(&mut b, b"b0"));
+        assert_eq!(rig.count(), 1, "confirmed after its deadline");
+        assert!(rig.accepted(0).is_open());
+        wait_until("two closes", || rig.sent(&sid, Kind::Data).len() == 2);
+        let _c = rig.hello();
+        assert_eq!(rig.sent(&sid, Kind::Data).len(), 2);
+    }
+
+    #[test]
+    fn removal_while_a_candidate_expires_leaves_nothing_and_sends_nothing() {
+        let mut rig = rig(Duration::from_secs(30));
+        let mut a = rig.hello();
+        rig.feed(&data(&mut a, b"a0"));
+        let mut b = rig.hello();
+        let sid = rig.sessions.candidate_sid(&rig.mobile()).unwrap();
+        // Revoked (the newest head no longer lists it) as the candidate expires: the worker
+        // moves it, finds the peer unauthorized, sends nothing.
+        let m = rig.mobile();
+        let next = rig.ring.next(|d| {
+            d.remove(&m);
+        });
+        lk(&rig.sessions.inner.st).swept = Some(next.clone());
+        due_now(&rig);
+        rig.sessions.inner.expiry.notify_all();
+        wait_until("expired", has_expired_or_gone(&rig));
+        // The sweep drops the entry, under its lock.
+        rig.sessions.sweep(&next);
+        assert!(!lk(&rig.sessions.inner.st).live.contains_key(&m));
+        rig.feed(&data(&mut b, b"b0"));
+        // Barrier: authorized again (a later head), a new answer arrives after anything
+        // sent before it.
+        lk(&rig.sessions.inner.st).swept = None;
+        let _c = rig.hello();
+        assert!(
+            rig.sent(&sid, Kind::Data).is_empty(),
+            "a close after the removal"
+        );
+    }
+
+    fn has_expired_or_gone(rig: &Rig) -> impl Fn() -> bool + '_ {
+        move || {
+            lk(&rig.sessions.inner.st)
+                .live
+                .get(&rig.mobile())
+                .is_none_or(|s| s.candidate.is_none())
+        }
+    }
+
+    #[test]
+    fn an_expired_entry_goes_after_its_grace_period() {
+        let mut rig = rig(Duration::from_millis(200));
+        let mut a = rig.hello();
+        rig.feed(&data(&mut a, b"a0"));
+        let _b = rig.hello();
+        wait_until("expired", || has_expired(&rig));
+        wait_until("its keys dropped", || !has_expired(&rig));
+        assert_eq!(slot(&rig), (true, false));
+    }
+
+    fn workers(rig: &Rig) -> usize {
+        rig.sessions
+            .inner
+            .workers_started
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[test]
+    fn one_expiry_worker_for_a_burst_and_stop_ends_it() {
+        let mut rig = rig(Duration::from_secs(30));
+        let mut a = rig.hello();
+        rig.feed(&data(&mut a, b"a0"));
+        assert_eq!(workers(&rig), 1);
+        let mut sids = Vec::new();
+        for _ in 0..25 {
+            let (init, hs1) = rig.hs1(None);
+            sids.push(init.sid());
+            rig.feed(&hs1);
+        }
+        assert_eq!(workers(&rig), 1, "a worker per first message");
+        assert_eq!(
+            rig.sessions.candidate_sid(&rig.mobile()),
+            sids.last().copied()
+        );
+        assert_eq!(slot(&rig), (true, true));
+        {
+            let st = lk(&rig.sessions.inner.st);
+            assert_eq!(st.live.len(), 1);
+            assert!(st.worker);
+        }
+        // Expiry still works after the burst: the last candidate goes at its deadline.
+        lk(&rig.sessions.inner.st)
+            .live
+            .get_mut(&rig.mobile())
+            .unwrap()
+            .candidate
+            .as_mut()
+            .unwrap()
+            .until = Instant::now();
+        rig.sessions.inner.expiry.notify_all();
+        wait_until("the last candidate expired", || slot(&rig) == (true, false));
+        rig.sessions.stop();
+        wait_until("the worker ended", || !lk(&rig.sessions.inner.st).worker);
+        assert_eq!(workers(&rig), 1);
+    }
+
+    #[test]
+    fn a_promoted_session_is_never_expired_by_its_old_deadline() {
+        let (rig, _a, mut b) = overlap(Duration::from_millis(200));
+        rig.feed(&data(&mut b, b"b0"));
+        assert_eq!(rig.count(), 2);
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(rig.accepted(1).is_open());
+        assert_eq!(slot(&rig), (true, false));
+    }
+
+    #[test]
+    fn a_stop_between_confirmation_and_the_acceptor_admits_nothing() {
+        for stop in [true, false] {
+            let (rig, _a, mut b) = overlap(Duration::from_secs(5));
+            *lk(&rig.sessions.inner.before_accept) = Some(Box::new(move |inner: &Inner| {
+                if stop {
+                    lk(&inner.st).detached = true;
+                }
+                inner.kill_all("drained");
+            }));
+            rig.feed(&data(&mut b, b"b0"));
+            assert_eq!(rig.count(), 1, "the Acceptor ran for a drained session");
+            assert_eq!(slot(&rig), (false, false));
+            assert!(rig.accepted(0).is_killed());
+        }
+    }
+
+    #[test]
+    fn a_first_message_reusing_a_live_session_id_is_ignored() {
+        let mut rig = rig(Duration::from_secs(5));
+        let (mut a, _) = rig.open();
+        rig.feed(&data(&mut a, b"a0"));
+        let a_sid = rig.accepted(0).sid();
+        let (_, hs1) = rig.hs1(Some(a_sid));
+        rig.feed(&hs1);
+        assert_eq!(slot(&rig), (true, false), "a candidate under the live id");
+        // The old session's DATA still reaches it.
+        rig.feed(&data(&mut a, b"a1"));
+        assert_eq!(queued(&rig.accepted(0)), vec![v(b"a0"), v(b"a1")]);
+        // And a candidate's id is not reused either.
+        let (b_init, hs1) = rig.hs1(None);
+        rig.feed(&hs1);
+        let (_, again) = rig.hs1(Some(b_init.sid()));
+        rig.feed(&again);
+        assert_eq!(
+            rig.sessions.candidate_sid(&rig.mobile()),
+            Some(b_init.sid())
+        );
+        let _c = rig.hello();
+        assert_eq!(
+            rig.sent(&a_sid, Kind::Hs2).len(),
+            1,
+            "the reused id got no answer"
+        );
+        assert_eq!(rig.sent(&b_init.sid(), Kind::Hs2).len(), 1);
     }
 }

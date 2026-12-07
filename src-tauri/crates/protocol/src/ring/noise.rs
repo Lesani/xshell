@@ -347,7 +347,7 @@ impl Initiator {
     }
 
     /// [`Initiator::start_version`] with its random inputs given (the golden tests fix them).
-    fn start_with(
+    pub(crate) fn start_with(
         keys: &DeviceKeys,
         ring: &RingId,
         peer: &Member,
@@ -851,6 +851,23 @@ impl Opener {
 
     pub fn received(&self) -> u64 {
         self.n
+    }
+
+    /// [`Opener::open`] that leaves this opener as it was when the message fails (it is
+    /// not dead afterwards): for messages that are only checked, never delivered.
+    pub(crate) fn open_or_keep(&mut self, env: &[u8]) -> Result<(u8, Vec<u8>), NoiseError> {
+        let mut probe = Opener {
+            sid: self.sid,
+            version: self.version,
+            t: self.t.clone(),
+            n: self.n,
+            dead: self.dead,
+        };
+        let r = probe.open(env);
+        if r.is_ok() {
+            *self = probe;
+        }
+        r
     }
 }
 
