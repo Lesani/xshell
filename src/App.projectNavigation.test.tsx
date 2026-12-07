@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { load } from "@tauri-apps/plugin-store";
 import type { HostConfig, HostStatus, TerminalInfo } from "./hosts/types";
@@ -127,6 +127,11 @@ async function behaviorToggle() {
   return row!.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
 }
 function terminalHost(id: string) { const el = container.querySelector<HTMLElement>(`[data-terminal-slot="remote-${id}"] .terminal-host`); expect(el).toBeTruthy(); return el!; }
+
+// The first import of App transforms its whole module graph, seconds under load. A static
+// import does that while the file is collected; this file imports App afresh in each test,
+// so it is done here, and the test timeout bounds only the test.
+beforeAll(async () => { await import("./App"); }, 60_000);
 
 it.each([undefined, false, "false"])("hydrates strict grouping (%s) before restoration; actual canonical drag/settings/reconcile retain xterms and panel hosts", async value => {
   fixtureTerminals = [terminal("a"), { ...terminal("b"), spec: { ...terminal("b").spec, cwd: "/projects/other" } }, terminal("c")];

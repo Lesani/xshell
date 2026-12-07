@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { load } from "@tauri-apps/plugin-store";
 import { member, me, ringStatus } from "./components/ringTestKit";
@@ -105,6 +105,11 @@ async function mountWithHotel(byte: number) {
   await act(async () => {});
   expect(tabs()).toHaveLength(1);
 }
+
+// The first import of App transforms its whole module graph, seconds under load. A static
+// import does that while the file is collected; this file imports App afresh in each test,
+// so it is done here, and the test timeout bounds only the test.
+beforeAll(async () => { await import("./App"); }, 60_000);
 
 it("a machine that left: the tab stays, says so by name, never shows its Host id, and Close tab closes only it", async () => {
   const OLD = idOf(0xd1);

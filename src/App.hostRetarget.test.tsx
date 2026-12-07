@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { expect, it, vi } from "vitest";
+import { beforeAll, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { load } from "@tauri-apps/plugin-store";
 import type { HostConfig, HostStatus, TerminalInfo } from "./hosts/types";
@@ -37,6 +37,11 @@ vi.mock("@xterm/addon-web-links", () => ({ WebLinksAddon: class {} }));
 vi.mock("@xterm/addon-unicode11", () => ({ Unicode11Addon: class {} }));
 
 import type { AvailableHost, HostSnapshot } from "./hosts/types";
+
+// The first import of App transforms its whole module graph, seconds under load. A static
+// import does that while the file is collected; this file imports App afresh in each test,
+// so it is done here, and the test timeout bounds only the test.
+beforeAll(async () => { await import("./App"); }, 60_000);
 
 it.each(["success", "admission", "abort", "partial-abort", "offline-abort"])("actual Settings live retarget preserves original identity without K2 escape (%s)", async mode => {
   vi.resetModules(); events.clear(); xterms.length = 0; vi.mocked(invoke).mockReset();

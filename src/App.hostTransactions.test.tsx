@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { load } from "@tauri-apps/plugin-store";
 import type { HostConfig, HostStatus, TerminalInfo } from "./hosts/types";
@@ -125,6 +125,11 @@ async function setup(alias = false) {
   const remove = async (name: string) => { await hostButton(name, "Remove"); await click(".host-confirm-panel button", "Remove host"); };
   return { container, registry, settings, commits, channels, visible, frame, edit, remove, release: async () => { await act(async () => release()); } };
 }
+
+// The first import of App transforms its whole module graph, seconds under load. A static
+// import does that while the file is collected; this file imports App afresh in each test,
+// so it is done here, and the test timeout bounds only the test.
+beforeAll(async () => { await import("./App"); }, 60_000);
 
 it("deferred original-r startup resumes after live-h Detach abort with unchanged status and the same UUID/xterm", async () => {
   const f = await setup(true), aliasTerm = xterms[1];

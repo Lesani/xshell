@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { load } from "@tauri-apps/plugin-store";
 import type { HostConfig, HostStatus, TerminalInfo } from "./hosts/types";
@@ -94,14 +94,22 @@ async function mount() {
 }
 const shown = () => [...container.querySelectorAll<HTMLElement>('[data-drag-id^="remote-"]')].map(e => e.getAttribute("data-drag-id")!.replace("remote-", ""));
 
+// The first import of App transforms its whole module graph, seconds under load. A static
+// import does that while the file is collected; this file imports App afresh in each test,
+// so it is done here, and the test timeout bounds only the test.
+beforeAll(async () => { await import("./App"); }, 60_000);
+
 it("restores the Tabs in the saved order, not in creation order", async () => {
   await setup(["remote-c", "remote-gone", "remote-a", "remote-b"], ["a", "b", "c", "d"]);
   await mount();
   // d is not in the saved order (opened elsewhere since): it comes last.
   expect(shown()).toEqual(["c", "a", "b", "d"]);
   expect(settings.get("tab_order")).toEqual(["c", "gone", "a", "b", "d"].map(id => `remote-${id}`));
-  // A restart on what was saved gives the same order and writes nothing.
+  // A restart on what was saved gives the same order and writes nothing. The first run's
+  // modules go with it: left alone, their debounced cache write fires later (late under load,
+  // in the next test) through the mocked store and puts this test's "d" into that test's cache.
   await act(async () => { root!.unmount(); }); root = undefined; container.remove();
+  registry._dispose(); cache._reset();
   orderWrites = [];
   vi.resetModules();
   ({ registry } = await import("./hosts/registry")); cache = (await import("./hosts/cache")).cache;

@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { load } from "@tauri-apps/plugin-store";
 import type { AvailableSnapshot, HostSnapshot, HostStatus, TerminalInfo } from "./hosts/types";
@@ -87,6 +87,11 @@ async function expectRowUpdate(f: Awaited<ReturnType<typeof setup>>) {
   const upgrades = vi.mocked(invoke).mock.calls.filter(([command]) => command === "host_upgrade");
   expect(upgrades.map(([, args]) => (args as { host: string }).host)).toEqual([H]);
 }
+
+// The first import of App transforms its whole module graph, seconds under load. A static
+// import does that while the file is collected; this file imports App afresh in each test,
+// so it is done here, and the test timeout bounds only the test.
+beforeAll(async () => { await import("./App"); }, 60_000);
 
 it("mixed r/h history Open retains original operational Ring identity and its Update Notice updates the row id, never the alias", async () => {
   const f = await setup(true);

@@ -332,8 +332,39 @@ mod tests {
         // A process named `xshell` (a copy of sleep).
         let exe = t.path().join("xshell");
         fs::copy("/bin/sleep", &exe).unwrap();
-        let mut child = std::process::Command::new(&exe).arg("30").spawn().unwrap();
+        // Another test thread that forks while the copy's write handle is open keeps a duplicate
+        // of it until its child execs: until then exec fails with "Text file busy".
+        let busy_until = Instant::now() + Duration::from_secs(10);
+        let mut child = loop {
+            match std::process::Command::new(&exe).arg("30").spawn() {
+                Err(e)
+                    if e.kind() == io::ErrorKind::ExecutableFileBusy
+                        && Instant::now() < busy_until =>
+                {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                r => break r.unwrap(),
+            }
+        };
         let pid = child.id();
+        // `spawn` returns once the child's exec has replaced its memory (vfork), but the
+        // kernel sets the new name a moment later: until then `/proc/<pid>/comm` is still
+        // this test thread's name, so wait for the exec to be complete.
+        if cfg!(target_os = "linux") {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let comm = fs::read_to_string(format!("/proc/{pid}/comm"));
+                if comm.as_deref().is_ok_and(|c| c.trim_end() == "xshell") {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("the child never became `xshell`: last comm {comm:?}");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
         let dirs = [socks.clone()];
         let me = std::process::id();
         assert!(!older_desktop_running(&dirs, &pres, me), "no socket yet");

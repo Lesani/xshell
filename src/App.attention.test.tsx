@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { load } from "@tauri-apps/plugin-store";
 import type { HostConfig, HostStatus, TerminalInfo } from "./hosts/types";
@@ -126,6 +126,11 @@ const dragEl = (id: string) => container.querySelector<HTMLElement>(`[data-drag-
 const unread = (id: string) => !!dragEl(id)?.querySelector(".tab-attention-unread");
 async function select(id: string) { await click(dragEl(id)); }
 const inputCommands = () => vi.mocked(invoke).mock.calls.filter(([c]) => ["host_term_input", "host_term_update", "host_term_input_handled", "host_term_resize", "spawn_terminal", "host_term_open"].includes(c));
+
+// The first import of App transforms its whole module graph, seconds under load. A static
+// import does that while the file is collected; this file imports App afresh in each test,
+// so it is done here, and the test timeout bounds only the test.
+beforeAll(async () => { await import("./App"); }, 60_000);
 
 it("real App views only foreground visible leaves, consumes new visible finishes locally and never sends read messages", async () => {
   await setup({}, ["a", "b", "c"]); await mount();
