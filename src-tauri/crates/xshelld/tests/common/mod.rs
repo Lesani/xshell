@@ -174,6 +174,9 @@ pub fn config(h: &TestHome) -> Config {
     // `current_exe` is this test binary: hooks run the real hook client.
     c.event_exe = Some(bin().into());
     c.kill_grace = Duration::from_millis(300);
+    // The fake agents echo nothing of a reply's paste: Enter goes after the fixed pause.
+    // The settle's own tests turn it on (`submit.rs`).
+    c.submit_settle = false;
     c.write_stall_timeout = Duration::from_secs(1);
     c.resize_persist_delay = Duration::from_millis(200);
     // Never the real release server (`daemon.update-latest`).

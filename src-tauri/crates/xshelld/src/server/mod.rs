@@ -195,9 +195,19 @@ pub struct Config {
     /// Test hook: replaces the clock prompt ids are drawn from (Unix ms).
     #[doc(hidden)]
     pub prompt_clock: Option<PromptClock>,
-    /// The pause between a `term.submit` reply's paste and its Enter (50 ms), so the agent
-    /// reads them apart.
+    /// The pause between a `term.submit` reply's paste and the first look at whether Enter
+    /// may go (50 ms), so the agent reads them apart.
     pub submit_enter_delay: Duration,
+    /// How long what a reply depends on must stay unchanged after the agent's answer to the
+    /// paste before Enter (100 ms): Claude Code draws its file menu 29 ms after the pasted
+    /// text, Codex its menus with it.
+    pub submit_settle_quiet: Duration,
+    /// How long Enter waits for that (1 s); then it is withheld (`unconfirmed`).
+    pub submit_settle_max: Duration,
+    /// Whether Enter waits for the screen to settle at all (on). Off only for tests whose
+    /// fake agents echo nothing of a paste: Enter then goes after `submit_enter_delay` on a
+    /// recognised composer, as before the settle.
+    pub submit_settle: bool,
     /// A reply whose PTY takes nothing of it for this long is ended (10 s).
     pub submit_stall: Duration,
     /// Whether this Host takes Chat View replies (`term.submit`): Unix Hosts do; Windows
@@ -714,6 +724,9 @@ impl Config {
             prompt_recheck: Duration::from_millis(1500),
             prompt_clock: None,
             submit_enter_delay: Duration::from_millis(50),
+            submit_settle_quiet: Duration::from_millis(100),
+            submit_settle_max: terminal::SUBMIT_SETTLE_MAX,
+            submit_settle: true,
             submit_stall: terminal::SUBMIT_STALL,
             submit: submit_supported(),
             submit_files: cfg!(unix),

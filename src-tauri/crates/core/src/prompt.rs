@@ -80,6 +80,28 @@ impl ScreenModel {
             .collect()
     }
 
+    /// The row of the visible caret when it sits one blank cell past the end of what that
+    /// row shows (`look at @read ▏`): the cell left of it blank, the one before that the
+    /// row's last character (one cell wide), nothing from the caret on. What
+    /// [`ScreenModel::rows`] trims away there was typed. Any other position (on another row,
+    /// further out, after a wide glyph, hidden) is `None`. For [`composer_at`].
+    pub fn caret_past_blank(&self) -> Option<usize> {
+        let screen = self.parser.screen();
+        if screen.hide_cursor() {
+            return None;
+        }
+        let (row, col) = screen.cursor_position();
+        let (_, cols) = screen.size();
+        let cell = |c: u16| screen.cell(row, c);
+        let filled = |c: u16| cell(c).is_some_and(|x| x.has_contents() && x.contents() != " ");
+        if col < 2 || filled(col - 1) || (col..cols).any(filled) {
+            return None;
+        }
+        let last = cell(col - 2)?;
+        let narrow = !last.is_wide() && !last.is_wide_continuation();
+        (filled(col - 2) && narrow).then_some(row.into())
+    }
+
     /// [`ScreenModel::rows`] with every faint (dim) cell blank: an agent draws its empty
     /// composer's placeholder text faint (Codex's `Ask Codex to do anything`), never what
     /// was typed. For [`composer_text`].
@@ -309,6 +331,8 @@ const CLAUDE_HINTS: &[&str] = &[
     "↑/↓ to navigate",
     "↑↓ to navigate",
     "tab to add additional instructions",
+    // 2.1.337
+    "ctrl+x r to report unwanted prompt",
 ];
 
 /// The same for Codex: its key-hint lines, whole.
@@ -476,7 +500,16 @@ pub fn extract(agent: HookAgent, rows: &[String]) -> Option<Found> {
         }
         if row.blank {
             blanks += 1;
-            if blanks >= 2 {
+            // Codex 0.174 puts two blank rows between its command block (`$ …`) and the
+            // options: only there, right above the options, two blank rows do not end it.
+            let command_gap = agent == HookAgent::Codex
+                && blanks == 2
+                && text.is_empty()
+                && i == top - 2
+                && command_block_above(&r, i)
+                && codex_run_question_above(&r, i)
+                && codex_approval_options(&opts);
+            if blanks >= 2 && !command_gap {
                 break;
             }
             continue;
@@ -515,6 +548,53 @@ pub fn extract(agent: HookAgent, rows: &[String]) -> Option<Found> {
             .collect(),
         fingerprint: fp,
     })
+}
+
+/// Whether the rows right above row `i` (exclusive) are a Codex command block: non-blank
+/// rows whose first one starts with `$ ` (the command, its wrapped rows below it).
+fn command_block_above(r: &[Row], i: usize) -> bool {
+    let mut k = i;
+    while k > 0 && !r[k - 1].blank && !r[k - 1].border {
+        k -= 1;
+    }
+    k < i && r[k].text.trim_start().starts_with("$ ")
+}
+
+/// Whether Codex's command approval question (`Would you like to run the following
+/// command?`, as recorded in `codex-0.174.0-exec-100x30`) is above the command block that
+/// ends right above row `i`: within [`TEXT_ROWS_MAX`] rows, single blank rows between.
+fn codex_run_question_above(r: &[Row], i: usize) -> bool {
+    let mut k = i;
+    let mut blanks = 0;
+    while k > 0 && i - k < TEXT_ROWS_MAX {
+        k -= 1;
+        let row = &r[k];
+        if row.border {
+            return false;
+        }
+        if row.blank {
+            blanks += 1;
+            if blanks >= 2 {
+                return false;
+            }
+            continue;
+        }
+        blanks = 0;
+        if row.text.trim() == "Would you like to run the following command?" {
+            return true;
+        }
+    }
+    false
+}
+
+/// The options of Codex's command approval, as recorded: the first answers yes, the last no.
+fn codex_approval_options(opts: &[(Option<char>, u32, String)]) -> bool {
+    let label = |o: Option<&(Option<char>, u32, String)>| {
+        o.map(|o| o.2.trim().to_string()).unwrap_or_default()
+    };
+    opts.len() >= 2
+        && label(opts.first()).starts_with("Yes")
+        && label(opts.last()).starts_with("No")
 }
 
 /// The agent's own dialog around the block (module documentation, step 3). `text` holds the
@@ -602,21 +682,123 @@ fn is_box_edge(row: &str, top: bool) -> bool {
         && c.all(|c| c == '─')
 }
 
+/// The space after the prompt mark: Claude Code 2.1.3xx draws a no-break space (U+00A0)
+/// there, older versions and Codex a plain one.
+fn is_mark_space(c: char) -> bool {
+    matches!(c, ' ' | '\u{a0}')
+}
+
 /// The composer's first row: the agent's prompt mark at most two columns in, then a space
-/// or nothing (an empty input). Never an option row (`❯ 1. Yes` is a dialog's focus).
+/// (plain or no-break) or nothing (an empty input). Never an option row (`❯ 1. Yes` is a
+/// dialog's focus, with either space).
 fn is_composer_head(agent: HookAgent, row: &str) -> bool {
     let lead = row.chars().take_while(|c| *c == ' ').count();
     let rest: Vec<char> = row.chars().skip(lead).collect();
     lead <= 2
         && rest.first().is_some_and(|c| is_composer_mark(agent, *c))
-        && rest.get(1).is_none_or(|c| *c == ' ')
-        && parse_option(row).is_none()
+        && rest.get(1).is_none_or(|c| is_mark_space(*c))
+        && parse_option(&row.replace('\u{a0}', " ")).is_none()
+}
+
+/// Whether the row right above the input box's top edge (`r[top]`) shows that no
+/// completion menu is open. Both agents draw their menus (slash commands, `@` files and
+/// agents, Codex's `$` skills) right above the box, so that row is a menu's while one is
+/// open. Positively clear only:
+///
+/// - **Codex** 0.174: blank (`codex-0.174.0-composer-*`; with a menu it is the menu's last
+///   item or its key hints, `codex-0.174.0-at-menu`, `-skill-picker`).
+/// - **Claude Code** 2.1.337: blank, or one of its own recorded right-aligned hints
+///   (`is_claude_box_hint`), in the right half and ending at most two columns before the
+///   edge (`claude-2.1.337-composer-*`); a menu's rows start at the left
+///   (`claude-2.1.337-slash-menu`, `-at-popup`).
+///
+/// The box at the screen's top row leaves no row to tell (a menu may have scrolled off):
+/// not clear.
+fn menu_region_clear(agent: HookAgent, r: &[&str], top: usize) -> bool {
+    if top == 0 {
+        return false;
+    }
+    let above = r[top - 1];
+    if above.trim().is_empty() {
+        return true;
+    }
+    if agent != HookAgent::Claude {
+        return false;
+    }
+    let width = r[top].chars().count();
+    let lead = above.chars().take_while(|c| *c == ' ').count();
+    let text = above.trim();
+    let end = lead + text.chars().count();
+    lead * 2 >= width && end <= width && end + 2 >= width && is_claude_box_hint(text)
+}
+
+/// Claude Code 2.1.337's own hints right above its input box, as recorded: the reasoning
+/// effort (`◐ medium · /effort`: a one-character gauge, an effort, its command) and the
+/// external editor's (`ctrl+g to edit in nano`: one lowercase word for the editor), and
+/// `ctrl+y to paste deleted text` after a draft was cleared.
+fn is_claude_box_hint(text: &str) -> bool {
+    if text == "ctrl+y to paste deleted text" {
+        return true;
+    }
+    const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+    if let Some(gauge) = text.strip_suffix(" · /effort") {
+        let mut w = gauge.split(' ');
+        return matches!((w.next(), w.next(), w.next()),
+            (Some(g), Some(e), None)
+                if g.chars().count() == 1
+                    && !g.chars().all(char::is_alphanumeric)
+                    && EFFORTS.contains(&e));
+    }
+    text.strip_prefix("ctrl+g to edit in ").is_some_and(|ed| {
+        !ed.is_empty()
+            && ed
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+    })
+}
+
+/// Claude Code draws its `@` menu (files, agents) a frame or more after the text it
+/// completes (`claude-2.1.337-at-popup`: the text 10 ms after the paste, the menu 39 ms
+/// after it, once its file search answered; the Daemon presses Enter 50 ms after the
+/// paste), so a menu that is not drawn yet cannot be told from none. An input whose last
+/// word starts with `@` (where a paste leaves the caret) is therefore not the composer.
+/// Its slash menu comes with the text (`claude-2.1.337-slash-paste`), Codex's menus too.
+/// Unless the caret sits past a blank after that word (`caret`, the screen row
+/// [`ScreenModel::caret_past_blank`] gives): then the word is closed and Claude Code opens
+/// no menu for it (`claude-2.1.337-at-read-space`, watched for 1.5 s), so a reply ending in
+/// an `@` word is typed with a space after it. `head`: the screen row of `input[0]`.
+/// A last row that is one word, below another input row, may be the end of a word wrapped
+/// from it: the two are read as one word then (`@re` / `ad`), so a wrapped mention is not
+/// missed; the caret never lifts the refusal for it.
+fn claude_mention_pending(input: &[String], head: usize, caret: Option<usize>) -> bool {
+    let Some(i) = input.iter().rposition(|row| !row.trim().is_empty()) else {
+        return false;
+    };
+    let last_word = |row: &str| {
+        row.trim_end()
+            .rsplit(char::is_whitespace)
+            .next()
+            .map(str::to_string)
+    };
+    let row = input[i].trim();
+    let wrapped = i > 0 && !row.contains(char::is_whitespace) && !input[i - 1].trim().is_empty();
+    if wrapped && last_word(&input[i - 1]).is_some_and(|w| w.starts_with('@')) {
+        return true;
+    }
+    let ends_in_mention = last_word(&input[i]).is_some_and(|w| w.starts_with('@'));
+    ends_in_mention && caret != Some(head + i)
 }
 
 /// A row continuing a multi-line or wrapped input: blank, or indented by at least two
-/// columns, and not an option row.
-fn is_composer_continuation(row: &str) -> bool {
-    row.trim().is_empty() || (row.starts_with("  ") && parse_option(row).is_none())
+/// columns, and not an option row. `verified`: the composer is told by its frame, its own
+/// footer and a clear menu region alone, so a numbered line of a draft (`  1. Check logs`)
+/// continues it too.
+/// A row carrying a list's focus glyph (`❯ 2. No`, `› 2.`) never continues it.
+fn is_composer_continuation(row: &str, verified: bool) -> bool {
+    let opt = parse_option(&row.replace('\u{a0}', " "));
+    let focused = opt.as_ref().is_some_and(|o| o.marker.is_some())
+        || row.trim_start().starts_with(any_marker);
+    row.trim().is_empty() || (row.starts_with("  ") && !focused && (verified || opt.is_none()))
 }
 
 /// A composer footer row's parts: split at ` · ` and at runs of two or more spaces, cleaned
@@ -658,8 +840,9 @@ fn percent_then(seg: &str, rest: &str) -> bool {
         })
 }
 
-/// One part of Claude Code's footer under its input (2.1.296): the shortcuts hint, the
-/// clear and exit hints, the permission mode, the context left.
+/// One part of Claude Code's footer under its input (2.1.296, 2.1.337): the shortcuts
+/// hint, the clear and exit hints, the permission mode, the context left, the interrupt
+/// hint while it works, the agents panel hint, a collapsed paste's hint.
 fn is_claude_footer_segment(seg: &str) -> bool {
     const WHOLE: &[&str] = &[
         "? for shortcuts",
@@ -668,12 +851,16 @@ fn is_claude_footer_segment(seg: &str) -> bool {
         "press ctrl-c again to exit",
         "press ctrl+c again to exit",
         "run /compact to compact & continue",
+        "esc to interrupt",
+        "← for agents",
+        "paste again to expand",
     ];
     const MODES: &[&str] = &[
         "accept edits on",
         "plan mode on",
         "auto mode on",
         "bypass permissions on",
+        "manual mode on",
     ];
     if WHOLE.contains(&seg) {
         return true;
@@ -745,8 +932,20 @@ fn is_codex_footer_segment(seg: &str) -> bool {
         "transcript",
         "quit",
     ];
+    // 0.174's own new parts, whole (not combined with the keys and hints above).
+    const EXACT: &[&str] = &["← for agents", "f2 to view"];
+    if EXACT.contains(&seg) {
+        return true;
+    }
     if percent_then(seg, " context left") || percent_then(seg, " context used") {
         return true;
+    }
+    // `⚠ 1 warning` (0.174), with `f2 to view` beside it.
+    if let Some(n) = seg.strip_prefix("⚠ ").and_then(|r| {
+        r.strip_suffix(" warnings")
+            .or_else(|| r.strip_suffix(" warning"))
+    }) {
+        return !n.is_empty() && n.len() <= 4 && n.chars().all(|c| c.is_ascii_digit());
     }
     HINTS.iter().any(|h| {
         seg.strip_suffix(h)
@@ -754,6 +953,85 @@ fn is_codex_footer_segment(seg: &str) -> bool {
             .map(|k| k.strip_suffix(" again").unwrap_or(k))
             .is_some_and(|k| KEYS.contains(&k))
     })
+}
+
+/// Codex's status row under its framed composer (0.174), as recorded:
+/// `<model> <effort> · <directory>`, then optionally ` · <thread title>`. The model is one
+/// word with a digit (`GPT-6-Luna`), the effort one of Codex's reasoning efforts, the
+/// directory absolute or home-relative.
+fn is_codex_status_row(row: &str) -> bool {
+    const EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh"];
+    let parts: Vec<&str> = row.trim().split(" · ").collect();
+    let Some((model, effort)) = parts[0].split_once(' ') else {
+        return false;
+    };
+    parts.len() >= 2
+        && !model.is_empty()
+        && model.chars().any(|c| c.is_ascii_digit())
+        && model
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+        && EFFORTS.contains(&effort)
+        && parts[1].trim().starts_with(['/', '~'])
+        && !parts[1].contains(char::is_whitespace)
+}
+
+/// A row between Claude Code's input box and its own footer row: the user's status line
+/// (`statusLine` in its settings). Nothing on the screen marks a status line as one (it is
+/// whatever the user's command prints, drawn like any other text), so this only refuses
+/// what a question or a dialog shows: an option row or a list's focus, a row ending in `?`,
+/// a `[y/N]`-style answer, a dialog's hints, `<key> to <action>` hints (`Enter to
+/// confirm`, `Esc to cancel`, `Press enter to …`). The residual risk: a dialog row with
+/// none of these between the box and the footer would pass; Claude Code's own dialogs
+/// replace the box (`claude-2.1.337-bash-100x30`).
+fn is_status_line(row: &str) -> bool {
+    let t = row.replace('\u{a0}', " ");
+    let l = clean(&t).to_lowercase();
+    let keyed = |seg: &str| {
+        let seg = seg.strip_prefix("press ").unwrap_or(seg);
+        seg.split_once(" to ").is_some_and(|(k, _)| {
+            matches!(
+                k,
+                "enter" | "esc" | "tab" | "space" | "return" | "↑/↓" | "↑↓" | "←/→" | "y" | "n"
+            ) || k.starts_with("ctrl")
+                || k.starts_with("shift")
+                || k.starts_with("alt")
+                || k.starts_with('⌃')
+                || k.chars().count() == 1
+        })
+    };
+    // A key named in brackets (`[Enter] Confirm · [Esc] Cancel`, `(esc)`, `<tab>`).
+    const KEYS: &[&str] = &[
+        "enter", "esc", "escape", "tab", "space", "return", "y", "n", "yes", "no", "↵", "⏎",
+    ];
+    let bracketed_key = [('[', ']'), ('(', ')'), ('<', '>'), ('{', '}')]
+        .iter()
+        .any(|(o, c)| {
+            l.split(*o).skip(1).any(|rest| {
+                rest.split_once(*c).is_some_and(|(k, _)| {
+                    let k = k.trim();
+                    KEYS.contains(&k)
+                        || ["ctrl", "shift", "alt", "⌃"]
+                            .iter()
+                            .any(|m| k.starts_with(m))
+                })
+            })
+        });
+    !l.is_empty()
+        && parse_option(&t).is_none()
+        && !t.trim_start().starts_with(any_marker)
+        && !l.ends_with('?')
+        && !l.ends_with(':')
+        && !bracketed_key
+        && !["confirm", "cancel"]
+            .iter()
+            .any(|w| l.split(|c: char| !c.is_alphanumeric()).any(|x| x == *w))
+        && !["[y/n", "(y/n", "y/n]", "y/n)", "[yes/no", "(yes/no"]
+            .iter()
+            .any(|q| l.contains(q))
+        && !is_footer(HookAgent::Claude, &l)
+        && !is_footer(HookAgent::Codex, &l)
+        && !l.split(" · ").any(keyed)
 }
 
 /// A whole row of `agent`'s composer footer: made only of its known parts. Anything else
@@ -775,36 +1053,60 @@ fn is_composer_footer(agent: HookAgent, row: &str) -> bool {
 ///
 /// - **Claude Code** (2.x): the input between two equal rules of `─` (its box without
 ///   sides), or, as 1.x drew it, inside a round box `╭─╮ │ … │ ╰─╯`. The row right below the
-///   top edge starts with the prompt mark `❯` (or `>`), the rows down to the bottom edge
-///   continue it (blank or indented), and below the bottom edge come at most
-///   [`COMPOSER_FOOTER_MAX`] footer rows. A dialog has its title under its top edge, the
-///   bash mode shows `!` instead of the mark.
-/// - **Codex**: the lowest row starting with the prompt mark `›`, with the composer's blank
-///   padding row directly above it, continued by indented rows; below it only blank rows
-///   and one to [`COMPOSER_FOOTER_MAX`] footer rows, after a blank row. An approval or a
-///   selection list puts its focus (`› 1. …`) lowest, so it is never one.
+///   top edge starts with the prompt mark `❯` (or `>`) and a space (2.1.3xx: a no-break
+///   space), the rows down to the bottom edge continue it (blank or indented), and below
+///   the bottom edge come at most [`COMPOSER_FOOTER_MAX`] footer rows: the lowest is Claude
+///   Code's own (its hints and mode), the ones above it its own too or the user's status
+///   line (any text but an option row or a list's focus). A dialog has its title under its
+///   top edge, the bash mode shows `!` instead of the mark.
+/// - **Codex** 0.174: the same frame of two equal rules, the mark `›` right below the top
+///   one, then one to [`COMPOSER_FOOTER_MAX`] rows each its status row
+///   (`<model> · <directory> …`) or its hints.
+/// - **Codex** before it: the lowest row starting with the prompt mark `›`, with the
+///   composer's blank padding row directly above it, continued by indented rows; below it
+///   only blank rows and one to [`COMPOSER_FOOTER_MAX`] footer rows, after a blank row. An
+///   approval or a selection list puts its focus (`› 1. …`) lowest, so it is never one.
 ///
-/// A footer row must be made only of the agent's own footer parts (its shortcut and mode
+/// A hints row must be made only of the agent's own footer parts (its shortcut and mode
 /// hints, the context left: see `is_claude_footer_segment` and `is_codex_footer_segment`);
 /// any other row below the input (a dialog's or picker's hints, a `[y/N]` question, a
-/// custom status line) refuses. Unknown is never the composer.
+/// custom status line that is lowest, a question or a dialog's hints among the status
+/// rows) refuses. A completion menu open above the box (`menu_region_clear`), and for
+/// Claude Code an input ending in an `@` word (its menu may come a frame late:
+/// `claude_mention_pending`), is not the composer either: Enter would pick from the menu.
+/// Inside a composer told by its frame, its own footer and a clear menu region alone, a
+/// numbered line continues the input. Unknown is never the composer.
 ///
 /// Neither accepts an option row anywhere in the input, or anything that is not on the
 /// screen's last rows.
 pub fn composer(agent: HookAgent, rows: &[String]) -> bool {
-    composer_input(agent, rows).is_some()
+    composer_at(agent, rows, None)
+}
+
+/// [`composer`], knowing where the caret is: `caret` is [`ScreenModel::caret_past_blank`]
+/// of the screen `rows` come from (see `claude_mention_pending`).
+pub fn composer_at(agent: HookAgent, rows: &[String], caret: Option<usize>) -> bool {
+    composer_input_at(agent, rows, caret).is_some()
 }
 
 /// The input rows of `agent`'s chat composer when [`composer`] recognises it (the prompt
 /// mark's row first, without a box's sides), else `None`.
 pub fn composer_input(agent: HookAgent, rows: &[String]) -> Option<Vec<String>> {
+    composer_input_at(agent, rows, None)
+}
+
+fn composer_input_at(
+    agent: HookAgent,
+    rows: &[String],
+    caret: Option<usize>,
+) -> Option<Vec<String>> {
     if agent == HookAgent::Pi {
         return None;
     }
     let r: Vec<&str> = rows.iter().map(|s| s.trim_end()).collect();
     let last = r.iter().rposition(|s| !s.is_empty())?;
     match agent {
-        HookAgent::Claude => claude_composer(&r[..=last]),
+        HookAgent::Claude => claude_composer(&r[..=last], caret),
         HookAgent::Codex => codex_composer(&r[..=last]),
         HookAgent::Pi => None,
     }
@@ -817,13 +1119,23 @@ pub fn composer_input(agent: HookAgent, rows: &[String]) -> Option<Vec<String>> 
 /// composer is not recognised, or `plain` does not show the prompt mark where `rows` does
 /// (the input cannot be told).
 pub fn composer_text(agent: HookAgent, rows: &[String], plain: &[String]) -> Option<String> {
+    composer_text_at(agent, rows, plain, None)
+}
+
+/// [`composer_text`], knowing where the caret is (as [`composer_at`]).
+pub fn composer_text_at(
+    agent: HookAgent,
+    rows: &[String],
+    plain: &[String],
+    caret: Option<usize>,
+) -> Option<String> {
     if agent == HookAgent::Pi || rows.len() != plain.len() {
         return None;
     }
     let r: Vec<&str> = rows.iter().map(|s| s.trim_end()).collect();
     let last = r.iter().rposition(|s| !s.is_empty())?;
     let span = match agent {
-        HookAgent::Claude => claude_span(&r[..=last])?,
+        HookAgent::Claude => claude_span(&r[..=last], caret)?,
         HookAgent::Codex => codex_span(&r[..=last])?,
         HookAgent::Pi => return None,
     };
@@ -835,7 +1147,7 @@ pub fn composer_text(agent: HookAgent, rows: &[String], plain: &[String]) -> Opt
         return None;
     }
     let head = head.as_str();
-    let mut lines = vec![head.strip_prefix(' ').unwrap_or(head).to_string()];
+    let mut lines = vec![head.strip_prefix(is_mark_space).unwrap_or(head).to_string()];
     for row in &input[1..] {
         let row = row.strip_prefix("  ").unwrap_or(row.trim_start());
         lines.push(row.to_string());
@@ -892,14 +1204,17 @@ fn span_rows(r: &[&str], span: Span) -> Option<Vec<String>> {
     Some(input)
 }
 
-fn claude_composer(r: &[&str]) -> Option<Vec<String>> {
-    span_rows(r, claude_span(r)?)
+fn claude_composer(r: &[&str], caret: Option<usize>) -> Option<Vec<String>> {
+    span_rows(r, claude_span(r, caret)?)
 }
 
-fn claude_span(r: &[&str]) -> Option<Span> {
+fn claude_span(r: &[&str], caret: Option<usize>) -> Option<Span> {
     let agent = HookAgent::Claude;
-    // The bottom edge, past the footer.
+    // The bottom edge, past the footer: Claude Code's own row lowest (its hints and mode),
+    // and above it only more of them or the user's status line (2.1.337 draws it between
+    // the input box and its own row).
     let mut footer = 0;
+    let mut own_rows = 0;
     let mut bottom = r.len();
     loop {
         if bottom == 0 {
@@ -912,7 +1227,9 @@ fn claude_span(r: &[&str]) -> Option<Span> {
         }
         if !row.is_empty() {
             footer += 1;
-            if footer > COMPOSER_FOOTER_MAX || !is_composer_footer(agent, row) {
+            let own = is_composer_footer(agent, row);
+            own_rows += usize::from(own);
+            if footer > COMPOSER_FOOTER_MAX || !(own || (footer > 1 && is_status_line(row))) {
                 return None;
             }
         }
@@ -953,7 +1270,17 @@ fn claude_span(r: &[&str]) -> Option<Span> {
     if !is_composer_head(agent, &input[0]) {
         return None;
     }
-    if !input[1..].iter().all(|s| is_composer_continuation(s)) {
+    if !menu_region_clear(agent, r, top) {
+        return None;
+    }
+    let verified = !boxed && own_rows > 0;
+    if !input[1..]
+        .iter()
+        .all(|s| is_composer_continuation(s, verified))
+    {
+        return None;
+    }
+    if claude_mention_pending(&input, span.head, caret) {
         return None;
     }
     Some(span)
@@ -972,6 +1299,9 @@ fn codex_span(r: &[&str]) -> Option<Span> {
     if !is_composer_head(agent, r[head]) {
         return None;
     }
+    if head > 0 && is_rule(r[head - 1]) {
+        return codex_framed_span(r, head);
+    }
     // The composer's top padding.
     if head == 0 || !r[head - 1].is_empty() {
         return None;
@@ -979,19 +1309,63 @@ fn codex_span(r: &[&str]) -> Option<Span> {
     // Its continuation rows, then a blank row and the footer.
     let mut i = head + 1;
     while i < r.len() && !r[i].is_empty() {
-        if !is_composer_continuation(r[i]) {
+        if !is_composer_continuation(r[i], false) {
             return None;
         }
         i += 1;
     }
     // Codex's frame is weaker evidence than Claude Code's rules: its footer must be there.
     let footer: Vec<&&str> = r[i..].iter().filter(|row| !row.is_empty()).collect();
+    let span = Span {
+        head,
+        end: i,
+        boxed: false,
+    };
     (!footer.is_empty()
         && footer.len() <= COMPOSER_FOOTER_MAX
         && footer.iter().all(|row| is_composer_footer(agent, row)))
-    .then_some(Span {
+    .then_some(span)
+}
+
+/// Codex 0.174's composer: the input between two equal rules of `─` (like Claude Code's),
+/// the prompt mark's row right below the top one, a clear menu region above the box
+/// ([`menu_region_clear`]), then its status row right below the box
+/// ([`is_codex_status_row`]) and at most [`COMPOSER_FOOTER_MAX`] rows in all, the others
+/// made of its known hints (it hides them while a draft is typed or a menu is open, so the
+/// status row may stand alone).
+fn codex_framed_span(r: &[&str], head: usize) -> Option<Span> {
+    let top = head - 1;
+    if !menu_region_clear(HookAgent::Codex, r, top) {
+        return None;
+    }
+    let mut bottom = head + 1;
+    while bottom < r.len() && !is_rule(r[bottom]) {
+        bottom += 1;
+    }
+    if bottom == r.len() || r[bottom].trim() != r[top].trim() {
+        return None;
+    }
+    let footer: Vec<&&str> = r[bottom + 1..]
+        .iter()
+        .filter(|row| !row.is_empty())
+        .collect();
+    let verified = r
+        .get(bottom + 1)
+        .is_some_and(|row| is_codex_status_row(row))
+        && footer.len() <= COMPOSER_FOOTER_MAX
+        && footer[1..]
+            .iter()
+            .all(|row| is_composer_footer(HookAgent::Codex, row));
+    if !verified
+        || !r[head + 1..bottom]
+            .iter()
+            .all(|row| is_composer_continuation(row, true))
+    {
+        return None;
+    }
+    Some(Span {
         head,
-        end: i,
+        end: bottom,
         boxed: false,
     })
 }
@@ -1412,8 +1786,8 @@ $ ";
             format!("╭{r}╮\n│ > a draft{}│\n│   more   {}│\n╰{r}╯\n  ? for shortcuts", " ".repeat(51), " ".repeat(51)),
         ];
         for s in &ok {
-            assert!(composer(HookAgent::Claude, &rows(s)), "{s}");
-            assert!(!composer(HookAgent::Codex, &rows(s)), "{s}");
+            assert!(composer(HookAgent::Claude, &rows(&format!("\n{s}"))), "{s}");
+            assert!(!composer(HookAgent::Codex, &rows(&format!("\n{s}"))), "{s}");
         }
         let no = [
             // The permission dialog, the model picker: a top rule only, options, key hints.
@@ -1462,7 +1836,10 @@ $ ";
             format!("{r}\n❯ \n{r}\n  x% context used"),
         ];
         for s in &no {
-            assert!(!composer(HookAgent::Claude, &rows(s)), "{s}");
+            assert!(
+                !composer(HookAgent::Claude, &rows(&format!("\n{s}"))),
+                "{s}"
+            );
         }
     }
 
@@ -1477,8 +1854,11 @@ $ ";
             "\n› \n\n  ? for shortcuts · 42% context left",
         ];
         for s in ok {
-            assert!(composer(HookAgent::Codex, &rows(s)), "{s}");
-            assert!(!composer(HookAgent::Claude, &rows(s)), "{s}");
+            assert!(composer(HookAgent::Codex, &rows(&format!("\n{s}"))), "{s}");
+            assert!(
+                !composer(HookAgent::Claude, &rows(&format!("\n{s}"))),
+                "{s}"
+            );
         }
         let no = [
             CODEX,
@@ -1514,8 +1894,197 @@ $ ";
             "\n› \n\n  ? for shortcuts\n  ? for shortcuts\n  ? for shortcuts\n  ? for shortcuts\n  ? for shortcuts",
         ];
         for s in no {
+            assert!(!composer(HookAgent::Codex, &rows(&format!("\n{s}"))), "{s}");
+        }
+    }
+
+    /// Claude Code 2.1.337 (recorded fixtures `claude-2.1.337-*`): a no-break space after
+    /// the mark, its busy and agents hints, a manual mode, the user's status line between
+    /// the box and its own row, its right-aligned hints above the box, numbered lines in a
+    /// draft. And what each loosening still refuses (Sol's R2 review included).
+    #[test]
+    fn claude_2_1_337_composer() {
+        let r = rule(60);
+        let effort = format!("{}◐ medium · /effort", " ".repeat(42));
+        let nano = format!("{}ctrl+g to edit in nano", " ".repeat(38));
+        let status = "  \u{a0}Model:\u{a0}Haiku\u{a0}\u{a0}Ctx:\u{a0}0\n  \u{a0}cwd:\u{a0}/tmp/p";
+        let ok = [
+            format!("\n{r}\n❯\u{a0}hello there\n{r}\n  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt"),
+            format!("\n{r}\n❯\u{a0}x\n{r}\n  ⏸ manual mode on · ? for shortcuts · ← for agents"),
+            format!("\n{r}\n❯\u{a0}[Pasted text #1 +11 lines]\n{r}\n  paste again to expand"),
+            format!("\n{r}\n❯\u{a0}hello\n{r}\n{status}\n  ⏵⏵ auto mode on (shift+tab to cycle)"),
+            format!("{effort}\n{r}\n❯\u{a0}hello\n{r}\n  ? for shortcuts"),
+            format!("{nano}\n{r}\n❯\u{a0}a\n  b\n{r}\n  ? for shortcuts"),
+            // No menu drawn: a path, a command with its arguments, a mention inside.
+            format!("\n{r}\n❯\u{a0}/tmp/readme\n{r}\n  ? for shortcuts"),
+            format!("\n{r}\n❯\u{a0}/re view diff\n{r}\n  ? for shortcuts"),
+            format!("\n{r}\n❯\u{a0}ask @rea please\n{r}\n  ? for shortcuts"),
+            format!("\n{r}\n❯\u{a0}mail a@b.c\n{r}\n  ? for shortcuts"),
+            // A numbered draft inside a composer told by its frame and own footer.
+            format!("\n{r}\n❯\u{a0}Please do this:\n    1. Check logs\n    2. Restart\n{r}\n  ? for shortcuts"),
+        ];
+        for s in &ok {
+            assert!(composer(HookAgent::Claude, &rows(s)), "{s}");
+        }
+        let no = [
+            // The no-break space does not make an option row a composer.
+            format!("\n{r}\n❯\u{a0}1. Yes\n  2. No\n{r}\n  ? for shortcuts"),
+            format!("\n{r}\n❯\u{a0}2. No\n{r}\n  ? for shortcuts"),
+            // Numbered rows without Claude Code's own footer: not told apart from a list.
+            format!("\n{r}\n❯\u{a0}x\n  1. Yes\n  2. No\n{r}"),
+            format!("\n{r}\n❯\u{a0}x\n  1. Yes\n{r}\n{status}"),
+            // A status line only above Claude Code's own row: never lowest, never alone.
+            format!("\n{r}\n❯\u{a0}x\n{r}\n{status}"),
+            format!("\n{r}\n❯\u{a0}x\n{r}\n  ? for shortcuts\n{status}"),
+            format!("\n{r}\n❯\u{a0}x\n{r}\n{status}\nContinue? [y/N] "),
+            // Sol: a question and a dialog's hints between the box and the footer.
+            format!("\n{r}\n❯\n{r}\nContinue? [y/N]\nEnter to confirm · Esc to cancel\n? for shortcuts"),
+            format!("\n{r}\n❯\n{r}\n  Overwrite the file?\n  ? for shortcuts"),
+            format!("\n{r}\n❯\n{r}\n  Press enter to continue\n  ? for shortcuts"),
+            format!("\n{r}\n❯\n{r}\n  Delete it (y/n)\n  ? for shortcuts"),
+            format!("\n{r}\n❯\n{r}\n  Esc to cancel · Tab to amend\n  ? for shortcuts"),
+            // Nor an option row or a list's focus among the status rows.
+            format!("\n{r}\n❯\u{a0}x\n{r}\n  1. build\n  ? for shortcuts"),
+            format!("\n{r}\n❯\u{a0}x\n{r}\n  ❯ Opus\n  ? for shortcuts"),
+            format!("\n{r}\n❯\u{a0}x\n{r}\n  a\n  b\n  c\n  d\n  ? for shortcuts"),
+            // A menu drawn above the box (left-aligned rows), or no row to tell.
+            format!("    + readme-notes.txt\n{r}\n❯\u{a0}look at @read\n{r}\n  ? for shortcuts"),
+            format!("  ❯ /review\n    /security-review   Review\n{r}\n❯\u{a0}/rev\n{r}\n  ? for shortcuts"),
+            format!("{}your branch (~5-15 min) · Runs in a cloud session. Se…\n{r}\n❯\u{a0}/rev\n{r}\n  ? for shortcuts", " ".repeat(6)),
+            format!("{}◐ medium · and more text\n{r}\n❯\u{a0}x\n{r}\n  ? for shortcuts", " ".repeat(36)),
+            format!("{}◐ medium · /effort\n{r}\n❯\u{a0}x\n{r}\n  ? for shortcuts", " ".repeat(10)),
+            format!("{r}\n❯\u{a0}x\n{r}\n  ? for shortcuts"),
+            // An `@` word at the end: Claude Code's menu may come a frame late.
+            format!("\n{r}\n❯\u{a0}Please ask @nobody\n{r}\n  ? for shortcuts"),
+            format!("\n{r}\n❯\u{a0}@\n{r}\n  ? for shortcuts"),
+            // Sol's R2b review: a question and bracketed key hints as status rows.
+            format!("\n{r}\n❯\n{r}\nConfirm overwrite:\n[Enter] Confirm · [Esc] Cancel\n? for shortcuts"),
+            format!("\n{r}\n❯\n{r}\n  Overwrite it:\n  ? for shortcuts"),
+            format!("\n{r}\n❯\n{r}\n  (esc) back\n  ? for shortcuts"),
+            format!("\n{r}\n❯\n{r}\n  <tab> next\n  ? for shortcuts"),
+            // A popup's hint is not one of Claude Code's own.
+            format!("    + readme-notes.txt\n{}ctrl+x to select\n{r}\n❯\u{a0}x\n{r}\n  ? for shortcuts", " ".repeat(44)),
+            format!("{}ctrl+x to select\n{r}\n❯\u{a0}x\n{r}\n  ? for shortcuts", " ".repeat(44)),
+            format!("{}◐ fast · /effort\n{r}\n❯\u{a0}x\n{r}\n  ? for shortcuts", " ".repeat(44)),
+            // A list's focus among the input's rows.
+            format!("\n{r}\n❯\u{a0}Choose one:\n    1. Yes\n  ❯ 2. No\n{r}\n  ? for shortcuts"),
+            format!("\n{r}\n❯\u{a0}Choose one:\n  › 2. No\n{r}\n  ? for shortcuts"),
+            // A mention wrapped onto the last row.
+            format!("\n{r}\n❯\u{a0}look at @re\n  ad\n{r}\n  ? for shortcuts"),
+        ];
+        for s in &no {
+            assert!(!composer(HookAgent::Claude, &rows(s)), "{s}");
+        }
+        let s = format!("\n{r}\n❯\u{a0}Please do this:\n    1. Check logs\n{r}\n  ? for shortcuts");
+        assert_eq!(
+            composer_text(HookAgent::Claude, &rows(&s), &rows(&s)).as_deref(),
+            Some("Please do this:\n  1. Check logs")
+        );
+    }
+
+    /// The caret lifts Claude Code's `@` refusal only one blank cell past the mention, on the
+    /// input's last row; anywhere else it does not.
+    #[test]
+    fn the_caret_closes_a_mention_only_right_past_it() {
+        let r = rule(60);
+        let screen = |input: &str, at: &str| {
+            let mut m = ScreenModel::new(60, 8);
+            m.feed(format!("\x1b[2J\x1b[3;1H{r}\x1b[4;1H❯\u{a0}{input}\x1b[5;1H{r}\x1b[6;1H  ? for shortcuts{at}").as_bytes());
+            m
+        };
+        let ok = |m: &ScreenModel| composer_at(HookAgent::Claude, &m.rows(), m.caret_past_blank());
+        // One cell past `@read ` (the mark, the space, 13 cells, a blank): column 16.
+        assert!(ok(&screen("look at @read ", "\x1b[4;17H")));
+        // Right after the word, two cells out, on another row, hidden.
+        assert!(!ok(&screen("look at @read", "\x1b[4;16H")));
+        assert!(!ok(&screen("look at @read", "\x1b[4;18H")));
+        assert!(!ok(&screen("look at @read ", "\x1b[6;1H")));
+        assert!(!ok(&screen("look at @read ", "\x1b[4;17H\x1b[?25l")));
+        // Right after a wide glyph (its second cell holds nothing): not past a blank.
+        assert!(!ok(&screen("look at @文", "\x1b[4;14H")));
+        assert_eq!(screen("look at @文", "\x1b[4;14H").caret_past_blank(), None);
+    }
+
+    /// Codex 0.174 (recorded fixtures `codex-0.174.0-*`): the input between two rules, a
+    /// blank row above them, its status row below (`<model> <effort> · <directory>`) and
+    /// its hints (hidden while a draft is typed), a warnings part, numbered lines in a
+    /// draft. And what the frame still refuses (Sol's R2 review included).
+    #[test]
+    fn codex_0_174_composer() {
+        let r = rule(60);
+        let st = "  GPT-6-Luna low · /tmp/p · Reply ready";
+        let hints = "  ← for agents · ? for shortcuts            ⚠ 1 warning · f2 to view";
+        let ok = [
+            format!("\n{r}\n› Ask Codex to do anything\n{r}\n{st}\n{hints}"),
+            format!("• Working (0s • esc to interrupt)\n\n{r}\n› \n{r}\n{st}\n  ← for agents · esc to interrupt"),
+            format!("\n{r}\n› a draft\n  second line\n{r}\n{st}\n  tab to queue message · esc to interrupt"),
+            format!("\n{r}\n› hello\n{r}\n{st}\n            ⚠ 2 warnings · f2 to view"),
+            format!("\n{r}\n› hello\n{r}\n  gpt-5.1-codex xhigh · ~/proj"),
+            // No menu drawn.
+            format!("\n{r}\n› /tmp/readme\n{r}\n{st}\n{hints}"),
+            format!("\n{r}\n› Please ask @nobody\n{r}\n{st}"),
+            // Sol: a numbered draft.
+            format!("\n{r}\n› Please do this:\n    1. Check logs\n{r}\n  gpt-6-luna low · /tmp/project"),
+        ];
+        for s in &ok {
+            assert!(composer(HookAgent::Codex, &rows(s)), "{s}");
+            assert!(!composer(HookAgent::Claude, &rows(s)), "{s}");
+        }
+        let no = [
+            // The frame alone, unequal rules, other output inside it.
+            format!("\n{r}\n› hello\n{r}"),
+            format!("\n{r}\n› hello\n{}\n{st}", rule(59)),
+            format!("\n{r}\n› hello\n• Done.\n{r}\n{st}"),
+            format!("\n{r}\n› 1. Yes\n  2. No\n{r}\n{st}"),
+            // No status row right below the box, or not one Codex draws.
+            format!("\n{r}\n› \n{r}\n{hints}"),
+            format!("\n{r}\n› \n{r}\n{st}\nContinue? [y/N]"),
+            format!("\n{r}\n› \n{r}\n  1. auto\n{st}"),
+            format!("\n{r}\n› \n{r}\n  GPT-6-Luna low · Reply ready"),
+            format!("\n{r}\n› \n{r}\n  GPT-6-Luna · /tmp/p"),
+            format!("\n{r}\n› \n{r}\n  GPT-6-Luna fast · /tmp/p"),
+            format!("\n{r}\n› \n{r}\n  Results low · /tmp/p"),
+            format!("\n{r}\n› \n{r}\n  Press enter to confirm or esc to cancel"),
+            format!("\n{r}\n› \n{r}\n{st}\n{st}\n{st}\n{st}\n{st}"),
+            format!("\n{r}\n› \n{r}\n{st}\n  ⚠ many warnings"),
+            // Sol: a pager's filter, its results and a hint that pairs a known key with a
+            // known hint.
+            format!("\n{r}\n› Filter\n{r}\n  Results · /tmp\n  enter to view"),
+            format!("\n{r}\n› Filter\n{r}\n{st}\n  enter to view"),
+            format!("\n{r}\n› Filter\n{r}\n{st}\n  ← to view"),
+            // A menu open above the box: its hints, its last item, the skill picker.
+            format!("  enter/tab insert · esc close · ↑/↓ select · ←/→ filter\n{r}\n› look at @read\n{r}\n{st}"),
+            format!("  /rc      manage remote control\n{r}\n› /re view diff\n{r}\n{st}"),
+            format!("› Astra    [Skill] Tiered planning\n  enter insert · esc close\n{r}\n› use $ast\n{r}\n{st}"),
+            format!("{r}\n› hello\n{r}\n{st}"),
+        ];
+        for s in &no {
             assert!(!composer(HookAgent::Codex, &rows(s)), "{s}");
         }
+        let s = format!("\n{r}\n› Please do this:\n    1. Check logs\n{r}\n{st}");
+        assert_eq!(
+            composer_text(HookAgent::Codex, &rows(&s), &rows(&s)).as_deref(),
+            Some("Please do this:\n  1. Check logs")
+        );
+    }
+
+    /// Sol's R2 review: a stale approval question above a list after two blank rows is not
+    /// Codex's approval (its two blank rows follow the command block only).
+    #[test]
+    fn codex_approval_gap_needs_the_command_block() {
+        // Sol's R2b review: a command block under another question, other options.
+        let other = "  Would you like to continue?\n\n  $ echo unrelated\n\n\n› 1. Red\n  2. Blue\n\n  Press enter to confirm or esc to cancel";
+        assert_eq!(extract(HookAgent::Codex, &rows(other)), None);
+        let colours = "  Would you like to run the following command?\n\n  $ rm -rf x\n\n\n› 1. Red\n  2. Blue\n\n  Press enter to confirm or esc to cancel";
+        assert_eq!(extract(HookAgent::Codex, &rows(colours)), None);
+        let stale = "Would you like to run this command?\n\n\n› 1. Red\n  2. Blue\n\nPress enter to confirm or esc to cancel";
+        assert_eq!(extract(HookAgent::Codex, &rows(stale)), None);
+        let real = "  Would you like to run the following command?\n\n  $ rm -rf x\n\n\n› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel";
+        let f = extract(HookAgent::Codex, &rows(real)).expect("approval");
+        assert_eq!(f.options.len(), 2);
+        // A command block not right above the options does not stretch the gap.
+        let far = "  Would you like to run the following command?\n\n  $ rm -rf x\n\n  other\n\n\n› 1. Red\n  2. Blue\n\n  Press enter to confirm or esc to cancel";
+        assert_eq!(extract(HookAgent::Codex, &rows(far)), None);
     }
 
     #[test]

@@ -643,7 +643,8 @@ fn busy_reply_queued_then_typed_once_after_turn() {
 }
 
 /// The composer recognised while the agent still works (Claude shows it during a turn; Codex
-/// too): typed at once, as typing would be.
+/// too): typed at once, as typing would be. Also as Claude Code 2.1.337 and Codex 0.174
+/// really draw it (recorded), with the user's status line too.
 #[test]
 fn busy_recognised_composer_types_at_once() {
     let mut e = env();
@@ -651,6 +652,9 @@ fn busy_recognised_composer_types_at_once() {
     for (agent, screen) in [
         ("claude", "claude-composer-working"),
         ("codex", "codex-composer-working"),
+        ("claude", "claude-2.1.337-composer-working"),
+        ("claude", "claude-2.1.337-statusline-working"),
+        ("codex", "codex-0.174.0-composer-working"),
     ] {
         let t = e.open(agent);
         e.status(&t, AgentStatus::Working);
@@ -3445,6 +3449,271 @@ fn readiness_lost_before_enter_is_unconfirmed_never_retyped() {
     t.show(t.composer(), true);
     std::thread::sleep(ms(400));
     t.expect_input(b"\x1b[200~x\x1b[201~");
+}
+
+/// Shows recorded fixture `name` on a cleared screen (a recording starts where the agent's
+/// own screen started).
+fn show_fresh(t: &Term, name: &str) {
+    t.run(&format!(
+        "printf '\\033[H\\033[2J'; cat '{}'",
+        fixture(name).display()
+    ));
+}
+
+/// Finding 4 of the #106 end-to-end run on real agents: after an `unconfirmed` reply whose
+/// paste the Daemon never saw in a composer it recognised (Claude Code 2.1.337's no-break
+/// space after `❯` was not recognised then), replies sent later while the agent worked are
+/// not typed into the empty composer the turn ends with: no evidence the agent took (or
+/// the user cleared) the paste, so they wait for the idle rule and are returned
+/// `not-ready`, the guard with them. The documented rule (module `replies`: "a clipped or
+/// unrecognised composer is no evidence"), not a defect: a reply after that is typed at
+/// once into the empty composer.
+#[test]
+fn replies_after_an_unseen_unconfirmed_paste_wait_for_the_idle_rule() {
+    let mut e = env_with(|c| c.reply_idle = ms(900));
+    let mut m = e.mobile();
+    let t = e.open("claude");
+    show_fresh(&t, "claude-2.1.337-composer-idle");
+    e.wait_ready(&t, Ok(()));
+    // Enter refused after the paste (the screen changed under it): `unconfirmed`. The fake
+    // never draws the paste, as the unrecognised composer never showed it.
+    e.hold.at(Some(TestPoint::SubmitEnter));
+    let a = queue(&mut m, &t, "hello there");
+    e.hold.wait_held();
+    show_fresh(&t, "claude-2.1.337-model-picker");
+    e.wait_ready(&t, Err(REPLY_NOT_YET));
+    e.hold.at(None);
+    expect_states(
+        &mut m,
+        a.reply,
+        &[ReplyState::Typing, ReplyState::Unconfirmed],
+    );
+    // A turn: two replies while it works.
+    e.status(&t, AgentStatus::Working);
+    show_fresh(&t, "claude-2.1.337-composer-working");
+    let b = queue(&mut m, &t, "b");
+    let c = queue(&mut m, &t, "c");
+    std::thread::sleep(ms(1200));
+    assert_eq!(status_of(&mut m, t.id, b.reply), ReplyState::Queued);
+    // The turn ends with the composer empty: still no evidence, so not typed.
+    e.status(&t, AgentStatus::Finished);
+    show_fresh(&t, "claude-2.1.337-composer-idle");
+    expect_states(&mut m, b.reply, &[returned(ReturnReason::NotReady)]);
+    expect_states(&mut m, c.reply, &[returned(ReturnReason::NotReady)]);
+    // The guard went with them: the next reply is typed at once.
+    let d = queue(&mut m, &t, "d");
+    expect_states(&mut m, d.reply, &[ReplyState::Typing, ReplyState::Sent]);
+    let mut want = b"\x1b[200~hello there\x1b[201~".to_vec();
+    want.extend(typed("d"));
+    t.expect_input(&want);
+}
+
+/// The same sequence where the composer is recognised (Claude Code 2.1.337, recorded): the
+/// unconfirmed paste shows in it, then the composer is empty (the user cleared it, or the
+/// agent took it), and the replies sent meanwhile are typed one after the other, without
+/// the idle wait.
+#[test]
+fn replies_after_a_seen_unconfirmed_paste_follow_once_it_is_gone() {
+    let mut e = env_with(|c| c.reply_idle = ms(30_000));
+    let mut m = e.mobile();
+    let t = e.open("claude");
+    show_fresh(&t, "claude-2.1.337-composer-idle");
+    e.wait_ready(&t, Ok(()));
+    e.hold.at(Some(TestPoint::SubmitEnter));
+    let a = queue(&mut m, &t, "hello there");
+    e.hold.wait_held();
+    show_fresh(&t, "claude-2.1.337-model-picker");
+    e.wait_ready(&t, Err(REPLY_NOT_YET));
+    e.hold.at(None);
+    expect_states(
+        &mut m,
+        a.reply,
+        &[ReplyState::Typing, ReplyState::Unconfirmed],
+    );
+    e.status(&t, AgentStatus::Working);
+    // The paste left in the composer while the agent works, with its busy footer.
+    show_fresh(&t, "claude-2.1.337-composer-draft");
+    let b = queue(&mut m, &t, "b");
+    std::thread::sleep(ms(600));
+    assert_eq!(status_of(&mut m, t.id, b.reply), ReplyState::Queued);
+    show_fresh(&t, "claude-2.1.337-composer-working");
+    expect_states(&mut m, b.reply, &[ReplyState::Typing, ReplyState::Sent]);
+    let mut want = b"\x1b[200~hello there\x1b[201~".to_vec();
+    want.extend(typed("b"));
+    t.expect_input(&want);
+}
+
+/// A completion menu the agent opens after the paste (Codex 0.174's skill picker and file
+/// menu, recorded): the screen is no composer, so Enter is withheld: the paste's bytes only,
+/// `unconfirmed`, never typed again (Sol's R2 review).
+#[test]
+fn a_menu_drawn_after_the_paste_gets_no_enter() {
+    let mut e = env();
+    let mut m = e.mobile();
+    for (text, menu) in [
+        ("use $ast", "codex-0.174.0-skill-picker"),
+        ("ask @rea please", "codex-0.174.0-at-inner"),
+    ] {
+        let t = e.open("codex");
+        show_fresh(&t, "codex-0.174.0-composer-idle");
+        e.wait_ready(&t, Ok(()));
+        e.hold.at(Some(TestPoint::SubmitEnter));
+        let a = queue(&mut m, &t, text);
+        e.hold.wait_held();
+        // What the agent draws for the paste: its text, and the menu above the box.
+        show_fresh(&t, menu);
+        e.wait_ready(&t, Err(REPLY_NOT_YET));
+        e.hold.at(None);
+        expect_states(
+            &mut m,
+            a.reply,
+            &[ReplyState::Typing, ReplyState::Unconfirmed],
+        );
+        t.expect_input(format!("\x1b[200~{text}\x1b[201~").as_bytes());
+    }
+}
+
+/// Draws, from the fake's background, after `first` s the screen file `a` and `then` s later
+/// the screen file `b` (each on a cleared screen): an agent answering a paste.
+fn draw_later(t: &Term, first: f64, a: &Path, then: f64, b: &Path) {
+    t.run(&format!(
+        "(sleep {first}; printf '\\033[H\\033[2J'; cat '{}'; sleep {then}; printf '\\033[H\\033[2J'; cat '{}') &",
+        a.display(),
+        b.display()
+    ));
+}
+
+/// Sol's R2b review: Enter waits for the screen to settle after the paste. The agent echoes
+/// the pasted `/rev` 20 ms after it and draws its command menu 150 ms after that. With the
+/// settle (here a quiet window of 200 ms) Enter waits, sees the menu and is withheld; with
+/// the fixed pause alone (the settle off) Enter goes 50 ms after the paste, into the menu.
+#[test]
+fn enter_waits_for_the_screen_to_settle_after_the_paste() {
+    for settle in [true, false] {
+        let mut e = env_with(|c| {
+            c.submit_settle = settle;
+            c.submit_settle_quiet = ms(200);
+        });
+        let mut m = e.mobile();
+        let t = e.open("codex");
+        show_fresh(&t, "codex-0.174.0-composer-idle");
+        e.wait_ready(&t, Ok(()));
+        let echo = t.cwd.join("echo.raw");
+        fs::write(&echo, screen("codex", "/rev", false)).unwrap();
+        e.hold.at(Some(TestPoint::SubmitPaste));
+        let a = queue(&mut m, &t, "/rev");
+        e.hold.wait_held();
+        draw_later(&t, 0.02, &echo, 0.15, &fixture("codex-0.174.0-slash-paste"));
+        e.hold.at(None);
+        if settle {
+            expect_states(
+                &mut m,
+                a.reply,
+                &[ReplyState::Typing, ReplyState::Unconfirmed],
+            );
+            t.expect_input(b"\x1b[200~/rev\x1b[201~");
+        } else {
+            expect_states(&mut m, a.reply, &[ReplyState::Typing, ReplyState::Sent]);
+            t.expect_input(&typed("/rev"));
+        }
+    }
+}
+
+/// With the settle on: the echo, then a quiet composer, gets Enter; a busy agent's spinner
+/// redrawn elsewhere on the screen every 20 ms does not hold it off; no echo at all withholds
+/// Enter at the bound.
+#[test]
+fn the_settle_sends_once_quiet_and_withholds_without_an_echo() {
+    let mut e = env_with(|c| {
+        c.submit_settle = true;
+        c.submit_settle_max = ms(600);
+    });
+    let mut m = e.mobile();
+    let t = e.open("codex");
+    show_fresh(&t, "codex-0.174.0-composer-working");
+    e.wait_ready(&t, Ok(()));
+    // The spinner: a counter on the top row, the cursor put back.
+    t.run("(i=0; while [ $i -lt 150 ]; do printf '\\0337\\033[1;1Hspin %d\\0338' $i; i=$((i+1)); sleep 0.02; done) &");
+    let echo = t.cwd.join("echo.raw");
+    fs::write(&echo, screen("codex", "say hi", false)).unwrap();
+    e.hold.at(Some(TestPoint::SubmitPaste));
+    let a = queue(&mut m, &t, "say hi");
+    e.hold.wait_held();
+    draw_later(&t, 0.02, &echo, 0.0, &echo);
+    let sent_at = Instant::now();
+    e.hold.at(None);
+    expect_states(&mut m, a.reply, &[ReplyState::Typing, ReplyState::Sent]);
+    assert!(sent_at.elapsed() < ms(600), "{:?}", sent_at.elapsed());
+    t.expect_input(&typed("say hi"));
+    // No echo: Enter withheld once the bound passed.
+    let t = e.open("codex");
+    show_fresh(&t, "codex-0.174.0-composer-idle");
+    e.wait_ready(&t, Ok(()));
+    let b = queue(&mut m, &t, "say hi");
+    expect_states(
+        &mut m,
+        b.reply,
+        &[ReplyState::Typing, ReplyState::Unconfirmed],
+    );
+    t.expect_input(b"\x1b[200~say hi\x1b[201~");
+}
+
+/// A reply whose last word starts with `@` is typed with a space after it, inside the paste:
+/// with the caret past that space neither agent opens a menu (`*-composer-at-space`, the
+/// screen recorded 1.5 s after the paste), Claude Code's `@` refusal no longer holds, and
+/// Enter goes. The same screen with the caret right after the word (the reply typed as it
+/// is) gets no Enter.
+#[test]
+fn a_reply_ending_in_a_mention_is_typed_with_a_space_after_it() {
+    let mut e = env();
+    let mut m = e.mobile();
+    for agent in ["claude", "codex"] {
+        let v = if agent == "claude" {
+            "claude-2.1.337"
+        } else {
+            "codex-0.174.0"
+        };
+        let t = e.open(agent);
+        show_fresh(&t, &format!("{v}-composer-idle"));
+        e.wait_ready(&t, Ok(()));
+        e.hold.at(Some(TestPoint::SubmitEnter));
+        let a = queue(&mut m, &t, "look at @read");
+        e.hold.wait_held();
+        show_fresh(&t, &format!("{v}-composer-at-space"));
+        e.wait_ready(&t, Ok(()));
+        e.hold.at(None);
+        expect_states(&mut m, a.reply, &[ReplyState::Typing, ReplyState::Sent]);
+        t.expect_input(&typed("look at @read "));
+    }
+    // The caret right after the `@` word: Claude Code's menu may still come.
+    let t = e.open("claude");
+    show_fresh(&t, "claude-2.1.337-composer-at-space");
+    e.wait_ready(&t, Ok(()));
+    t.run("printf '\\033[28;16H'");
+    e.wait_ready(&t, Err(REPLY_NOT_YET));
+}
+
+/// After a `sent` reply, the next one waits for the composer to show that reply's text and
+/// then be empty: another text shown and cleared releases nothing (Sol's R2 review).
+#[test]
+fn a_sent_reply_must_be_seen_before_the_next_is_typed() {
+    let mut e = env_with(|c| c.reply_idle = ms(30_000));
+    let mut m = e.mobile();
+    let t = e.ready("claude");
+    let a = queue(&mut m, &t, "first");
+    expect_states(&mut m, a.reply, &[ReplyState::Typing, ReplyState::Sent]);
+    let b = queue(&mut m, &t, "second");
+    // Something else in the composer, then empty: not the reply.
+    t.took("a draft of the user's");
+    std::thread::sleep(ms(800));
+    assert_eq!(status_of(&mut m, t.id, b.reply), ReplyState::Queued);
+    t.expect_input(&typed("first"));
+    // The reply itself, then empty: the next one goes.
+    t.took("first");
+    expect_states(&mut m, b.reply, &[ReplyState::Typing, ReplyState::Sent]);
+    let mut want = typed("first");
+    want.extend(typed("second"));
+    t.expect_input(&want);
 }
 
 /// A composer that keeps changing (a draft redrawn every 100 ms while working) defers

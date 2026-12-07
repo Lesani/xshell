@@ -1,0 +1,12 @@
+{
+  "agent": "codex",
+  "version": "0.174.0",
+  "cols": 120,
+  "rows": 40,
+  "synthetic": false,
+  "source": "recorded 2026-12-07: codex-cli 0.174.0 started by a release xshelld (Lesani/xshell#106 end-to-end run), the Terminal's output as a Mobile's live view received it at 120x40, cut while `• Working (0s • esc to interrupt)` showed above the composer",
+  "expect": null,
+  "composer": true,
+  "images": 0,
+  "input": ""
+}

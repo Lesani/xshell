@@ -18,11 +18,75 @@ to read it:
     "options": ["…"]            // the labels, in order (key hints removed)
   },
   "composer": false,            // whether the screen ends with the agent's chat composer
-  "images": 0                   // composers only: the `[Image #n]` chips in its input
+  "images": 0,                  // composers only: the `[Image #n]` chips in its input
+  "input": "…"                  // recorded composers: what was typed, as `composer_text` reads it
 }
 ```
 
-## The current fixtures are synthetic
+## Real recordings: Claude Code 2.1.337, codex-cli 0.174.0
+
+The fixtures named `claude-2.1.337-*` and `codex-0.174.0-*` are real (`"synthetic": false`),
+recorded on 2026-12-07 on Linux with logged-in agents, in a throwaway project under `/tmp`:
+
+- `record.py <spec.json> <out>` starts the agent in a PTY of the spec's size with the
+  environment the Daemon gives it (`TERM=xterm-256color`, `COLORTERM=truecolor`,
+  `TERM_PROGRAM=xshell.sh`; for Claude Code `CLAUDE_CODE_NO_FLICKER=1` and
+  `CLAUDE_CODE_FORCE_SYNC_OUTPUT=1`; Codex with the Daemon's `-c notify=…` and
+  `tui.notification*` flags), runs the spec's steps (keys, pastes, waits for quiet output,
+  the folder-trust answer) and writes `<out>.raw` and `<out>.chunks.jsonl`, which names the
+  byte offset of each `cut` step.
+- Each fixture is its recording's first bytes up to one cut: the screen as drawn at that
+  moment. The sidecar's `source` says the flags and the cut.
+- Claude Code ran with `--model haiku`, project settings only (`--setting-sources
+  project,local`), except `claude-2.1.337-statusline-*`: with a user's settings that add a
+  two-row `statusLine` command (and `tui: fullscreen`), which Claude Code draws between the
+  input box and its own footer row. Codex ran with `-m gpt-6-luna`; the approval
+  (`codex-0.174.0-exec-100x30`) with `-s read-only -a on-request`, the permission dialog
+  (`claude-2.1.337-bash-100x30`) with `--permission-mode default`.
+- `codex-0.174.0-composer-working-row` is the output a Mobile's live view received from a
+  release xshelld running Codex (120x40), cut while `• Working (…)` showed above the
+  composer.
+- Scrubbed: the paths are the throwaway `/tmp` project's; the screens carry no account
+  name or email (checked with `grep -a -i -E '/home/|@…\.com'` on every recording).
+
+What they show, and the recogniser follows: Claude Code draws a no-break space (U+00A0)
+after `❯` and the placeholder (`Try "…"`) faint; its footer has `esc to interrupt` while it
+works, `← for agents`, `⏸ manual mode on`, `paste again to expand` after a collapsed
+paste. Codex 0.174 frames its input with two rules like Claude Code, puts its status row
+(`<model> <effort> · <directory> · <thread title>`) and its hints row (`← for agents · ? for
+shortcuts`, `⚠ 1 warning · f2 to view`; while a draft is typed only the warnings part)
+below, and the faint `Ask Codex to do anything`. Both draw the slash-command menu and the
+`@` menu above the input box (`*-slash-menu`, `*-at-menu`: not the composer), the model
+picker in place of it.
+
+Menus, recorded the same day (each fixture's `source` says what was typed or pasted):
+
+- Both agents draw every completion menu right above the input box: Claude Code its
+  command menu (`claude-2.1.337-slash-paste`) and its file menu (`-at-popup`), Codex its
+  command, file and skill menus (`codex-0.174.0-slash-paste`, `-slash-inner`, `-at-popup`,
+  `-at-inner`, `-at-nobody`: "no matches" is still a menu, `-skill-picker`). With no menu
+  that row is blank (Codex), or blank or one of Claude Code's right-aligned hints
+  (`◐ medium · /effort`, `ctrl+g to edit in nano`). The recogniser takes the composer
+  only with that row positively clear.
+- No menu: a path (`*-composer-path`), a command name with arguments and the caret moved
+  into it (`claude-2.1.337-composer-slash-args`), a mention with the caret inside it
+  (`claude-2.1.337-composer-at-inner`; Codex opens its menu there), Claude Code's
+  `Please ask @nobody` (`claude-2.1.337-at-nobody`, refused all the same, below).
+- When they draw (`record.py`'s `chunks.jsonl`, the bytes fed read by read): Codex draws
+  the pasted text and its menu in one frame (1–7 ms after the paste). Claude Code draws the
+  text 8–14 ms after the paste and its command menu with it, but its file menu 39 ms after
+  the paste (29 ms after the text, once its file search answered). The Daemon presses
+  Enter 50 ms after the paste if the screen then shows the composer, so a Claude Code
+  input ending in an `@` word is refused outright.
+- A space after the `@` word closes it (`*-composer-at-space`: `look at @read ` pasted,
+  cut 1.5 s later; `Please ask @nobody ` likewise): neither agent draws a menu, the caret
+  sits past the space, and Enter sends the text as typed, the space dropped. The Daemon
+  types a reply ending in an `@` word so, and the caret past a blank
+  (`ScreenModel::caret_past_blank`) lifts Claude Code's `@` refusal; the rows alone, trimmed,
+  do not show the space.
+- A numbered draft (`*-composer-numbered`): its lines continue the input.
+
+## The other fixtures are synthetic
 
 No real agent session was started to make them (xshell-remote#8, lead decision D9: no
 spending on an account, no network model provider). `gen_synthetic.py` builds them from what

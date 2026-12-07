@@ -22,7 +22,7 @@ use uuid::Uuid;
 use xshell_core::agent_status::{AgentStatus, HookAgent, TerminalHooks, Tracker};
 use xshell_core::launch::{relaunch_spec, LaunchSpec, RelaunchChange};
 use xshell_core::prompt::{
-    composer, composer_images, composer_text, extract, screen_tail, ScreenModel,
+    composer_at, composer_images, composer_text_at, extract, screen_tail, ScreenModel,
 };
 use xshell_core::terminal::replay::ReplayBuffer;
 use xshell_core::terminal::state::{Leader, PersistedTerminal, ProcIdentity};
@@ -199,7 +199,7 @@ pub(crate) struct Look {
     /// output was read that the screen has not taken yet. Output elsewhere on the screen
     /// (a spinner) does not count.
     pub quiet_since: Option<Instant>,
-    /// What is typed in the agent's chat composer ([`composer_text`]), when the screen
+    /// What is typed in the agent's chat composer ([`composer_text_at`]), when the screen
     /// shows it.
     pub input: Option<String>,
     /// The reply revision the composer was read at (`Terminal::reply_rev`).
@@ -237,6 +237,9 @@ pub(crate) struct Attempt {
     pub evidence: Evidence,
     /// A byte of the paste was written (set right after the write, before anything else).
     pub wrote: Arc<AtomicBool>,
+    /// When the last piece of the paste was written ([`stamp_of`], under the screen lock, so
+    /// before any output it causes is fed); 0 before.
+    pub pasted_at: AtomicU64,
 }
 
 impl Attempt {
@@ -245,6 +248,7 @@ impl Attempt {
             basis,
             evidence: Evidence::new(expect),
             wrote: Arc::default(),
+            pasted_at: AtomicU64::new(0),
         }
     }
 }
@@ -333,6 +337,13 @@ pub(crate) type SubmitVet = Box<dyn FnMut(SubmitStep) -> Result<Duration, String
 /// `Config::mode_fresh`, or spent by a write the PTY did not take): the mode is read again
 /// before the write is tried again. Never an outcome.
 pub(crate) const MODE_STALE: &str = "input mode reading is stale";
+/// The gate's refusal of Enter while the agent's answer to the paste has not settled
+/// (`Terminal::settled`): Enter is tried again after [`SUBMIT_WAIT`], for at most
+/// `Submit::settle_max`, then withheld. Never an outcome.
+pub(crate) const SETTLING: &str = "the screen has not settled since the paste";
+/// How long Enter waits for the screen to settle after the paste
+/// (`Config::submit_settle_max`).
+pub(crate) const SUBMIT_SETTLE_MAX: Duration = Duration::from_secs(1);
 /// How many stale refusals in a row a reply takes before it stops.
 const MODE_STALE_MAX: usize = 8;
 /// Whether a reply's `n`-th file (from 1) shows attached in the agent's composer: `Ok(false)`
@@ -374,6 +385,8 @@ pub(crate) struct Submit {
     attach: Option<SubmitAttach>,
     pub attach_timeout: Duration,
     pub enter_after: Duration,
+    /// How long Enter is tried again while the gate answers [`SETTLING`].
+    pub settle_max: Duration,
     pub stall: Duration,
     pub gate: SubmitGate,
     /// Windows: reads the input mode before the paste, again before Enter, and again
@@ -404,6 +417,7 @@ impl Submit {
             attach: None,
             attach_timeout: SUBMIT_ATTACH_TIMEOUT,
             enter_after,
+            settle_max: SUBMIT_SETTLE_MAX,
             stall: SUBMIT_STALL,
             gate,
             vet: None,
@@ -586,7 +600,11 @@ impl Typing {
                 .filter(|(_, c)| !c.is_control())
                 .map(|(i, c)| body + i..body + i + c.len_utf8())
                 .collect();
-            paste(&mut t, text);
+            if ends_in_mention(text) {
+                paste(&mut t, &format!("{text} "));
+            } else {
+                paste(&mut t, text);
+            }
         }
         t
     }
@@ -596,6 +614,18 @@ impl Typing {
     pub fn text(text: &str) -> Self {
         Self::reply(&[], Some(text))
     }
+}
+
+/// Whether `text`'s last word starts with `@` (`look at @read`). Typed as it is, the caret
+/// stays in that word: Claude Code opens its file menu for it a frame or more later, Codex
+/// at once (one that matches nothing too), and Enter would pick from the menu. Typed with a
+/// space after it, neither agent opens a menu, Enter sends the text as typed and both drop
+/// the space (`claude-2.1.337-at-read-space`, `codex-0.174.0-at-read-space`).
+/// A bare `@` is not a mention: nothing is added after it.
+fn ends_in_mention(text: &str) -> bool {
+    text.rsplit(char::is_whitespace)
+        .next()
+        .is_some_and(|w| w.len() > 1 && w.starts_with('@'))
 }
 
 /// How the path of a dropped file is typed: as it is when every character is one no agent
@@ -840,7 +870,9 @@ fn wait_attached(s: &mut Submit, n: usize, sleep: &dyn Fn(Duration)) -> bool {
 /// Write one input item. A [`Submit`] is the paste, in pieces, and `enter_after` later
 /// (`sleep`) a separate `\r`: Enter must not arrive in the same read as the paste (the agent
 /// would take it as part of it), nor after the agent stopped accepting the reply (it would
-/// answer whatever took the composer's place). Each write runs in the gate, with readiness
+/// answer whatever took the composer's place), nor before the agent's answer to the paste
+/// settled (the gate refuses it with [`SETTLING`] until then, for at most `settle_max`:
+/// a menu the paste opens is drawn after its text). Each write runs in the gate, with readiness
 /// checked and held, and never blocks: when the PTY takes nothing the thread waits holding
 /// nothing and checks again. A paste stopped part way is completed ([`close_paste`]). An
 /// error stops the input thread.
@@ -929,8 +961,9 @@ pub(crate) fn write_item(
     }
     sleep(s.enter_after);
     // Enter is one write: every try of it (the first, after a pause, after a stale
-    // reading) follows a reading of its own, taken after the whole paste was written.
-    let (mut waited, mut stale) = (Duration::ZERO, 0);
+    // reading, while the screen settles) follows a reading of its own, taken after the
+    // whole paste was written.
+    let (mut waited, mut stale, mut settling) = (Duration::ZERO, 0, Duration::ZERO);
     loop {
         match vet(&mut s, SubmitStep::Enter) {
             Ok(took) if waited > Duration::ZERO => waited += took,
@@ -947,6 +980,10 @@ pub(crate) fn write_item(
                 waited += SUBMIT_WAIT;
             }
             Step::Refused(e) if e == MODE_STALE && stale < MODE_STALE_MAX => stale += 1,
+            Step::Refused(e) if e == SETTLING && settling < s.settle_max => {
+                sleep(SUBMIT_WAIT);
+                settling += SUBMIT_WAIT;
+            }
             Step::Refused(_) | Step::Full => {
                 s.finish(Err(SUBMIT_UNCONFIRMED.into()));
                 return Ok(());
@@ -1796,14 +1833,15 @@ impl Terminal {
 
     /// Read what a reply's readiness and composer depend on from `s` (its `rows`): when it
     /// changed since the last reading, the reply revision moves on, changed `at` (a
-    /// [`stamp_of`]). The revision and the composer input ([`composer_text`]). Under
+    /// [`stamp_of`]). The revision and the composer input ([`composer_text_at`]). Under
     /// `screen`.
     fn sync_reply_key(&self, s: &Screen, rows: &[String], at: u64) -> (u64, Option<String>) {
         use std::hash::{Hash, Hasher};
-        let input = composer_text(s.agent, rows, &s.model.rows_plain());
+        let caret = s.model.caret_past_blank();
+        let input = composer_text_at(s.agent, rows, &s.model.rows_plain(), caret);
         let mut h = std::collections::hash_map::DefaultHasher::new();
         input.hash(&mut h);
-        composer(s.agent, rows).hash(&mut h);
+        composer_at(s.agent, rows, caret).hash(&mut h);
         s.model.bracketed_paste().hash(&mut h);
         extract(s.agent, rows).map(|f| f.fingerprint).hash(&mut h);
         // Never 0: the first reading always counts as a change.
@@ -1979,7 +2017,7 @@ impl Terminal {
         if extract(s.agent, &rows).is_some() {
             return Err(SUBMIT_NEEDS_YOU.into());
         }
-        if !s.model.bracketed_paste() || !composer(s.agent, &rows) {
+        if !s.model.bracketed_paste() || !composer_at(s.agent, &rows, s.model.caret_past_blank()) {
             return Err(NOT_YET.into());
         }
         Ok(())
@@ -2112,6 +2150,9 @@ impl Terminal {
                 return Err(FROZEN.into());
             }
             self.reply_life()?;
+            if step == SubmitStep::Enter && !self.settled(d, at) {
+                return Err(SETTLING.into());
+            }
             Self::reply_ready(&g, &p, &c)?;
             if self.prompt_epoch.load(Ordering::SeqCst) > at.basis.epoch {
                 return Err(SUBMIT_NEEDS_YOU.into());
@@ -2160,6 +2201,8 @@ impl Terminal {
         let r = write();
         if step != SubmitStep::Enter && matches!(r, Ok(n) if n > 0) {
             at.wrote.store(true, Ordering::SeqCst);
+            at.pasted_at
+                .store(stamp_of(Instant::now()), Ordering::SeqCst);
         }
         drop(fences);
         // One reading, one write: the next is read for again.
@@ -2190,6 +2233,27 @@ impl Terminal {
             super::agent::changed(d, self);
         }
         Ok(r)
+    }
+
+    /// Whether the agent's answer to the reply's paste has settled, so the frame Enter is
+    /// checked on is the one the paste led to: what the reply depends on (the composer, its
+    /// input, the bracketed paste mode and any prompt: the reply key, `sync_reply_key`)
+    /// changed after the last piece of the paste was written (its echo arrived), has not
+    /// changed for `Config::submit_settle_quiet` since, and no output read is left unfed to
+    /// the screen model. Output elsewhere on the screen (a busy agent's spinner and timer)
+    /// does not count, so a working agent settles too. Under the screen lock, with the key
+    /// just read.
+    fn settled(&self, d: &Daemon, at: &Attempt) -> bool {
+        if !d.cfg.submit_settle {
+            return true;
+        }
+        let pasted = at.pasted_at.load(Ordering::SeqCst);
+        let changed = self.reply_changed_at.load(Ordering::SeqCst);
+        let now = stamp_of(Instant::now());
+        self.unfed.load(Ordering::SeqCst) == 0
+            && pasted != 0
+            && changed > pasted
+            && now.saturating_sub(changed) >= d.cfg.submit_settle_quiet.as_nanos() as u64
     }
 
     /// The refusals of a reply that do not depend on the screen (`term.submit` admission):
@@ -2509,6 +2573,7 @@ impl Terminal {
             }));
         }
         item.stall = d.cfg.submit_stall;
+        item.settle_max = d.cfg.submit_settle_max;
         item.attach_timeout = d.cfg.submit_attach_timeout;
         item.markers_alone = d.cfg.submit_markers_alone;
         item.vet = vet;
@@ -5126,6 +5191,29 @@ mod status_tests {
         ] {
             assert_eq!(claude(&typed_path(p).unwrap()), p);
         }
+    }
+
+    /// A last word starting with `@` gets a space after it, inside the paste (no agent opens
+    /// its file menu then); anywhere else, or already followed by whitespace, nothing.
+    #[test]
+    fn a_reply_ending_in_a_mention_gets_a_space() {
+        for (text, typed) in [
+            ("look at @read", "look at @read "),
+            ("@x", "@x "),
+            ("mail me @", "mail me @"),
+            ("Please ask @nobody", "Please ask @nobody "),
+            ("look at @read ", "look at @read "),
+            ("ask @rea please", "ask @rea please"),
+            ("mail a@b", "mail a@b"),
+            ("plain", "plain"),
+        ] {
+            let mut want = PASTE_START.to_vec();
+            want.extend_from_slice(typed.as_bytes());
+            want.extend_from_slice(PASTE_END);
+            assert_eq!(Typing::text(text).bytes, want, "{text:?}");
+        }
+        let t = Typing::reply(&["/d/1.jpg".into()], Some("see @a"));
+        assert!(t.bytes.ends_with(b"see @a \x1b[201~"));
     }
 
     #[test]

@@ -1,0 +1,10 @@
+{
+  "agent": "codex",
+  "version": "0.174.0",
+  "cols": 100,
+  "rows": 30,
+  "synthetic": false,
+  "source": "recorded 2026-12-07: codex-cli 0.174.0 in a 100x30 PTY started as the Daemon starts it (TERM=xterm-256color, the Daemon's -c notify/tui.notification* flags, -m gpt-6-luna), in a throwaway project under /tmp; cut after the screen was drawn (model-picker) (record.py, see README)",
+  "expect": null,
+  "composer": false
+}

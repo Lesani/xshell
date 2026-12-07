@@ -431,6 +431,10 @@ fn probe_seams(cfg: &mut server::Config) {
     if let Some(d) = ms("XSHELLD_TEST_SUBMIT_ENTER_DELAY_MS") {
         cfg.submit_enter_delay = d;
     }
+    // The probes' fake consoles echo nothing of a paste.
+    if var("XSHELLD_TEST_SUBMIT_SETTLE").as_deref() == Some("off") {
+        cfg.submit_settle = false;
+    }
     let timeout = ms("XSHELLD_TEST_CONSOLE_MODE_TIMEOUT_MS");
     if let (server::InputModeGate::Helper { timeout: t, .. }, Some(d)) =
         (&mut cfg.input_mode, timeout)

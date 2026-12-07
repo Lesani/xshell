@@ -6,7 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use xshell_core::agent_status::HookAgent;
 use xshell_core::prompt::{
-    composer, composer_images, composer_text, extract, screen_tail, Found, ScreenModel,
+    composer, composer_at, composer_images, composer_text, composer_text_at, extract, screen_tail,
+    Found, ScreenModel,
 };
 
 fn dir() -> PathBuf {
@@ -54,20 +55,29 @@ impl Fixture {
         names.iter().map(|n| Fixture::load(n)).collect()
     }
 
-    fn screen(&self) -> Vec<String> {
+    fn model(&self) -> ScreenModel {
         let mut m = ScreenModel::new(self.cols, self.rows);
         m.feed(&self.raw);
-        m.rows()
+        m
+    }
+
+    fn screen(&self) -> Vec<String> {
+        self.model().rows()
+    }
+
+    /// Whether the screen ends with the composer, as the Daemon reads it (the caret too).
+    fn composer(&self, agent: HookAgent, m: &ScreenModel) -> bool {
+        composer_at(agent, &m.rows(), m.caret_past_blank())
     }
 
     /// Fed in small pieces, as a PTY read may split it anywhere (inside escape sequences and
     /// UTF-8 characters too).
-    fn screen_in_pieces(&self, n: usize) -> Vec<String> {
+    fn model_in_pieces(&self, n: usize) -> ScreenModel {
         let mut m = ScreenModel::new(self.cols, self.rows);
         for piece in self.raw.chunks(n) {
             m.feed(piece);
         }
-        m.rows()
+        m
     }
 
     fn found(&self) -> Option<Found> {
@@ -118,7 +128,7 @@ fn check_prompts(agent: HookAgent) {
         // However the output was split.
         for n in [1, 7, 64] {
             assert_eq!(
-                extract(fx.agent, &fx.screen_in_pieces(n)),
+                extract(fx.agent, &fx.model_in_pieces(n).rows()),
                 Some(f.clone()),
                 "{}",
                 fx.name
@@ -241,18 +251,18 @@ fn composer_is_recognised_only_where_marked() {
         let want = fx.meta["composer"]
             .as_bool()
             .unwrap_or_else(|| panic!("{}: composer?", fx.name));
-        let screen = fx.screen();
+        let m = fx.model();
         assert_eq!(
-            composer(fx.agent, &screen),
+            fx.composer(fx.agent, &m),
             want,
             "{}:\n{}",
             fx.name,
-            screen.join("\n")
+            m.rows().join("\n")
         );
-        assert!(!composer(other(fx.agent), &screen), "{}", fx.name);
+        assert!(!fx.composer(other(fx.agent), &m), "{}", fx.name);
         for n in [1, 7, 64] {
             assert_eq!(
-                composer(fx.agent, &fx.screen_in_pieces(n)),
+                fx.composer(fx.agent, &fx.model_in_pieces(n)),
                 want,
                 "{}",
                 fx.name
@@ -265,6 +275,36 @@ fn composer_is_recognised_only_where_marked() {
         }
     }
     assert!(yes.values().all(|n| *n >= 3) && yes.len() == 2, "{yes:?}");
+}
+
+/// A reply whose last word starts with `@` is typed with a space after it
+/// (`*-composer-at-space`, watched 1.5 s after the paste): neither agent opens a menu, and
+/// the caret past that space tells Claude Code's composer from one whose `@` menu may come
+/// a frame late (`claude-2.1.337-at-popup`, `-at-nobody`: the caret right after the word).
+#[test]
+fn a_space_after_a_mention_closes_it() {
+    for name in [
+        "claude-2.1.337-composer-at-space",
+        "codex-0.174.0-composer-at-space",
+    ] {
+        let fx = Fixture::load(name);
+        let m = fx.model();
+        let rows = m.rows();
+        let caret = m.caret_past_blank();
+        assert!(caret.is_some(), "{name}");
+        assert!(composer_at(fx.agent, &rows, caret), "{name}");
+        // The rows alone do not show the space: Claude Code's guard holds then.
+        assert_eq!(
+            composer(fx.agent, &rows),
+            fx.agent == HookAgent::Codex,
+            "{name}"
+        );
+    }
+    for name in ["claude-2.1.337-at-popup", "claude-2.1.337-at-nobody"] {
+        let fx = Fixture::load(name);
+        let m = fx.model();
+        assert_eq!(m.caret_past_blank(), None, "{name}");
+    }
 }
 
 /// The image chips counted in each composer's input (`term.submit` files wait for them),
@@ -297,14 +337,15 @@ fn composer_images_are_counted_where_marked() {
 fn composer_text_is_the_input_alone() {
     let mut seen = 0;
     for fx in Fixture::all() {
-        let mut m = ScreenModel::new(fx.cols, fx.rows);
-        m.feed(&fx.raw);
-        let got = composer_text(fx.agent, &m.rows(), &m.rows_plain());
+        let m = fx.model();
+        let got = composer_text_at(fx.agent, &m.rows(), &m.rows_plain(), m.caret_past_blank());
         let want = match fx.name.as_str() {
             n if fx.meta["composer"] != true => {
                 assert_eq!(got, None, "{n}");
                 continue;
             }
+            // A recorded composer says what was typed in it.
+            _ if fx.meta["input"].is_string() => fx.meta["input"].as_str().unwrap(),
             n if n.ends_with("-draft") => "first line of a draft\nsecond line",
             n if n.ends_with("-image") => "[Image #1]",
             _ => "",

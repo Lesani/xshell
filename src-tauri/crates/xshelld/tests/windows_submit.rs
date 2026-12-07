@@ -768,6 +768,7 @@ impl Probe {
         );
         let mut all = vec![
             ("XSHELLD_TEST_SUBMIT", "1"),
+            ("XSHELLD_TEST_SUBMIT_SETTLE", "off"),
             ("XSHELLD_TEST_SUBMIT_TRACE", ts.as_str()),
             ("XSHELLD_TEST_DRAIN_PAUSE", ps.as_str()),
         ];

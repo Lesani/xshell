@@ -1,0 +1,12 @@
+{
+  "agent": "claude",
+  "version": "2.1.337",
+  "cols": 100,
+  "rows": 30,
+  "synthetic": false,
+  "source": "recorded 2026-12-07: Claude Code 2.1.337 in a 100x30 PTY started as the Daemon starts it (TERM=xterm-256color, CLAUDE_CODE_NO_FLICKER=1, CLAUDE_CODE_FORCE_SYNC_OUTPUT=1, --model haiku, project and local settings only (--setting-sources project,local)), in a throwaway project under /tmp; cut after the screen was drawn (draft-short) (record.py, see README)",
+  "expect": null,
+  "composer": true,
+  "images": 0,
+  "input": "hello there"
+}
