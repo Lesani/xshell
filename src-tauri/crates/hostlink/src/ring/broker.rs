@@ -1260,37 +1260,41 @@ impl ProxySink {
             bytes,
         });
         let worker = queue.clone();
-        std::thread::spawn(move || loop {
-            let delivery = {
-                let mut state = worker.state.lock().unwrap();
-                while state.queue.is_empty() && !state.stopped {
-                    state = worker.cv.wait(state).unwrap();
-                }
-                let Some(delivery) = state.queue.pop_front() else {
-                    return;
+        // Named: unnamed threads inherit the creating thread's name (`ring-hosts`).
+        std::thread::Builder::new()
+            .name("broker-proxy".into())
+            .spawn(move || loop {
+                let delivery = {
+                    let mut state = worker.state.lock().unwrap();
+                    while state.queue.is_empty() && !state.stopped {
+                        state = worker.cv.wait(state).unwrap();
+                    }
+                    let Some(delivery) = state.queue.pop_front() else {
+                        return;
+                    };
+                    delivery
                 };
-                delivery
-            };
-            match delivery {
-                Delivery::Data(bytes) => {
-                    let live = sink.data(&bytes);
-                    worker.bytes.fetch_sub(bytes.len(), Ordering::AcqRel);
-                    if !live {
-                        let mut state = worker.state.lock().unwrap();
-                        state.stopped = true;
-                        worker.clear(&mut state);
+                match delivery {
+                    Delivery::Data(bytes) => {
+                        let live = sink.data(&bytes);
+                        worker.bytes.fetch_sub(bytes.len(), Ordering::AcqRel);
+                        if !live {
+                            let mut state = worker.state.lock().unwrap();
+                            state.stopped = true;
+                            worker.clear(&mut state);
+                            return;
+                        }
+                    }
+                    Delivery::Reset => sink.generation_reset(),
+                    Delivery::Exit(code, bytes) => sink.exit(code, bytes),
+                    Delivery::Size(cols, rows) => sink.size(cols, rows),
+                    Delivery::Resync => {
+                        sink.resync_required();
                         return;
                     }
                 }
-                Delivery::Reset => sink.generation_reset(),
-                Delivery::Exit(code, bytes) => sink.exit(code, bytes),
-                Delivery::Size(cols, rows) => sink.size(cols, rows),
-                Delivery::Resync => {
-                    sink.resync_required();
-                    return;
-                }
-            }
-        });
+            })
+            .expect("start broker proxy sink");
         Arc::new(Self { queue })
     }
     fn control(&self, delivery: Delivery) {
@@ -2464,60 +2468,66 @@ mod native_transport {
         let session = broker.session(out.clone());
         let write_session = session.clone();
         let write_out = out.clone();
-        let write_worker = std::thread::spawn(move || {
-            let _ = write_out.write_to(&mut writer);
-            let _ = writer.shutdown(std::net::Shutdown::Both);
-            write_session.disconnect();
-        });
+        let write_worker = std::thread::Builder::new()
+            .name("broker-write".into())
+            .spawn(move || {
+                let _ = write_out.write_to(&mut writer);
+                let _ = writer.shutdown(std::net::Shutdown::Both);
+                write_session.disconnect();
+            })
+            .expect("start broker stream writer");
         let assembly = broker.assembly.clone();
         let finished = Arc::new(AtomicBool::new(false));
         let done = finished.clone();
-        let read_worker = std::thread::spawn(move || {
-            let greeted = match broker_ipc::read_limited(
-                &mut FrameReader::hello(&mut stream),
-                &assembly,
-                4096,
-            ) {
-                Ok(hello @ ClientMessage::Hello { .. }) => session.receive(hello).is_ok(),
-                _ => false,
-            };
-            if !greeted {
-                session.disconnect();
-                let _ = stream.shutdown(std::net::Shutdown::Both);
-                done.store(true, Ordering::Release);
-                return;
-            }
-            while !session.stopped.load(Ordering::Acquire) {
-                match broker_ipc::read(&mut FrameReader::frame(&mut stream), &assembly) {
-                    Ok(message) => {
-                        if session.receive(message).is_err() {
+        let read_worker = std::thread::Builder::new()
+            .name("broker-read".into())
+            .spawn(move || {
+                let greeted = match broker_ipc::read_limited(
+                    &mut FrameReader::hello(&mut stream),
+                    &assembly,
+                    4096,
+                ) {
+                    Ok(hello @ ClientMessage::Hello { .. }) => session.receive(hello).is_ok(),
+                    _ => false,
+                };
+                if !greeted {
+                    session.disconnect();
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                    done.store(true, Ordering::Release);
+                    return;
+                }
+                while !session.stopped.load(Ordering::Acquire) {
+                    match broker_ipc::read(&mut FrameReader::frame(&mut stream), &assembly) {
+                        Ok(message) => {
+                            if session.receive(message).is_err() {
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            if let Some(busy) = error
+                                .get_ref()
+                                .and_then(|e| e.downcast_ref::<broker_ipc::AssemblyBusy>())
+                            {
+                                if busy.request_id != 0 && session.greeted.load(Ordering::Acquire) {
+                                    session.emit(
+                                        &Event::Reply {
+                                            request_id: busy.request_id,
+                                            result: Err(HostError::busy()),
+                                        },
+                                        false,
+                                    );
+                                    continue;
+                                }
+                            }
                             break;
                         }
                     }
-                    Err(error) => {
-                        if let Some(busy) = error
-                            .get_ref()
-                            .and_then(|e| e.downcast_ref::<broker_ipc::AssemblyBusy>())
-                        {
-                            if busy.request_id != 0 && session.greeted.load(Ordering::Acquire) {
-                                session.emit(
-                                    &Event::Reply {
-                                        request_id: busy.request_id,
-                                        result: Err(HostError::busy()),
-                                    },
-                                    false,
-                                );
-                                continue;
-                            }
-                        }
-                        break;
-                    }
                 }
-            }
-            session.disconnect();
-            let _ = stream.shutdown(std::net::Shutdown::Both);
-            done.store(true, Ordering::Release);
-        });
+                session.disconnect();
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                done.store(true, Ordering::Release);
+            })
+            .expect("start broker stream reader");
         let workers = vec![write_worker, read_worker];
         Ok(Connection {
             stream: shutdown,
@@ -2534,30 +2544,33 @@ mod native_transport {
             let stop = Arc::new(AtomicBool::new(false));
             let done = stop.clone();
             let owner = broker.clone();
-            let thread = std::thread::spawn(move || {
-                let mut streams = Vec::new();
-                while !done.load(Ordering::Acquire) {
-                    streams.retain(|connection: &Connection| {
-                        !connection.finished.load(Ordering::Acquire)
-                    });
-                    if let Ok(stream) = listener.accept() {
-                        if streams.len() < 32 {
-                            if let Ok(stream) = serve_stream(&owner, stream) {
-                                streams.push(stream);
+            let thread = std::thread::Builder::new()
+                .name("ring-broker".into())
+                .spawn(move || {
+                    let mut streams = Vec::new();
+                    while !done.load(Ordering::Acquire) {
+                        streams.retain(|connection: &Connection| {
+                            !connection.finished.load(Ordering::Acquire)
+                        });
+                        if let Ok(stream) = listener.accept() {
+                            if streams.len() < 32 {
+                                if let Ok(stream) = serve_stream(&owner, stream) {
+                                    streams.push(stream);
+                                }
                             }
                         }
+                        owner.tick();
+                        std::thread::sleep(Duration::from_millis(100));
                     }
-                    owner.tick();
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                owner.stop();
-                // Cancel every stream before joining any worker. No handler locks held.
-                for connection in &streams {
-                    connection.out.stop();
-                    let _ = connection.stream.shutdown(std::net::Shutdown::Both);
-                }
-                drop(streams);
-            });
+                    owner.stop();
+                    // Cancel every stream before joining any worker. No handler locks held.
+                    for connection in &streams {
+                        connection.out.stop();
+                        let _ = connection.stream.shutdown(std::net::Shutdown::Both);
+                    }
+                    drop(streams);
+                })
+                .expect("start Ring broker server");
             Ok(Self {
                 broker,
                 stop,
@@ -2633,41 +2646,47 @@ mod native_transport {
             *self.out.lock().unwrap() = Some(out.clone());
             let client = self.clone();
             let write_out = out.clone();
-            let write_worker = std::thread::spawn(move || {
-                let _ = write_out.write_to(&mut writer);
-                let _ = writer.shutdown(std::net::Shutdown::Both);
-            });
+            let write_worker = std::thread::Builder::new()
+                .name("broker-cl-write".into())
+                .spawn(move || {
+                    let _ = write_out.write_to(&mut writer);
+                    let _ = writer.shutdown(std::net::Shutdown::Both);
+                })
+                .expect("start broker client writer");
             let finished = Arc::new(AtomicBool::new(false));
             let done = finished.clone();
-            let read_worker = std::thread::spawn(move || {
-                let greeted = match broker_ipc::read_limited(
-                    &mut FrameReader::hello(&mut stream),
-                    &assembly,
-                    4096,
-                ) {
-                    Ok(welcome @ Event::Welcome { .. }) => client.receive(welcome).is_ok(),
-                    _ => false,
-                };
-                if !greeted {
+            let read_worker = std::thread::Builder::new()
+                .name("broker-cl-read".into())
+                .spawn(move || {
+                    let greeted = match broker_ipc::read_limited(
+                        &mut FrameReader::hello(&mut stream),
+                        &assembly,
+                        4096,
+                    ) {
+                        Ok(welcome @ Event::Welcome { .. }) => client.receive(welcome).is_ok(),
+                        _ => false,
+                    };
+                    if !greeted {
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        client.disconnected();
+                        done.store(true, Ordering::Release);
+                        return;
+                    }
+                    while !client.stopped.load(Ordering::Acquire) {
+                        let Ok(event) =
+                            broker_ipc::read(&mut FrameReader::frame(&mut stream), &assembly)
+                        else {
+                            break;
+                        };
+                        if client.receive(event).is_err() {
+                            break;
+                        }
+                    }
                     let _ = stream.shutdown(std::net::Shutdown::Both);
                     client.disconnected();
                     done.store(true, Ordering::Release);
-                    return;
-                }
-                while !client.stopped.load(Ordering::Acquire) {
-                    let Ok(event) =
-                        broker_ipc::read(&mut FrameReader::frame(&mut stream), &assembly)
-                    else {
-                        break;
-                    };
-                    if client.receive(event).is_err() {
-                        break;
-                    }
-                }
-                let _ = stream.shutdown(std::net::Shutdown::Both);
-                client.disconnected();
-                done.store(true, Ordering::Release);
-            });
+                })
+                .expect("start broker client reader");
             let workers = vec![write_worker, read_worker];
             let connection = Connection {
                 stream: shutdown,

@@ -844,6 +844,9 @@ struct Live {
     owner: Option<std::fs::File>,
     /// Another instance holds the owner lock: this one shows the state from disk.
     other_window: bool,
+    /// This instance has just won the owner lock and is reading the store: no Connector
+    /// starts from the membership held until that read is applied.
+    takeover_read: bool,
     link: Option<LinkState>,
     /// The Connector's last report per farewell, by old Relay.
     farewells: BTreeMap<String, FarewellState>,
@@ -909,6 +912,11 @@ pub struct DesktopRing {
     /// Test hook: pauses a fresh election reload after the store read, outside Live.
     #[cfg(test)]
     after_owner_load: Mutex<Option<Box<dyn Fn() + Send>>>,
+    /// Completed routing-worker timeouts (maintenance passes) and reconcile periods.
+    #[cfg(test)]
+    routing_ticks: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    reconcile_periods: std::sync::atomic::AtomicU64,
     /// Test hook: runs between a commit and the adoption of its result.
     #[cfg(test)]
     after_commit: Mutex<Option<Box<dyn Fn() + Send>>>,
@@ -1105,6 +1113,10 @@ impl DesktopRing {
             #[cfg(test)]
             after_owner_load: Mutex::new(None),
             #[cfg(test)]
+            routing_ticks: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            reconcile_periods: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
             after_commit: Mutex::new(None),
             #[cfg(test)]
             before_held: Mutex::new(None),
@@ -1148,6 +1160,8 @@ impl DesktopRing {
                     if let Some(manager) = manager {
                         let generation = r.lock().routing.as_ref().map(|owner| owner.generation);
                         r.maintain_host_broker(&manager, generation);
+                        #[cfg(test)]
+                        r.routing_ticks.fetch_add(1, Ordering::SeqCst);
                     }
                 }
             })
@@ -1155,7 +1169,7 @@ impl DesktopRing {
         // Format-1 or removed state is set aside before anything is adopted.
         ring.set_aside_stale();
         let mut seen = ring.store.signature();
-        ring.reload();
+        let mut failed = !ring.reload();
         let weak = Arc::downgrade(&ring);
         let every = ring.cfg.owner_retry;
         let _ = std::thread::Builder::new()
@@ -1171,12 +1185,27 @@ impl DesktopRing {
                     return;
                 }
                 let now = r.store.signature();
-                if now != seen || other {
+                // A failed reconciliation (the store could not be read) is retried every
+                // period, whether or not the fingerprint changed.
+                if now != seen || failed {
                     seen = now;
-                    r.reload();
+                    failed = !r.reload();
                     r.emit();
+                } else if other {
+                    // A window that does not own the connection retries the owner lock
+                    // every period, so it takes over when the owner goes away; on winning,
+                    // `ensure_connector` re-reads the store itself. An unchanged store is
+                    // not loaded again: that reads and verifies the whole Roster chain
+                    // (#130). A changed one is reloaded above, with its quarantine and
+                    // permission checks.
+                    r.ensure_connector();
+                    if !r.lock().other_window {
+                        r.emit();
+                    }
                 }
                 r.quota_tick();
+                #[cfg(test)]
+                r.reconcile_periods.fetch_add(1, Ordering::SeqCst);
             });
         ring
     }
@@ -1438,23 +1467,27 @@ impl DesktopRing {
 
     /// Re-reads the state from disk and adopts it (under the commit lock, fenced), then
     /// tries to run the Connector.
-    pub(super) fn reload(&self) {
-        {
+    /// Returns whether the store could be read.
+    pub(super) fn reload(&self) -> bool {
+        let read = {
             let _c = self.lock_commit();
             match self.tx(|cur, _| Ok((None, cur))) {
                 Ok(Some(s)) => {
                     self.adopt(s);
+                    true
                 }
                 // Another instance left the Ring (a local Leave): drop the one held here.
                 Ok(None) => {
                     if self.lock().state.is_some() {
                         self.drop_live_membership();
                     }
+                    true
                 }
-                Err(_) => {}
+                Err(_) => false,
             }
-        }
+        };
         self.ensure_connector();
+        read
     }
 
     /// After a local Leave: the Ring held in memory is dropped and its Connector retired,
@@ -1636,7 +1669,7 @@ impl DesktopRing {
     fn ensure_connector(&self) {
         let (fresh, revision) = {
             let mut l = self.lock();
-            if l.connector.is_some() || l.quitting {
+            if l.connector.is_some() || l.quitting || l.takeover_read {
                 return;
             }
             let revision = l.state_revision;
@@ -1648,6 +1681,7 @@ impl DesktopRing {
                     Ok(Ok(f)) => {
                         l.owner = Some(f);
                         l.other_window = false;
+                        l.takeover_read = true;
                         (true, revision)
                     }
                     Ok(Err(std::fs::TryLockError::WouldBlock)) => {
@@ -1664,29 +1698,37 @@ impl DesktopRing {
             }
         };
         if fresh {
-            let loaded = self.store.load();
+            // Read through `tx`, so a moved-aside or unreadable store reaches the view and
+            // a readable one clears an earlier problem.
+            let loaded = self.tx(|cur, _| Ok((None, cur)));
             #[cfg(test)]
             if let Some(hook) = self.after_owner_load.lock().unwrap().as_ref() {
                 hook();
             }
             let mut l = self.lock();
-            // A public owner admission can read outside `commit`. Install only while
-            // the exact adoption/departure state we elected for is still current. Even
-            // a missing/error result must not erase an intervening accepted membership.
-            if l.quitting || l.connector.is_some() || l.state_revision != revision {
+            l.takeover_read = false;
+            if l.quitting || l.connector.is_some() {
                 return;
             }
-            l.state_revision += 1;
-            match loaded {
-                Ok((state, _)) => l.state = state,
-                Err(error) => {
-                    l.problem = Some(("unreadable".into(), error));
-                    l.state = None;
-                    self.queue_routing();
-                    return;
+            // A public owner admission can read outside `commit`. Install only while
+            // the exact adoption/departure state we elected for is still current. Even
+            // a missing/error result must not erase an intervening accepted membership:
+            // then the Connector starts below from that membership (its own
+            // `ensure_connector` was held back while this read ran).
+            if l.state_revision == revision {
+                l.state_revision += 1;
+                match loaded {
+                    Ok(state) => l.state = state,
+                    Err(error) => {
+                        l.problem = Some(("unreadable".into(), error));
+                        l.state = None;
+                        self.queue_routing();
+                        return;
+                    }
                 }
+                self.queue_routing();
             }
-            self.queue_routing();
+            drop(l);
         }
         let mut l = self.lock();
         if l.connector.is_some() || l.quitting {
@@ -2174,6 +2216,26 @@ impl DesktopRing {
             .as_ref()
             .and_then(|b| b.server.as_ref())
             .is_some_and(|s| s.broker.administration.lock().unwrap().take_focus_request())
+    }
+
+    /// Completed routing-worker maintenance passes (one per 100 ms timeout).
+    #[cfg(test)]
+    pub(super) fn test_routing_ticks(&self) -> u64 {
+        self.routing_ticks.load(Ordering::SeqCst)
+    }
+
+    /// The bound broker Server's administration state, once this owner has one.
+    #[cfg(all(test, unix))]
+    pub(super) fn test_administration(
+        &self,
+    ) -> Option<Arc<Mutex<super::administration::Administration>>> {
+        self.host_broker
+            .lock()
+            .unwrap()
+            .as_ref()?
+            .server
+            .as_ref()
+            .map(|s| s.broker.administration.clone())
     }
 
     /// Owner-local backend controller access. This is not native-window attestation;
@@ -4962,6 +5024,225 @@ mod tests {
         a.quit();
         wait_view(&b, "b took over", connected);
         b.quit();
+    }
+
+    /// Waits until the observer was handed a view that satisfies `pred`.
+    fn wait_observed(views: &Views, what: &str, pred: impl Fn(&RingView) -> bool) {
+        let deadline = Instant::now() + WAIT;
+        let mut last = views.last.lock().unwrap();
+        while !last.as_ref().is_some_and(&pred) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "timed out waiting for {what}: {:?}", *last);
+            last = views.cv.wait_timeout(last, left).unwrap().0;
+        }
+    }
+
+    fn periods(r: &DesktopRing) -> u64 {
+        r.reconcile_periods.load(Ordering::SeqCst)
+    }
+
+    fn manager() -> Arc<crate::Manager> {
+        Arc::new(crate::Manager::new(crate::manager::tests::test_config(
+            Arc::new(crate::manager::tests::NullObserver),
+        )))
+    }
+
+    /// A window that does not own the connection keeps retrying the owner lock, but an
+    /// unchanged store is not read again (#130): no profile load, so no chain verification,
+    /// across many completed `owner_retry` periods. A Roster change the owner writes still
+    /// reaches it, and it takes over (told through its observer) when the owner quits.
+    #[test]
+    fn a_waiting_instance_reads_the_store_only_when_it_changed() {
+        let (one, two) = (relay(), relay());
+        let t = tempfile::tempdir().unwrap();
+        let c = cfg(t.path(), &one.url());
+        let period = c.owner_retry;
+        let (a, _) = open(c);
+        let rid = a.enable(None, false).unwrap().ring_id.unwrap();
+        wait_view(&a, "a connected", connected);
+        let (b, views) = open(cfg(t.path(), &one.url()));
+        wait_view(&b, "b defers", |v| {
+            v.connection == "other-window" && v.ring_id.as_ref() == Some(&rid)
+        });
+        wait_until("one held", || stored(&t).held_relays.contains(&one.url()));
+        std::thread::sleep(3 * period);
+        let (before, ran) = (b.store.test_profile_loads(), periods(&b));
+        std::thread::sleep(10 * period);
+        assert!(
+            periods(&b) >= ran + 5,
+            "only {} periods ran",
+            periods(&b) - ran
+        );
+        assert_eq!(
+            b.store.test_profile_loads() - before,
+            0,
+            "the waiting window re-read an unchanged store"
+        );
+        assert_eq!(b.view().connection, "other-window");
+        // The owner moves the Relay: version 2 on disk, picked up by the next period.
+        a.set_relay_url(&two.url()).unwrap();
+        let committed = Instant::now();
+        wait_observed(&views, "b adopted the owner's version 2", |v| {
+            v.version == Some(2)
+        });
+        assert!(
+            committed.elapsed() < Duration::from_secs(1),
+            "b took {:?} (period {period:?})",
+            committed.elapsed()
+        );
+        a.quit();
+        wait_observed(&views, "b took over", connected);
+        b.quit();
+    }
+
+    /// A `chmod` changes no content: owner and waiting window still see it and repair the
+    /// modes of `ring.json` and its directory within a few periods.
+    #[cfg(unix)]
+    #[test]
+    fn a_loosened_mode_is_repaired_while_both_windows_are_idle() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = relay();
+        let t = tempfile::tempdir().unwrap();
+        let c = cfg(t.path(), &r.url());
+        let (dir, period) = (c.dir.clone(), c.owner_retry);
+        let (a, _) = open(c);
+        a.enable(None, false).unwrap();
+        wait_view(&a, "a connected", connected);
+        let (b, _) = open(cfg(t.path(), &r.url()));
+        wait_view(&b, "b defers", |v| v.connection == "other-window");
+        std::thread::sleep(3 * period);
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let file = dir.join("ring.json");
+        for (p, loose) in [(&file, 0o644), (&dir, 0o755)] {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(loose)).unwrap();
+            let changed = Instant::now();
+            wait_until("the mode repaired", || mode(p) & 0o077 == 0);
+            assert!(
+                changed.elapsed() < 10 * period + Duration::from_millis(500),
+                "{} took {:?}",
+                p.display(),
+                changed.elapsed()
+            );
+        }
+        a.quit();
+        b.quit();
+    }
+
+    /// The store cannot be read for a while (its lock is not a file): the waiting window
+    /// shows the problem, and once the lock is back it recovers on its own, although
+    /// `ring.json` never changed; it then takes over with the problem cleared.
+    #[test]
+    fn a_waiting_instance_recovers_from_a_failed_read_without_a_store_change() {
+        let r = relay();
+        let t = tempfile::tempdir().unwrap();
+        let c = cfg(t.path(), &r.url());
+        let dir = c.dir.clone();
+        let (a, _) = open(c);
+        a.enable(None, false).unwrap();
+        wait_view(&a, "a connected", connected);
+        let (b, views) = open(cfg(t.path(), &r.url()));
+        wait_view(&b, "b defers", |v| v.connection == "other-window");
+        let lock = dir.join("ring.lock");
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        // Something was committed: both windows look and cannot read.
+        std::fs::write(dir.join("ring.notify"), b"poke").unwrap();
+        wait_view(&b, "b shows the problem", |v| v.problem.is_some());
+        let json = std::fs::read(dir.join("ring.json")).unwrap();
+        std::fs::remove_dir(&lock).unwrap();
+        wait_observed(&views, "b recovered", |v| {
+            v.problem.is_none() && v.connection == "other-window" && v.enabled
+        });
+        assert_eq!(std::fs::read(dir.join("ring.json")).unwrap(), json);
+        a.quit();
+        wait_observed(&views, "b took over", |v| {
+            connected(v) && v.problem.is_none()
+        });
+        b.quit();
+    }
+
+    /// A waiting window wins the owner lock while its routing worker keeps ticking: no
+    /// Connector starts from the membership it held until the takeover's own store read is
+    /// applied. If the old owner left the Ring just before it quit, none starts at all.
+    fn takeover_waits_for_its_read(leave: bool) {
+        let r = relay();
+        let t = tempfile::tempdir().unwrap();
+        let (a, _) = open(cfg(t.path(), &r.url()));
+        a.enable(None, false).unwrap();
+        wait_view(&a, "a connected", connected);
+        let mut c = cfg(t.path(), &r.url());
+        // The reconciler stays out of it: only this test's thread and the routing worker
+        // try the lock.
+        c.owner_retry = Duration::from_secs(60);
+        let (b, _) = open(c);
+        let m = manager();
+        b.attach_manager(&m).unwrap();
+        wait_view(&b, "b defers", |v| {
+            v.connection == "other-window" && v.enabled
+        });
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let release_rx = Mutex::new(release_rx);
+        *b.after_owner_load.lock().unwrap() = Some(Box::new(move || {
+            if std::thread::current().name() == Some("takeover-test") {
+                entered_tx.send(()).unwrap();
+                let _ = release_rx.lock().unwrap().recv_timeout(WAIT);
+            }
+        }));
+        if leave {
+            a.store
+                .set_aside(super::super::store::AsideReason::SelfRemoved, |_| Ok(()))
+                .unwrap();
+            a.forget_membership();
+        }
+        let taker = {
+            let b = b.clone();
+            std::thread::Builder::new()
+                .name("takeover-test".into())
+                .spawn(move || {
+                    let deadline = Instant::now() + WAIT;
+                    while b.lock().owner.is_none() && Instant::now() < deadline {
+                        b.ensure_connector();
+                    }
+                })
+                .unwrap()
+        };
+        a.quit();
+        entered_rx
+            .recv_timeout(WAIT)
+            .expect("the test thread won the owner lock");
+        let ticks = b.test_routing_ticks();
+        wait_until("five routing ticks during the read", || {
+            b.test_routing_ticks() >= ticks + 5
+        });
+        assert!(
+            b.lock().connector.is_none(),
+            "a Connector started from the held membership during the takeover read"
+        );
+        release_tx.send(()).unwrap();
+        taker.join().unwrap();
+        if leave {
+            let ticks = b.test_routing_ticks();
+            wait_until("five more routing ticks", || {
+                b.test_routing_ticks() >= ticks + 5
+            });
+            assert!(b.lock().connector.is_none(), "a Connector for a Ring left");
+            assert!(b.chain().is_none());
+        } else {
+            wait_view(&b, "b connected after its read", connected);
+        }
+        b.quit();
+        m.shutdown();
+    }
+
+    #[test]
+    fn takeover_starts_no_connector_before_its_read() {
+        takeover_waits_for_its_read(false);
+    }
+
+    #[test]
+    fn takeover_after_a_leave_starts_no_connector() {
+        takeover_waits_for_its_read(true);
     }
 
     #[test]

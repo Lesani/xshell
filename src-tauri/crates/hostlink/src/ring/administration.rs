@@ -242,11 +242,20 @@ impl Administration {
     pub fn take_focus_request(&mut self) -> bool {
         std::mem::take(&mut self.focus_requested)
     }
+    /// An operation waiting for [`take_pending`](Self::take_pending): not yet dispatched and
+    /// still within both of its deadlines.
+    fn claimable(op: &Operation) -> bool {
+        !op.dispatched && Instant::now() < op.until && now() < op.expires_at
+    }
+    /// Whether [`take_pending`](Self::take_pending) would return work. Marks nothing.
+    pub(super) fn has_pending(&self) -> bool {
+        self.operations.values().any(Self::claimable)
+    }
     pub(super) fn take_pending(&mut self) -> Option<Dispatch> {
         let (&(client, operation), op) = self
             .operations
             .iter_mut()
-            .find(|(_, op)| !op.dispatched && Instant::now() < op.until && now() < op.expires_at)?;
+            .find(|(_, op)| Self::claimable(op))?;
         op.dispatched = true;
         Some(Dispatch {
             client,
@@ -429,7 +438,15 @@ pub(super) fn dispatch_pending(
 ) {
     use super::adoption::JoinStatus as J;
     use std::sync::atomic::Ordering;
-    // Pending startup metadata is denial, not a descriptor or signing identity.
+    // The routing worker calls this on every 100 ms tick. Loading the profile reads,
+    // parses and verifies the whole Roster chain, so it waits until there is work (#130).
+    // The quarantine of an invalid profile and the repair of broad Unix permissions that
+    // the load also performs stay with the reconciler's own loads (`ring-reconcile`).
+    if !administration.lock().unwrap().has_pending() {
+        return;
+    }
+    // Pending startup metadata is denial, not a descriptor or signing identity. A failed
+    // load claims nothing: the work stays pending for a later tick.
     let Some(profile) = ring
         .store
         .load_profile()
@@ -1023,5 +1040,203 @@ mod tests {
             serde_json::json!({"action":"request-owner-focus", "gui":true})
         )
         .is_err());
+    }
+}
+
+/// The routing worker's 100 ms tick and `dispatch_pending` (#130): no profile load while
+/// nothing is pending; pending work is loaded, dispatched, and never lost to a failed load.
+#[cfg(all(test, unix))]
+mod dispatch_tests {
+    use super::*;
+    use crate::ring::{DesktopRing, DesktopRingConfig, RingObserver, RingView};
+    use std::sync::{Arc, Mutex};
+    use xshell_protocol::ring::companion::CompanionProfile;
+    use xshell_protocol::ring::pairing::adoption::PublicIdentity;
+
+    const TICK: Duration = Duration::from_millis(100);
+    const WAIT: Duration = Duration::from_secs(5);
+
+    struct Quiet;
+    impl RingObserver for Quiet {
+        fn changed(&self, _: &RingView) {}
+    }
+
+    struct Owner {
+        ring: Arc<DesktopRing>,
+        manager: Arc<crate::Manager>,
+        administration: Arc<Mutex<Administration>>,
+        dir: tempfile::TempDir,
+    }
+    impl Drop for Owner {
+        fn drop(&mut self) {
+            self.ring.quit();
+            self.manager.shutdown();
+        }
+    }
+    impl Owner {
+        /// An elected owner with its Manager attached and its broker Server bound, so the
+        /// routing worker ticks `dispatch_pending` every 100 ms.
+        fn start() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = DesktopRingConfig::new(dir.path().join("ring"), "desk".into());
+            // Nothing listens there; the Relay plays no part here.
+            cfg.default_relay_url = "ws://127.0.0.1:9".into();
+            let ring = DesktopRing::open(cfg, Arc::new(Quiet));
+            let manager = Arc::new(crate::Manager::new(crate::manager::tests::test_config(
+                Arc::new(crate::manager::tests::NullObserver),
+            )));
+            ring.enable(None, false).unwrap();
+            ring.attach_manager(&manager).unwrap();
+            let deadline = Instant::now() + WAIT;
+            let administration = loop {
+                if let Some(a) = ring
+                    .test_administration()
+                    .filter(|_| ring.pairing_ipc_owner())
+                {
+                    break a;
+                }
+                assert!(Instant::now() < deadline, "owner never bound its broker");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            // Let start-up work (projection, first maintenance passes) settle.
+            std::thread::sleep(3 * TICK);
+            Self {
+                ring,
+                manager,
+                administration,
+                dir,
+            }
+        }
+        fn loads(&self) -> u64 {
+            self.ring.store.test_profile_loads()
+        }
+        /// Associates this Desktop with a counterpart that is not running, so a dispatch
+        /// claims the work and its origin thread waits for readiness until cancelled.
+        fn retain_companion(&self) {
+            let store_dir = self.ring.store.dir().canonicalize().unwrap();
+            let daemon = xshell_protocol::ring::DeviceKeys::generate().unwrap();
+            let endpoint = self.dir.path().join("no-counterpart.sock");
+            self.ring
+                .store
+                .transact_profile(|stored, _| {
+                    let mut stored = stored.unwrap();
+                    stored.companion = Some(CompanionProfile::for_stores(
+                        store_dir.to_str().unwrap().into(),
+                        self.dir.path().join("daemon").to_str().unwrap().into(),
+                        PublicIdentity {
+                            name: "desk computer".into(),
+                            sign_key: stored.keys.sign_key(),
+                            noise_key: stored.keys.noise_key(),
+                        },
+                        PublicIdentity {
+                            name: "desk daemon".into(),
+                            sign_key: daemon.sign_key(),
+                            noise_key: daemon.noise_key(),
+                        },
+                        endpoint.to_str().unwrap().into(),
+                    ));
+                    Ok((Some(stored), ()))
+                })
+                .unwrap();
+        }
+        fn offer(&self) -> (Uuid, Uuid) {
+            let (client, operation) = (Uuid::new_v4(), Uuid::new_v4());
+            let expires_at = now() + 60;
+            let status = self
+                .administration
+                .lock()
+                .unwrap()
+                .test_request(
+                    client,
+                    AdministrationRequest::Start {
+                        operation,
+                        expires_at,
+                        offer: crate::ring::adoption::JoinOfferInput {
+                            operation: xshell_protocol::ring::b64::encode(&[1; 32]),
+                            code: xshell_protocol::ring::device_code::DeviceCode::from_bytes(
+                                [2; 12],
+                            ),
+                            relay_url: "ws://127.0.0.1:9".into(),
+                            expires_at,
+                        },
+                        monotonic_expires_at_ns: 600_000_000_000,
+                    },
+                )
+                .unwrap();
+            assert_eq!(status, AdministrationStatus::ComputerPending);
+            (client, operation)
+        }
+        fn pending(&self) -> bool {
+            self.administration.lock().unwrap().has_pending()
+        }
+        fn wait(&self, what: &str, f: impl Fn(&Self) -> bool) {
+            let deadline = Instant::now() + WAIT;
+            while !f(self) {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    #[test]
+    fn idle_owner_ticks_load_no_profile_while_nothing_is_pending() {
+        let owner = Owner::start();
+        owner.retain_companion();
+        std::thread::sleep(2 * TICK);
+        let (before, ticks) = (owner.loads(), owner.ring.test_routing_ticks());
+        // Ten real routing ticks with nothing pending.
+        std::thread::sleep(10 * TICK);
+        assert!(
+            owner.ring.test_routing_ticks() >= ticks + 5,
+            "only {} routing ticks ran",
+            owner.ring.test_routing_ticks() - ticks
+        );
+        assert_eq!(
+            owner.loads() - before,
+            0,
+            "the idle routing tick loaded the profile"
+        );
+    }
+
+    #[test]
+    fn pending_offer_is_loaded_and_dispatched_on_a_tick() {
+        let owner = Owner::start();
+        owner.retain_companion();
+        let before = owner.loads();
+        let (client, operation) = owner.offer();
+        assert!(owner.pending());
+        owner.wait("the tick to claim the offer", |o| !o.pending());
+        assert!(owner.loads() > before, "dispatch claimed without a load");
+        // Dropping the operation cancels its origin thread.
+        owner
+            .administration
+            .lock()
+            .unwrap()
+            .test_request(client, AdministrationRequest::Cancel { operation })
+            .unwrap();
+    }
+
+    #[test]
+    fn pending_offer_survives_a_failed_profile_load() {
+        let owner = Owner::start();
+        owner.retain_companion();
+        // A directory where the profile lock file belongs: every profile load fails.
+        let lock = owner.ring.store.dir().join("ring.lock");
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        let before = owner.loads();
+        let (client, operation) = owner.offer();
+        owner.wait("a tick to try the load", |o| o.loads() >= before + 3);
+        assert!(owner.pending(), "a failed load claimed the pending work");
+        std::fs::remove_dir(&lock).unwrap();
+        owner.wait("the tick to claim the offer after the load recovers", |o| {
+            !o.pending()
+        });
+        owner
+            .administration
+            .lock()
+            .unwrap()
+            .test_request(client, AdministrationRequest::Cancel { operation })
+            .unwrap();
     }
 }

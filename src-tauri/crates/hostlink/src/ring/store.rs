@@ -600,6 +600,20 @@ pub struct Store {
     dir: PathBuf,
     /// Serializes this process's transactions (the file lock covers other processes).
     tx: Mutex<()>,
+    /// Profile transactions (each one reads and verifies `ring.json`), counted for tests.
+    #[cfg(test)]
+    profile_loads: AtomicU64,
+}
+
+/// [`Store::signature`]: equal while nothing about the state on disk changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreSignature {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    note: Vec<u8>,
+    /// `ring.json`'s inode, ctime (s, ns), mode, uid, gid; its directory's mode, uid, gid.
+    #[cfg(unix)]
+    unix: (Option<[u64; 6]>, Option<[u64; 3]>),
 }
 
 /// What loading found besides the state.
@@ -614,7 +628,15 @@ impl Store {
         Store {
             dir,
             tx: Mutex::new(()),
+            #[cfg(test)]
+            profile_loads: AtomicU64::new(0),
         }
+    }
+
+    /// How many profile transactions this Store has run.
+    #[cfg(test)]
+    pub(crate) fn test_profile_loads(&self) -> u64 {
+        self.profile_loads.load(Ordering::SeqCst)
     }
 
     pub fn dir(&self) -> &Path {
@@ -698,6 +720,8 @@ impl Store {
         f: impl FnOnce(Option<ProfileState>, &Loaded) -> Result<(Option<ProfileState>, R), String>,
     ) -> (Result<R, String>, Option<Loaded>) {
         let _g = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        self.profile_loads.fetch_add(1, Ordering::SeqCst);
         if let Err(e) = ensure_private_dir(&self.dir) {
             return (Err(e.to_string()), None);
         }
@@ -880,15 +904,38 @@ impl Store {
     }
 
     /// A cheap fingerprint of the state on disk: `ring.json`'s mtime and size and the last
-    /// commit notification. It changes with every commit, from any instance.
-    pub fn signature(&self) -> (Option<std::time::SystemTime>, u64, Vec<u8>) {
+    /// commit notification, which change with every commit from any instance. On Unix also
+    /// the file's inode and change time and the mode and owner of the file and of its
+    /// directory, so a replacement or a `chmod`/`chown` (which a load repairs or refuses)
+    /// is seen too.
+    pub fn signature(&self) -> StoreSignature {
         let m = fs::symlink_metadata(self.file()).ok();
         let note = fs::read(self.dir.join("ring.notify")).unwrap_or_default();
-        (
-            m.as_ref().and_then(|m| m.modified().ok()),
-            m.map(|m| m.len()).unwrap_or(0),
+        #[cfg(unix)]
+        let unix = {
+            use std::os::unix::fs::MetadataExt;
+            let file = m.as_ref().map(|m| {
+                [
+                    m.ino(),
+                    m.ctime() as u64,
+                    m.ctime_nsec() as u64,
+                    m.mode() as u64,
+                    m.uid() as u64,
+                    m.gid() as u64,
+                ]
+            });
+            let dir = fs::symlink_metadata(&self.dir)
+                .ok()
+                .map(|d| [d.mode() as u64, d.uid() as u64, d.gid() as u64]);
+            (file, dir)
+        };
+        StoreSignature {
+            modified: m.as_ref().and_then(|m| m.modified().ok()),
+            len: m.map(|m| m.len()).unwrap_or(0),
             note,
-        )
+            #[cfg(unix)]
+            unix,
+        }
     }
 
     /// The state on disk, read under the locks.
