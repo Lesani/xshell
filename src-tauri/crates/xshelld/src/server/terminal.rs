@@ -22,7 +22,8 @@ use uuid::Uuid;
 use xshell_core::agent_status::{AgentStatus, HookAgent, TerminalHooks, Tracker};
 use xshell_core::launch::{relaunch_spec, LaunchSpec, RelaunchChange};
 use xshell_core::prompt::{
-    composer_at, composer_images, composer_text_at, extract, screen_tail, ScreenModel,
+    composer_empty_on, composer_images_on, composer_on, composer_text_on, extract, screen_tail,
+    ScreenModel,
 };
 use xshell_core::terminal::replay::ReplayBuffer;
 use xshell_core::terminal::state::{Leader, PersistedTerminal, ProcIdentity};
@@ -199,7 +200,7 @@ pub(crate) struct Look {
     /// output was read that the screen has not taken yet. Output elsewhere on the screen
     /// (a spinner) does not count.
     pub quiet_since: Option<Instant>,
-    /// What is typed in the agent's chat composer ([`composer_text_at`]), when the screen
+    /// What is typed in the agent's chat composer ([`composer_text_on`]), when the screen
     /// shows it.
     pub input: Option<String>,
     /// The reply revision the composer was read at (`Terminal::reply_rev`).
@@ -1162,6 +1163,10 @@ pub(crate) struct Terminal {
     prompt_epoch: AtomicU64,
     /// Output read from the PTY that the screen has not taken yet.
     unfed: AtomicU64,
+    /// The screen model holds back the start of a character the last read ended inside of
+    /// (`ScreenModel::pending`): the screen is not current until the next read, counted as
+    /// unfed ([`LiveTerminal::all_fed`]). At EOF it stays so: the Terminal has ended.
+    held: AtomicBool,
     /// Windows: the kill-on-close Job Object the process runs in, with everything it
     /// starts. Closing it (the Terminal and its escalation dropped) ends them all.
     #[cfg(windows)]
@@ -1575,6 +1580,7 @@ pub(crate) fn spawn_with(
         write_fence: RwLock::new(()),
         prompt_epoch: AtomicU64::new(0),
         unfed: AtomicU64::new(0),
+        held: AtomicBool::new(false),
         #[cfg(windows)]
         job: Some(job),
     });
@@ -1777,6 +1783,7 @@ impl Terminal {
             return;
         };
         s.model.feed(bytes);
+        self.held.store(s.model.pending(), Ordering::SeqCst);
         self.screen_rev.fetch_add(1, Ordering::SeqCst);
         self.fed_at
             .store(stamp_of(Instant::now()), Ordering::SeqCst);
@@ -1833,15 +1840,14 @@ impl Terminal {
 
     /// Read what a reply's readiness and composer depend on from `s` (its `rows`): when it
     /// changed since the last reading, the reply revision moves on, changed `at` (a
-    /// [`stamp_of`]). The revision and the composer input ([`composer_text_at`]). Under
+    /// [`stamp_of`]). The revision and the composer input ([`composer_text_on`]). Under
     /// `screen`.
     fn sync_reply_key(&self, s: &Screen, rows: &[String], at: u64) -> (u64, Option<String>) {
         use std::hash::{Hash, Hasher};
-        let caret = s.model.caret_past_blank();
-        let input = composer_text_at(s.agent, rows, &s.model.rows_plain(), caret);
+        let input = composer_text_on(s.agent, &s.model);
         let mut h = std::collections::hash_map::DefaultHasher::new();
         input.hash(&mut h);
-        composer_at(s.agent, rows, caret).hash(&mut h);
+        composer_on(s.agent, &s.model).hash(&mut h);
         s.model.bracketed_paste().hash(&mut h);
         extract(s.agent, rows).map(|f| f.fingerprint).hash(&mut h);
         // Never 0: the first reading always counts as a change.
@@ -2017,7 +2023,7 @@ impl Terminal {
         if extract(s.agent, &rows).is_some() {
             return Err(SUBMIT_NEEDS_YOU.into());
         }
-        if !s.model.bracketed_paste() || !composer_at(s.agent, &rows, s.model.caret_past_blank()) {
+        if !s.model.bracketed_paste() || !composer_on(s.agent, &s.model) {
             return Err(NOT_YET.into());
         }
         Ok(())
@@ -2053,7 +2059,7 @@ impl Terminal {
         if extract(s.agent, &rows).is_some() {
             return Err(SUBMIT_NEEDS_YOU.into());
         }
-        match composer_images(s.agent, &rows) {
+        match composer_images_on(s.agent, &s.model) {
             // An image went away (the composer was cleared or edited): the file's chip
             // cannot be told apart any more.
             Some(n) if n < base => Err(NOT_YET.into()),
@@ -2159,10 +2165,13 @@ impl Terminal {
             }
             stale = waited || mode.is_some_and(|m| !m.allows(step, d.cfg.mode_fresh));
             if !stale && first && step != SubmitStep::Enter {
+                if !Self::composer_empty(&g) {
+                    return Err(NOT_YET.into());
+                }
                 let b = &at.basis;
                 let changed = self.run != b.run
                     || rev != b.rev
-                    || self.unfed.load(Ordering::SeqCst) != 0
+                    || !self.all_fed()
                     || self.written.lock().unwrap().0 != b.written;
                 if changed {
                     return Err(CHANGED.into());
@@ -2191,7 +2200,7 @@ impl Terminal {
         if step == SubmitStep::PasteFile {
             let n = g
                 .as_ref()
-                .and_then(|s| composer_images(s.agent, &s.model.rows()))
+                .and_then(|s| composer_images_on(s.agent, &s.model))
                 .unwrap_or(0);
             images.store(n, Ordering::SeqCst);
         }
@@ -2235,6 +2244,12 @@ impl Terminal {
         Ok(r)
     }
 
+    /// Whether the screen model has taken all output read so far: nothing unfed, no
+    /// character's start held back (`held`).
+    fn all_fed(&self) -> bool {
+        self.unfed.load(Ordering::SeqCst) == 0 && !self.held.load(Ordering::SeqCst)
+    }
+
     /// Whether the agent's answer to the reply's paste has settled, so the frame Enter is
     /// checked on is the one the paste led to: what the reply depends on (the composer, its
     /// input, the bracketed paste mode and any prompt: the reply key, `sync_reply_key`)
@@ -2250,7 +2265,7 @@ impl Terminal {
         let pasted = at.pasted_at.load(Ordering::SeqCst);
         let changed = self.reply_changed_at.load(Ordering::SeqCst);
         let now = stamp_of(Instant::now());
-        self.unfed.load(Ordering::SeqCst) == 0
+        self.all_fed()
             && pasted != 0
             && changed > pasted
             && now.saturating_sub(changed) >= d.cfg.submit_settle_quiet.as_nanos() as u64
@@ -2308,8 +2323,22 @@ impl Terminal {
                 Err(e) if e == SUBMIT_NEEDS_YOU => return Readiness::Never(ReturnReason::NeedsYou),
                 Err(_) => return Readiness::Later(None),
             }
+            if !Self::composer_empty(&g) {
+                return Readiness::Later(None);
+            }
         }
         d.reply_gate.check(self)
+    }
+
+    /// Whether the composer [`Self::reply_ready`] recognised holds nothing (`composer_empty_on`:
+    /// nothing, or only the agent's faint placeholder) on a current screen (no character held
+    /// back): a reply is typed only into an empty one, never into a draft (the user's at the
+    /// computer, a chip, what is left of an earlier paste), with which it would be sent as one
+    /// message (plan decision 7, amended).
+    fn composer_empty(screen: &Option<Screen>) -> bool {
+        screen
+            .as_ref()
+            .is_some_and(|s| !s.model.pending() && composer_empty_on(s.agent, &s.model))
     }
 
     /// What the reply queue sees of this Terminal now ([`Look`]). Its readiness first
@@ -2331,7 +2360,7 @@ impl Terminal {
                 input,
                 rev,
                 self.reply_changed_at.load(Ordering::SeqCst),
-                self.unfed.load(Ordering::SeqCst),
+                u64::from(!self.all_fed()),
             )
         };
         // Written first: an input counted as written was stamped before it was counted.
@@ -3736,6 +3765,7 @@ fn without_process(d: &Arc<Daemon>, p: PersistedTerminal) -> Arc<Terminal> {
         write_fence: RwLock::new(()),
         prompt_epoch: AtomicU64::new(0),
         unfed: AtomicU64::new(0),
+        held: AtomicBool::new(false),
         #[cfg(windows)]
         job: None,
     };

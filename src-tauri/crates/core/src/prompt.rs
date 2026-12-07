@@ -40,17 +40,41 @@ pub const TAIL_ROWS: usize = 12;
 /// A headless screen fed with a Terminal's output: the visible grid only (no scrollback).
 pub struct ScreenModel {
     parser: vt100::Parser,
+    /// The start of a UTF-8 character the last read ended inside of, held until the rest
+    /// arrives ([`ScreenModel::feed`]).
+    held: Vec<u8>,
 }
 
 impl ScreenModel {
     pub fn new(cols: u16, rows: u16) -> Self {
         Self {
             parser: vt100::Parser::new(rows.max(1), cols.max(1), 0),
+            held: Vec::new(),
         }
     }
 
+    /// Takes output as it was read. A read that ends inside a UTF-8 character keeps that
+    /// character's start back until the next read: the parser (vte 0.15) completes a
+    /// character split across two calls with up to three bytes of the next call and drops
+    /// whatever of them was not that character (`ab ·` / ` ← for` drew `ab ·← for`, a
+    /// footer then misread: `claude-2.1.339-composer-statusline-60x40` fed in pieces).
+    ///
+    /// At most 3 bytes are held, only a valid start of a character (anything else goes to
+    /// the parser at once). While they are held the screen is behind the output
+    /// ([`ScreenModel::pending`]). At the end of the output (EOF) they are never drawn: the
+    /// model is dropped with them; a Relaunch starts a new model.
     pub fn feed(&mut self, bytes: &[u8]) {
-        self.parser.process(bytes);
+        let mut data = std::mem::take(&mut self.held);
+        data.extend_from_slice(bytes);
+        let keep = incomplete_utf8_tail(&data);
+        self.held = data.split_off(data.len() - keep);
+        self.parser.process(&data);
+    }
+
+    /// Whether output is held back that the screen does not show yet (a character's start,
+    /// [`ScreenModel::feed`]): until the next read the screen is not current.
+    pub fn pending(&self) -> bool {
+        !self.held.is_empty()
     }
 
     /// Follow the PTY's size (the screen reflows nothing; the TUI redraws on SIGWINCH).
@@ -78,6 +102,45 @@ impl ScreenModel {
             .rows(0, cols)
             .map(|r| r.trim_end().to_string())
             .collect()
+    }
+
+    /// Per row, the cell its content ends at: one past its last cell that shows something
+    /// (a wide glyph counts both its cells); 0 for a blank row. With [`ScreenModel::size`]
+    /// what a narrow screen's wrap or cut is told by (`composer_on`).
+    pub fn row_ends(&self) -> Vec<usize> {
+        let screen = self.parser.screen();
+        let (rows, cols) = screen.size();
+        (0..rows)
+            .map(|r| {
+                (0..cols)
+                    .rev()
+                    .find_map(|c| {
+                        let cell = screen.cell(r, c)?;
+                        let shows = cell.has_contents() && cell.contents() != " "
+                            || cell.is_wide_continuation();
+                        shows.then_some(c as usize + 1)
+                    })
+                    .unwrap_or(0)
+            })
+            .collect()
+    }
+
+    /// Where the visible caret is (row, column); `None` while it is hidden.
+    pub fn caret(&self) -> Option<(usize, usize)> {
+        let screen = self.parser.screen();
+        if screen.hide_cursor() {
+            return None;
+        }
+        let (row, col) = screen.cursor_position();
+        Some((usize::from(row), usize::from(col)))
+    }
+
+    fn grid<'a>(&self, ends: &'a [usize]) -> Grid<'a> {
+        Grid {
+            caret: self.caret_past_blank(),
+            cols: usize::from(self.parser.screen().size().1),
+            ends,
+        }
     }
 
     /// The row of the visible caret when it sits one blank cell past the end of what that
@@ -128,6 +191,43 @@ impl ScreenModel {
             })
             .collect()
     }
+}
+
+/// How many bytes at the end of `b` are the start of a UTF-8 character still missing bytes:
+/// 1 to 3, only when they are a valid prefix of one (`E2 86` of `←`, never `E0 80` or `C0`,
+/// which no character starts with: the parser takes those at once and draws `�`, as
+/// before); 0 when `b` ends on a whole character or on bytes that are no such prefix.
+fn incomplete_utf8_tail(b: &[u8]) -> usize {
+    let n = b.len();
+    for back in 1..=3.min(n) {
+        let lead = b[n - back];
+        if lead & 0xC0 == 0x80 {
+            continue;
+        }
+        let need = match lead {
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF4 => 4,
+            _ => return 0,
+        };
+        if back >= need {
+            return 0;
+        }
+        // The second byte's range depends on the lead (no overlong, surrogate or
+        // out-of-range form); the rest are any continuation byte.
+        let second_ok = |c: u8| match lead {
+            0xE0 => (0xA0..=0xBF).contains(&c),
+            0xED => (0x80..=0x9F).contains(&c),
+            0xF0 => (0x90..=0xBF).contains(&c),
+            0xF4 => (0x80..=0x8F).contains(&c),
+            _ => (0x80..=0xBF).contains(&c),
+        };
+        if back >= 2 && !second_ok(b[n - back + 1]) {
+            return 0;
+        }
+        return back;
+    }
+    0
 }
 
 /// One answer of a [`Found`] prompt: its label (capped, key hint removed) and the bytes that
@@ -840,21 +940,102 @@ fn percent_then(seg: &str, rest: &str) -> bool {
         })
 }
 
+/// A Claude Code footer row cut at the screen's edge (a phone's narrow screen:
+/// `⏸ manual mode on · ? for shortcuts · ← for ag…`, `claude-2.1.339-composer-idle-50x40`):
+/// it ends with `…` in the grid's last two cells (`end`, where its content ends, against
+/// `cols`, the grid's real width; both from the screen model, unknown is 0 and never a
+/// cut), its other parts are footer parts, and what its last part shows names exactly one
+/// of the footer's whole parts ([`CLAUDE_FOOTER_WHOLE`]) and starts no dialog hint
+/// ([`CLAUDE_DIALOG_HINTS`]): `esc to c…` may be `esc to cancel`, so it is not a footer.
+/// The residual risk: a dialog hint not in that list that starts like a footer part and is
+/// cut at the same cell, under a framed `❯` box.
+fn is_claude_footer_cut(row: &str, end: usize, cols: usize) -> bool {
+    let Some(cut) = row.strip_suffix('…') else {
+        return false;
+    };
+    if cols == 0 || end > cols || end + 2 < cols {
+        return false;
+    }
+    let (head, last) = match cut.rsplit_once(" · ") {
+        Some((h, l)) => (Some(h), l),
+        None => (None, cut),
+    };
+    let last = clean(last).to_lowercase();
+    let starts = |list: &[&str]| {
+        list.iter()
+            .filter(|w| w.starts_with(&last) && **w != last)
+            .count()
+    };
+    !last.is_empty()
+        && starts(CLAUDE_FOOTER_WHOLE) == 1
+        && starts(CLAUDE_DIALOG_HINTS) == 0
+        && head.is_none_or(|h| is_composer_footer(HookAgent::Claude, h))
+}
+
+/// Hints Claude Code's dialogs and pickers show (and the generic ones of TUIs), which a cut
+/// footer part must not start like ([`is_claude_footer_cut`]).
+const CLAUDE_DIALOG_HINTS: &[&str] = &[
+    "esc to cancel",
+    "esc to go back",
+    "esc to close",
+    "esc to exit",
+    "esc to dismiss",
+    "esc to reject",
+    "esc to skip",
+    "enter to confirm",
+    "enter to select",
+    "enter to submit",
+    "enter to continue",
+    "enter to send",
+    "enter to view",
+    "enter to apply",
+    "tab to amend",
+    "tab to switch",
+    "tab to toggle",
+    "space to select",
+    "space to toggle",
+    "ctrl+e to explain",
+    "ctrl+o to expand",
+    "ctrl+r to search",
+    "ctrl+c to cancel",
+    "↑/↓ to navigate",
+    "↑↓ to navigate",
+    "←/→ to switch",
+    "← to go back",
+    "press enter to continue",
+    "press enter to confirm",
+    "press esc to cancel",
+    "press ctrl+c to cancel",
+    "y to confirm",
+    "n to cancel",
+    "? for help",
+];
+
 /// One part of Claude Code's footer under its input (2.1.296, 2.1.337): the shortcuts
 /// hint, the clear and exit hints, the permission mode, the context left, the interrupt
 /// hint while it works, the agents panel hint, a collapsed paste's hint.
 fn is_claude_footer_segment(seg: &str) -> bool {
-    const WHOLE: &[&str] = &[
-        "? for shortcuts",
-        "esc to clear",
-        "esc again to clear",
-        "press ctrl-c again to exit",
-        "press ctrl+c again to exit",
-        "run /compact to compact & continue",
-        "esc to interrupt",
-        "← for agents",
-        "paste again to expand",
-    ];
+    if CLAUDE_FOOTER_WHOLE.contains(&seg) {
+        return true;
+    }
+    claude_footer_mode(seg)
+}
+
+/// Claude Code's footer parts that are whole strings (`is_claude_footer_segment`).
+const CLAUDE_FOOTER_WHOLE: &[&str] = &[
+    "? for shortcuts",
+    "esc to clear",
+    "esc again to clear",
+    "press ctrl-c again to exit",
+    "press ctrl+c again to exit",
+    "run /compact to compact & continue",
+    "esc to interrupt",
+    "← for agents",
+    "paste again to expand",
+];
+
+/// The rest of [`is_claude_footer_segment`]: the permission mode, the context left.
+fn claude_footer_mode(seg: &str) -> bool {
     const MODES: &[&str] = &[
         "accept edits on",
         "plan mode on",
@@ -862,9 +1043,6 @@ fn is_claude_footer_segment(seg: &str) -> bool {
         "bypass permissions on",
         "manual mode on",
     ];
-    if WHOLE.contains(&seg) {
-        return true;
-    }
     // `⏵⏵ accept edits on (shift+tab to cycle)`: the mode's symbol, its name, the hint.
     let mode = seg.trim_start_matches(|c: char| !c.is_ascii_alphanumeric() && c != ' ');
     let mode = mode.trim_start();
@@ -954,6 +1132,76 @@ fn is_codex_footer_segment(seg: &str) -> bool {
             .is_some_and(|k| KEYS.contains(&k))
     })
 }
+
+/// How many rows Codex's status row takes from `r[at]` (`None`: it does not start there).
+/// One, or up to [`CODEX_STATUS_ROWS_MAX`] when Codex wrapped its thread title at a word on
+/// a phone's narrow screen, as recorded (`codex-0.174.0-composer-working-60x40`:
+/// `GPT-6-Luna low · /tmp/…/proj · Run busy.sh` / `and wait`; live at 60×40:
+/// `… · /tmp/…/proj ·` / `Reply with ready`). What Codex wraps is only the last part, the
+/// title, so a wrap is read only:
+/// - after a first row that is a status row with its directory whole (`<model> <effort> ·
+///   <directory>`, then ` · ` and the title's start, or a bare ` ·` when the title's first
+///   word did not fit);
+/// - over rows indented like it, each a real wrap in the grid's real width (`g.cols`, from
+///   the screen model, and the cells the row above fills, `g.ends`: its next word did not
+///   fit), plain text (not a Codex hint row, a question, an option or a key hint:
+///   [`is_status_line`]) with no ` · ` (it would be another part);
+/// - and only when Codex's hint row follows right below (`← for agents · …`, `tab to queue
+///   message`, `⚠ 1 warning · f2 to view`), as in every recording: a heading or a picker's
+///   text below a status row (`Select a workspace to continue`) is not followed by one.
+///
+/// Width unknown (`g.cols` 0): never a wrap. The residual risk: a title is arbitrary text,
+/// so a dialog that drew one plain row right under a full status row and Codex's own hint
+/// row under that would pass; Codex draws its pickers and approvals in place of the frame.
+fn codex_status_rows(r: &[&str], at: usize, g: Grid) -> Option<usize> {
+    let first = *r.get(at)?;
+    if is_codex_status_row(first) && (g.cols == 0 || !codex_title_wraps(r, at, g)) {
+        return Some(1);
+    }
+    let base = first.trim_end();
+    let base = base.strip_suffix(" ·").unwrap_or(base);
+    if !is_codex_status_row(base) || g.cols == 0 {
+        return None;
+    }
+    let indent = first.chars().take_while(|c| *c == ' ').count();
+    let mut n = 1;
+    while n < CODEX_STATUS_ROWS_MAX {
+        let Some(row) = r.get(at + n) else { break };
+        let lead = row.chars().take_while(|c| *c == ' ').count();
+        let word = row.trim().split(' ').next().unwrap_or("");
+        let above = g.ends.get(at + n - 1).copied().unwrap_or(usize::MAX);
+        let wrapped = !word.is_empty()
+            && lead == indent
+            && above.saturating_add(1 + word.chars().count()) > g.cols
+            && !row.contains(" · ")
+            && !is_composer_footer(HookAgent::Codex, row)
+            && is_status_line(row);
+        if !wrapped {
+            break;
+        }
+        n += 1;
+    }
+    let hint = r
+        .get(at + n)
+        .is_some_and(|row| is_composer_footer(HookAgent::Codex, row));
+    (n > 1 && hint).then_some(n)
+}
+
+/// Whether the row under the status row at `r[at]` would continue it ([`codex_status_rows`]
+/// reads it then); else a full status row stands alone.
+fn codex_title_wraps(r: &[&str], at: usize, g: Grid) -> bool {
+    let Some(row) = r.get(at + 1) else {
+        return false;
+    };
+    let word = row.trim().split(' ').next().unwrap_or("");
+    let above = g.ends.get(at).copied().unwrap_or(usize::MAX);
+    !word.is_empty()
+        && !is_composer_footer(HookAgent::Codex, row)
+        && above.saturating_add(1 + word.chars().count()) > g.cols
+}
+
+/// The most rows Codex's status row is read across when it wraps.
+const CODEX_STATUS_ROWS_MAX: usize = 3;
 
 /// Codex's status row under its framed composer (0.174), as recorded:
 /// `<model> <effort> · <directory>`, then optionally ` · <thread title>`. The model is one
@@ -1086,28 +1334,127 @@ pub fn composer(agent: HookAgent, rows: &[String]) -> bool {
 /// [`composer`], knowing where the caret is: `caret` is [`ScreenModel::caret_past_blank`]
 /// of the screen `rows` come from (see `claude_mention_pending`).
 pub fn composer_at(agent: HookAgent, rows: &[String], caret: Option<usize>) -> bool {
-    composer_input_at(agent, rows, caret).is_some()
+    composer_input_on(agent, rows, Grid::caret(caret)).is_some()
 }
+
+/// What the recogniser knows of a screen beyond its rows, from its [`ScreenModel`]: the
+/// caret ([`ScreenModel::caret_past_blank`]), the grid's real width and the cell each row's
+/// content ends at ([`ScreenModel::row_ends`]). A phone's narrow screen is read with them
+/// only (a wrapped status row, a footer cut at the edge); without them (`cols` 0) never.
+#[derive(Debug, Clone, Copy, Default)]
+struct Grid<'a> {
+    caret: Option<usize>,
+    cols: usize,
+    ends: &'a [usize],
+}
+
+impl Grid<'_> {
+    fn caret(caret: Option<usize>) -> Self {
+        Grid {
+            caret,
+            ..Default::default()
+        }
+    }
+}
+
+/// [`composer`] on the screen model itself: its caret, its width and its cells known
+/// ([`Grid`]), so a phone's narrow screen is read too. What the Daemon reads.
+pub fn composer_on(agent: HookAgent, m: &ScreenModel) -> bool {
+    let (rows, ends) = (m.rows(), m.row_ends());
+    composer_input_on(agent, &rows, m.grid(&ends)).is_some()
+}
+
+/// [`composer_text`] on the screen model itself (as [`composer_on`]).
+pub fn composer_text_on(agent: HookAgent, m: &ScreenModel) -> Option<String> {
+    let (rows, ends) = (m.rows(), m.row_ends());
+    composer_text_grid(agent, &rows, &m.rows_plain(), m.grid(&ends))
+}
+
+/// [`composer_images`] on the screen model itself (as [`composer_on`]).
+pub fn composer_images_on(agent: HookAgent, m: &ScreenModel) -> Option<usize> {
+    let (rows, ends) = (m.rows(), m.row_ends());
+    images_in(composer_input_on(agent, &rows, m.grid(&ends)))
+}
+
+/// Whether `agent`'s composer is recognised on `m` and holds nothing. Nothing typed (no
+/// text that is not faint), and what it shows faint is told positively:
+/// - nothing, or the agent's own placeholder as recorded ([`is_composer_placeholder`]);
+/// - or, Claude Code only, one row of faint text with the visible caret on the input's
+///   first cell: its prompt suggestion, drawn after the caret (`say only the word four`
+///   after a turn, live at 60×40); a paste replaces it. A chip or a draft has the caret
+///   after it.
+///
+/// Anything else, faint or not (a faint `[Image #1]` with the caret after it), is something
+/// in it. A reply is typed only into an empty composer. The residual risk: a faint chip
+/// with the caret moved before it (no agent draws chips faint as recorded).
+pub fn composer_empty_on(agent: HookAgent, m: &ScreenModel) -> bool {
+    let (rows, ends) = (m.rows(), m.row_ends());
+    let g = m.grid(&ends);
+    let typed = composer_text_grid(agent, &rows, &m.rows_plain(), g);
+    let shown = composer_text_grid(agent, &rows, &rows, g);
+    let (Some(""), Some(shown)) = (typed.as_deref(), shown.as_deref()) else {
+        return false;
+    };
+    if shown.is_empty() || is_composer_placeholder(agent, shown) {
+        return true;
+    }
+    agent == HookAgent::Claude
+        && !shown.contains('\n')
+        && composer_head(agent, &rows, g).is_some_and(|(row, col)| m.caret() == Some((row, col)))
+}
+
+/// The cell a recognised composer's input starts at: its head row, and the column after
+/// the prompt mark and the one space after it.
+fn composer_head(agent: HookAgent, rows: &[String], g: Grid) -> Option<(usize, usize)> {
+    let r: Vec<&str> = rows.iter().map(|s| s.trim_end()).collect();
+    let last = r.iter().rposition(|s| !s.is_empty())?;
+    let span = match agent {
+        HookAgent::Claude => claude_span(&r[..=last], g)?,
+        HookAgent::Codex => codex_span(&r[..=last], g)?,
+        HookAgent::Pi => return None,
+    };
+    let mark = r[span.head]
+        .chars()
+        .position(|c| is_composer_mark(agent, c))?;
+    Some((span.head, mark + 2))
+}
+
+/// The placeholder `agent` draws, faint, in its empty composer, as recorded: Claude Code
+/// one example `Try "…"` (`Try "how does <filepath> work?"`, cut with `…` on a narrow
+/// screen) or, while messages are queued in it, `Press up to edit queued messages`; Codex
+/// 0.174 `Ask Codex to do anything`.
+fn is_composer_placeholder(agent: HookAgent, shown: &str) -> bool {
+    match agent {
+        HookAgent::Claude => {
+            shown == "Press up to edit queued messages"
+                || (!shown.contains('\n')
+                    && shown.starts_with("Try \"")
+                    && (shown.ends_with('"') || shown.ends_with('…'))
+                    && shown.len() > "Try \"\"".len())
+        }
+        HookAgent::Codex => CODEX_PLACEHOLDERS.contains(&shown),
+        HookAgent::Pi => false,
+    }
+}
+
+/// Codex's placeholders in an empty composer (`is_composer_placeholder`).
+const CODEX_PLACEHOLDERS: &[&str] = &["Ask Codex to do anything"];
 
 /// The input rows of `agent`'s chat composer when [`composer`] recognises it (the prompt
 /// mark's row first, without a box's sides), else `None`.
 pub fn composer_input(agent: HookAgent, rows: &[String]) -> Option<Vec<String>> {
-    composer_input_at(agent, rows, None)
+    composer_input_on(agent, rows, Grid::default())
 }
 
-fn composer_input_at(
-    agent: HookAgent,
-    rows: &[String],
-    caret: Option<usize>,
-) -> Option<Vec<String>> {
+fn composer_input_on(agent: HookAgent, rows: &[String], g: Grid) -> Option<Vec<String>> {
     if agent == HookAgent::Pi {
         return None;
     }
     let r: Vec<&str> = rows.iter().map(|s| s.trim_end()).collect();
     let last = r.iter().rposition(|s| !s.is_empty())?;
     match agent {
-        HookAgent::Claude => claude_composer(&r[..=last], caret),
-        HookAgent::Codex => codex_composer(&r[..=last]),
+        HookAgent::Claude => claude_composer(&r[..=last], g),
+        HookAgent::Codex => codex_composer(&r[..=last], g),
         HookAgent::Pi => None,
     }
 }
@@ -1129,14 +1476,23 @@ pub fn composer_text_at(
     plain: &[String],
     caret: Option<usize>,
 ) -> Option<String> {
+    composer_text_grid(agent, rows, plain, Grid::caret(caret))
+}
+
+fn composer_text_grid(
+    agent: HookAgent,
+    rows: &[String],
+    plain: &[String],
+    g: Grid,
+) -> Option<String> {
     if agent == HookAgent::Pi || rows.len() != plain.len() {
         return None;
     }
     let r: Vec<&str> = rows.iter().map(|s| s.trim_end()).collect();
     let last = r.iter().rposition(|s| !s.is_empty())?;
     let span = match agent {
-        HookAgent::Claude => claude_span(&r[..=last], caret)?,
-        HookAgent::Codex => codex_span(&r[..=last])?,
+        HookAgent::Claude => claude_span(&r[..=last], g)?,
+        HookAgent::Codex => codex_span(&r[..=last], g)?,
         HookAgent::Pi => return None,
     };
     let p: Vec<&str> = plain.iter().map(|s| s.trim_end()).collect();
@@ -1163,7 +1519,11 @@ pub const IMAGE_CHIP: &str = "[Image #";
 /// input rows. `None` when the screen does not end with the composer, such as while Claude
 /// Code still reads a pasted image (its footer then says `Pasting…`, no footer hint).
 pub fn composer_images(agent: HookAgent, rows: &[String]) -> Option<usize> {
-    composer_input(agent, rows).map(|input| {
+    images_in(composer_input(agent, rows))
+}
+
+fn images_in(input: Option<Vec<String>>) -> Option<usize> {
+    input.map(|input| {
         input
             .iter()
             .map(|row| row.matches(IMAGE_CHIP).count())
@@ -1204,11 +1564,12 @@ fn span_rows(r: &[&str], span: Span) -> Option<Vec<String>> {
     Some(input)
 }
 
-fn claude_composer(r: &[&str], caret: Option<usize>) -> Option<Vec<String>> {
-    span_rows(r, claude_span(r, caret)?)
+fn claude_composer(r: &[&str], g: Grid) -> Option<Vec<String>> {
+    span_rows(r, claude_span(r, g)?)
 }
 
-fn claude_span(r: &[&str], caret: Option<usize>) -> Option<Span> {
+fn claude_span(r: &[&str], g: Grid) -> Option<Span> {
+    let caret = g.caret;
     let agent = HookAgent::Claude;
     // The bottom edge, past the footer: Claude Code's own row lowest (its hints and mode),
     // and above it only more of them or the user's status line (2.1.337 draws it between
@@ -1227,7 +1588,8 @@ fn claude_span(r: &[&str], caret: Option<usize>) -> Option<Span> {
         }
         if !row.is_empty() {
             footer += 1;
-            let own = is_composer_footer(agent, row);
+            let end = g.ends.get(bottom).copied().unwrap_or(usize::MAX);
+            let own = is_composer_footer(agent, row) || is_claude_footer_cut(row, end, g.cols);
             own_rows += usize::from(own);
             if footer > COMPOSER_FOOTER_MAX || !(own || (footer > 1 && is_status_line(row))) {
                 return None;
@@ -1286,11 +1648,11 @@ fn claude_span(r: &[&str], caret: Option<usize>) -> Option<Span> {
     Some(span)
 }
 
-fn codex_composer(r: &[&str]) -> Option<Vec<String>> {
-    span_rows(r, codex_span(r)?)
+fn codex_composer(r: &[&str], g: Grid) -> Option<Vec<String>> {
+    span_rows(r, codex_span(r, g)?)
 }
 
-fn codex_span(r: &[&str]) -> Option<Span> {
+fn codex_span(r: &[&str], g: Grid) -> Option<Span> {
     let agent = HookAgent::Codex;
     let head = r.iter().rposition(|row| {
         let t = row.trim_start();
@@ -1300,7 +1662,7 @@ fn codex_span(r: &[&str]) -> Option<Span> {
         return None;
     }
     if head > 0 && is_rule(r[head - 1]) {
-        return codex_framed_span(r, head);
+        return codex_framed_span(r, head, g);
     }
     // The composer's top padding.
     if head == 0 || !r[head - 1].is_empty() {
@@ -1333,7 +1695,7 @@ fn codex_span(r: &[&str]) -> Option<Span> {
 /// ([`is_codex_status_row`]) and at most [`COMPOSER_FOOTER_MAX`] rows in all, the others
 /// made of its known hints (it hides them while a draft is typed or a menu is open, so the
 /// status row may stand alone).
-fn codex_framed_span(r: &[&str], head: usize) -> Option<Span> {
+fn codex_framed_span(r: &[&str], head: usize, g: Grid) -> Option<Span> {
     let top = head - 1;
     if !menu_region_clear(HookAgent::Codex, r, top) {
         return None;
@@ -1345,15 +1707,13 @@ fn codex_framed_span(r: &[&str], head: usize) -> Option<Span> {
     if bottom == r.len() || r[bottom].trim() != r[top].trim() {
         return None;
     }
-    let footer: Vec<&&str> = r[bottom + 1..]
+    let status = codex_status_rows(r, bottom + 1, g)?;
+    let footer: Vec<&&str> = r[bottom + 1 + status..]
         .iter()
         .filter(|row| !row.is_empty())
         .collect();
-    let verified = r
-        .get(bottom + 1)
-        .is_some_and(|row| is_codex_status_row(row))
-        && footer.len() <= COMPOSER_FOOTER_MAX
-        && footer[1..]
+    let verified = footer.len() < COMPOSER_FOOTER_MAX
+        && footer
             .iter()
             .all(|row| is_composer_footer(HookAgent::Codex, row));
     if !verified
@@ -1980,6 +2340,174 @@ $ ";
             composer_text(HookAgent::Claude, &rows(&s), &rows(&s)).as_deref(),
             Some("Please do this:\n  1. Check logs")
         );
+    }
+
+    /// `text`'s rows drawn on a screen `cols` wide (as many rows as it has).
+    fn drawn(cols: u16, text: &str) -> ScreenModel {
+        let lines: Vec<&str> = text.lines().collect();
+        let mut m = ScreenModel::new(cols, lines.len() as u16);
+        m.feed(lines.join("\r\n").as_bytes());
+        m
+    }
+
+    /// A phone's narrow screen (`*-60x40`, `*-50x40` fixtures): Codex's status row wrapped
+    /// at a word, Claude Code's footer cut at the edge, read with the grid's real width.
+    /// Neither lets anything else through.
+    #[test]
+    fn narrow_screens_keep_the_guards() {
+        let r = rule(50);
+        let st = "  GPT-6-Luna low · /tmp/sprint13-dev-e2e/h1/proj ·";
+        let hint = "  ← for agents · ? for shortcuts";
+        let codex = |text: &str| composer_on(HookAgent::Codex, &drawn(50, text));
+        let ok = [
+            format!("\n{r}\n› Ask Codex to do anything\n{r}\n{st}\n  Reply with ready\n{hint}"),
+            format!("\n{r}\n› x\n{r}\n  GPT-6-Luna low · /tmp/sprint13-r2/rec/proj · Run\n  busy.sh and wait\n  tab to queue message"),
+            format!("\n{r}\n› x\n{r}\n  GPT-6-Luna low · /tmp/sprint13-r2/rec/proj · Run\n  busy.sh and wait\n                         ⚠ 1 warning · f2 to view"),
+            // A full status row alone, the hint row below.
+            format!("\n{r}\n› x\n{r}\n  GPT-6-Luna low · /tmp/sprint13-r2/rec/proj · Run\n{hint}"),
+        ];
+        for s in &ok {
+            assert!(codex(s), "{s}");
+            // Width unknown: a wrap is never read.
+        }
+        assert!(!composer(HookAgent::Codex, &rows(&ok[0])));
+        let no = [
+            // Sol's: a picker heading below a full status row, nothing (or no hint row) after.
+            format!("\n{r}\n› \n{r}\n  GPT-6-Luna low · /tmp/team/project · Review\n  Select a workspace to continue"),
+            format!("\n{r}\n› \n{r}\n  GPT-6-Luna low · /tmp/team/project · Review\n  Select a workspace to continue\n  1. Personal"),
+            // A question, a key hint or an option below a status row.
+            format!("\n{r}\n› x\n{r}\n{st}\n  Press enter to confirm or esc to cancel\n{hint}"),
+            format!("\n{r}\n› x\n{r}\n{st}\n  Continue?\n{hint}"),
+            format!("\n{r}\n› x\n{r}\n{st}\n  1. Yes\n{hint}"),
+            // Not a wrap: its first word fits on the status row.
+            format!("\n{r}\n› x\n{r}\n  GPT-6-Luna low · /tmp/p · Reply\n  ready\n{hint}"),
+            // Indented otherwise; another part; the directory itself wrapped.
+            format!("\n{r}\n› x\n{r}\n{st}\n    Reply with ready\n{hint}"),
+            format!("\n{r}\n› x\n{r}\n{st}\n  Reply · with ready\n{hint}"),
+            format!("\n{r}\n› x\n{r}\n  GPT-6-Luna low ·\n  /tmp/a-very-long-project-directory-name-here/x\n{hint}"),
+            // More rows than a title wraps to.
+            format!("\n{r}\n› x\n{r}\n  GPT-6-Luna low · /tmp/sprint13-dev-e2e/h1/proj · a\n  bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n  cccccccccccccccccccccccccccccccccccccccccccccccc\n  dddd\n{hint}"),
+        ];
+        for s in &no {
+            assert!(!codex(s), "{s}");
+        }
+        let claude = |cols: u16, text: &str| composer_on(HookAgent::Claude, &drawn(cols, text));
+        let ok = [
+            format!("\n{r}\n❯\u{a0}x\n{r}\n  ⏸ manual mode on · ? for shortcuts · ← for ag…"),
+            format!("\n{r}\n❯\u{a0}x\n{r}\n  ⏵⏵ auto mode on (shift+tab to cycle) · ← for …"),
+            format!("\n{r}\n❯\u{a0}x\n{r}\n  ⏸ manual mode on · ← for agents · ? for short…"),
+        ];
+        for s in &ok {
+            assert!(claude(50, s), "{s}");
+        }
+        assert!(!composer(HookAgent::Claude, &rows(&ok[0])), "width unknown");
+        let no = [
+            // Sol's: `esc to c…` may be `esc to cancel`.
+            format!("\n{r}\n❯\u{a0}x\n{r}\n  ⏸ manual mode on · ? for shortcuts · esc to c…"),
+            // `esc to …` names two footer parts.
+            format!("\n{r}\n❯\u{a0}x\n{r}\n  ⏸ manual mode on · ? for shortcuts · esc to …"),
+            format!("\n{r}\n❯\u{a0}x\n{r}\n  ⏸ manual mode on · ? for shortcuts · esc t…"),
+            // Not at the edge, not a footer part's start, other parts not the footer's.
+            format!("\n{r}\n❯\u{a0}x\n{r}\n  ⏸ manual mode on · ← for ag…"),
+            format!("\n{r}\n❯\u{a0}x\n{r}\n  ⏸ manual mode on · ? for shortcuts · Press ent…"),
+            format!("\n{r}\n❯\u{a0}x\n{r}\n  Delete everything? · ? for shortcuts · ← for ag…"),
+            format!("\n{r}\n❯\u{a0}x\n{r}\n  ⏸ manual mode on · ? for shortcuts · ← for agents…"),
+        ];
+        for s in &no {
+            assert!(!claude(50, s), "{s}");
+        }
+        // Sol's: the same rows on an 80-column screen (a 50-column rule): not at the edge.
+        assert!(!claude(80, &ok[0]), "80 columns");
+    }
+
+    /// A reply goes only into an empty composer: nothing in it, or only the agent's own faint
+    /// placeholder. A faint chip or any other faint text is something in it.
+    #[test]
+    fn an_empty_composer_is_told_positively() {
+        let r = rule(60);
+        let foot = "  ? for shortcuts";
+        let dim = |t: &str| format!("\x1b[2m{t}\x1b[22m");
+        let claude = |input: &str| {
+            let text = format!("\n{r}\n❯\u{a0}{input}\n{r}\n{foot}");
+            composer_empty_on(HookAgent::Claude, &drawn(60, &text))
+        };
+        assert!(claude(""));
+        assert!(claude(&dim("Try \"how does <filepath> work?\"")));
+        assert!(claude(&dim("Try \"create a util logging.py that…\"")));
+        assert!(claude(&dim("Press up to edit queued messages")));
+        assert!(!claude(&dim("[Image #1]")), "a faint chip");
+        assert!(
+            !claude(&dim("commit this")),
+            "faint text, the caret not before it"
+        );
+        // Claude Code's suggestion: faint, the caret on the input's first cell (row 3, col 3).
+        let at_start = |input: &str| {
+            let text = format!("\n{r}\n❯\u{a0}{input}\n{r}\n{foot}\x1b[3;3H");
+            composer_empty_on(HookAgent::Claude, &drawn(60, &text))
+        };
+        assert!(at_start(&dim("commit this")), "a suggestion");
+        assert!(
+            !at_start(&format!("{}\n  more", dim("commit this"))),
+            "two rows"
+        );
+        assert!(!at_start("commit this"), "typed");
+        assert!(
+            !claude("Try \"how does <filepath> work?\""),
+            "typed, not faint"
+        );
+        assert!(!claude(&format!("{} x", dim("Try \"a\""))));
+        let codex = |input: &str| {
+            let text =
+                format!("\n{r}\n› {input}\n{r}\n  GPT-6-Luna low · /tmp/p\n  ? for shortcuts");
+            composer_empty_on(HookAgent::Codex, &drawn(60, &text))
+        };
+        assert!(codex(&dim("Ask Codex to do anything")));
+        assert!(!codex(&dim("[Image #1]")));
+        assert!(!codex(&dim("Explain this codebase")));
+        assert!(!codex("draft"));
+    }
+
+    /// A read ending inside a UTF-8 character loses nothing of the next read (vte 0.15 drops
+    /// the bytes it borrows past a split character: `a ·← b`).
+    #[test]
+    fn a_character_split_across_reads_keeps_what_follows() {
+        let mut m = ScreenModel::new(20, 2);
+        m.feed(b"a \xc2");
+        m.feed(b"\xb7 \xe2\x86\x90 b");
+        assert_eq!(m.rows()[0], "a · ← b");
+        let mut m = ScreenModel::new(20, 2);
+        for piece in ["x \u{2190}".as_bytes(), b"\xf0\x9f", b"\x99\x82 y"] {
+            m.feed(piece);
+        }
+        assert_eq!(m.rows()[0], "x ←🙂 y");
+        assert_eq!(incomplete_utf8_tail(b"ab\xe2\x86"), 2);
+        assert_eq!(incomplete_utf8_tail(b"ab\xe2\x86\x90"), 0);
+        assert_eq!(incomplete_utf8_tail(b"ab\x90"), 0);
+        // Only a valid start is held, at most 3 bytes: `E0 80`, `ED A0`, `F4 90`, `C0`, `F5`
+        // go to the parser at once (drawn `�`), not held for ever.
+        for bad in [
+            &b"a\xe0\x80"[..],
+            b"a\xed\xa0",
+            b"a\xf4\x90",
+            b"a\xc0",
+            b"a\xf5",
+            b"a\xf0\x80\x80",
+        ] {
+            assert_eq!(incomplete_utf8_tail(bad), 0, "{bad:?}");
+            let mut m = ScreenModel::new(20, 2);
+            m.feed(bad);
+            assert!(!m.pending(), "{bad:?}");
+        }
+        assert_eq!(incomplete_utf8_tail(b"a\xf0\x9f\x99"), 3);
+        assert_eq!(incomplete_utf8_tail(b"a\xe0\xa0"), 2);
+        // While held the screen is behind (pending); the next read completes it.
+        let mut m = ScreenModel::new(20, 2);
+        m.feed(b"x\xe2\x86");
+        assert!(m.pending());
+        assert_eq!(m.rows()[0], "x");
+        m.feed(b"\x90");
+        assert!(!m.pending());
+        assert_eq!(m.rows()[0], "x←");
     }
 
     /// The caret lifts Claude Code's `@` refusal only one blank cell past the mention, on the

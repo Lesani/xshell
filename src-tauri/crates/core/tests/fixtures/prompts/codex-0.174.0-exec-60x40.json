@@ -1,0 +1,19 @@
+{
+  "agent": "codex",
+  "version": "0.174.0",
+  "cols": 60,
+  "rows": 40,
+  "synthetic": false,
+  "source": "recorded 2026-12-07: codex-cli 0.174.0 in a 60x40 PTY (a phone's size) started as the Daemon starts it (TERM=xterm-256color, the Daemon's -c notify/tui.notification* flags, -m gpt-6-luna), asking before writes (Claude Code --permission-mode manual --setting-sources project,local; Codex -s read-only -a on-request), in a throwaway project under /tmp; a write the agent asks for: its Permission Prompt (record.py, see README)",
+  "expect": {
+    "textContains": [
+      "Would you like to run the following command?"
+    ],
+    "options": [
+      "Yes, proceed",
+      "Yes, and don't ask again for commands that start with `mkdir -p /tmp/sprint13-r2/outside && printf …",
+      "No, and tell Codex what to do differently"
+    ]
+  },
+  "composer": false
+}

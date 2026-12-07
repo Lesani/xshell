@@ -249,6 +249,29 @@ impl Env {
     }
 
     fn open_spec(&mut self, agent: &'static str, spec: impl FnOnce(&Path) -> LaunchSpec) -> Term {
+        self.open_spec_sized(agent, spec, 100, 30)
+    }
+
+    /// `agent` at a phone's size, `cols`×`rows`.
+    fn open_sized(&mut self, agent: &'static str, cols: u16, rows: u16) -> Term {
+        let sid = Uuid::new_v4().to_string();
+        let spec = |cwd: &Path| LaunchSpec {
+            agent: Some(agent.into()),
+            shell_mode: Some("claude".into()),
+            session_id: (agent == "claude").then_some(sid),
+            cwd: cwd.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        self.open_spec_sized(agent, spec, cols, rows)
+    }
+
+    fn open_spec_sized(
+        &mut self,
+        agent: &'static str,
+        spec: impl FnOnce(&Path) -> LaunchSpec,
+        cols: u16,
+        rows: u16,
+    ) -> Term {
         let cwd = self.h.project(&format!("p{}", self.reapers.len()));
         fs::write(cwd.join("agent.sh"), AGENT).unwrap();
         let launch = spec(&cwd);
@@ -266,8 +289,8 @@ impl Env {
                 spec: OpenSpec {
                     terminal: id,
                     launch,
-                    cols: 100,
-                    rows: 30,
+                    cols,
+                    rows,
                     meta: Default::default(),
                     first_message: None,
                     adopt_existing: false,
@@ -2126,19 +2149,130 @@ fn a_chip_removed_while_waiting_stops_the_reply() {
         fs::write(&f, screen("claude", input, false)).unwrap();
         t.run(&format!("cat '{}'; printf '\\033[?2004h'", f.display()));
     };
-    draw("[Image #1] ", "one.raw");
-    e.wait_ready(&t, Ok(()));
-    std::thread::sleep(ms(200));
-    let path = drop_photo(&mut m, "photo.jpg");
+    // Two files: the first shows attached, then its chip goes while the second waits.
+    let one = drop_photo(&mut m, "one.jpg");
+    let two = drop_photo(&mut m, "two.jpg");
     e.hold.at(Some(TestPoint::SubmitAttach));
-    let id = send_files(&mut m, &t, "caption", &[&path]);
+    let id = send_files(&mut m, &t, "caption", &[&one, &two]);
+    e.hold.wait_held();
+    draw("[Image #1] ", "one.raw");
+    e.hold.at(Some(TestPoint::SubmitPaste));
+    e.hold.wait_held();
+    e.hold.at(Some(TestPoint::SubmitAttach));
     e.hold.wait_held();
     draw("", "none.raw");
     e.wait_ready(&t, Ok(()));
     std::thread::sleep(ms(200));
     e.hold.at(None);
     assert_eq!(outcome(&mut m, &id), Err(SUBMIT_UNCONFIRMED.into()));
-    t.expect_input(&pasted(&canonical(&path)));
+    let mut want = pasted(&canonical(&one));
+    want.push(b' ');
+    want.extend(pasted(&canonical(&two)));
+    t.expect_input(&want);
+}
+
+/// F1 of the device run: a chat a phone sized 60×40 (or narrower) takes replies. Codex wraps
+/// its status row there (`… · /tmp/…/proj · Run` / `busy.sh and wait`), Claude Code cuts its
+/// footer at the edge (`… · ← for ag…`); both were not recognised, every reply was held and
+/// returned not-ready.
+#[test]
+fn a_phone_sized_composer_takes_replies() {
+    let mut e = env();
+    let mut m = e.mobile();
+    for (agent, fixture, cols) in [
+        ("codex", "codex-0.174.0-composer-working-60x40", 60),
+        ("codex", "codex-0.174.0-composer-working-50x40", 50),
+        ("claude", "claude-2.1.339-composer-idle-60x40", 60),
+        ("claude", "claude-2.1.339-composer-statusline-50x40", 50),
+    ] {
+        let t = e.open_sized(agent, cols, 40);
+        show_fresh(&t, fixture);
+        e.wait_ready(&t, Ok(()));
+        let a = queue(&mut m, &t, "say only the word one");
+        expect_states(&mut m, a.reply, &[ReplyState::Typing, ReplyState::Sent]);
+        t.expect_input(&typed("say only the word one"));
+    }
+}
+
+/// F2 of the device run: a reply is typed only into an empty composer. A draft there (the
+/// user's at the computer, an image already attached, also drawn faint) holds it; once the
+/// composer is empty it goes. Without the rule it was pasted into the draft and both were
+/// sent as one message. A fresh Terminal per draft, so no earlier reply's guard is in play.
+#[test]
+fn a_reply_waits_for_an_empty_composer() {
+    let mut e = env_with(|c| c.reply_idle = ms(30_000));
+    let mut m = e.mobile();
+    for draft in [
+        "say only the word one",
+        "[Image #1] ",
+        "\x1b[2m[Image #1]\x1b[22m",
+    ] {
+        let t = e.ready("claude");
+        t.draw_input(draft, true);
+        e.wait_ready(&t, Ok(()));
+        let a = queue(&mut m, &t, "two");
+        std::thread::sleep(ms(800));
+        assert_eq!(
+            status_of(&mut m, t.id, a.reply),
+            ReplyState::Queued,
+            "{draft:?}"
+        );
+        assert!(t.input().is_empty(), "{draft:?}");
+        t.draw_input("", true);
+        expect_states(&mut m, a.reply, &[ReplyState::Typing, ReplyState::Sent]);
+        t.expect_input(&typed("two"));
+    }
+}
+
+/// Output that ended inside a character (its start held back by the screen model) leaves
+/// the screen behind: a reply waits for the rest, then goes.
+#[test]
+fn a_character_held_back_defers_the_reply() {
+    let mut e = env_with(|c| c.reply_idle = ms(30_000));
+    let mut m = e.mobile();
+    let t = e.ready("claude");
+    // Above the composer, the first byte of `←` only.
+    t.run("printf '\\033[1;1H\\342'");
+    std::thread::sleep(ms(300));
+    let a = queue(&mut m, &t, "two");
+    std::thread::sleep(ms(800));
+    assert_eq!(status_of(&mut m, t.id, a.reply), ReplyState::Queued);
+    assert!(t.input().is_empty());
+    t.run("printf '\\206\\220'");
+    expect_states(&mut m, a.reply, &[ReplyState::Typing, ReplyState::Sent]);
+    t.expect_input(&typed("two"));
+}
+
+/// The first write checks the composer again under the fences: a draft drawn after the
+/// reply was found ready (held right before the write) is not typed into.
+#[test]
+fn a_draft_before_the_first_write_holds_the_reply() {
+    let mut e = env_with(|c| c.reply_idle = ms(30_000));
+    let mut m = e.mobile();
+    let t = e.ready("claude");
+    e.hold.at(Some(TestPoint::SubmitLifeChecked));
+    let a = queue(&mut m, &t, "two");
+    e.hold.wait_held();
+    t.draw_input("a draft", true);
+    e.wait_ready(&t, Ok(()));
+    std::thread::sleep(ms(200));
+    e.hold.at(None);
+    std::thread::sleep(ms(800));
+    assert!(t.input().is_empty(), "typed into the draft");
+    assert_eq!(status_of(&mut m, t.id, a.reply), ReplyState::Queued);
+    t.draw_input("", true);
+    // The attempt held at the write went back to the queue, nothing written.
+    expect_states(
+        &mut m,
+        a.reply,
+        &[
+            ReplyState::Typing,
+            ReplyState::Queued,
+            ReplyState::Typing,
+            ReplyState::Sent,
+        ],
+    );
+    t.expect_input(&typed("two"));
 }
 
 // ── The input-mode gate (Windows Hosts; Lesani/xshell#40), with a fake reading ──────────

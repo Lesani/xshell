@@ -1,0 +1,12 @@
+{
+  "agent": "codex",
+  "version": "0.174.0",
+  "cols": 120,
+  "rows": 16,
+  "synthetic": false,
+  "source": "recorded 2026-12-07: codex-cli 0.174.0 in a 120x16 PTY (a phone's size) started as the Daemon starts it (TERM=xterm-256color, the Daemon's -c notify/tui.notification* flags, -m gpt-6-luna), skip-permissions on (Claude Code --dangerously-skip-permissions --setting-sources project,local; Codex --dangerously-bypass-approvals-and-sandbox), in a throwaway project under /tmp; `draft while busy` pasted during the turn (record.py, see README)",
+  "expect": null,
+  "composer": true,
+  "images": 0,
+  "input": "draft while busy"
+}

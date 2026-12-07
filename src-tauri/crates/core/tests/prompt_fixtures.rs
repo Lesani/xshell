@@ -6,8 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use xshell_core::agent_status::HookAgent;
 use xshell_core::prompt::{
-    composer, composer_at, composer_images, composer_text, composer_text_at, extract, screen_tail,
-    Found, ScreenModel,
+    composer, composer_at, composer_empty_on, composer_images, composer_images_on, composer_on,
+    composer_text, composer_text_at, composer_text_on, extract, screen_tail, Found, ScreenModel,
 };
 
 fn dir() -> PathBuf {
@@ -65,9 +65,10 @@ impl Fixture {
         self.model().rows()
     }
 
-    /// Whether the screen ends with the composer, as the Daemon reads it (the caret too).
+    /// Whether the screen ends with the composer, as the Daemon reads it (the caret, the
+    /// grid's width and cells too).
     fn composer(&self, agent: HookAgent, m: &ScreenModel) -> bool {
-        composer_at(agent, &m.rows(), m.caret_past_blank())
+        composer_on(agent, m)
     }
 
     /// Fed in small pieces, as a PTY read may split it anywhere (inside escape sequences and
@@ -315,7 +316,12 @@ fn composer_images_are_counted_where_marked() {
     let mut seen = 0;
     for fx in Fixture::all() {
         let want = fx.meta["images"].as_u64().map(|n| n as usize);
-        assert_eq!(composer_images(fx.agent, &fx.screen()), want, "{}", fx.name);
+        assert_eq!(
+            composer_images_on(fx.agent, &fx.model()),
+            want,
+            "{}",
+            fx.name
+        );
         seen += usize::from(want.is_some_and(|n| n > 0));
     }
     assert_eq!(seen, 2);
@@ -338,7 +344,21 @@ fn composer_text_is_the_input_alone() {
     let mut seen = 0;
     for fx in Fixture::all() {
         let m = fx.model();
-        let got = composer_text_at(fx.agent, &m.rows(), &m.rows_plain(), m.caret_past_blank());
+        let got = composer_text_on(fx.agent, &m);
+        // Without the grid's width a phone's narrow screen is never read; else the same.
+        let narrow = fx.cols < 80;
+        let rows_only =
+            composer_text_at(fx.agent, &m.rows(), &m.rows_plain(), m.caret_past_blank());
+        if !narrow {
+            assert_eq!(rows_only, got, "{}", fx.name);
+        }
+        // Empty only with nothing typed and no chip: what a reply may be typed into.
+        assert_eq!(
+            composer_empty_on(fx.agent, &m),
+            got.as_deref() == Some("") && fx.meta["images"].as_u64().unwrap_or(0) == 0,
+            "{}",
+            fx.name
+        );
         let want = match fx.name.as_str() {
             n if fx.meta["composer"] != true => {
                 assert_eq!(got, None, "{n}");

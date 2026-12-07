@@ -59,6 +59,38 @@ below, and the faint `Ask Codex to do anything`. Both draw the slash-command men
 `@` menu above the input box (`*-slash-menu`, `*-at-menu`: not the composer), the model
 picker in place of it.
 
+Phone sizes, recorded later that day with Claude Code 2.1.339 and codex-cli 0.174.0
+(`make_fixtures_r5.py`; `<agent>-<version>-<what>-<cols>x<rows>`): a chat a phone opens is
+60×40 on the Android emulator, about 50 columns on the narrowest phones in portrait, 120×16
+in landscape. Each agent idle, with a short and a wrapped draft, busy (`./busy.sh 25`),
+busy with a draft, the command and the file menu (skip-permissions session), its Permission
+Prompt (asking session), and Claude Code with a user's status line (`composer-statusline*`).
+At these widths:
+
+- Codex wraps its status row at a word when the thread title does not fit
+  (`codex-0.174.0-composer-working-60x40`: `… · /tmp/…/proj · Run busy.sh` / `and wait`;
+  live: `… · /tmp/…/proj ·` / `Reply with ready`). Only the title (the last part) wraps,
+  and Codex's hint row always follows right below. The recogniser (`composer_on`, with the
+  screen model's real width and cells) reads a wrap only after a status row whose
+  directory is whole, over at most two more rows that are a real word wrap of plain text
+  (same indent, no ` · `, no question, option or key hint), and only with a Codex hint row
+  right under them; never without the grid's width.
+- Claude Code cuts its footer row at the edge with `…` (`claude-2.1.339-composer-idle-60x40`:
+  `⏵⏵ bypass permissions on (shift+tab to cycle) · ← for a…`). Taken only when the `…`
+  ends in the grid's last two cells (real width), the other parts are footer parts, and
+  the visible start of the last part names exactly one footer part and starts no known
+  dialog hint (`esc to c…` may be `esc to cancel`: refused).
+- Status-line rows end in `...` (the status line's own cut) and pass as before; the
+  right-aligned hint above the box and both Permission Prompts (labels wrapped over two or
+  three rows, joined) read the same as at 100 columns.
+- Fed in pieces, `claude-2.1.339-composer-statusline-60x40` split a `·` across two reads;
+  `ScreenModel::feed` holds a valid UTF-8 character start (at most 3 bytes) back to the
+  next read, and `pending` says the screen is behind meanwhile.
+- An empty composer (`composer_empty_on`, the only kind a reply is typed into) shows
+  nothing typed and, faint, nothing, a recorded placeholder (`Try "…"`, `Press up to edit
+  queued messages`, `Ask Codex to do anything`) or Claude Code's prompt suggestion (one
+  faint row with the caret on the input's first cell, seen live after a turn).
+
 Menus, recorded the same day (each fixture's `source` says what was typed or pasted):
 
 - Both agents draw every completion menu right above the input box: Claude Code its
