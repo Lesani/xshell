@@ -416,7 +416,7 @@ pub(crate) fn commit(
         }
         // The last word on disk before the owner exits and the Terminals end.
         d.try_persist(&reg)?;
-        reg.frozen = true;
+        d.freeze(&mut reg);
     }
     if let Some(cur) = op.as_mut() {
         cur.phase = Phase::Committed {
@@ -514,8 +514,11 @@ fn thaw(d: &Daemon) {
     if !d.exiting.load(std::sync::atomic::Ordering::SeqCst) {
         let mut reg = d.reg.lock().unwrap();
         reg.frozen = false;
+        d.fence_replies(false);
         super::session_link::readmit(d, &reg);
         drop(reg);
+        // The replies paused by the freeze go on.
+        d.replies.kick_all();
         crate::log!(
             "INFO",
             "owner update ended without installing; serving again"

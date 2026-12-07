@@ -265,9 +265,11 @@ pub(crate) fn check(role: Role, ctx: &HostCtx, msg: &ClientMsg) -> Result<(), St
         | ClientMsg::SessionPage { .. }
         | ClientMsg::SessionUnsubscribe { .. } => Ok(()),
         // A Mobile answers the prompts of the agent Terminals it sees (`listed`), and replies
-        // to their chats.
+        // to their chats, asks after its replies and takes them back.
         ClientMsg::TermAnswer { .. }
         | ClientMsg::TermSubmit { .. }
+        | ClientMsg::TermSubmitStatus { .. }
+        | ClientMsg::TermSubmitCancel { .. }
         | ClientMsg::TermInputHandled { .. } => Ok(()),
     }
 }
@@ -1024,12 +1026,21 @@ pub(crate) mod tests {
                 prompt: 1,
                 option: 0,
             },
-            // Replies too.
+            // Replies too, and asking after them or taking them back.
             ClientMsg::TermSubmit {
                 handled_completion_id: None,
                 terminal: t,
+                reply: t,
                 text: "fix it".into(),
                 files: vec![],
+            },
+            ClientMsg::TermSubmitStatus {
+                terminal: t,
+                replies: vec![t],
+            },
+            ClientMsg::TermSubmitCancel {
+                terminal: t,
+                reply: t,
             },
         ] {
             assert_eq!(check(Role::Mobile, &ctx, &m), Ok(()));
@@ -1051,6 +1062,15 @@ pub(crate) mod tests {
             cfg: Config::new(dir.into(), paths),
             ctx: Arc::new(HostCtx::with_home(dir, dir)),
             drops: crate::server::drops::Drops::new(std::time::Duration::from_secs(600)),
+            reply_gate: Box::new(crate::server::reply_gate::UnixGate),
+            replies: crate::server::replies::Replies::new(crate::server::replies::Bounds {
+                wait: std::time::Duration::from_secs(60),
+                idle: std::time::Duration::from_secs(20),
+                settle: std::time::Duration::from_millis(150),
+            }),
+            reply_fence: std::sync::RwLock::new(false),
+            reply_pauses: Default::default(),
+            reply_watches: Default::default(),
             reg: Mutex::new(Registry::default()),
             exiting: AtomicBool::new(false),
             stopping: AtomicBool::new(false),

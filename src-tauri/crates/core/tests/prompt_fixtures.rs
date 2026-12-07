@@ -5,7 +5,9 @@ use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use xshell_core::agent_status::HookAgent;
-use xshell_core::prompt::{composer, composer_images, extract, screen_tail, Found, ScreenModel};
+use xshell_core::prompt::{
+    composer, composer_images, composer_text, extract, screen_tail, Found, ScreenModel,
+};
 
 fn dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/prompts")
@@ -285,6 +287,44 @@ fn composer_images_are_counted_where_marked() {
     m.feed(b"> [Image #1] what is this\r\n");
     m.feed(&idle.raw);
     assert_eq!(composer_images(idle.agent, &m.rows()), Some(0));
+}
+
+/// What is typed in each composer, the prompt mark, the frame and the faint placeholder
+/// removed (a reply's evidence of being taken, #106): empty for an idle or working
+/// composer (Codex's placeholder too), the draft's lines for a draft, nothing for a screen
+/// that is not the composer.
+#[test]
+fn composer_text_is_the_input_alone() {
+    let mut seen = 0;
+    for fx in Fixture::all() {
+        let mut m = ScreenModel::new(fx.cols, fx.rows);
+        m.feed(&fx.raw);
+        let got = composer_text(fx.agent, &m.rows(), &m.rows_plain());
+        let want = match fx.name.as_str() {
+            n if fx.meta["composer"] != true => {
+                assert_eq!(got, None, "{n}");
+                continue;
+            }
+            n if n.ends_with("-draft") => "first line of a draft\nsecond line",
+            n if n.ends_with("-image") => "[Image #1]",
+            _ => "",
+        };
+        assert_eq!(got.as_deref(), Some(want), "{}", fx.name);
+        seen += 1;
+    }
+    assert!(seen >= 9, "{seen}");
+    // A one-character input that is the prompt mark itself is still input.
+    let idle = Fixture::load("codex-composer-idle");
+    let raw = String::from_utf8(idle.raw.clone()).unwrap();
+    let mut m = ScreenModel::new(idle.cols, idle.rows);
+    m.feed(
+        raw.replace("\x1b[2mAsk Codex to do anything\x1b[0m", "\u{203a}")
+            .as_bytes(),
+    );
+    assert_eq!(
+        composer_text(idle.agent, &m.rows(), &m.rows_plain()).as_deref(),
+        Some("\u{203a}")
+    );
 }
 
 /// Every composer fixture turns bracketed paste on as the agents do; the screen model

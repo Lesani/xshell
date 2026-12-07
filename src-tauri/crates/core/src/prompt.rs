@@ -79,6 +79,33 @@ impl ScreenModel {
             .map(|r| r.trim_end().to_string())
             .collect()
     }
+
+    /// [`ScreenModel::rows`] with every faint (dim) cell blank: an agent draws its empty
+    /// composer's placeholder text faint (Codex's `Ask Codex to do anything`), never what
+    /// was typed. For [`composer_text`].
+    pub fn rows_plain(&self) -> Vec<String> {
+        let screen = self.parser.screen();
+        let (rows, cols) = screen.size();
+        (0..rows)
+            .map(|r| {
+                let mut s = String::new();
+                for c in 0..cols {
+                    let Some(cell) = screen.cell(r, c) else {
+                        break;
+                    };
+                    if cell.is_wide_continuation() {
+                        continue;
+                    }
+                    if cell.dim() || !cell.has_contents() {
+                        s.push(' ');
+                    } else {
+                        s.push_str(cell.contents());
+                    }
+                }
+                s.trim_end().to_string()
+            })
+            .collect()
+    }
 }
 
 /// One answer of a [`Found`] prompt: its label (capped, key hint removed) and the bytes that
@@ -783,6 +810,39 @@ pub fn composer_input(agent: HookAgent, rows: &[String]) -> Option<Vec<String>> 
     }
 }
 
+/// What is typed in `agent`'s chat composer: recognised on `rows` ([`composer`]), read from
+/// the same rows of `plain` ([`ScreenModel::rows_plain`], faint placeholder text blank),
+/// without the prompt mark, a box's sides or the continuation rows' indent; rows joined with
+/// `\n`, trailing whitespace removed. An empty composer is `Some("")`. `None` when the
+/// composer is not recognised, or `plain` does not show the prompt mark where `rows` does
+/// (the input cannot be told).
+pub fn composer_text(agent: HookAgent, rows: &[String], plain: &[String]) -> Option<String> {
+    if agent == HookAgent::Pi || rows.len() != plain.len() {
+        return None;
+    }
+    let r: Vec<&str> = rows.iter().map(|s| s.trim_end()).collect();
+    let last = r.iter().rposition(|s| !s.is_empty())?;
+    let span = match agent {
+        HookAgent::Claude => claude_span(&r[..=last])?,
+        HookAgent::Codex => codex_span(&r[..=last])?,
+        HookAgent::Pi => return None,
+    };
+    let p: Vec<&str> = plain.iter().map(|s| s.trim_end()).collect();
+    let input = span_rows(&p, span)?;
+    let head = input[0].trim_start_matches(' ');
+    let mut head = head.chars();
+    if !head.next().is_some_and(|c| is_composer_mark(agent, c)) {
+        return None;
+    }
+    let head = head.as_str();
+    let mut lines = vec![head.strip_prefix(' ').unwrap_or(head).to_string()];
+    for row in &input[1..] {
+        let row = row.strip_prefix("  ").unwrap_or(row.trim_start());
+        lines.push(row.to_string());
+    }
+    Some(lines.join("\n").trim_end().to_string())
+}
+
 /// The attachment chip both agents put in their composer for an attached image:
 /// `[Image #n]`.
 pub const IMAGE_CHIP: &str = "[Image #";
@@ -799,7 +859,44 @@ pub fn composer_images(agent: HookAgent, rows: &[String]) -> Option<usize> {
     })
 }
 
+/// Where a recognised composer's input is: the prompt mark's row, the rows after it up to
+/// `end` (exclusive), and whether a round box frames it.
+#[derive(Debug, Clone, Copy)]
+struct Span {
+    head: usize,
+    end: usize,
+    boxed: bool,
+}
+
+/// The input rows at `span` of `r` (the prompt mark's row first, without a box's sides);
+/// `None` when a row does not have the shape it had when the span was recognised.
+fn span_rows(r: &[&str], span: Span) -> Option<Vec<String>> {
+    if !span.boxed {
+        return Some(
+            r[span.head..span.end]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        );
+    }
+    let inner = |row: &str| -> Option<String> {
+        let t = row.trim();
+        let t = t.strip_prefix('│')?.strip_suffix('│')?;
+        Some(t.trim_end().to_string())
+    };
+    let mut input = vec![inner(r[span.head])?.trim_start_matches(' ').to_string()];
+    for row in &r[span.head + 1..span.end] {
+        let s = inner(row)?;
+        input.push(s.strip_prefix(' ').unwrap_or(&s).to_string());
+    }
+    Some(input)
+}
+
 fn claude_composer(r: &[&str]) -> Option<Vec<String>> {
+    span_rows(r, claude_span(r)?)
+}
+
+fn claude_span(r: &[&str]) -> Option<Span> {
     let agent = HookAgent::Claude;
     // The bottom edge, past the footer.
     let mut footer = 0;
@@ -821,15 +918,6 @@ fn claude_composer(r: &[&str]) -> Option<Vec<String>> {
         }
     }
     let boxed = is_box_edge(r[bottom], false);
-    // A boxed input's rows without their sides.
-    let inner = |row: &str| -> Option<String> {
-        if !boxed {
-            return Some(row.to_string());
-        }
-        let t = row.trim();
-        let t = t.strip_prefix('│')?.strip_suffix('│')?;
-        Some(t.trim_end().to_string())
-    };
     // The top edge, up through the input's rows.
     let mut top = bottom;
     loop {
@@ -856,32 +944,26 @@ fn claude_composer(r: &[&str]) -> Option<Vec<String>> {
     if boxed && r[top].trim().chars().count() != r[bottom].trim().chars().count() {
         return None;
     }
-    let head = inner(r[top + 1])?;
-    let head = if boxed {
-        head.trim_start_matches(' ').to_string()
-    } else {
-        head
+    let span = Span {
+        head: top + 1,
+        end: bottom,
+        boxed,
     };
-    if !is_composer_head(agent, &head) {
+    let input = span_rows(r, span)?;
+    if !is_composer_head(agent, &input[0]) {
         return None;
     }
-    let mut input = vec![head];
-    for row in &r[top + 2..bottom] {
-        let s = inner(row)?;
-        let s = if boxed {
-            s.strip_prefix(' ').unwrap_or(&s).to_string()
-        } else {
-            s
-        };
-        if !is_composer_continuation(&s) {
-            return None;
-        }
-        input.push(s);
+    if !input[1..].iter().all(|s| is_composer_continuation(s)) {
+        return None;
     }
-    Some(input)
+    Some(span)
 }
 
 fn codex_composer(r: &[&str]) -> Option<Vec<String>> {
+    span_rows(r, codex_span(r)?)
+}
+
+fn codex_span(r: &[&str]) -> Option<Span> {
     let agent = HookAgent::Codex;
     let head = r.iter().rposition(|row| {
         let t = row.trim_start();
@@ -907,7 +989,11 @@ fn codex_composer(r: &[&str]) -> Option<Vec<String>> {
     (!footer.is_empty()
         && footer.len() <= COMPOSER_FOOTER_MAX
         && footer.iter().all(|row| is_composer_footer(agent, row)))
-    .then(|| r[head..i].iter().map(|row| row.to_string()).collect())
+    .then_some(Span {
+        head,
+        end: i,
+        boxed: false,
+    })
 }
 
 /// The text of a text-only prompt: the bottom [`TAIL_ROWS`] non-blank rows, box-drawing

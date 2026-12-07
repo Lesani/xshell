@@ -1,0 +1,80 @@
+{
+  "comment": "Chat View reply queue (Lesani/xshell#106): the wire shapes of term.submit, its answer, term.submit-state, term.submit-status and term.submit-cancel. Each `json` decodes with the production decoder and encodes back to the same JSON. Shared with xshell-mobile's ffi.",
+  "client": [
+    {
+      "name": "submit",
+      "json": {"id": 4, "t": "term.submit", "terminal": "00000000-0000-0000-0000-000000000007", "reply": "00000000-0000-0000-0000-0000000000a1", "text": "fix it\nplease"}
+    },
+    {
+      "name": "submit with a file",
+      "json": {"id": 5, "t": "term.submit", "terminal": "00000000-0000-0000-0000-000000000007", "reply": "00000000-0000-0000-0000-0000000000a2", "text": "", "files": ["/run/user/1000/xshell/tmp/xshell-clipboard/1-a.jpg"]}
+    },
+    {
+      "name": "status request",
+      "json": {"id": 6, "t": "term.submit-status", "terminal": "00000000-0000-0000-0000-000000000007", "replies": ["00000000-0000-0000-0000-0000000000a1", "00000000-0000-0000-0000-0000000000a2"]}
+    },
+    {
+      "name": "cancel",
+      "json": {"id": 7, "t": "term.submit-cancel", "terminal": "00000000-0000-0000-0000-000000000007", "reply": "00000000-0000-0000-0000-0000000000a1"}
+    }
+  ],
+  "accepted": [
+    {"name": "queued", "json": {"state": "queued"}},
+    {"name": "typing", "json": {"state": "typing"}},
+    {"name": "sent", "json": {"state": "sent"}},
+    {"name": "unconfirmed", "json": {"state": "unconfirmed"}},
+    {"name": "returned needs-you", "json": {"state": "returned", "reason": "needs-you"}},
+    {"name": "returned ended", "json": {"state": "returned", "reason": "ended"}},
+    {"name": "returned expired", "json": {"state": "returned", "reason": "expired"}},
+    {"name": "returned not-ready", "json": {"state": "returned", "reason": "not-ready"}},
+    {"name": "returned cancelled", "json": {"state": "returned", "reason": "cancelled"}},
+    {"name": "returned stopping", "json": {"state": "returned", "reason": "stopping"}},
+    {"name": "returned no-vt-input", "json": {"state": "returned", "reason": "no-vt-input"}},
+    {"name": "returned stuck", "json": {"state": "returned", "reason": "stuck"}},
+    {"name": "unknown", "json": {"state": "unknown"}}
+  ],
+  "server": [
+    {
+      "name": "state queued",
+      "json": {"t": "term.submit-state", "terminal": "00000000-0000-0000-0000-000000000007", "reply": "00000000-0000-0000-0000-0000000000a1", "state": "queued"}
+    },
+    {
+      "name": "state typing",
+      "json": {"t": "term.submit-state", "terminal": "00000000-0000-0000-0000-000000000007", "reply": "00000000-0000-0000-0000-0000000000a1", "state": "typing"}
+    },
+    {
+      "name": "state sent",
+      "json": {"t": "term.submit-state", "terminal": "00000000-0000-0000-0000-000000000007", "reply": "00000000-0000-0000-0000-0000000000a1", "state": "sent"}
+    },
+    {
+      "name": "state unconfirmed",
+      "json": {"t": "term.submit-state", "terminal": "00000000-0000-0000-0000-000000000007", "reply": "00000000-0000-0000-0000-0000000000a1", "state": "unconfirmed"}
+    },
+    {
+      "name": "state returned needs-you",
+      "json": {"t": "term.submit-state", "terminal": "00000000-0000-0000-0000-000000000007", "reply": "00000000-0000-0000-0000-0000000000a1", "state": "returned", "reason": "needs-you"}
+    },
+    {
+      "name": "state returned cancelled",
+      "json": {"t": "term.submit-state", "terminal": "00000000-0000-0000-0000-000000000007", "reply": "00000000-0000-0000-0000-0000000000a1", "state": "returned", "reason": "cancelled"}
+    },
+    {
+      "name": "state answer",
+      "json": {"t": "res", "id": 4, "ok": {"state": "queued"}}
+    },
+    {
+      "name": "status answer",
+      "json": {"t": "res", "id": 6, "ok": [{"reply": "00000000-0000-0000-0000-0000000000a1", "state": "sent"}, {"reply": "00000000-0000-0000-0000-0000000000a2", "state": "returned", "reason": "expired"}, {"reply": "00000000-0000-0000-0000-0000000000a3", "state": "unknown"}]}
+    },
+    {
+      "name": "cancel answer",
+      "json": {"t": "res", "id": 7, "ok": {"state": "returned", "reason": "cancelled"}}
+    }
+  ],
+  "status": [
+    {
+      "name": "status entries",
+      "json": [{"reply": "00000000-0000-0000-0000-0000000000a1", "state": "sent"}, {"reply": "00000000-0000-0000-0000-0000000000a2", "state": "returned", "reason": "expired"}, {"reply": "00000000-0000-0000-0000-0000000000a3", "state": "unknown"}]
+    }
+  ]
+}

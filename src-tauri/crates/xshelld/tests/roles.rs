@@ -11,11 +11,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use uuid::Uuid;
+
 use xshell_core::claude::encode_project_name;
 use xshell_core::launch::LaunchSpec;
 use xshell_protocol::frame::Frame;
 use xshell_protocol::msg::{
-    ClientMsg, Hello, OpenSpec, PastSessionsPage, ServerMsg, PROMPT_ANSWERED, SUBMIT_NOT_READY,
+    ClientMsg, Hello, OpenSpec, PastSessionsPage, ServerMsg, PROMPT_ANSWERED,
 };
 use xshelld::server::{ExitReason, Role, ServerHandle};
 
@@ -109,6 +110,7 @@ fn per_terminal(t: Uuid) -> Vec<ClientMsg> {
             completion_id: Uuid::new_v4(),
         },
         ClientMsg::TermSubmit {
+            reply: Uuid::new_v4(),
             handled_completion_id: None,
             terminal: t,
             text: "reply".into(),
@@ -669,20 +671,36 @@ fn mobile_attach_input_resize_detach_close_agent() {
     e.mob.terminals_where(|l| l.is_empty());
 }
 
-/// A Mobile may reply to the agent Terminals it sees: past the role checks, the Daemon
-/// judges the agent's screen (this fake shows no composer).
+/// A Mobile may reply to the agent Terminals it sees, ask how its replies stand and take one
+/// back: past the role checks the reply is queued (this fake shows no composer).
 #[test]
 fn mobile_may_submit() {
     let mut e = env();
     let t = e.desk_open(e.claude());
+    let reply = Uuid::new_v4();
     let submit = ClientMsg::TermSubmit {
+        reply,
         handled_completion_id: None,
         terminal: t,
         text: "reply".into(),
         files: vec![],
     };
-    assert_eq!(e.mob.request(&submit), Err(SUBMIT_NOT_READY.into()));
-    assert_eq!(e.desk.request(&submit), Err(SUBMIT_NOT_READY.into()));
+    let queued = Ok(serde_json::json!({"state": "queued"}));
+    assert_eq!(e.mob.request(&submit), queued);
+    // The same reply id from the Desktop: its state, nothing more.
+    assert_eq!(e.desk.request(&submit), queued);
+    assert_eq!(
+        e.mob.request(&ClientMsg::TermSubmitStatus {
+            terminal: t,
+            replies: vec![reply],
+        }),
+        Ok(serde_json::json!([{"reply": reply, "state": "queued"}]))
+    );
+    assert_eq!(
+        e.mob
+            .request(&ClientMsg::TermSubmitCancel { terminal: t, reply }),
+        Ok(serde_json::json!({"state": "returned", "reason": "cancelled"}))
+    );
 }
 
 #[test]

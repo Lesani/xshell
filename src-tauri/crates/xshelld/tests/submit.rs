@@ -19,14 +19,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+
 use xshell_core::agent_status::AgentStatus;
 use xshell_core::launch::LaunchSpec;
 use xshell_protocol::msg::{
-    ClientMsg, OpenSpec, ServerMsg, SUBMIT_MAX_BYTES, SUBMIT_MAX_FILES, SUBMIT_NEEDS_YOU,
-    SUBMIT_NOT_CHAT, SUBMIT_NOT_DROPPED, SUBMIT_NOT_READY, SUBMIT_NO_NONBLOCK, SUBMIT_STUCK,
-    SUBMIT_TOO_MANY_FILES, SUBMIT_UNCONFIRMED, SUBMIT_UNSUPPORTED,
+    ClientMsg, OpenSpec, ReplyState, ReplyStatusEntry, ReturnReason, ServerMsg, SubmitAccepted,
+    SUBMIT_MAX_BYTES, SUBMIT_MAX_FILES, SUBMIT_NEEDS_YOU, SUBMIT_NOT_CHAT, SUBMIT_NOT_DROPPED,
+    SUBMIT_NO_NONBLOCK, SUBMIT_NO_VT_INPUT, SUBMIT_QUEUE_FULL, SUBMIT_QUEUE_MAX, SUBMIT_STATUS_MAX,
+    SUBMIT_STATUS_TOO_MANY, SUBMIT_STUCK, SUBMIT_TOO_MANY_FILES, SUBMIT_UNCONFIRMED,
+    SUBMIT_UNSUPPORTED,
 };
-use xshelld::server::{Config, Role, ServerHandle, TestHook, TestPoint};
+use xshelld::server::{Config, Role, ServerHandle, TestHook, TestPoint, REPLY_NOT_YET};
 
 const AGENT: &str = r#"exec 3<&0
 stty raw -echo
@@ -178,6 +181,34 @@ impl Term {
             _ => "claude-composer-idle",
         }
     }
+
+    /// Draw the agent's composer with `input` typed in it, bracketed paste on (`paste`) or
+    /// off.
+    fn draw_input(&self, input: &str, paste: bool) {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let file = self
+            .cwd
+            .join(format!("drawn.{}.raw", N.fetch_add(1, Ordering::SeqCst)));
+        fs::write(&file, screen(self.agent, input, false)).unwrap();
+        let mode = if paste { 'h' } else { 'l' };
+        self.run(&format!(
+            "cat '{}'; printf '\\033[?2004{mode}'",
+            file.display()
+        ));
+    }
+
+    /// The agent takes a reply that shows as `shown` in its composer: drawn there, looked at
+    /// by the Daemon (a reply must wait for it to look), then the composer empty again. The
+    /// Daemon's evidence that the reply was taken (#106).
+    fn took(&self, shown: &str) {
+        self.took_with(shown, true);
+    }
+
+    fn took_with(&self, shown: &str, paste: bool) {
+        self.draw_input(shown, paste);
+        std::thread::sleep(ms(400));
+        self.draw_input("", paste);
+    }
 }
 
 fn env() -> Env {
@@ -320,28 +351,147 @@ impl Env {
     }
 }
 
-fn submit(c: &mut Client, t: &Term, text: &str) -> Result<Value, String> {
-    c.request(&ClientMsg::TermSubmit {
+/// A reply sent, its admission answer not read yet.
+struct Pending {
+    req: u64,
+    terminal: Uuid,
+    reply: Uuid,
+}
+
+fn submit_msg(t: &Term, reply: Uuid, text: &str, files: &[&str]) -> ClientMsg {
+    ClientMsg::TermSubmit {
+        reply,
         handled_completion_id: None,
         terminal: t.id,
         text: text.into(),
-        files: vec![],
-    })
+        files: files.iter().map(|f| f.to_string()).collect(),
+    }
 }
 
-/// Send a `term.submit` without waiting for its answer; its request id.
-fn send_submit(c: &mut Client, t: &Term, text: &str) -> u64 {
-    let id = c.request_id();
-    c.send(
-        &ClientMsg::TermSubmit {
-            handled_completion_id: None,
-            terminal: t.id,
-            text: text.into(),
-            files: vec![],
+/// Send a `term.submit` without waiting for its answer.
+fn send_submit(c: &mut Client, t: &Term, text: &str) -> Pending {
+    send_files(c, t, text, &[])
+}
+
+fn send_files(c: &mut Client, t: &Term, text: &str, files: &[&str]) -> Pending {
+    let req = c.request_id();
+    let reply = Uuid::new_v4();
+    c.send(&submit_msg(t, reply, text, files), Some(req));
+    Pending {
+        req,
+        terminal: t.id,
+        reply,
+    }
+}
+
+/// The state `c` is told of `reply` to `terminal` (`term.submit-status`).
+fn status_of(c: &mut Client, terminal: Uuid, reply: Uuid) -> ReplyState {
+    let v = c
+        .request(&ClientMsg::TermSubmitStatus {
+            terminal,
+            replies: vec![reply],
+        })
+        .unwrap();
+    let mut list: Vec<ReplyStatusEntry> = serde_json::from_value(v).unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].reply, reply);
+    list.remove(0).state
+}
+
+/// Poll until `reply` has its final state (a Desktop gets no `term.submit-state`).
+fn final_state(c: &mut Client, terminal: Uuid, reply: Uuid) -> ReplyState {
+    let deadline = Instant::now() + T;
+    loop {
+        let s = status_of(c, terminal, reply);
+        if s.is_final() {
+            return s;
+        }
+        assert!(Instant::now() < deadline, "{reply}: still {s:?}");
+        std::thread::sleep(ms(20));
+    }
+}
+
+/// A reply's admission answer as its state; the refusal otherwise.
+fn admission(c: &mut Client, p: &Pending) -> Result<ReplyState, String> {
+    c.wait_res(p.req)
+        .map(|v| serde_json::from_value::<SubmitAccepted>(v).unwrap().state)
+}
+
+/// A reply's outcome as `term.submit` answered before replies were queued (#106): the
+/// admission's refusal, or, once queued, its final state: `sent` is `null`, `unconfirmed`
+/// [`SUBMIT_UNCONFIRMED`], a return its reason's old refusal.
+fn outcome(c: &mut Client, p: &Pending) -> Result<Value, String> {
+    let s = admission(c, p)?;
+    assert_eq!(s, ReplyState::Queued, "admitted");
+    legacy(final_state(c, p.terminal, p.reply))
+}
+
+/// A final state as `term.submit` answered before replies were queued.
+fn legacy(s: ReplyState) -> Result<Value, String> {
+    match s {
+        ReplyState::Sent => Ok(Value::Null),
+        ReplyState::Unconfirmed => Err(SUBMIT_UNCONFIRMED.into()),
+        ReplyState::Returned { reason } => Err(match reason {
+            ReturnReason::NeedsYou => SUBMIT_NEEDS_YOU.into(),
+            ReturnReason::Ended => "terminal has exited".into(),
+            ReturnReason::Stuck => SUBMIT_STUCK.into(),
+            ReturnReason::NoVtInput => SUBMIT_NO_VT_INPUT.into(),
+            r => format!("returned {r:?}"),
+        }),
+        s => panic!("not final: {s:?}"),
+    }
+}
+
+/// Send `msg` (a `term.submit`) and wait for its [`outcome`].
+fn submit_raw(c: &mut Client, msg: ClientMsg) -> Result<Value, String> {
+    let ClientMsg::TermSubmit {
+        terminal, reply, ..
+    } = &msg
+    else {
+        panic!("not a reply")
+    };
+    let (terminal, reply) = (*terminal, *reply);
+    let req = c.request_id();
+    c.send(&msg, Some(req));
+    outcome(
+        c,
+        &Pending {
+            req,
+            terminal,
+            reply,
         },
-        Some(id),
-    );
-    id
+    )
+}
+
+fn submit(c: &mut Client, t: &Term, text: &str) -> Result<Value, String> {
+    let p = send_submit(c, t, text);
+    outcome(c, &p)
+}
+
+/// A reply sent while the agent takes the one before it (`prev`, as its composer shows it:
+/// [`Term::took`]); its [`outcome`].
+fn submit_after(c: &mut Client, t: &Term, prev: &str, text: &str) -> Result<Value, String> {
+    let p = send_submit(c, t, text);
+    let s = admission(c, &p)?;
+    assert_eq!(s, ReplyState::Queued, "admitted");
+    t.took(prev);
+    legacy(final_state(c, p.terminal, p.reply))
+}
+
+/// Mobile `m` is told `reply`'s states in this order, the last one final.
+fn expect_states(m: &mut Client, reply: Uuid, want: &[ReplyState]) {
+    let mut got = Vec::new();
+    while got.last().is_none_or(|s: &ReplyState| !s.is_final()) {
+        let msg = m.expect_msg(
+            "term.submit-state",
+            |msg| matches!(msg, ServerMsg::TermSubmitState { reply: r, .. } if *r == reply),
+        );
+        let ServerMsg::TermSubmitState { state, .. } = msg else {
+            unreachable!()
+        };
+        got.push(state);
+    }
+    assert_eq!(got, want);
 }
 
 #[test]
@@ -375,8 +525,12 @@ fn submit_types_paste_then_enter() {
     let t = e.ready("claude");
     assert_eq!(submit(&mut m, &t, "fix it\r\nplease 🦀"), Ok(Value::Null));
     t.expect_input(&typed("fix it\nplease 🦀"));
-    // A Desktop may reply too, and the composer is still there for the next one.
-    assert_eq!(submit(&mut e.desk, &t, "/compact"), Ok(Value::Null));
+    // A Desktop may reply too, once the agent took the first (shown in its composer, then
+    // gone).
+    assert_eq!(
+        submit_after(&mut e.desk, &t, "fix it please 🦀", "/compact"),
+        Ok(Value::Null)
+    );
     let mut want = typed("fix it\nplease 🦀");
     want.extend(typed("/compact"));
     t.expect_input(&want);
@@ -398,65 +552,115 @@ fn submit_to_codex_composer_marks_working() {
     }
 }
 
+/// Bracketed paste off (`[200~` would show in the composer), turned off again, or reset:
+/// the reply waits, nothing is typed; once it is on the reply is typed, once.
 #[test]
-fn submit_refused_without_bracketed_paste() {
+fn queued_until_bracketed_paste() {
     let mut e = env();
     let mut m = e.mobile();
     let t = e.open("claude");
-    // The composer, but bracketed paste off: `[200~` would show in it.
     t.show("claude-composer-idle", false);
-    std::thread::sleep(ms(200));
-    assert_eq!(submit(&mut m, &t, "hi"), Err(SUBMIT_NOT_READY.into()));
-    // On, then off again.
-    t.show("claude-composer-idle", true);
-    e.wait_ready(&t, Ok(()));
+    e.wait_ready(&t, Err(REPLY_NOT_YET));
+    let p = send_submit(&mut m, &t, "hi");
+    assert_eq!(admission(&mut m, &p), Ok(ReplyState::Queued));
+    std::thread::sleep(ms(400));
+    assert_eq!(status_of(&mut m, t.id, p.reply), ReplyState::Queued);
+    t.expect_input(b"");
+    t.run(r"printf '\033[?2004h'");
+    expect_states(&mut m, p.reply, &[ReplyState::Typing, ReplyState::Sent]);
+    t.expect_input(&typed("hi"));
+    // Off again, then a reset.
     t.run(r"printf '\033[?2004l'");
-    e.wait_ready(&t, Err(SUBMIT_NOT_READY));
-    assert_eq!(submit(&mut m, &t, "hi"), Err(SUBMIT_NOT_READY.into()));
-    // A reset turns it off too.
-    t.show("claude-composer-idle", true);
-    e.wait_ready(&t, Ok(()));
+    e.wait_ready(&t, Err(REPLY_NOT_YET));
+    let q = send_submit(&mut m, &t, "two");
+    assert_eq!(admission(&mut m, &q), Ok(ReplyState::Queued));
+    t.took_with("hi", false);
     t.run(&format!(
         r"printf '\033c'; cat '{}'",
         fixture("claude-composer-idle").display()
     ));
-    e.wait_ready(&t, Err(SUBMIT_NOT_READY));
-    assert_eq!(submit(&mut m, &t, "hi"), Err(SUBMIT_NOT_READY.into()));
-    t.expect_input(b"");
+    std::thread::sleep(ms(400));
+    assert_eq!(status_of(&mut m, t.id, q.reply), ReplyState::Queued);
+    t.expect_input(&typed("hi"));
+    t.run(r"printf '\033[?2004h'");
+    expect_states(&mut m, q.reply, &[ReplyState::Typing, ReplyState::Sent]);
+    let mut want = typed("hi");
+    want.extend(typed("two"));
+    t.expect_input(&want);
 }
 
-/// A: readiness is the composer itself, not merely no needs-you and bracketed paste on.
+/// The agent busy without its composer (starting up, a picker, Bash mode, a dialog): a
+/// reply is queued, nothing is typed, and once the composer shows it is typed exactly once,
+/// the events in order. Before #106 each was refused.
 #[test]
-fn submit_refused_without_the_composer() {
+fn busy_reply_queued_then_typed_once_after_turn() {
     let mut e = env();
     let mut m = e.mobile();
     for (agent, screens) in [
         (
             "claude",
             &[
+                "claude-busy-unrecognised",
                 "claude-model-picker",
                 "claude-bash-mode",
                 "unknown-elicitation",
             ][..],
         ),
-        ("codex", &["codex-model-picker"][..]),
+        (
+            "codex",
+            &["codex-busy-unrecognised", "codex-model-picker"][..],
+        ),
     ] {
         let t = e.open(agent);
-        // Before the agent drew anything.
+        e.status(&t, AgentStatus::Working);
+        let mut want = Vec::new();
+        let mut prev: Option<String> = None;
+        // Before the agent drew anything, then each screen.
         t.run(r"printf '\033[?2004h'");
-        e.wait_ready(&t, Err(SUBMIT_NOT_READY));
-        assert_eq!(submit(&mut m, &t, "1"), Err(SUBMIT_NOT_READY.into()));
-        for s in screens {
-            t.show(s, true);
-            std::thread::sleep(ms(150));
-            e.wait_ready(&t, Err(SUBMIT_NOT_READY));
-            assert_eq!(submit(&mut m, &t, "1"), Err(SUBMIT_NOT_READY.into()), "{s}");
+        for s in std::iter::once("").chain(screens.iter().copied()) {
+            if !s.is_empty() {
+                t.show(s, true);
+            }
+            e.wait_ready(&t, Err(REPLY_NOT_YET));
+            let text = format!("after {s}");
+            let p = send_submit(&mut m, &t, &text);
+            assert_eq!(admission(&mut m, &p), Ok(ReplyState::Queued), "{s}");
+            assert_eq!(e.srv.queued_replies(t.id), 1, "{s}");
+            std::thread::sleep(ms(400));
+            t.expect_input(&want);
+            // The agent took the one before (it showed in its composer), and is back at it.
+            match &prev {
+                Some(prev) => t.took(prev),
+                None => t.show(t.composer(), true),
+            }
+            expect_states(&mut m, p.reply, &[ReplyState::Typing, ReplyState::Sent]);
+            want.extend(typed(&text));
+            t.expect_input(&want);
+            assert_eq!(e.srv.queued_replies(t.id), 0, "{s}");
+            prev = Some(text);
         }
-        // Back at the composer it is accepted.
-        t.show(t.composer(), true);
+    }
+}
+
+/// The composer recognised while the agent still works (Claude shows it during a turn; Codex
+/// too): typed at once, as typing would be.
+#[test]
+fn busy_recognised_composer_types_at_once() {
+    let mut e = env();
+    let mut m = e.mobile();
+    for (agent, screen) in [
+        ("claude", "claude-composer-working"),
+        ("codex", "codex-composer-working"),
+    ] {
+        let t = e.open(agent);
+        e.status(&t, AgentStatus::Working);
+        t.show(screen, true);
         e.wait_ready(&t, Ok(()));
-        assert_eq!(submit(&mut m, &t, "ok"), Ok(Value::Null));
-        t.expect_input(&typed("ok"));
+        let p = send_submit(&mut m, &t, "steer");
+        assert_eq!(admission(&mut m, &p), Ok(ReplyState::Queued));
+        expect_states(&mut m, p.reply, &[ReplyState::Typing, ReplyState::Sent]);
+        t.expect_input(&typed("steer"));
+        assert_eq!(e.info(&t).agent_status, Some(AgentStatus::Working));
     }
 }
 
@@ -504,44 +708,28 @@ fn submit_refused_while_a_prompt_shows() {
     t.expect_input(&typed("and then"));
 }
 
-/// The window between admission and the paste: the agent starts needing you, shows a
-/// prompt, or leaves its composer; nothing is typed and the refusal says why.
+/// The window between the claim and the paste: the agent starts needing you or shows a
+/// prompt; nothing is typed and the reply is returned (`needs-you`).
 #[test]
 fn readiness_is_checked_again_before_the_paste() {
     let mut e = env();
     let mut m = e.mobile();
     type Change = fn(&mut Env, &Term);
-    let changes: [(&str, Change, &str); 3] = [
-        (
-            "needs you",
-            |e, t| e.status(t, AgentStatus::NeedsYou),
-            SUBMIT_NEEDS_YOU,
-        ),
-        (
-            "prompt",
-            |e, t| {
-                t.show("claude-bash-100x30", true);
-                e.wait_ready(t, Err(SUBMIT_NEEDS_YOU));
-            },
-            SUBMIT_NEEDS_YOU,
-        ),
-        (
-            "picker",
-            |e, t| {
-                t.show("claude-model-picker", true);
-                e.wait_ready(t, Err(SUBMIT_NOT_READY));
-            },
-            SUBMIT_NOT_READY,
-        ),
+    let changes: [(&str, Change); 2] = [
+        ("needs you", |e, t| e.status(t, AgentStatus::NeedsYou)),
+        ("prompt", |e, t| {
+            t.show("claude-bash-100x30", true);
+            e.wait_ready(t, Err(SUBMIT_NEEDS_YOU));
+        }),
     ];
-    for (what, change, refusal) in changes {
+    for (what, change) in changes {
         let t = e.ready("claude");
         e.hold.at(Some(TestPoint::SubmitPaste));
-        let id = send_submit(&mut m, &t, "yes");
+        let p = send_submit(&mut m, &t, "yes");
         e.hold.wait_held();
         change(&mut e, &t);
         e.hold.at(None);
-        assert_eq!(m.wait_res(id), Err(refusal.into()), "{what}");
+        assert_eq!(outcome(&mut m, &p), Err(SUBMIT_NEEDS_YOU.into()), "{what}");
         t.expect_input(b"");
         assert_ne!(
             e.info(&t).agent_status,
@@ -549,6 +737,32 @@ fn readiness_is_checked_again_before_the_paste() {
             "{what}"
         );
     }
+}
+
+/// The composer gone between the claim and the paste (a picker): nothing was written, so
+/// the reply goes back to the head of the queue, and is typed once the composer is back.
+/// Before #106 it was refused and lost.
+#[test]
+fn readiness_lost_before_paste_requeues_then_delivers() {
+    let mut e = env();
+    let mut m = e.mobile();
+    let t = e.ready("claude");
+    e.hold.at(Some(TestPoint::SubmitPaste));
+    let p = send_submit(&mut m, &t, "yes");
+    assert_eq!(admission(&mut m, &p), Ok(ReplyState::Queued));
+    e.hold.wait_held();
+    t.show("claude-model-picker", true);
+    e.wait_ready(&t, Err(REPLY_NOT_YET));
+    e.hold.at(None);
+    m.expect_msg("queued again", |msg| {
+        matches!(msg, ServerMsg::TermSubmitState { reply, state: ReplyState::Queued, .. } if *reply == p.reply)
+    });
+    std::thread::sleep(ms(400));
+    t.expect_input(b"");
+    assert_eq!(status_of(&mut m, t.id, p.reply), ReplyState::Queued);
+    t.show(t.composer(), true);
+    assert_eq!(final_state(&mut m, t.id, p.reply), ReplyState::Sent);
+    t.expect_input(&typed("yes"));
 }
 
 /// The window between the paste and Enter: Enter is not typed, and the answer says the
@@ -567,7 +781,11 @@ fn readiness_is_checked_again_before_enter() {
         t.expect_input(paste);
         e.status(&t, AgentStatus::NeedsYou);
         e.hold.at(None);
-        assert_eq!(m.wait_res(id), Err(SUBMIT_UNCONFIRMED.into()), "{agent}");
+        assert_eq!(
+            outcome(&mut m, &id),
+            Err(SUBMIT_UNCONFIRMED.into()),
+            "{agent}"
+        );
         t.expect_input(paste);
         assert_eq!(e.info(&t).agent_status, Some(AgentStatus::NeedsYou));
     }
@@ -577,33 +795,39 @@ fn readiness_is_checked_again_before_enter() {
     let id = send_submit(&mut m, &t, "x");
     e.hold.wait_held();
     t.show("claude-model-picker", true);
-    e.wait_ready(&t, Err(SUBMIT_NOT_READY));
+    e.wait_ready(&t, Err(REPLY_NOT_YET));
     e.hold.at(None);
-    assert_eq!(m.wait_res(id), Err(SUBMIT_UNCONFIRMED.into()));
+    assert_eq!(outcome(&mut m, &id), Err(SUBMIT_UNCONFIRMED.into()));
     t.expect_input(b"\x1b[200~x\x1b[201~");
 }
 
-/// The answer comes once the reply is typed, Enter included, and the pause keeps Enter
-/// apart from the paste.
+/// The admission answer comes at once, before the reply is typed; its events follow it, in
+/// order, the last once it is typed, Enter included; the pause keeps Enter apart from the
+/// paste.
 #[test]
-fn answer_follows_delivery() {
+fn answer_precedes_delivery_events_follow() {
     let mut e = env_with(|c| c.submit_enter_delay = ms(300));
     let mut m = e.mobile();
     let t = e.ready("claude");
     e.hold.at(Some(TestPoint::Submitted));
     let started = Instant::now();
-    let id = send_submit(&mut m, &t, "done?");
+    let p = send_submit(&mut m, &t, "done?");
+    assert_eq!(admission(&mut m, &p), Ok(ReplyState::Queued));
     e.hold.wait_held();
     assert!(started.elapsed() >= ms(300), "{:?}", started.elapsed());
     t.expect_input(&typed("done?"));
+    assert_eq!(status_of(&mut m, t.id, p.reply), ReplyState::Typing);
     assert!(m
-        .try_msg(
-            ms(300),
-            |msg| matches!(msg, ServerMsg::Res(r) if r.id == id)
-        )
+        .try_msg(ms(300), |msg| matches!(
+            msg,
+            ServerMsg::TermSubmitState {
+                state: ReplyState::Sent,
+                ..
+            }
+        ))
         .is_none());
     e.hold.at(None);
-    assert_eq!(m.wait_res(id), Ok(Value::Null));
+    expect_states(&mut m, p.reply, &[ReplyState::Typing, ReplyState::Sent]);
 }
 
 /// A Mobile with a size recorded from its Terminal View replies: the size stays the
@@ -621,7 +845,7 @@ fn mobile_submit_never_resizes() {
     std::thread::sleep(ms(300));
     let before = t.sizes();
     assert_eq!(submit(&mut m, &t, "one"), Ok(Value::Null));
-    assert_eq!(submit(&mut m, &t, "two"), Ok(Value::Null));
+    assert_eq!(submit_after(&mut m, &t, "one", "two"), Ok(Value::Null));
     std::thread::sleep(ms(800));
     assert_eq!(t.sizes(), before);
     assert!(
@@ -702,19 +926,27 @@ fn submit_refused_for_shell_and_non_chat() {
     let cwd = e.h.project("shell");
     let shell = Uuid::new_v4();
     e.desk.open(shell, sh_spec(&cwd));
-    let r = m.request(&ClientMsg::TermSubmit {
-        handled_completion_id: None,
-        terminal: shell,
-        text: "ls".into(),
-        files: vec![],
-    });
+    let r = submit_raw(
+        &mut m,
+        ClientMsg::TermSubmit {
+            reply: Uuid::new_v4(),
+            handled_completion_id: None,
+            terminal: shell,
+            text: "ls".into(),
+            files: vec![],
+        },
+    );
     assert!(r.as_ref().unwrap_err().contains("forbidden"), "{r:?}");
-    let r = e.desk.request(&ClientMsg::TermSubmit {
-        handled_completion_id: None,
-        terminal: shell,
-        text: "ls".into(),
-        files: vec![],
-    });
+    let r = submit_raw(
+        &mut e.desk,
+        ClientMsg::TermSubmit {
+            reply: Uuid::new_v4(),
+            handled_completion_id: None,
+            terminal: shell,
+            text: "ls".into(),
+            files: vec![],
+        },
+    );
     assert_eq!(r, Err(SUBMIT_NOT_CHAT.into()));
     // An agent without a Chat View.
     let cursor = e.open_spec("cursor", |cwd| LaunchSpec {
@@ -730,12 +962,16 @@ fn submit_refused_for_shell_and_non_chat() {
     );
     cursor.expect_input(b"");
     // Unknown Terminals.
-    let r = m.request(&ClientMsg::TermSubmit {
-        handled_completion_id: None,
-        terminal: Uuid::new_v4(),
-        text: "hi".into(),
-        files: vec![],
-    });
+    let r = submit_raw(
+        &mut m,
+        ClientMsg::TermSubmit {
+            reply: Uuid::new_v4(),
+            handled_completion_id: None,
+            terminal: Uuid::new_v4(),
+            text: "hi".into(),
+            files: vec![],
+        },
+    );
     assert!(r.unwrap_err().starts_with("unknown terminal"));
 }
 
@@ -814,7 +1050,7 @@ fn a_report_after_the_paste_check_comes_after_the_paste() {
     assert!(t.input().is_empty());
     e.hold.at(None);
     assert_eq!(c.wait_res(rid), Ok(Value::Null));
-    assert_eq!(m.wait_res(id), Err(SUBMIT_UNCONFIRMED.into()));
+    assert_eq!(outcome(&mut m, &id), Err(SUBMIT_UNCONFIRMED.into()));
     t.expect_input(b"\x1b[200~go\x1b[201~");
     assert_eq!(e.info(&t).agent_status, Some(AgentStatus::NeedsYou));
 }
@@ -841,7 +1077,7 @@ fn a_report_after_the_enter_check_comes_after_enter() {
         )
         .is_none());
     e.hold.at(None);
-    assert_eq!(m.wait_res(id), Ok(Value::Null));
+    assert_eq!(outcome(&mut m, &id), Ok(Value::Null));
     assert_eq!(c.wait_res(rid), Ok(Value::Null));
     t.expect_input(&typed("go"));
     assert_eq!(e.info(&t).agent_status, Some(AgentStatus::NeedsYou));
@@ -872,7 +1108,7 @@ fn a_prompt_after_enter_is_not_erased() {
         std::thread::sleep(ms(20));
     }
     e.hold.at(None);
-    assert_eq!(m.wait_res(id), Ok(Value::Null));
+    assert_eq!(outcome(&mut m, &id), Ok(Value::Null));
     std::thread::sleep(ms(300));
     let info = e.info(&t);
     assert_eq!(info.agent_status, Some(AgentStatus::NeedsYou));
@@ -928,7 +1164,7 @@ fn a_stopped_paste_is_closed_before_the_next_key() {
     t.show("claude-bash-100x30", true);
     e.wait_ready(&t, Err(SUBMIT_NEEDS_YOU));
     e.hold.at(None);
-    assert_eq!(m.wait_res(id), Err(SUBMIT_UNCONFIRMED.into()));
+    assert_eq!(outcome(&mut m, &id), Err(SUBMIT_UNCONFIRMED.into()));
     e.status(&t, AgentStatus::NeedsYou);
     let deadline = Instant::now() + T;
     let p = loop {
@@ -1051,8 +1287,14 @@ fn an_unclosable_paste_makes_replies_stuck() {
     unsafe { libc::kill(reader, libc::SIGSTOP) };
     let big = "w".repeat(SUBMIT_MAX_BYTES);
     let mut outcome = Ok(Value::Null);
-    for _ in 0..16 {
-        outcome = submit(&mut m, &t, &big);
+    for n in 0..16 {
+        outcome = if n == 0 {
+            submit(&mut m, &t, &big)
+        } else {
+            // Taken (as far as the screen tells: Claude Code shows a long paste collapsed):
+            // the next reply may follow.
+            submit_after(&mut m, &t, "[Pasted text #1 +0 lines]", &big)
+        };
         if outcome.is_err() {
             break;
         }
@@ -1093,26 +1335,8 @@ fn drop_photo(c: &mut Client, name: &str) -> String {
 }
 
 fn submit_files(c: &mut Client, t: &Term, text: &str, files: &[&str]) -> Result<Value, String> {
-    c.request(&ClientMsg::TermSubmit {
-        handled_completion_id: None,
-        terminal: t.id,
-        text: text.into(),
-        files: files.iter().map(|f| f.to_string()).collect(),
-    })
-}
-
-fn send_files(c: &mut Client, t: &Term, text: &str, files: &[&str]) -> u64 {
-    let id = c.request_id();
-    c.send(
-        &ClientMsg::TermSubmit {
-            handled_completion_id: None,
-            terminal: t.id,
-            text: text.into(),
-            files: files.iter().map(|f| f.to_string()).collect(),
-        },
-        Some(id),
-    );
-    id
+    let p = send_files(c, t, text, files);
+    outcome(c, &p)
 }
 
 /// The bytes a path is typed as: its own bracketed paste, then a space.
@@ -1490,7 +1714,7 @@ fn an_image_never_attached_gets_no_enter() {
         if agent == "claude" {
             fs::write(t.cwd.join("pasting.raw"), screen("claude", "", true)).unwrap();
             t.run(&format!("cat '{}'", t.cwd.join("pasting.raw").display()));
-            e.wait_ready(&t, Err(SUBMIT_NOT_READY));
+            e.wait_ready(&t, Err(REPLY_NOT_YET));
         }
     }
 }
@@ -1510,7 +1734,7 @@ fn needs_you_while_waiting_for_the_image_stops_the_reply() {
     t.expect_input(&first);
     e.status(&t, AgentStatus::NeedsYou);
     nth.release();
-    assert_eq!(m.wait_res(id), Err(SUBMIT_UNCONFIRMED.into()));
+    assert_eq!(outcome(&mut m, &id), Err(SUBMIT_UNCONFIRMED.into()));
     t.expect_input(&first);
 }
 
@@ -1639,10 +1863,18 @@ fn submit_with_files_keeps_the_reply_rules() {
     );
     e.status(&t, AgentStatus::Working);
     t.show("claude-model-picker", true);
-    e.wait_ready(&t, Err(SUBMIT_NOT_READY));
+    e.wait_ready(&t, Err(REPLY_NOT_YET));
+    // Not ready: queued like any reply, nothing typed, until it is taken back.
+    let p = send_files(&mut m, &t, "x", &[&path]);
+    assert_eq!(admission(&mut m, &p), Ok(ReplyState::Queued));
+    std::thread::sleep(ms(400));
+    t.expect_input(b"");
     assert_eq!(
-        submit_files(&mut m, &t, "x", &[&path]),
-        Err(SUBMIT_NOT_READY.into())
+        m.request(&ClientMsg::TermSubmitCancel {
+            terminal: t.id,
+            reply: p.reply
+        }),
+        Ok(serde_json::json!({"state": "returned", "reason": "cancelled"}))
     );
     t.expect_input(b"");
 }
@@ -1714,7 +1946,7 @@ fn readiness_is_checked_again_between_the_pastes() {
     t.expect_input(&first);
     e.status(&t, AgentStatus::NeedsYou);
     nth.release();
-    assert_eq!(m.wait_res(id), Err(SUBMIT_UNCONFIRMED.into()));
+    assert_eq!(outcome(&mut m, &id), Err(SUBMIT_UNCONFIRMED.into()));
     t.expect_input(&first);
     assert_eq!(e.info(&t).agent_status, Some(AgentStatus::NeedsYou));
     fake.expect_submitted(&[]);
@@ -1804,7 +2036,7 @@ fn a_reply_keeps_its_file_from_the_sweep() {
     std::thread::sleep(ms(400));
     assert!(Path::new(&path).exists(), "swept during delivery");
     e.hold.at(None);
-    assert_eq!(m.wait_res(id), Ok(Value::Null));
+    assert_eq!(outcome(&mut m, &id), Ok(Value::Null));
     fake.expect_submitted(&["[Image #1]  keep it"]);
     // In the grace period still.
     assert!(Path::new(&path).exists(), "swept in the grace period");
@@ -1833,11 +2065,11 @@ fn a_queued_photo_reply_counts_images_at_its_paste() {
     let idb = send_files(&mut m, &t, "second", &[&b]);
     // A's Enter goes; B is held before its first paste until the composer is clear.
     e.hold.at(Some(TestPoint::SubmitPaste));
-    assert_eq!(m.wait_res(ida), Ok(Value::Null));
+    assert_eq!(outcome(&mut m, &ida), Ok(Value::Null));
     e.hold.wait_held();
     fake.wait_drawn("");
     e.hold.at(None);
-    assert_eq!(m.wait_res(idb), Ok(Value::Null));
+    assert_eq!(outcome(&mut m, &idb), Ok(Value::Null));
     fake.expect_submitted(&["[Image #1]  first", "[Image #1]  second"]);
 }
 
@@ -1874,7 +2106,7 @@ fn a_removed_chip_does_not_stall_a_later_photo() {
     e.hold.wait_held();
     fake.wait_drawn("");
     e.hold.at(None);
-    assert_eq!(m.wait_res(id), Ok(Value::Null));
+    assert_eq!(outcome(&mut m, &id), Ok(Value::Null));
     fake.expect_submitted(&["[Image #1]  this one"]);
 }
 
@@ -1901,7 +2133,7 @@ fn a_chip_removed_while_waiting_stops_the_reply() {
     e.wait_ready(&t, Ok(()));
     std::thread::sleep(ms(200));
     e.hold.at(None);
-    assert_eq!(m.wait_res(id), Err(SUBMIT_UNCONFIRMED.into()));
+    assert_eq!(outcome(&mut m, &id), Err(SUBMIT_UNCONFIRMED.into()));
     t.expect_input(&pasted(&canonical(&path)));
 }
 
@@ -2086,6 +2318,7 @@ mod mode_gate {
         last_positive: Option<usize>,
         enter_attempts: usize,
         completed: bool,
+        deferred: usize,
     }
 
     struct PendingDeliveryRead {
@@ -2120,6 +2353,7 @@ mod mode_gate {
                 last_positive: None,
                 enter_attempts: 0,
                 completed: false,
+                deferred: 0,
             });
         }
 
@@ -2190,8 +2424,15 @@ mod mode_gate {
                     assert!(s.reading.is_none(), "unmatched read on completion");
                     assert_eq!(calls, s.calls);
                     assert_eq!(s.calls - s.baseline, s.attempts);
-                    assert!(s.last_positive.is_some() && s.enter_attempts != 0);
-                    s.completed = true;
+                    if s.last_positive.is_none() && s.enter_attempts == 0 {
+                        // Nothing written: the screen changed before the first paste (a
+                        // redraw), so the reply goes back to its queue and is tried again
+                        // (#106).
+                        s.deferred += 1;
+                    } else {
+                        assert!(s.last_positive.is_some() && s.enter_attempts != 0);
+                        s.completed = true;
+                    }
                 }
                 _ => {}
             }
@@ -2199,6 +2440,11 @@ mod mode_gate {
 
         fn assert_completed(&self) {
             assert!(self.0.lock().unwrap().as_ref().unwrap().completed);
+        }
+
+        /// Attempts that wrote nothing and went back to the queue.
+        fn deferred(&self) -> usize {
+            self.0.lock().unwrap().as_ref().unwrap().deferred
         }
     }
 
@@ -2290,7 +2536,7 @@ mod mode_gate {
         e.desk.output_until(t.id, "still-drawn");
         assert_eq!(e.srv.reply_ready(t.id), Some(Ok(())));
         e.hold.at(None);
-        assert_eq!(m.wait_res(id), Ok(Value::Null));
+        assert_eq!(outcome(&mut m, &id), Ok(Value::Null));
         t.expect_input(&typed("later"));
     }
 
@@ -2341,8 +2587,11 @@ mod mode_gate {
         if screen_wait {
             wait.contend(&t);
         }
-        assert_eq!(m.wait_res(id), Ok(Value::Null));
+        assert_eq!(outcome(&mut m, &id), Ok(Value::Null));
         reads.assert_completed();
+        // The contended screen was a redraw of the same composer: nothing the reply depends
+        // on changed, so the attempt went on.
+        assert_eq!(reads.deferred(), 0);
         t.expect_input(&typed("3"));
     }
 
@@ -2362,7 +2611,7 @@ mod mode_gate {
         fake.set(RECORDS);
         std::thread::sleep(ms(250));
         e.hold.at(None);
-        assert_eq!(m.wait_res(id), Err(SUBMIT_NO_VT_INPUT.into()));
+        assert_eq!(outcome(&mut m, &id), Err(SUBMIT_NO_VT_INPUT.into()));
         assert_eq!(fake.calls(), 2);
         t.expect_input(b"");
         // Before Enter: the paste is typed, Enter is not.
@@ -2377,7 +2626,7 @@ mod mode_gate {
         fake.set(RECORDS);
         std::thread::sleep(ms(250));
         e.hold.at(None);
-        assert_eq!(m.wait_res(id), Err(SUBMIT_UNCONFIRMED.into()));
+        assert_eq!(outcome(&mut m, &id), Err(SUBMIT_UNCONFIRMED.into()));
         assert_eq!(fake.calls(), at_enter + 1);
         t.expect_input(b"\x1b[200~b\x1b[201~");
     }
@@ -2402,7 +2651,7 @@ mod mode_gate {
         fake.set(RECORDS);
         std::thread::sleep(ms(250));
         e.hold.at(None);
-        assert_eq!(m.wait_res(id), Err(SUBMIT_UNCONFIRMED.into()));
+        assert_eq!(outcome(&mut m, &id), Err(SUBMIT_UNCONFIRMED.into()));
         assert_eq!(fake.calls(), at_enter + 1);
         t.expect_input(b"\x1b[200~b\x1b[201~");
     }
@@ -2446,12 +2695,17 @@ mod mode_gate {
         let big = "w".repeat(SUBMIT_MAX_BYTES);
         let mut delivered = 0;
         let outcome = loop {
-            let id = send_submit(&mut m, &t, &big);
+            let p = send_submit(&mut m, &t, &big);
+            assert_eq!(admission(&mut m, &p), Ok(ReplyState::Queued));
+            if delivered > 0 {
+                // The agent took the one before (shown collapsed): this one may follow.
+                t.took("[Pasted text #1 +0 lines]");
+            }
             let deadline = Instant::now() + T;
             let r = loop {
-                let res = m.try_msg(ms(20), |msg| matches!(msg, ServerMsg::Res(r) if r.id == id));
-                if let Some(ServerMsg::Res(r)) = res {
-                    break r.outcome.into_result();
+                let s = status_of(&mut m, t.id, p.reply);
+                if s.is_final() {
+                    break legacy(s);
                 }
                 // The mode was read after a write the PTY did not take: the agent reads
                 // again, so the stopped paste can be completed.
@@ -2459,6 +2713,7 @@ mod mode_gate {
                     unsafe { libc::kill(reader, libc::SIGCONT) };
                 }
                 assert!(Instant::now() < deadline, "no outcome");
+                std::thread::sleep(ms(20));
             };
             if r.is_err() {
                 break r;
@@ -2546,7 +2801,7 @@ mod mode_gate {
         if screen_wait {
             wait.contend(&t);
         }
-        assert_eq!(m.wait_res(id), Err(SUBMIT_UNCONFIRMED.into()));
+        assert_eq!(outcome(&mut m, &id), Err(SUBMIT_UNCONFIRMED.into()));
         // The first write (the PTY may take less than a piece: macOS), then the frame closed.
         std::thread::sleep(ms(300));
         let (pastes, keys, inside) = as_agent_reads(&t.input());
@@ -2619,7 +2874,7 @@ mod mode_gate {
         // The reply's write waits for the screen.
         std::thread::sleep(ms(50));
         steps.go_screen.store(true, Ordering::SeqCst);
-        assert_eq!(m.wait_res(id), Err(SUBMIT_NO_VT_INPUT.into()));
+        assert_eq!(outcome(&mut m, &id), Err(SUBMIT_NO_VT_INPUT.into()));
         assert_eq!(fake.calls(), 2);
         t.expect_input(b"");
     }
@@ -2658,15 +2913,20 @@ fn completion_attention_submit_keeps_send_time_token_through_queued_readiness() 
     e.status(&t, AgentStatus::Finished);
     let f = e.info(&t).completion_attention.unwrap();
     e.hold.at(Some(TestPoint::SubmitPaste));
-    let id = m.request_id();
+    let id = Pending {
+        req: m.request_id(),
+        terminal: t.id,
+        reply: Uuid::new_v4(),
+    };
     m.send(
         &ClientMsg::TermSubmit {
+            reply: id.reply,
             terminal: t.id,
             text: "ö queued".into(),
             files: vec![],
             handled_completion_id: Some(f.completion_id),
         },
-        Some(id),
+        Some(id.req),
     );
     e.hold.wait_held();
     assert!(
@@ -2677,16 +2937,29 @@ fn completion_attention_submit_keeps_send_time_token_through_queued_readiness() 
     e.status(&t, AgentStatus::Finished);
     let g = e.info(&t).completion_attention.unwrap();
     e.hold.at(None);
-    assert_eq!(m.wait_res(id), Ok(Value::Null));
+    assert_eq!(outcome(&mut m, &id), Ok(Value::Null));
     t.expect_input(&typed("ö queued"));
     assert_eq!(e.info(&t).completion_attention, Some(g.clone()));
-    assert_eq!(
-        m.request(&ClientMsg::TermSubmit {
+    // The agent took it (shown in its composer, then gone): the next reply may follow.
+    let next = Pending {
+        req: m.request_id(),
+        terminal: t.id,
+        reply: Uuid::new_v4(),
+    };
+    m.send(
+        &ClientMsg::TermSubmit {
+            reply: next.reply,
             terminal: t.id,
             text: "current".into(),
             files: vec![],
-            handled_completion_id: Some(g.completion_id)
-        }),
+            handled_completion_id: Some(g.completion_id),
+        },
+        Some(next.req),
+    );
+    assert_eq!(admission(&mut m, &next), Ok(ReplyState::Queued));
+    t.took("ö queued");
+    assert_eq!(
+        legacy(final_state(&mut m, t.id, next.reply)),
         Ok(Value::Null)
     );
     assert!(e.info(&t).completion_attention.unwrap().input_handled);
@@ -2703,21 +2976,49 @@ fn completion_attention_submit_wrapper_refusal_vs_partial_text() {
         let t = e.ready("claude");
         e.status(&t, AgentStatus::Finished);
         let f = e.info(&t).completion_attention.unwrap();
-        let outcome = m.request(&ClientMsg::TermSubmit {
+        let msg = ClientMsg::TermSubmit {
+            reply: Uuid::new_v4(),
             terminal: t.id,
             text: "abc".into(),
             files: vec![],
             handled_completion_id: Some(f.completion_id),
-        });
-        assert_eq!(
-            outcome,
-            Err(if accepted == 0 {
-                SUBMIT_NOT_READY
-            } else {
-                SUBMIT_UNCONFIRMED
+        };
+        if accepted == 0 {
+            // Refused before its first byte, every time: it stays queued (tried again after
+            // each settle) and is never typed, until it is cancelled.
+            let ClientMsg::TermSubmit { reply, .. } = msg else {
+                unreachable!()
+            };
+            assert_eq!(
+                m.request(&msg).map(|v| v["state"].clone()),
+                Ok(Value::from("queued"))
+            );
+            std::thread::sleep(ms(600));
+            let deadline = Instant::now() + T;
+            loop {
+                let r = m
+                    .request(&ClientMsg::TermSubmitCancel {
+                        terminal: t.id,
+                        reply,
+                    })
+                    .unwrap();
+                let s: SubmitAccepted = serde_json::from_value(r).unwrap();
+                if s.state.is_final() {
+                    assert_eq!(
+                        s.state,
+                        ReplyState::Returned {
+                            reason: ReturnReason::Cancelled
+                        }
+                    );
+                    break;
+                }
+                assert_eq!(s.state, ReplyState::Typing);
+                assert!(Instant::now() < deadline, "never queued again");
+                std::thread::sleep(ms(5));
             }
-            .into())
-        );
+        } else {
+            assert_eq!(submit_raw(&mut m, msg), Err(SUBMIT_UNCONFIRMED.into()));
+        }
         let c = e.info(&t).completion_attention.unwrap();
         assert_eq!(c.completion_id, f.completion_id);
         assert_eq!(c.input_handled, handled, "accepted {accepted}");
@@ -2740,15 +3041,1172 @@ fn completion_attention_malformed_optional_metadata_still_delivers_raw_and_submi
     e.status(&t, AgentStatus::Finished);
     let f = e.info(&t).completion_attention.unwrap();
     for method in ["term.input", "term.submit"] {
-        let id = m.request_id();
-        let raw = serde_json::json!({"t":method,"id":id,"terminal":t.id,"data":"ö","text":"reply","handledCompletionId":{"bad":true}});
+        let p = Pending {
+            req: m.request_id(),
+            terminal: t.id,
+            reply: Uuid::new_v4(),
+        };
+        let raw = serde_json::json!({"t":method,"id":p.req,"terminal":t.id,"reply":p.reply,"data":"ö","text":"reply","handledCompletionId":{"bad":true}});
         m.send_frame(&xshell_protocol::frame::Frame::Json(
             raw.to_string().into_bytes(),
         ));
-        assert_eq!(m.wait_res(id), Ok(Value::Null));
+        if method == "term.input" {
+            assert_eq!(m.wait_res(p.req), Ok(Value::Null));
+        } else {
+            assert_eq!(outcome(&mut m, &p), Ok(Value::Null));
+        }
         assert_eq!(e.info(&t).completion_attention, Some(f.clone()));
     }
     let mut expected = "ö".as_bytes().to_vec();
     expected.extend(typed("reply"));
     t.expect_input(&expected);
+}
+
+// ── The reply queue (Lesani/xshell#106) ──────────────────────────────────────────────────
+
+fn cancel(c: &mut Client, t: &Term, reply: Uuid) -> ReplyState {
+    let v = c
+        .request(&ClientMsg::TermSubmitCancel {
+            terminal: t.id,
+            reply,
+        })
+        .unwrap();
+    serde_json::from_value::<SubmitAccepted>(v).unwrap().state
+}
+
+fn returned(reason: ReturnReason) -> ReplyState {
+    ReplyState::Returned { reason }
+}
+
+/// `t` busy without its composer: replies to it wait.
+fn busy(e: &mut Env, t: &Term) {
+    e.status(t, AgentStatus::Working);
+    t.show(&format!("{}-busy-unrecognised", t.agent), true);
+    e.wait_ready(t, Err(REPLY_NOT_YET));
+}
+
+/// Send a reply to `t` and see it queued.
+fn queue(m: &mut Client, t: &Term, text: &str) -> Pending {
+    let p = send_submit(m, t, text);
+    assert_eq!(admission(m, &p), Ok(ReplyState::Queued), "{text}");
+    p
+}
+
+/// A needs-you report while replies wait returns them all; nothing is typed, also not once
+/// the agent is back at its composer (the Enter would have answered the question).
+#[test]
+fn queued_returned_on_needs_you_report() {
+    let mut e = env();
+    let mut m = e.mobile();
+    for agent in ["claude", "codex"] {
+        let t = e.open(agent);
+        busy(&mut e, &t);
+        let a = queue(&mut m, &t, "a");
+        let b = queue(&mut m, &t, "b");
+        e.status(&t, AgentStatus::NeedsYou);
+        expect_states(&mut m, a.reply, &[returned(ReturnReason::NeedsYou)]);
+        expect_states(&mut m, b.reply, &[returned(ReturnReason::NeedsYou)]);
+        e.status(&t, AgentStatus::Working);
+        t.show(t.composer(), true);
+        std::thread::sleep(ms(400));
+        t.expect_input(b"");
+        assert_eq!(e.srv.queued_replies(t.id), 0);
+    }
+}
+
+/// A Permission Prompt drawn while a reply waits returns it, before any status says so; and
+/// a needs-you that comes and goes between two looks still returns it (latched).
+#[test]
+fn queued_returned_on_prompt_screen() {
+    let mut e = env_with(|c| c.prompt_settle = ms(50));
+    let mut m = e.mobile();
+    let t = e.open("claude");
+    busy(&mut e, &t);
+    let a = queue(&mut m, &t, "1");
+    t.show("claude-bash-100x30", true);
+    expect_states(&mut m, a.reply, &[returned(ReturnReason::NeedsYou)]);
+    // Brief: needs-you, then working again at once.
+    busy(&mut e, &t);
+    let b = queue(&mut m, &t, "2");
+    e.status(&t, AgentStatus::NeedsYou);
+    e.status(&t, AgentStatus::Working);
+    expect_states(&mut m, b.reply, &[returned(ReturnReason::NeedsYou)]);
+    t.show(t.composer(), true);
+    std::thread::sleep(ms(400));
+    t.expect_input(b"");
+}
+
+/// The agent exits while replies wait: they are returned (`ended`); a Close does the same.
+#[test]
+fn queued_returned_on_exit() {
+    let mut e = env();
+    let mut m = e.mobile();
+    let t = e.open("claude");
+    busy(&mut e, &t);
+    let a = queue(&mut m, &t, "a");
+    let cat: i32 = String::from_utf8(t.file("pids.log"))
+        .unwrap()
+        .lines()
+        .nth(1)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let n = (0..)
+        .find(|n| !t.cwd.join(format!("ctl.{n}")).exists())
+        .unwrap();
+    fs::write(
+        t.cwd.join(format!("ctl.{n}")),
+        format!("kill {cat}; exit 0\n"),
+    )
+    .unwrap();
+    expect_states(&mut m, a.reply, &[returned(ReturnReason::Ended)]);
+    // Closed: the queue and its ledger go with the Terminal.
+    let t = e.open("claude");
+    busy(&mut e, &t);
+    let b = queue(&mut m, &t, "b");
+    e.desk
+        .request(&ClientMsg::TermClose { terminal: t.id })
+        .unwrap();
+    expect_states(&mut m, b.reply, &[returned(ReturnReason::Ended)]);
+    let deadline = Instant::now() + T;
+    while status_of(&mut m, t.id, b.reply) != ReplyState::Unknown {
+        assert!(Instant::now() < deadline, "still known after the close");
+        std::thread::sleep(ms(20));
+    }
+}
+
+/// A reply waiting through a Relaunch is typed into the replacement's run, once.
+#[test]
+fn queued_survives_relaunch_into_new_run() {
+    let mut e = env();
+    let mut m = e.mobile();
+    let t = e.open("claude");
+    busy(&mut e, &t);
+    let before = e.run_of(&t);
+    let a = queue(&mut m, &t, "after the relaunch");
+    let _ = fs::remove_file(t.cwd.join("started"));
+    e.desk
+        .request(&ClientMsg::TermRelaunch {
+            terminal: t.id,
+            skip_permissions: Some(true),
+            startup_parameters: None,
+        })
+        .unwrap();
+    let deadline = Instant::now() + T;
+    while !t.cwd.join("started").exists() || e.run_of(&t) == before {
+        assert!(Instant::now() < deadline, "not relaunched");
+        std::thread::sleep(ms(20));
+    }
+    // The replacement replays the fake's screens: busy again, so the reply still waits.
+    assert_eq!(status_of(&mut m, t.id, a.reply), ReplyState::Queued);
+    t.show(t.composer(), true);
+    expect_states(&mut m, a.reply, &[ReplyState::Typing, ReplyState::Sent]);
+    t.expect_input(&typed("after the relaunch"));
+}
+
+/// A Relaunch that fails after the old process exited: the Terminal ended, its replies
+/// are returned (`ended`), nothing typed.
+#[test]
+fn queued_returned_on_failed_relaunch() {
+    let fail = Arc::new(AtomicBool::new(false));
+    let f = fail.clone();
+    let mut e = env_with(move |c| {
+        c.test_hook = Some(TestHook(Arc::new(move |_, p| {
+            matches!(p, TestPoint::Waited { .. }) && f.load(Ordering::SeqCst)
+        })))
+    });
+    let mut m = e.mobile();
+    let t = e.open("claude");
+    busy(&mut e, &t);
+    let a = queue(&mut m, &t, "never");
+    fail.store(true, Ordering::SeqCst);
+    let r = e.desk.request(&ClientMsg::TermRelaunch {
+        terminal: t.id,
+        skip_permissions: Some(true),
+        startup_parameters: None,
+    });
+    assert!(r.is_err(), "{r:?}");
+    expect_states(&mut m, a.reply, &[returned(ReturnReason::Ended)]);
+    t.expect_input(b"");
+}
+
+/// The wait bound, behind a head that cannot be typed, with the sender gone: returned
+/// `expired`, the events to the Mobile that is connected then.
+#[test]
+fn queued_expires() {
+    let mut e = env_with(|c| c.reply_wait = ms(800));
+    let t = e.open("claude");
+    busy(&mut e, &t);
+    let mut gone = e.mobile();
+    let a = queue(&mut gone, &t, "a");
+    let b = queue(&mut gone, &t, "b");
+    gone.shutdown();
+    drop(gone);
+    let mut m = e.mobile();
+    let mut want = vec![a.reply, b.reply];
+    while !want.is_empty() {
+        let msg = m.expect_msg("expired", |msg| {
+            matches!(
+                msg,
+                ServerMsg::TermSubmitState {
+                    state: ReplyState::Returned {
+                        reason: ReturnReason::Expired
+                    },
+                    ..
+                }
+            )
+        });
+        let ServerMsg::TermSubmitState { reply, .. } = msg else {
+            unreachable!()
+        };
+        want.retain(|r| *r != reply);
+    }
+    t.expect_input(b"");
+}
+
+/// The idle rule: the agent known not to work, without a composer a reply can be typed
+/// into, for `reply_idle` continuously: returned `not-ready`. Working does not count.
+#[test]
+fn idle_unrecognised_returns_not_ready() {
+    let mut e = env_with(|c| c.reply_idle = ms(700));
+    let mut m = e.mobile();
+    let t = e.open("claude");
+    busy(&mut e, &t);
+    let a = queue(&mut m, &t, "a");
+    std::thread::sleep(ms(1200));
+    assert_eq!(status_of(&mut m, t.id, a.reply), ReplyState::Queued);
+    e.status(&t, AgentStatus::Finished);
+    expect_states(&mut m, a.reply, &[returned(ReturnReason::NotReady)]);
+    t.expect_input(b"");
+}
+
+#[test]
+fn queue_full_refused() {
+    let mut e = env();
+    let mut m = e.mobile();
+    let t = e.open("claude");
+    busy(&mut e, &t);
+    for n in 0..SUBMIT_QUEUE_MAX {
+        queue(&mut m, &t, &format!("r{n}"));
+    }
+    let p = send_submit(&mut m, &t, "ninth");
+    assert_eq!(admission(&mut m, &p), Err(SUBMIT_QUEUE_FULL.into()));
+    assert_eq!(status_of(&mut m, t.id, p.reply), ReplyState::Unknown);
+    assert_eq!(e.srv.queued_replies(t.id), SUBMIT_QUEUE_MAX);
+}
+
+/// The same reply id again (a retry): answered with its state, never typed twice: while it
+/// waits, while it is typed, after it was sent, and after its file was swept.
+#[test]
+fn repeated_submit_same_id_types_once() {
+    let mut e = env();
+    let mut m = e.mobile();
+    let t = e.open("claude");
+    busy(&mut e, &t);
+    let reply = Uuid::new_v4();
+    let again = |m: &mut Client, text: &str, files: &[&str]| -> Result<ReplyState, String> {
+        let req = m.request_id();
+        m.send(&submit_msg(&t, reply, text, files), Some(req));
+        admission(
+            m,
+            &Pending {
+                req,
+                terminal: t.id,
+                reply,
+            },
+        )
+    };
+    assert_eq!(again(&mut m, "once", &[]), Ok(ReplyState::Queued));
+    assert_eq!(again(&mut m, "once", &[]), Ok(ReplyState::Queued));
+    e.hold.at(Some(TestPoint::SubmitEnter));
+    t.show(t.composer(), true);
+    e.hold.wait_held();
+    // While it is typed; also with another text and a file that is no drop: the id wins.
+    assert_eq!(
+        again(&mut m, "other", &["/etc/passwd"]),
+        Ok(ReplyState::Typing)
+    );
+    e.hold.at(None);
+    assert_eq!(final_state(&mut m, t.id, reply), ReplyState::Sent);
+    assert_eq!(again(&mut m, "once", &[]), Ok(ReplyState::Sent));
+    t.show(t.composer(), true);
+    std::thread::sleep(ms(400));
+    t.expect_input(&typed("once"));
+}
+
+/// Accepted replies are the Daemon's: a new connection asks for their states.
+#[test]
+fn status_after_mobile_reconnect() {
+    let mut e = env();
+    let t = e.open("claude");
+    busy(&mut e, &t);
+    let mut first = e.mobile();
+    let a = queue(&mut first, &t, "a");
+    first.shutdown();
+    drop(first);
+    t.show(t.composer(), true);
+    let mut m = e.mobile();
+    assert_eq!(final_state(&mut m, t.id, a.reply), ReplyState::Sent);
+    let v = m
+        .request(&ClientMsg::TermSubmitStatus {
+            terminal: t.id,
+            replies: vec![a.reply, Uuid::new_v4()],
+        })
+        .unwrap();
+    let list: Vec<ReplyStatusEntry> = serde_json::from_value(v).unwrap();
+    assert_eq!(list[0].state, ReplyState::Sent);
+    assert_eq!(list[1].state, ReplyState::Unknown);
+    let r = m.request(&ClientMsg::TermSubmitStatus {
+        terminal: t.id,
+        replies: vec![Uuid::new_v4(); SUBMIT_STATUS_MAX + 1],
+    });
+    assert_eq!(r, Err(SUBMIT_STATUS_TOO_MANY.into()));
+    t.expect_input(&typed("a"));
+}
+
+#[test]
+fn cancel_queued() {
+    let mut e = env();
+    let mut m = e.mobile();
+    let t = e.open("claude");
+    busy(&mut e, &t);
+    let a = queue(&mut m, &t, "a");
+    let b = queue(&mut m, &t, "b");
+    assert_eq!(
+        cancel(&mut m, &t, a.reply),
+        returned(ReturnReason::Cancelled)
+    );
+    expect_states(&mut m, a.reply, &[returned(ReturnReason::Cancelled)]);
+    assert_eq!(cancel(&mut m, &t, Uuid::new_v4()), ReplyState::Unknown);
+    t.show(t.composer(), true);
+    expect_states(&mut m, b.reply, &[ReplyState::Typing, ReplyState::Sent]);
+    t.expect_input(&typed("b"));
+}
+
+/// A cancel that comes once the worker claimed the reply has no effect: it is typed.
+#[test]
+fn cancel_while_typing_has_no_effect() {
+    for point in [TestPoint::ReplyClaimed, TestPoint::SubmitPaste] {
+        let mut e = env();
+        let mut m = e.mobile();
+        let t = e.ready("claude");
+        e.hold.at(Some(point));
+        let a = queue(&mut m, &t, "keep");
+        e.hold.wait_held();
+        assert_eq!(cancel(&mut m, &t, a.reply), ReplyState::Typing, "{point:?}");
+        e.hold.at(None);
+        expect_states(&mut m, a.reply, &[ReplyState::Typing, ReplyState::Sent]);
+        t.expect_input(&typed("keep"));
+    }
+}
+
+/// The admission answer comes before any event of the reply, also when the worker types it
+/// while the answer is held.
+#[test]
+fn answer_before_events_with_an_awake_worker() {
+    let mut e = env();
+    let mut m = e.mobile();
+    let t = e.ready("claude");
+    e.hold.at(Some(TestPoint::ReplyQueued));
+    let p = send_submit(&mut m, &t, "race");
+    e.hold.wait_held();
+    // The worker is awake and types it meanwhile.
+    t.expect_input(&typed("race"));
+    e.hold.at(None);
+    let first = m.expect_msg("answer or event", |msg| {
+        matches!(msg, ServerMsg::Res(r) if r.id == p.req)
+            || matches!(msg, ServerMsg::TermSubmitState { reply, .. } if *reply == p.reply)
+    });
+    assert!(matches!(first, ServerMsg::Res(_)), "{first:?}");
+    expect_states(&mut m, p.reply, &[ReplyState::Typing, ReplyState::Sent]);
+}
+
+/// Q2: Enter refused after the paste was written: `unconfirmed`, never typed again, and the
+/// reply behind it is returned `not-ready`.
+#[test]
+fn readiness_lost_before_enter_is_unconfirmed_never_retyped() {
+    let mut e = env();
+    let mut m = e.mobile();
+    let t = e.ready("claude");
+    e.hold.at(Some(TestPoint::SubmitEnter));
+    let a = queue(&mut m, &t, "x");
+    let b = queue(&mut m, &t, "y");
+    e.hold.wait_held();
+    t.show("claude-model-picker", true);
+    e.wait_ready(&t, Err(REPLY_NOT_YET));
+    e.hold.at(None);
+    expect_states(
+        &mut m,
+        a.reply,
+        &[ReplyState::Typing, ReplyState::Unconfirmed],
+    );
+    expect_states(&mut m, b.reply, &[returned(ReturnReason::NotReady)]);
+    t.show(t.composer(), true);
+    std::thread::sleep(ms(400));
+    t.expect_input(b"\x1b[200~x\x1b[201~");
+}
+
+/// A composer that keeps changing (a draft redrawn every 100 ms while working) defers
+/// delivery until it has been unchanged for the settle period.
+#[test]
+fn slow_redraw_defers_delivery() {
+    let mut e = env_with(|c| c.reply_settle = ms(400));
+    let mut m = e.mobile();
+    let t = e.open("claude");
+    e.status(&t, AgentStatus::Working);
+    t.show("claude-composer-working", true);
+    e.wait_ready(&t, Ok(()));
+    // The composer's input changes every 100 ms for 1.2 s, in the background; it ends empty.
+    t.run(&format!(
+        "( i=0; while [ $i -lt 6 ]; do cat '{}'; sleep 0.1; cat '{}'; sleep 0.1; i=$((i+1)); done; : > redrawn ) &",
+        fixture("claude-composer-draft").display(),
+        fixture("claude-composer-working").display()
+    ));
+    let p = queue(&mut m, &t, "later");
+    std::thread::sleep(ms(800));
+    assert!(
+        !t.cwd.join("redrawn").exists(),
+        "the machine is too slow for this check"
+    );
+    assert_eq!(status_of(&mut m, t.id, p.reply), ReplyState::Queued);
+    t.expect_input(b"");
+    assert_eq!(final_state(&mut m, t.id, p.reply), ReplyState::Sent);
+    assert!(
+        t.cwd.join("redrawn").exists(),
+        "typed before the redraws ended"
+    );
+}
+
+/// A spinner redrawn every 100 ms while the agent works, its composer recognised and
+/// unchanged: the reply is typed while it still works and redraws (#106, R1 review).
+#[test]
+fn a_spinner_with_a_stable_composer_does_not_defer_delivery() {
+    let mut e = env_with(|c| c.reply_settle = ms(300));
+    let mut m = e.mobile();
+    let t = e.open("claude");
+    e.status(&t, AgentStatus::Working);
+    t.show("claude-composer-working", true);
+    e.wait_ready(&t, Ok(()));
+    // The spinner: the first row, 100 ms apart, for 3 s.
+    t.run(
+        "( i=0; while [ $i -lt 30 ]; do printf '\\0337\\033[1;1H* Thinking %s\\0338' $i; \
+         sleep 0.1; i=$((i+1)); done; : > redrawn ) &",
+    );
+    std::thread::sleep(ms(150));
+    let p = queue(&mut m, &t, "now");
+    assert_eq!(final_state(&mut m, t.id, p.reply), ReplyState::Sent);
+    assert!(
+        !t.cwd.join("redrawn").exists(),
+        "typed only after the spinner stopped"
+    );
+    t.expect_input(&typed("now"));
+}
+
+/// The Daemon stops while replies wait: they are returned (`stopping`); after a restart the
+/// queue is empty and their states unknown.
+#[test]
+fn stop_returns_queued_with_stopping() {
+    let mut e = env();
+    let mut m = e.mobile();
+    let t = e.open("claude");
+    busy(&mut e, &t);
+    let a = queue(&mut m, &t, "a");
+    let Env {
+        h, srv, reapers, ..
+    } = e;
+    srv.shutdown();
+    expect_states(&mut m, a.reply, &[returned(ReturnReason::Stopping)]);
+    let srv = start(&h, |_| {});
+    let mut m = Client::in_process(&srv, Role::Mobile);
+    assert_eq!(status_of(&mut m, t.id, a.reply), ReplyState::Unknown);
+    drop(srv);
+    drop(reapers);
+}
+
+/// A queued reply's files stay out of the sweep while it waits, and go after its final
+/// state (here a cancel) and the grace period.
+#[test]
+fn queued_reply_keeps_its_file_from_sweep() {
+    let mut e = env_with(|c| {
+        c.drop_sweep = ms(50);
+        c.drop_max_age = Duration::from_secs(60);
+        c.drop_grace = ms(500);
+    });
+    let mut m = e.mobile();
+    let t = e.open("claude");
+    busy(&mut e, &t);
+    let path = drop_photo(&mut m, "wait.jpg");
+    let p = send_files(&mut m, &t, "later", &[&path]);
+    assert_eq!(admission(&mut m, &p), Ok(ReplyState::Queued));
+    age(Path::new(&path), Duration::from_secs(120));
+    std::thread::sleep(ms(400));
+    assert!(Path::new(&path).exists(), "swept while queued");
+    assert_eq!(
+        cancel(&mut m, &t, p.reply),
+        returned(ReturnReason::Cancelled)
+    );
+    let deadline = Instant::now() + T;
+    while Path::new(&path).exists() {
+        assert!(Instant::now() < deadline, "never swept after the cancel");
+        std::thread::sleep(ms(20));
+    }
+    // Asked again after the sweep: its state, not a refusal for the missing file.
+    let req = m.request_id();
+    m.send(&submit_msg(&t, p.reply, "later", &[&path]), Some(req));
+    assert_eq!(
+        admission(
+            &mut m,
+            &Pending {
+                req,
+                terminal: t.id,
+                reply: p.reply
+            }
+        ),
+        Ok(returned(ReturnReason::Cancelled))
+    );
+}
+
+/// `term.submit-state` goes to the Mobiles that see the Terminal, never to a Desktop.
+#[test]
+fn state_events_only_to_mobiles_that_see_it() {
+    let mut e = env();
+    let mut m = e.mobile();
+    let mut other = e.mobile();
+    let t = e.ready("claude");
+    let p = send_submit(&mut e.desk, &t, "from the desk");
+    assert_eq!(admission(&mut e.desk, &p), Ok(ReplyState::Queued));
+    assert_eq!(final_state(&mut e.desk, t.id, p.reply), ReplyState::Sent);
+    expect_states(&mut m, p.reply, &[ReplyState::Typing, ReplyState::Sent]);
+    expect_states(&mut other, p.reply, &[ReplyState::Typing, ReplyState::Sent]);
+    assert!(e
+        .desk
+        .try_msg(ms(200), |msg| matches!(
+            msg,
+            ServerMsg::TermSubmitState { .. }
+        ))
+        .is_none());
+    // A shell Terminal is not a Mobile's: its status and cancel are refused to one.
+    let cwd = e.h.project("shell");
+    let shell = Uuid::new_v4();
+    e.desk.open(shell, sh_spec(&cwd));
+    let r = m.request(&ClientMsg::TermSubmitStatus {
+        terminal: shell,
+        replies: vec![p.reply],
+    });
+    assert!(r.unwrap_err().contains("forbidden"));
+    let r = m.request(&ClientMsg::TermSubmitCancel {
+        terminal: shell,
+        reply: p.reply,
+    });
+    assert!(r.unwrap_err().contains("forbidden"));
+}
+
+/// Three replies: each its own paste and Enter, in order, each only once the agent took the
+/// one before: seen in its composer after the paste, then gone. Here the agent draws each
+/// reply only after its Enter, and redraws its empty composer first: a screen that changed
+/// is no evidence, so the next reply waits for the reply to show and go.
+#[test]
+fn three_replies_in_order_each_after_the_agent_took_the_one_before() {
+    let mut e = env();
+    let mut m = e.mobile();
+    let t = e.ready("claude");
+    e.hold.at(Some(TestPoint::SubmitPaste));
+    let ps: Vec<Pending> = ["one", "two", "three"]
+        .iter()
+        .map(|s| queue(&mut m, &t, s))
+        .collect();
+    e.hold.wait_held();
+    e.hold.at(None);
+    let mut want = Vec::new();
+    for (p, text) in ps.iter().zip(["one", "two", "three"]) {
+        expect_states(&mut m, p.reply, &[ReplyState::Typing, ReplyState::Sent]);
+        want.extend(typed(text));
+        t.expect_input(&want);
+        // An unrelated redraw (the empty composer again, a footer): nothing follows.
+        t.show(t.composer(), true);
+        std::thread::sleep(ms(400));
+        t.expect_input(&want);
+        // The agent shows the reply in its composer: still nothing (not taken yet).
+        t.draw_input(text, true);
+        std::thread::sleep(ms(400));
+        t.expect_input(&want);
+        // Taken: the composer is empty again.
+        t.draw_input("", true);
+    }
+    assert_eq!(e.srv.queued_replies(t.id), 0);
+}
+
+/// A one-character reply that is the prompt mark itself (Codex's `›`): an empty composer,
+/// which shows the mark, is not the reply. It is taken once it showed and went.
+#[test]
+fn a_reply_that_is_the_prompt_mark() {
+    let mut e = env();
+    let mut m = e.mobile();
+    let t = e.ready("codex");
+    let a = queue(&mut m, &t, "\u{203a}");
+    expect_states(&mut m, a.reply, &[ReplyState::Typing, ReplyState::Sent]);
+    let b = queue(&mut m, &t, "b");
+    t.took("\u{203a}");
+    expect_states(&mut m, b.reply, &[ReplyState::Typing, ReplyState::Sent]);
+    let mut want = typed("\u{203a}");
+    want.extend(typed("b"));
+    t.expect_input(&want);
+}
+
+/// A second reply that shares a long prefix with the first: a composer that only ever
+/// showed a draft of the first's text with more after it, then went empty, never showed
+/// the first reply; the second stays queued until the first is seen taken.
+#[test]
+fn a_second_reply_sharing_a_long_prefix() {
+    let mut e = env();
+    let mut m = e.mobile();
+    let t = e.ready("claude");
+    let first = "please run the whole test suite now";
+    let second = "please run the whole test suite now and report";
+    let a = queue(&mut m, &t, first);
+    expect_states(&mut m, a.reply, &[ReplyState::Typing, ReplyState::Sent]);
+    let b = queue(&mut m, &t, second);
+    // Only the longer draft that starts with it, then an empty composer: no evidence.
+    t.draw_input(second, true);
+    std::thread::sleep(ms(400));
+    t.draw_input("", true);
+    std::thread::sleep(ms(600));
+    assert_eq!(status_of(&mut m, t.id, b.reply), ReplyState::Queued);
+    t.expect_input(&typed(first));
+    // The first shows and goes.
+    t.draw_input(first, true);
+    t.draw_input("", true);
+    expect_states(&mut m, b.reply, &[ReplyState::Typing, ReplyState::Sent]);
+    let mut want = typed(first);
+    want.extend(typed(second));
+    t.expect_input(&want);
+}
+
+/// Enter went before the agent drew the reply, and only an unrelated redraw follows: no
+/// evidence the reply was taken, so the next one is never typed; the idle rule returns it.
+#[test]
+fn an_unrelated_redraw_after_enter_releases_nothing() {
+    let mut e = env_with(|c| c.reply_idle = ms(900));
+    let mut m = e.mobile();
+    let t = e.ready("claude");
+    let a = queue(&mut m, &t, "a");
+    expect_states(&mut m, a.reply, &[ReplyState::Typing, ReplyState::Sent]);
+    let b = queue(&mut m, &t, "b");
+    for _ in 0..3 {
+        t.show(t.composer(), true);
+        std::thread::sleep(ms(200));
+    }
+    e.status(&t, AgentStatus::Finished);
+    expect_states(&mut m, b.reply, &[returned(ReturnReason::NotReady)]);
+    t.expect_input(&typed("a"));
+}
+
+/// The agent's fake stops minding SIGHUP (a Close or a Relaunch then ends it only with
+/// its SIGKILL), so what was written before the hangup is read.
+fn ignore_hup(t: &Term) {
+    let reader: i32 = String::from_utf8(t.file("pids.log"))
+        .unwrap()
+        .lines()
+        .nth(1)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    t.run(&format!(
+        "trap '' HUP; kill {reader}; cat <&3 >> input.bin & echo $! >> pids.log"
+    ));
+}
+
+/// As [`ignore_hup`], and the agent's fake notes each SIGHUP in `hupped`: the moment a
+/// Close or a Relaunch signals it.
+fn note_hup(t: &Term) {
+    ignore_hup(t);
+    t.run("trap ': > hupped' HUP");
+}
+
+/// A reply write held between its check and its syscall (inside the fence): a freeze, a
+/// Close and a Relaunch each wait for it; the checked piece is written, then nothing more
+/// (Enter is refused by the change): `unconfirmed`, the paste alone in the agent's input.
+#[test]
+fn a_checked_write_holds_off_freeze_close_and_relaunch() {
+    for (what, waits) in [
+        ("freeze", ms(400)),
+        ("close", ms(400)),
+        ("relaunch", ms(1500)),
+    ] {
+        let mut e = env();
+        let mut m = e.mobile();
+        let t = e.ready("claude");
+        if what != "freeze" {
+            note_hup(&t);
+        }
+        let hupped = t.cwd.join("hupped");
+        let mut desk = Client::in_process(&e.srv, Role::Desktop);
+        e.hold.at(Some(TestPoint::SubmitChecked));
+        let a = queue(&mut m, &t, "a");
+        e.hold.wait_held();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let (srv, done, id) = (&e.srv, &done, t.id);
+            s.spawn(move || {
+                match what {
+                    "freeze" => srv.set_reply_fence(true),
+                    "close" => {
+                        desk.request(&ClientMsg::TermClose { terminal: id })
+                            .unwrap();
+                    }
+                    _ => {
+                        let _ = desk.request(&ClientMsg::TermRelaunch {
+                            terminal: id,
+                            skip_permissions: Some(true),
+                            startup_parameters: None,
+                        });
+                    }
+                }
+                done.store(true, Ordering::SeqCst);
+            });
+            std::thread::sleep(waits);
+            // The transition itself waits: the fence is not set (freeze), the process not
+            // signalled (Close, Relaunch).
+            assert!(
+                !done.load(Ordering::SeqCst),
+                "{what} did not wait for the write"
+            );
+            assert!(!hupped.exists(), "{what} signalled before the write");
+            assert_eq!(t.input(), b"", "{what}");
+            e.hold.at(None);
+            if what != "freeze" {
+                let by = Instant::now() + T;
+                while !hupped.exists() {
+                    assert!(Instant::now() < by, "{what} never signalled");
+                    std::thread::sleep(ms(10));
+                }
+            }
+        });
+        assert!(done.load(Ordering::SeqCst));
+        expect_states(
+            &mut m,
+            a.reply,
+            &[ReplyState::Typing, ReplyState::Unconfirmed],
+        );
+        t.expect_input(b"\x1b[200~a\x1b[201~");
+        if what == "freeze" {
+            e.srv.set_reply_fence(false);
+        }
+    }
+}
+
+/// A freeze or a Close that comes after a write's early lifecycle check, before its locks
+/// and fences: the check under the fences sees it, and nothing is written.
+#[test]
+fn a_lifecycle_change_before_the_fence_refuses_the_write() {
+    for what in ["freeze", "close"] {
+        let mut e = env();
+        let mut m = e.mobile();
+        let t = e.ready("claude");
+        e.hold.at(Some(TestPoint::SubmitLifeChecked));
+        let a = queue(&mut m, &t, "a");
+        e.hold.wait_held();
+        match what {
+            "freeze" => e.srv.set_reply_fence(true),
+            _ => {
+                e.desk
+                    .request(&ClientMsg::TermClose { terminal: t.id })
+                    .unwrap();
+            }
+        }
+        e.hold.at(None);
+        let want = match what {
+            // Not written: back in the queue until the thaw.
+            "freeze" => vec![ReplyState::Typing, ReplyState::Queued],
+            _ => vec![ReplyState::Typing, returned(ReturnReason::Ended)],
+        };
+        for s in want {
+            m.expect_msg("state", |msg| {
+                matches!(msg, ServerMsg::TermSubmitState { reply, state, .. } if *reply == a.reply && *state == s)
+            });
+        }
+        t.expect_input(b"");
+        if what == "freeze" {
+            e.srv.set_reply_fence(false);
+            assert_eq!(final_state(&mut m, t.id, a.reply), ReplyState::Sent);
+            t.expect_input(&typed("a"));
+        }
+    }
+}
+
+/// A frozen Daemon (an update) writes no reply byte: a reply held before its first check
+/// goes back to the queue; a thaw resumes delivery.
+#[test]
+fn freeze_requeues_an_unwritten_reply_and_thaw_resumes() {
+    let mut e = env();
+    let mut m = e.mobile();
+    let t = e.ready("claude");
+    e.hold.at(Some(TestPoint::SubmitPaste));
+    let a = queue(&mut m, &t, "a");
+    e.hold.wait_held();
+    e.srv.set_reply_fence(true);
+    e.hold.at(None);
+    std::thread::sleep(ms(400));
+    assert_eq!(status_of(&mut m, t.id, a.reply), ReplyState::Queued);
+    t.expect_input(b"");
+    e.srv.set_reply_fence(false);
+    assert_eq!(final_state(&mut m, t.id, a.reply), ReplyState::Sent);
+    t.expect_input(&typed("a"));
+}
+
+/// The delivery is bound to the look it was started on until its first byte: a Relaunch
+/// between the claim and the write puts the reply back (nothing is written into the new
+/// run by the old run's attempt); it is typed into the new run once, and the next reply
+/// waits for evidence from the new run.
+#[test]
+fn a_relaunch_between_claim_and_write_defers_the_reply() {
+    let mut e = env_with(|c| c.reply_idle = ms(900));
+    let mut m = e.mobile();
+    let t = e.ready("claude");
+    let before = e.run_of(&t);
+    e.hold.at(Some(TestPoint::ReplyClaimed));
+    let a = queue(&mut m, &t, "a");
+    let b = queue(&mut m, &t, "b");
+    e.hold.wait_held();
+    let _ = fs::remove_file(t.cwd.join("started"));
+    e.desk
+        .request(&ClientMsg::TermRelaunch {
+            terminal: t.id,
+            skip_permissions: Some(true),
+            startup_parameters: None,
+        })
+        .unwrap();
+    let deadline = Instant::now() + T;
+    while !t.cwd.join("started").exists() || e.run_of(&t) == before {
+        assert!(Instant::now() < deadline, "not relaunched");
+        std::thread::sleep(ms(20));
+    }
+    t.show(t.composer(), true);
+    e.wait_ready(&t, Ok(()));
+    e.hold.at(None);
+    // Started on the old run, refused by the new one before the handoff: silent, then
+    // typed into the new run.
+    expect_states(&mut m, a.reply, &[ReplyState::Typing, ReplyState::Sent]);
+    t.expect_input(&typed("a"));
+    // The new run never showed `a` taken: `b` waits, and is returned by the idle rule.
+    e.status(&t, AgentStatus::Finished);
+    expect_states(&mut m, b.reply, &[returned(ReturnReason::NotReady)]);
+    t.expect_input(&typed("a"));
+}
+
+/// A redraw, or input from a Desktop, between the claim and the first paste: nothing is
+/// written, the reply goes back to the head, and is typed once on a screen it was started
+/// on.
+#[test]
+fn a_redraw_or_input_before_the_first_paste_defers_the_reply() {
+    let mut e = env();
+    let mut m = e.mobile();
+    let t = e.ready("claude");
+    e.hold.at(Some(TestPoint::ReplyClaimed));
+    let a = queue(&mut m, &t, "a");
+    e.hold.wait_held();
+    // The composer changes and changes back (a redraw elsewhere would not count).
+    t.draw_input("draft", true);
+    t.show(t.composer(), true);
+    std::thread::sleep(ms(200));
+    e.hold.at(None);
+    let deferred = [
+        ReplyState::Typing,
+        ReplyState::Queued,
+        ReplyState::Typing,
+        ReplyState::Sent,
+    ];
+    expect_states(&mut m, a.reply, &deferred);
+    t.expect_input(&typed("a"));
+
+    let t = e.ready("codex");
+    e.hold.at(Some(TestPoint::ReplyClaimed));
+    let b = queue(&mut m, &t, "b");
+    e.hold.wait_held();
+    e.desk
+        .request(&ClientMsg::TermInput {
+            handled_completion_id: None,
+            terminal: t.id,
+            data: "x".into(),
+        })
+        .unwrap();
+    let deadline = Instant::now() + T;
+    while t.input() != b"x" {
+        assert!(Instant::now() < deadline, "the Desktop's key never arrived");
+        std::thread::sleep(ms(20));
+    }
+    e.hold.at(None);
+    expect_states(&mut m, b.reply, &deferred);
+    let mut want = b"x".to_vec();
+    want.extend(typed("b"));
+    t.expect_input(&want);
+}
+
+/// A Permission Prompt on the screen only (no hook, no status), drawn and gone again
+/// before the reply worker looks: the reply waiting is returned (the prompt epoch).
+#[test]
+fn a_brief_screen_only_prompt_returns_the_reply() {
+    let mut e = env();
+    let mut m = e.mobile();
+    for agent in ["claude", "codex"] {
+        let t = e.open(agent);
+        busy(&mut e, &t);
+        let a = queue(&mut m, &t, "a");
+        std::thread::sleep(ms(300));
+        let prompt = match agent {
+            "codex" => "codex-exec-100x30",
+            _ => "claude-bash-100x30",
+        };
+        // Gone again 50 ms later: the screen cleared and the busy screen drawn.
+        t.run(&format!(
+            "cat '{}'; sleep 0.05; printf '\\033[2J\\033[H'; cat '{}'",
+            fixture(prompt).display(),
+            fixture(&format!("{agent}-busy-unrecognised")).display()
+        ));
+        expect_states(&mut m, a.reply, &[returned(ReturnReason::NeedsYou)]);
+        t.show(t.composer(), true);
+        std::thread::sleep(ms(400));
+        t.expect_input(b"");
+    }
+}
+
+/// A needs-you that lands between the admission's checks and the reply's queueing, and is
+/// over before the reply worker looks: the reply is returned all the same.
+#[test]
+fn needs_you_between_admission_check_and_queue_returns_it() {
+    let mut e = env();
+    let mut m = e.mobile();
+    let t = e.open("claude");
+    busy(&mut e, &t);
+    e.hold.at(Some(TestPoint::ReplyChecked));
+    let p = send_submit(&mut m, &t, "a");
+    e.hold.wait_held();
+    e.status(&t, AgentStatus::NeedsYou);
+    e.status(&t, AgentStatus::Working);
+    e.hold.at(None);
+    assert_eq!(admission(&mut m, &p), Ok(ReplyState::Queued));
+    expect_states(&mut m, p.reply, &[returned(ReturnReason::NeedsYou)]);
+    t.show(t.composer(), true);
+    std::thread::sleep(ms(400));
+    t.expect_input(b"");
+}
+
+/// A needs-you that comes and goes between the reply's claim and its first write: the
+/// write sees the prompt epoch moved since the admission, and the reply is returned.
+#[test]
+fn needs_you_between_claim_and_first_write_returns_it() {
+    let mut e = env();
+    let mut m = e.mobile();
+    let t = e.ready("claude");
+    e.hold.at(Some(TestPoint::ReplyClaimed));
+    let a = queue(&mut m, &t, "a");
+    e.hold.wait_held();
+    e.status(&t, AgentStatus::NeedsYou);
+    e.status(&t, AgentStatus::Working);
+    e.wait_ready(&t, Ok(()));
+    e.hold.at(None);
+    expect_states(
+        &mut m,
+        a.reply,
+        &[ReplyState::Typing, returned(ReturnReason::NeedsYou)],
+    );
+    t.expect_input(b"");
+}
+
+/// A `term.submit` without a request id is never queued: nothing could answer it.
+#[test]
+fn submit_without_a_request_id_is_not_queued() {
+    let mut e = env();
+    let mut m = e.mobile();
+    let t = e.ready("claude");
+    let reply = Uuid::new_v4();
+    m.send(&submit_msg(&t, reply, "lost", &[]), None);
+    std::thread::sleep(ms(400));
+    assert_eq!(status_of(&mut m, t.id, reply), ReplyState::Unknown);
+    assert_eq!(e.srv.queued_replies(t.id), 0);
+    t.expect_input(b"");
+}
+
+/// Q3 at the write: a Relaunch that fails while the old run lives (its worker could not
+/// start) leaves the reply to the old run, typed into it once.
+#[test]
+fn a_relaunch_aborted_with_the_old_run_alive_types_into_it() {
+    let fail = Arc::new(AtomicBool::new(false));
+    let f = fail.clone();
+    let mut e = env_with(move |c| {
+        let prev = c.test_hook.take().unwrap();
+        c.test_hook = Some(TestHook(Arc::new(move |t, p| {
+            (p == TestPoint::StartWorker && f.load(Ordering::SeqCst)) || (prev.0)(t, p)
+        })));
+    });
+    let mut m = e.mobile();
+    let t = e.open("claude");
+    busy(&mut e, &t);
+    let before = e.run_of(&t);
+    let a = queue(&mut m, &t, "old run");
+    fail.store(true, Ordering::SeqCst);
+    let r = e.desk.request(&ClientMsg::TermRelaunch {
+        terminal: t.id,
+        skip_permissions: Some(true),
+        startup_parameters: None,
+    });
+    fail.store(false, Ordering::SeqCst);
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(status_of(&mut m, t.id, a.reply), ReplyState::Queued);
+    t.show(t.composer(), true);
+    expect_states(&mut m, a.reply, &[ReplyState::Typing, ReplyState::Sent]);
+    t.expect_input(&typed("old run"));
+    assert_eq!(e.run_of(&t), before, "the old run typed into");
+}
+
+/// Q3 at the write: a Relaunch whose replacement runs but whose save failed: the
+/// replacement is listed and gets the reply, typed into it once.
+#[test]
+fn a_relaunch_whose_save_failed_types_into_the_replacement() {
+    let fail = Arc::new(AtomicBool::new(false));
+    let f = fail.clone();
+    let mut e = env_with(move |c| {
+        let prev = c.test_hook.take().unwrap();
+        c.test_hook = Some(TestHook(Arc::new(move |t, p| {
+            if matches!(p, TestPoint::Waited { .. }) && f.load(Ordering::SeqCst) {
+                // The old run is gone: the saves from here on fail, the replacement's too.
+                FAIL_SYNC.store(true, Ordering::SeqCst);
+            }
+            if p == TestPoint::StateDirectorySync && FAIL_SYNC.load(Ordering::SeqCst) {
+                return true;
+            }
+            (prev.0)(t, p)
+        })));
+    });
+    static FAIL_SYNC: AtomicBool = AtomicBool::new(false);
+    let mut m = e.mobile();
+    let t = e.open("claude");
+    busy(&mut e, &t);
+    let before = e.run_of(&t);
+    let a = queue(&mut m, &t, "new run");
+    let _ = fs::remove_file(t.cwd.join("started"));
+    fail.store(true, Ordering::SeqCst);
+    let r = e.desk.request(&ClientMsg::TermRelaunch {
+        terminal: t.id,
+        skip_permissions: Some(true),
+        startup_parameters: None,
+    });
+    fail.store(false, Ordering::SeqCst);
+    FAIL_SYNC.store(false, Ordering::SeqCst);
+    assert!(
+        r.as_ref().is_err_and(|e| e.starts_with("relaunched")),
+        "{r:?}"
+    );
+    let deadline = Instant::now() + T;
+    while !t.cwd.join("started").exists() || e.run_of(&t) == before {
+        assert!(Instant::now() < deadline, "not relaunched");
+        std::thread::sleep(ms(20));
+    }
+    assert_eq!(status_of(&mut m, t.id, a.reply), ReplyState::Queued);
+    t.show(t.composer(), true);
+    expect_states(&mut m, a.reply, &[ReplyState::Typing, ReplyState::Sent]);
+    t.expect_input(&typed("new run"));
+}
+
+/// A screen-only Permission Prompt that comes and goes while the first admission to a
+/// Terminal is between its checks and its queueing: the screen is watched from before the
+/// checks, so the reply is returned (`needs-you`).
+#[test]
+fn a_screen_only_prompt_during_the_first_admission_returns_the_reply() {
+    let mut e = env();
+    let mut m = e.mobile();
+    let t = e.open("claude");
+    busy(&mut e, &t);
+    e.hold.at(Some(TestPoint::ReplyChecked));
+    let p = send_submit(&mut m, &t, "a");
+    e.hold.wait_held();
+    t.run(&format!(
+        "cat '{}'; sleep 0.05; printf '\\033[2J\\033[H'; cat '{}'",
+        fixture("claude-bash-100x30").display(),
+        fixture("claude-busy-unrecognised").display()
+    ));
+    e.hold.at(None);
+    assert_eq!(admission(&mut m, &p), Ok(ReplyState::Queued));
+    expect_states(&mut m, p.reply, &[returned(ReturnReason::NeedsYou)]);
+    t.show(t.composer(), true);
+    std::thread::sleep(ms(400));
+    t.expect_input(b"");
+}
+
+/// The composer shows the reply and is empty again 20 ms later, between two looks of the
+/// reply worker: the screen saw it, and the next reply goes.
+#[test]
+fn a_paste_shown_only_between_looks_releases_the_next() {
+    let mut e = env();
+    let mut m = e.mobile();
+    let t = e.ready("claude");
+    let a = queue(&mut m, &t, "first");
+    expect_states(&mut m, a.reply, &[ReplyState::Typing, ReplyState::Sent]);
+    let b = queue(&mut m, &t, "second");
+    let (shown, empty) = (t.cwd.join("shown.raw"), t.cwd.join("empty.raw"));
+    fs::write(&shown, screen("claude", "first", false)).unwrap();
+    fs::write(&empty, screen("claude", "", false)).unwrap();
+    t.run(&format!(
+        "cat '{}'; sleep 0.02; cat '{}'",
+        shown.display(),
+        empty.display()
+    ));
+    expect_states(&mut m, b.reply, &[ReplyState::Typing, ReplyState::Sent]);
+    let mut want = typed("first");
+    want.extend(typed("second"));
+    t.expect_input(&want);
+}
+
+/// A reply the composer only ever shows clipped: the reply behind it is returned by the
+/// idle rule, and the guard with it; a fresh reply into an empty composer is typed, a
+/// fresh reply onto a leftover paste is not.
+#[test]
+fn a_reply_shown_only_clipped_delays_only_the_replies_behind_it() {
+    let mut e = env_with(|c| c.reply_idle = ms(900));
+    let mut m = e.mobile();
+    let t = e.ready("claude");
+    e.status(&t, AgentStatus::Finished);
+    let long = "a reply far too long for the composer to show whole";
+    let a = queue(&mut m, &t, long);
+    expect_states(&mut m, a.reply, &[ReplyState::Typing, ReplyState::Sent]);
+    let b = queue(&mut m, &t, "b");
+    t.draw_input("a reply far too long for the…", true);
+    t.draw_input("", true);
+    expect_states(&mut m, b.reply, &[returned(ReturnReason::NotReady)]);
+    // Fresh: typed into the empty composer without another idle wait.
+    let t0 = Instant::now();
+    let c = queue(&mut m, &t, "c");
+    expect_states(&mut m, c.reply, &[ReplyState::Typing, ReplyState::Sent]);
+    assert!(t0.elapsed() < ms(800), "waited {:?}", t0.elapsed());
+    // That one never shows either; a paste is left in the composer.
+    let d = queue(&mut m, &t, "d");
+    t.draw_input("[Pasted text #1 +3 lines]", true);
+    expect_states(&mut m, d.reply, &[returned(ReturnReason::NotReady)]);
+    let f = queue(&mut m, &t, "f");
+    expect_states(&mut m, f.reply, &[returned(ReturnReason::NotReady)]);
+    let mut want = typed(long);
+    want.extend(typed("c"));
+    t.expect_input(&want);
+    t.draw_input("", true);
+    let g = queue(&mut m, &t, "g");
+    expect_states(&mut m, g.reply, &[ReplyState::Typing, ReplyState::Sent]);
+}
+
+/// A spinner redrawn between the claim and the first paste changes nothing the reply
+/// depends on: the reply is typed at once, not put back.
+#[test]
+fn a_spinner_between_claim_and_first_paste_does_not_defer() {
+    let mut e = env();
+    let mut m = e.mobile();
+    let t = e.ready("claude");
+    e.hold.at(Some(TestPoint::ReplyClaimed));
+    let a = queue(&mut m, &t, "a");
+    e.hold.wait_held();
+    t.run("printf '\\0337\\033[1;1H* Thinking 1\\0338'");
+    std::thread::sleep(ms(100));
+    e.hold.at(None);
+    expect_states(&mut m, a.reply, &[ReplyState::Typing, ReplyState::Sent]);
+    t.expect_input(&typed("a"));
 }

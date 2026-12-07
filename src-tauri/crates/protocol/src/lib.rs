@@ -202,9 +202,13 @@ pub mod cap {
     /// `msg::SESSION_OPEN`; while that Terminal is closing it is refused with the retryable
     /// `msg::SESSION_CLOSING`. The lookup and the start are one step under the Daemon's lock.
     pub const TERM_OPEN_EXISTING: &str = "term.open-existing";
-    /// `term.submit`: a reply from the Chat View, typed into the agent's chat composer as one
-    /// bracketed paste and Enter, never taking the Terminal's size; refused while the agent
-    /// needs you or its composer is not on screen (`msg::ClientMsg::TermSubmit`). Unix Hosts
+    /// `term.submit`: a reply from the Chat View, held in the Terminal's reply queue and
+    /// typed into the agent's chat composer as one bracketed paste and Enter once a settled
+    /// screen shows the composer, never taking the Terminal's size; refused while the agent
+    /// needs you, returned when it starts to while the reply waits
+    /// (`msg::ClientMsg::TermSubmit`). With it come `term.submit-status`,
+    /// `term.submit-cancel` and the `term.submit-state` event (Lesani/xshell#106); there is
+    /// no capability of their own: a Daemon that offers `term.submit` queues. Unix Hosts
     /// only: a ConPTY re-renders the agent's output, so the Daemon cannot see whether the
     /// agent turned bracketed paste on.
     #[cfg(unix)]

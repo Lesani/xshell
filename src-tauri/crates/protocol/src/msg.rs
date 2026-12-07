@@ -398,18 +398,27 @@ pub enum ClientMsg {
         prompt: u64,
         option: u32,
     },
-    /// Reply to agent Terminal `terminal` from the Chat View: the Daemon types `text` (checked
-    /// and normalized by [`submit_text`]) into the agent's chat composer as one bracketed
-    /// paste, then Enter after a short pause. It never takes the Terminal's size. Only for a
-    /// direct Claude Code or Codex Terminal ([`SUBMIT_NOT_CHAT`]), and only while its screen
-    /// shows the agent's chat composer with bracketed paste on and no Permission Prompt is
-    /// current: refused with [`SUBMIT_NEEDS_YOU`] while the agent needs you or a prompt is on
-    /// screen, [`SUBMIT_NOT_READY`] when the composer is not recognised. Readiness is checked
-    /// again before every write of the paste and before Enter, and held through that write,
-    /// so the answer comes once the reply is typed: `null` when paste and Enter were written; a refusal above when nothing was;
-    /// [`SUBMIT_UNCONFIRMED`] when the paste may have been written but Enter was not.
-    /// A Windows Host also reads the agent console's input mode before the paste and again
-    /// before Enter: [`SUBMIT_NO_VT_INPUT`] when the agent does not take terminal input.
+    /// Reply to agent Terminal `terminal` from the Chat View (Lesani/xshell#106): the Daemon
+    /// holds the reply in the Terminal's reply queue and types it (`text`, checked and
+    /// normalized by [`submit_text`]) into the agent's chat composer as one bracketed paste,
+    /// then Enter after a short pause, as soon as a settled screen shows the composer with
+    /// bracketed paste on and the agent does not need you. It never takes the Terminal's
+    /// size. Only for a direct Claude Code or Codex Terminal ([`SUBMIT_NOT_CHAT`]).
+    ///
+    /// `reply` is the sender's own id for this reply: a repeated `term.submit` with an id the
+    /// Daemon still knows types nothing and answers that reply's current state (the dedup
+    /// horizon: at most 64 finished replies per Terminal, for an hour, until it is closed).
+    ///
+    /// Answered at admission with [`SubmitAccepted`] (`{"state":"queued"}`), or refused when
+    /// nothing will be typed: [`SUBMIT_NEEDS_YOU`] while the agent needs you or a prompt is
+    /// current or on screen, `terminal has exited`, [`SUBMIT_NOT_CHAT`],
+    /// [`SUBMIT_UNSUPPORTED`], [`SUBMIT_NO_NONBLOCK`], [`SUBMIT_STUCK`],
+    /// [`SUBMIT_QUEUE_FULL`] (more than [`SUBMIT_QUEUE_MAX`] waiting), the text and file
+    /// rules, and (Windows) [`SUBMIT_NO_VT_INPUT`]. Every later change of the reply's
+    /// [`ReplyState`] is sent as [`ServerMsg::TermSubmitState`] to each Mobile that sees the
+    /// Terminal, after this answer; anyone may ask with [`ClientMsg::TermSubmitStatus`].
+    /// Readiness is checked again before every write of the paste and before Enter, and held
+    /// through that write; once any byte was written the reply is never typed again.
     /// Gated on the `term.submit` capability.
     ///
     /// `files` (capability `term.submit-files`; an older Daemon ignores the field) are paths
@@ -419,11 +428,13 @@ pub enum ClientMsg {
     /// has whitespace or quotes, as the agents read a pasted path), then, once the agent's
     /// composer shows the image attached (`[Image #n]`), a space, in the same reply: one
     /// readiness-held delivery, one Enter. A file not shown attached in time ends the reply
-    /// with [`SUBMIT_UNCONFIRMED`] and no Enter. With files, `text` may be blank
-    /// ([`submit_reply`]), and then only the paths are typed.
+    /// `unconfirmed`, with no Enter. With files, `text` may be blank ([`submit_reply`]), and
+    /// then only the paths are typed. The files stay out of the drop sweep until the reply's
+    /// final state, and for a grace after it.
     #[serde(rename = "term.submit")]
     TermSubmit {
         terminal: Uuid,
+        reply: Uuid,
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         files: Vec<String>,
@@ -435,7 +446,100 @@ pub enum ClientMsg {
         )]
         handled_completion_id: Option<Uuid>,
     },
+    /// The current states of replies `replies` (at most [`SUBMIT_STATUS_MAX`]) to Terminal
+    /// `terminal`, as [`ReplyStatusEntry`]s in the order asked. A reply the Daemon does not
+    /// know (never sent, past the dedup horizon, the Daemon restarted, the Terminal closed)
+    /// is [`ReplyState::Unknown`]. A Mobile asks after every new session; a Desktop polls.
+    #[serde(rename = "term.submit-status")]
+    TermSubmitStatus { terminal: Uuid, replies: Vec<Uuid> },
+    /// Take reply `reply` back while it is still queued: answered with its state after the
+    /// call ([`SubmitAccepted`]): `returned` with reason `cancelled` when it was queued (and a
+    /// [`ServerMsg::TermSubmitState`] says so), else the state it has (a reply being typed
+    /// or sent stays as it is; `unknown` when not known).
+    #[serde(rename = "term.submit-cancel")]
+    TermSubmitCancel { terminal: Uuid, reply: Uuid },
 }
+
+/// Where a Chat View reply is ([`ClientMsg::TermSubmit`]), tagged `state`.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum ReplyState {
+    /// Waiting in the Terminal's reply queue until the agent can take it.
+    Queued,
+    /// Being typed: handed to the Terminal's input; it ends `sent`, `unconfirmed` or (when
+    /// nothing was written) `queued` again or `returned`.
+    Typing,
+    /// Paste and Enter were written.
+    Sent,
+    /// Part of it was written but Enter was not: the text may wait in the agent's composer.
+    /// Never typed again.
+    Unconfirmed,
+    /// Not typed, and never will be: `reason` says why.
+    Returned { reason: ReturnReason },
+    /// The Daemon does not know the reply (status answers and cancel only).
+    Unknown,
+}
+
+impl ReplyState {
+    /// Whether the reply will not change any more (`unknown` included).
+    pub fn is_final(&self) -> bool {
+        !matches!(self, ReplyState::Queued | ReplyState::Typing)
+    }
+}
+
+/// Why a reply was [`ReplyState::Returned`].
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReturnReason {
+    /// The agent began needing you (needs-you, a Permission Prompt current or on screen):
+    /// Enter would answer it.
+    NeedsYou,
+    /// The Terminal exited or was closed, or a Relaunch failed and left it ended.
+    Ended,
+    /// It waited for the wait bound (30 minutes).
+    Expired,
+    /// The agent's composer did not show: its Agent Status said it was not working, without
+    /// a settled composer, for the idle bound (20 s); or an earlier reply is `unconfirmed`.
+    NotReady,
+    /// Taken back with [`ClientMsg::TermSubmitCancel`].
+    Cancelled,
+    /// The Daemon stopped or updated while it waited (best effort; its queue is in memory).
+    Stopping,
+    /// Windows: the agent's console does not take terminal (VT) input.
+    NoVtInput,
+    /// The Terminal's input is stuck or cannot be written without blocking.
+    Stuck,
+    /// A reason this side does not know.
+    #[serde(other)]
+    Other,
+}
+
+/// The answer to `term.submit` and `term.submit-cancel`: the reply's state, flattened
+/// (`{"state":"queued"}`).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct SubmitAccepted {
+    #[serde(flatten)]
+    pub state: ReplyState,
+}
+
+/// One reply's state in a `term.submit-status` answer: `{"reply":…,"state":…}`.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct ReplyStatusEntry {
+    pub reply: Uuid,
+    #[serde(flatten)]
+    pub state: ReplyState,
+}
+
+/// The most replies one Terminal holds waiting (queued or being typed).
+pub const SUBMIT_QUEUE_MAX: usize = 8;
+/// The most replies one `term.submit-status` asks about.
+pub const SUBMIT_STATUS_MAX: usize = 16;
+/// The refusal of a `term.submit` while [`SUBMIT_QUEUE_MAX`] replies wait for the
+/// Terminal. Nothing was queued.
+pub const SUBMIT_QUEUE_FULL: &str = "too many replies waiting";
+/// The refusal of a `term.submit-status` asking about more than [`SUBMIT_STATUS_MAX`]
+/// replies.
+pub const SUBMIT_STATUS_TOO_MANY: &str = "too many replies asked";
 
 /// The largest build a `daemon.stage-begin` may announce.
 pub const STAGE_MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -691,12 +795,9 @@ pub const MOBILE_DROP_EXTENSIONS: &[&str] = &[".jpg", ".jpeg", ".png"];
 pub const SUBMIT_MAX_BYTES: usize = 16 * 1024;
 /// The refusal of a `term.submit` while the agent needs you: its Agent Status is needs-you,
 /// a Permission Prompt is current, or one is on its screen. Nothing was typed; Enter would
-/// answer the prompt.
+/// answer the prompt. (A reply that already waits is returned with
+/// [`ReturnReason::NeedsYou`] instead.)
 pub const SUBMIT_NEEDS_YOU: &str = "agent needs you";
-/// The refusal of a `term.submit` when the agent's chat composer is not what its screen
-/// shows (starting up, another dialog or menu open, a draft in another mode) or the agent
-/// has not turned bracketed paste on. Nothing was typed.
-pub const SUBMIT_NOT_READY: &str = "agent does not accept pasted input yet";
 /// The refusal of a `term.submit` to a Terminal that is not a direct Claude Code or Codex
 /// chat (a shell, another agent).
 pub const SUBMIT_NOT_CHAT: &str = "not a chat terminal";
@@ -711,15 +812,15 @@ pub const SUBMIT_NO_NONBLOCK: &str = "terminal input does not take replies";
 /// bracketed paste could not be completed in time: the agent may still be reading a paste.
 /// Nothing was typed; the Terminal View still works.
 pub const SUBMIT_STUCK: &str = "terminal input is stuck";
-/// The refusal of a `term.submit` (Windows Hosts) when the agent's console does not take
-/// terminal (VT) input, or its input mode cannot be read: the agent reads key events, and a
-/// paste would reach it as keystrokes (each newline a key of its own). Nothing was typed;
-/// the Terminal View still works.
+/// The refusal of a `term.submit` (Windows Hosts) when a recent reading of the agent's
+/// console showed it does not take terminal (VT) input, or its input mode could not be read:
+/// the agent reads key events, and a paste would reach it as keystrokes (each newline a key
+/// of its own). Nothing was typed; the Terminal View still works. A reply that waits is
+/// returned with [`ReturnReason::NoVtInput`] instead.
 pub const SUBMIT_NO_VT_INPUT: &str =
     "agent cannot safely take pasted replies; use the terminal view instead";
-/// The answer of a `term.submit` whose outcome is unknown: the paste may have reached the
-/// agent but Enter was not typed (the agent stopped accepting the reply in between, or the
-/// Terminal ended). The text may be waiting in the agent's composer.
+/// The Daemon's text for a reply whose outcome is unknown ([`ReplyState::Unconfirmed`], in
+/// its log): the paste may have reached the agent but Enter was not typed. Never an answer.
 pub const SUBMIT_UNCONFIRMED: &str = "reply pasted but not submitted";
 
 /// The refusal of a `term.open` that resumes an agent session another listed Terminal runs
@@ -1156,6 +1257,8 @@ const CLIENT_TYPES: &[&str] = &[
     "session.unsubscribe",
     "term.answer",
     "term.submit",
+    "term.submit-status",
+    "term.submit-cancel",
 ];
 
 /// The longest `firstMessage` a `term.open` may carry, in bytes of UTF-8.
@@ -1331,6 +1434,17 @@ pub enum ServerMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         before: Option<u64>,
     },
+    /// Chat View reply `reply` to `terminal` changed to `state` (flattened:
+    /// `{"t":"term.submit-state","terminal":…,"reply":…,"state":"sent"}`). Sent on every
+    /// change after the `term.submit` was answered, only to Mobile connections that see the
+    /// Terminal (whoever sent the reply); a Desktop asks with `term.submit-status`.
+    #[serde(rename = "term.submit-state")]
+    TermSubmitState {
+        terminal: Uuid,
+        reply: Uuid,
+        #[serde(flatten)]
+        state: ReplyState,
+    },
 }
 
 const SERVER_TYPES: &[&str] = &[
@@ -1346,6 +1460,7 @@ const SERVER_TYPES: &[&str] = &[
     "desktop.restart",
     "desktop.update",
     "desktop.update-commit",
+    "term.submit-state",
 ];
 
 /// `{"t":"res","id":7,"ok":<any>}` or `{"t":"res","id":7,"err":"…"}`.
@@ -3077,9 +3192,11 @@ mod tests {
     #[test]
     fn term_submit_golden_roundtrip() {
         let id = Uuid::parse_str("00000000-0000-0000-0000-000000000007").unwrap();
+        let reply = Uuid::parse_str("00000000-0000-0000-0000-0000000000a1").unwrap();
         let msg = ClientMsg::TermSubmit {
             handled_completion_id: None,
             terminal: id,
+            reply,
             text: "fix it\nplease 🦀".into(),
             files: vec![],
         };
@@ -3088,15 +3205,17 @@ mod tests {
         let b = body(frame);
         assert_eq!(
             String::from_utf8(b.clone()).unwrap(),
-            r#"{"id":4,"t":"term.submit","terminal":"00000000-0000-0000-0000-000000000007","text":"fix it\nplease 🦀"}"#
+            r#"{"id":4,"t":"term.submit","terminal":"00000000-0000-0000-0000-000000000007","reply":"00000000-0000-0000-0000-0000000000a1","text":"fix it\nplease 🦀"}"#
         );
         assert_eq!(decode_inbound(&b).unwrap(), Inbound { id: Some(4), msg });
         assert!(CLIENT_TYPES.contains(&"term.submit"));
         // A missing field is answerable.
         for raw in [
-            json!({"t":"term.submit","id":5,"terminal":id}),
-            json!({"t":"term.submit","id":5,"text":"x"}),
-            json!({"t":"term.submit","id":5,"terminal":id,"text":7}),
+            json!({"t":"term.submit","id":5,"terminal":id,"reply":reply}),
+            json!({"t":"term.submit","id":5,"text":"x","reply":reply}),
+            json!({"t":"term.submit","id":5,"terminal":id,"text":7,"reply":reply}),
+            json!({"t":"term.submit","id":5,"terminal":id,"text":"x"}),
+            json!({"t":"term.submit","id":5,"terminal":id,"text":"x","reply":"no"}),
         ] {
             let e = decode_inbound(raw.to_string().as_bytes()).unwrap_err();
             assert!(
@@ -3109,30 +3228,34 @@ mod tests {
     #[test]
     fn term_submit_files_roundtrip_and_default() {
         let id = Uuid::parse_str("00000000-0000-0000-0000-000000000007").unwrap();
+        let reply = Uuid::parse_str("00000000-0000-0000-0000-0000000000a1").unwrap();
         let msg = ClientMsg::TermSubmit {
             handled_completion_id: None,
             terminal: id,
+            reply,
             text: String::new(),
             files: vec!["/run/user/1000/xshell/tmp/xshell-clipboard/1-a.jpg".into()],
         };
         let b = body(encode_msg(&msg, Some(4)).unwrap());
         assert_eq!(
             String::from_utf8(b.clone()).unwrap(),
-            r#"{"id":4,"t":"term.submit","terminal":"00000000-0000-0000-0000-000000000007","text":"","files":["/run/user/1000/xshell/tmp/xshell-clipboard/1-a.jpg"]}"#
+            r#"{"id":4,"t":"term.submit","terminal":"00000000-0000-0000-0000-000000000007","reply":"00000000-0000-0000-0000-0000000000a1","text":"","files":["/run/user/1000/xshell/tmp/xshell-clipboard/1-a.jpg"]}"#
         );
         assert_eq!(decode_inbound(&b).unwrap(), Inbound { id: Some(4), msg });
-        // A #4 Mobile's message has no files.
-        let old = json!({"t":"term.submit","id":5,"terminal":id,"text":"x"});
+        // A message without files.
+        let old = json!({"t":"term.submit","id":5,"terminal":id,"reply":reply,"text":"x"});
         assert_eq!(
             decode_inbound(old.to_string().as_bytes()).unwrap().msg,
             ClientMsg::TermSubmit {
                 handled_completion_id: None,
                 terminal: id,
+                reply,
                 text: "x".into(),
                 files: vec![]
             }
         );
-        let bad = json!({"t":"term.submit","id":5,"terminal":id,"text":"x","files":[1]});
+        let bad =
+            json!({"t":"term.submit","id":5,"terminal":id,"reply":reply,"text":"x","files":[1]});
         assert!(decode_inbound(bad.to_string().as_bytes()).is_err());
     }
 
@@ -3192,7 +3315,7 @@ mod completion_attention_tests {
                 serde_json::json!([]),
                 serde_json::json!("not-a-uuid"),
             ] {
-                let raw = serde_json::json!({"t":method,"id":7,"terminal":id,"data":"ö","text":"reply","handledCompletionId":bad});
+                let raw = serde_json::json!({"t":method,"id":7,"terminal":id,"reply":id,"data":"ö","text":"reply","handledCompletionId":bad});
                 let msg = decode_inbound(raw.to_string().as_bytes()).unwrap().msg;
                 match &msg {
                     ClientMsg::TermInput {
@@ -3227,6 +3350,7 @@ mod completion_attention_tests {
             },
             ClientMsg::TermSubmit {
                 terminal: id,
+                reply: id,
                 text: "reply".into(),
                 files: vec![],
                 handled_completion_id: Some(id),
@@ -3747,5 +3871,182 @@ mod machine_update_wire_tests {
             }
         ));
         assert!(OWNER_UPDATE_UNAVAILABLE.starts_with("update-owner-unavailable"));
+    }
+}
+
+/// The Chat View reply queue's wire (Lesani/xshell#106), against
+/// `testdata/reply-queue.json`, which the Mobile's ffi shares.
+#[cfg(test)]
+mod reply_queue_tests {
+    use super::*;
+    use crate::frame::{read_frame, Frame, MAX_FRAME_LEN};
+    use serde_json::json;
+
+    fn body(frame: Vec<u8>) -> Vec<u8> {
+        match read_frame(&mut std::io::Cursor::new(frame), MAX_FRAME_LEN)
+            .unwrap()
+            .unwrap()
+        {
+            Frame::Json(b) => b,
+            f => panic!("{f:?}"),
+        }
+    }
+
+    fn vectors() -> Value {
+        const PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/reply-queue.json");
+        serde_json::from_slice(&std::fs::read(PATH).unwrap()).unwrap()
+    }
+
+    fn cases<'a>(v: &'a Value, kind: &str) -> Vec<(&'a str, &'a Value)> {
+        v[kind]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (c["name"].as_str().unwrap(), &c["json"]))
+            .collect()
+    }
+
+    /// A client that leaves the id out is refused (answerable), never accepted without one:
+    /// without it a repeated reply could not be recognised.
+    #[test]
+    fn submit_requires_reply_id() {
+        let t = Uuid::new_v4();
+        for raw in [
+            json!({"t":"term.submit","id":3,"terminal":t,"text":"x"}),
+            json!({"t":"term.submit","id":3,"terminal":t,"text":"x","reply":null}),
+            json!({"t":"term.submit","id":3,"terminal":t,"text":"x","reply":"not-a-uuid"}),
+        ] {
+            let e = decode_inbound(raw.to_string().as_bytes()).unwrap_err();
+            assert!(
+                matches!(&e, DecodeError::Invalid { id: Some(3), t, .. } if t == "term.submit"),
+                "{raw}: {e:?}"
+            );
+        }
+        let ok = json!({"t":"term.submit","id":3,"terminal":t,"text":"x","reply":t});
+        assert!(matches!(
+            decode_inbound(ok.to_string().as_bytes()).unwrap().msg,
+            ClientMsg::TermSubmit { reply, .. } if reply == t
+        ));
+    }
+
+    /// Every vector decodes with the production decoders and encodes back to the same JSON:
+    /// one per state and reason, the event, the status request and answer, the cancel.
+    #[test]
+    fn reply_state_vectors_round_trip() {
+        let v = vectors();
+        let client = cases(&v, "client");
+        assert_eq!(client.len(), 4);
+        for (name, json) in client {
+            let b = json.to_string();
+            let inbound = decode_inbound(b.as_bytes()).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let b = body(encode_msg(&inbound.msg, inbound.id).unwrap());
+            let back: Value = serde_json::from_slice(&b).unwrap();
+            assert_eq!(&back, json, "{name}");
+        }
+        let accepted = cases(&v, "accepted");
+        // Every state, and every reason but `other`.
+        assert_eq!(accepted.len(), 5 + 8, "{accepted:?}");
+        for (name, json) in accepted {
+            let a: SubmitAccepted =
+                serde_json::from_value(json.clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_ne!(
+                a.state,
+                ReplyState::Returned {
+                    reason: ReturnReason::Other
+                }
+            );
+            assert_eq!(&serde_json::to_value(&a).unwrap(), json, "{name}");
+        }
+        for (name, json) in cases(&v, "server") {
+            let b = json.to_string();
+            let msg = decode_server(b.as_bytes()).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(&serde_json::to_value(&msg).unwrap(), json, "{name}");
+            if let ServerMsg::Res(r) = &msg {
+                // The answers' contents are the queue's own types.
+                let ok = r.outcome.clone().into_result().unwrap();
+                if ok.is_array() {
+                    let list: Vec<ReplyStatusEntry> = serde_json::from_value(ok.clone()).unwrap();
+                    assert_eq!(serde_json::to_value(&list).unwrap(), ok, "{name}");
+                } else {
+                    let a: SubmitAccepted = serde_json::from_value(ok.clone()).unwrap();
+                    assert_eq!(serde_json::to_value(&a).unwrap(), ok, "{name}");
+                }
+            }
+        }
+        for (name, json) in cases(&v, "status") {
+            let list: Vec<ReplyStatusEntry> = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(list.len(), 3, "{name}");
+            assert_eq!(list[2].state, ReplyState::Unknown);
+            assert_eq!(&serde_json::to_value(&list).unwrap(), json, "{name}");
+        }
+        // The exact flattened event, built here.
+        let m = ServerMsg::TermSubmitState {
+            terminal: Uuid::parse_str("00000000-0000-0000-0000-000000000007").unwrap(),
+            reply: Uuid::parse_str("00000000-0000-0000-0000-0000000000a1").unwrap(),
+            state: ReplyState::Returned {
+                reason: ReturnReason::NeedsYou,
+            },
+        };
+        let b = body(encode_msg(&m, None).unwrap());
+        assert_eq!(
+            std::str::from_utf8(&b).unwrap(),
+            r#"{"t":"term.submit-state","terminal":"00000000-0000-0000-0000-000000000007","reply":"00000000-0000-0000-0000-0000000000a1","state":"returned","reason":"needs-you"}"#
+        );
+        assert_eq!(decode_server(&b).unwrap(), m);
+    }
+
+    /// A reason a later Daemon adds reads as `other`, in the event and in a status list,
+    /// through the production decoder: a Mobile's list never fails on it.
+    #[test]
+    fn unknown_return_reason_decodes_as_other() {
+        let t = Uuid::new_v4();
+        let raw = json!({"t":"term.submit-state","terminal":t,"reply":t,"state":"returned","reason":"moon-phase"});
+        assert_eq!(
+            decode_server(raw.to_string().as_bytes()).unwrap(),
+            ServerMsg::TermSubmitState {
+                terminal: t,
+                reply: t,
+                state: ReplyState::Returned {
+                    reason: ReturnReason::Other
+                }
+            }
+        );
+        let list: Vec<ReplyStatusEntry> = serde_json::from_value(json!([
+            {"reply": t, "state": "returned", "reason": "moon-phase"},
+            {"reply": t, "state": "sent"}
+        ]))
+        .unwrap();
+        assert_eq!(
+            list[0].state,
+            ReplyState::Returned {
+                reason: ReturnReason::Other
+            }
+        );
+        assert_eq!(list[1].state, ReplyState::Sent);
+        // A returned state without a reason is not a state.
+        assert!(serde_json::from_value::<SubmitAccepted>(json!({"state":"returned"})).is_err());
+    }
+
+    /// The event is a known server type (an unknown one is skipped by every client); the two
+    /// new requests are known client types.
+    #[test]
+    fn server_types_include_submit_state() {
+        assert!(SERVER_TYPES.contains(&"term.submit-state"));
+        for t in ["term.submit-status", "term.submit-cancel"] {
+            assert!(CLIENT_TYPES.contains(&t), "{t}");
+        }
+        // A bad known message is answerable, not a broken connection.
+        assert!(matches!(
+            decode_server(br#"{"t":"term.submit-state","terminal":"x"}"#),
+            Err(DecodeError::Invalid { .. })
+        ));
+        assert!(matches!(
+            decode_inbound(br#"{"t":"term.submit-status","id":2,"terminal":"x"}"#),
+            Err(DecodeError::Invalid { id: Some(2), .. })
+        ));
+        assert!(ReplyState::Sent.is_final());
+        assert!(!ReplyState::Queued.is_final() && !ReplyState::Typing.is_final());
+        assert_eq!(SUBMIT_QUEUE_MAX, 8);
+        assert_eq!(SUBMIT_STATUS_MAX, 16);
     }
 }

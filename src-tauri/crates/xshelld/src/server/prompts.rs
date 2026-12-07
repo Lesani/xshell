@@ -195,6 +195,11 @@ impl Inner {
             return;
         };
         let out = t.read_prompt(&d, recheck);
+        // A prompt became current: the replies waiting are returned now, also if it is gone
+        // before the reply worker looks (the prompt epoch).
+        if t.prompt_is_current() {
+            t.saw_needs_you(&d);
+        }
         if out.recheck_again {
             let mut q = lock(&self.queue);
             if !q.stop {

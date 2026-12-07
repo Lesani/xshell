@@ -48,6 +48,13 @@ mod push;
 mod registry;
 mod relaunch;
 mod relay_conn;
+mod replies;
+/// What the `reply_ready` test hook says while a reply would wait (internal; never an answer).
+#[doc(hidden)]
+pub use terminal::NOT_YET as REPLY_NOT_YET;
+mod reply_gate;
+#[doc(hidden)]
+pub use reply_gate::{GateAnswer, GateOverride};
 pub(crate) mod ring;
 mod role;
 mod session_stream;
@@ -213,6 +220,19 @@ pub struct Config {
     /// A reading that refused a reply (no VT input, or no reading) refuses the Terminal's
     /// next replies at once for this long (2 s), without reading again.
     pub mode_refusal_ttl: Duration,
+    /// Test hook: the platform gate of replies (`reply_gate`), in place of the one this
+    /// Host's input-mode reading implies.
+    #[doc(hidden)]
+    pub reply_gate: Option<GateOverride>,
+    /// How long a queued Chat View reply waits for its agent before it is returned
+    /// (`expired`, 30 min).
+    pub reply_wait: Duration,
+    /// How long an agent known not to work may show no composer a waiting reply can be
+    /// typed into before the replies are returned (`not-ready`, 20 s, continuous).
+    pub reply_idle: Duration,
+    /// How long a Terminal's output and input must have been quiet before a waiting reply
+    /// is typed (150 ms): the agent has read what it was sent and drawn what it shows.
+    pub reply_settle: Duration,
     /// How long a reading of the input mode allows a write of a reply (100 ms), counted from
     /// before the reading started. A reading allows one write; a wait for the agent's locks
     /// spends it too.
@@ -419,6 +439,18 @@ pub enum TestPoint {
     /// The reader fed a Terminal's output to its screen model, with that Terminal's screen
     /// locked: a hook may block, but must not touch the Terminal.
     ScreenFed,
+    /// A reply's write passed its early lifecycle check, before it takes the Terminal's
+    /// locks and the reply write fences (nothing held: may block).
+    SubmitLifeChecked,
+    /// A Chat View reply passed its admission's checks, before it is put in its Terminal's
+    /// queue (no lock held but the admission's own: may block, must not submit).
+    ReplyChecked,
+    /// A Chat View reply was admitted to its Terminal's queue, before its answer is sent
+    /// (no lock held but the admission's own: may block, must not submit).
+    ReplyQueued,
+    /// The reply worker claimed a queue's head (queued to typing), before handing it to the
+    /// input thread (no lock held, may block).
+    ReplyClaimed,
 }
 
 /// How a reply reads the agent console's input mode (see [`Config::input_mode`]).
@@ -690,6 +722,10 @@ impl Config {
             input_mode: InputModeGate::host_default(),
             mode_refusal_ttl: Duration::from_secs(2),
             mode_fresh: Duration::from_millis(100),
+            reply_gate: None,
+            reply_wait: Duration::from_secs(30 * 60),
+            reply_idle: Duration::from_secs(20),
+            reply_settle: Duration::from_millis(150),
             drop_sweep: Duration::from_secs(60 * 60),
             drop_max_age: xshell_core::files::DROPPED_FILE_MAX_AGE,
             drop_grace: Duration::from_secs(10 * 60),
@@ -911,12 +947,23 @@ impl Server {
             cfg.max_session_queue,
         );
         let drops = drops::Drops::new(cfg.drop_grace);
+        let reply_gate = reply_gate::for_config(&cfg);
+        let replies = replies::Replies::new(replies::Bounds {
+            wait: cfg.reply_wait,
+            idle: cfg.reply_idle,
+            settle: cfg.reply_settle,
+        });
         let cfg_settings = (cfg.session_settings_max, cfg.session_settings_max_bytes);
         #[cfg(any(unix, windows))]
         let expiry_span = cfg.ring_expiry_span;
         let d = Arc::new(Daemon {
             cfg,
             drops,
+            reply_gate,
+            replies,
+            reply_fence: std::sync::RwLock::new(false),
+            reply_pauses: Default::default(),
+            reply_watches: Default::default(),
             ctx: Arc::new(ctx),
             reg: Mutex::new(Registry::default()),
             exiting: AtomicBool::new(false),
@@ -959,6 +1006,7 @@ impl Server {
         d.push.bind(Arc::downgrade(&d));
         d.last_lines.bind(Arc::downgrade(&d));
         d.prompts.bind(Arc::downgrade(&d));
+        d.replies.bind(Arc::downgrade(&d));
         d.session_streams.bind(Arc::downgrade(&d));
         if !d.restore() {
             crate::log!("INFO", "stopped while restoring Terminals; exiting");
@@ -1156,6 +1204,22 @@ impl ServerHandle {
     pub fn reply_ready(&self, t: Uuid) -> Option<Result<(), String>> {
         let t = self.d.reg.lock().unwrap().terminals.get(&t).cloned();
         t.map(|t| t.check_reply())
+    }
+
+    /// Test hook: the Chat View replies waiting for Terminal `t` (queued or being typed).
+    #[doc(hidden)]
+    pub fn queued_replies(&self, t: Uuid) -> usize {
+        self.d.replies.waiting(t)
+    }
+
+    /// Test hook: fence reply writes as an update's freeze does (`on`), or lift the fence
+    /// as its thaw does, which resumes delivery. The registry itself is not frozen.
+    #[doc(hidden)]
+    pub fn set_reply_fence(&self, on: bool) {
+        self.d.fence_replies(on);
+        if !on {
+            self.d.replies.kick_all();
+        }
     }
 
     /// Test hook: session subscriptions held, over all connections.

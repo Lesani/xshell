@@ -219,6 +219,9 @@ fn run(
             let mut staged = d.stage_settings();
             staged.remember(&next.spec());
             reg.terminals.insert(next.id, next);
+            // Replies waiting through the Relaunch go to the replacement's run, also when its
+            // save fails below: it runs and is listed either way.
+            d.replies.kick(t.id);
             let saved = d.commit_staged(&reg, None, staged);
             d.broadcast_terminals(&reg);
             drop(reg);

@@ -9,6 +9,7 @@ use super::prompt_cell::InputCarry;
 use super::registry::SaveError;
 use super::registry::{frame, now_ms, Daemon};
 use super::relaunch;
+use super::replies;
 use super::role::{self, Role};
 use super::terminal::{self, SessionHold, Terminal};
 use super::transport::Stream;
@@ -23,7 +24,8 @@ use uuid::Uuid;
 use xshell_protocol::frame::{read_frame, Frame, MAX_FRAME_LEN};
 use xshell_protocol::msg::{
     decode_inbound, encode_res, submit_reply, ClientMsg, DecodeError, Hello, Inbound, OpenReply,
-    OpenSpec, ServerMsg, SESSION_CLOSING, SESSION_OPEN, SUBMIT_UNSUPPORTED,
+    OpenSpec, ReplyState, ReplyStatusEntry, ServerMsg, SubmitAccepted, SESSION_CLOSING,
+    SESSION_OPEN, SUBMIT_STATUS_MAX, SUBMIT_STATUS_TOO_MANY, SUBMIT_UNSUPPORTED,
 };
 use xshell_protocol::negotiate::negotiate;
 use xshell_protocol::ring::Member;
@@ -508,6 +510,18 @@ impl Conn {
         self.with_listed(id, Arc::clone)
     }
 
+    /// Whether this connection may ask about the replies to Terminal `id`: `Ok(true)` when
+    /// it sees the Terminal listed under it, `Ok(false)` when none is listed (every reply
+    /// is then `unknown`, whatever the queue still remembers).
+    fn reply_queue(&self, id: &Uuid) -> Result<bool, String> {
+        let reg = self.d.reg.lock().unwrap();
+        match role::listed(&reg, self.role, id) {
+            Ok(_) => Ok(true),
+            Err(_) if !reg.terminals.contains_key(id) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// The answer to a `term.open` whose agent session `owner` already holds (registry
     /// locked): `owner` itself when the client asked for it and may see it, else a refusal.
     /// Nothing is started, saved or broadcast.
@@ -845,6 +859,7 @@ impl Conn {
                             r => {
                                 d.touch_idle(&mut reg);
                                 d.broadcast_terminals(&reg);
+                                d.replies.closed(terminal);
                                 close_saved(terminal, r)
                             }
                         }
@@ -860,6 +875,8 @@ impl Conn {
                             }
                             r => {
                                 t.kill(d.cfg.kill_grace);
+                                // Its waiting replies are returned (`ended`) at once.
+                                d.replies.kick(terminal);
                                 close_saved(terminal, r)
                             }
                         }
@@ -948,42 +965,92 @@ impl Conn {
                     .map(|()| Value::Null);
                 reply(&self.ob, id, r);
             }
-            // A reply from the Chat View. Not typing at the Terminal View: no size claim, no
-            // burst of output pacing, nothing to release on disconnect. Answered by the input
-            // thread once typed, unless refused here.
+            // A reply from the Chat View (#106). Not typing at the Terminal View: no size
+            // claim, no burst of output pacing, nothing to release on disconnect. Admitted to
+            // the Terminal's reply queue (answered `queued`) or refused here; a reply id the
+            // queue knows is answered with its state, and nothing else happens.
             ClientMsg::TermSubmit {
                 terminal,
+                reply: rid,
                 text,
                 files,
                 handled_completion_id,
             } => {
-                // Everything is checked before anything is queued: the text, the Terminal
-                // (visible to this connection), then the files.
-                let r = submit_reply(&text, files.len())
-                    .map_err(|e| e.to_string())
-                    .and_then(|text| {
-                        let t = self.terminal(&terminal)?;
-                        if !files.is_empty() && !d.cfg.submit_files {
-                            return Err(SUBMIT_UNSUPPORTED.to_string());
-                        }
-                        // Checked and held in one step: the sweep keeps them from now until
-                        // the grace after the outcome.
-                        let (paths, held) = d.drops.reserve(&d.ctx, &files)?;
-                        let typing = terminal::Typing::reply(&paths, text.as_deref());
-                        let ob = self.ob.clone();
-                        let done = Box::new(move |r: Result<(), String>| {
-                            reply(&ob, id, r.map(|()| Value::Null));
-                            drop(held);
-                        });
-                        let observed =
-                            offered(&d.cfg, xshell_protocol::cap::TERM_COMPLETION_ATTENTION)
-                                .then_some(handled_completion_id)
-                                .flatten();
-                        t.submit(&d, typing, observed, done)
-                    });
-                if let Err(e) = r {
-                    reply(&self.ob, id, Err(e));
+                // Every admission is answered: without a request id nothing is queued.
+                if id.is_none() {
+                    crate::log!("WARN", "term.submit without a request id: ignored");
+                    return;
                 }
+                let t = match self.terminal(&terminal) {
+                    Ok(t) => t,
+                    Err(e) => return reply(&self.ob, id, Err(e)),
+                };
+                // Checked after the dedup lookup: a known id is answered whatever it carries.
+                let check = || -> Result<replies::Payload, String> {
+                    let text = submit_reply(&text, files.len()).map_err(|e| e.to_string())?;
+                    if !files.is_empty() && !d.cfg.submit_files {
+                        return Err(SUBMIT_UNSUPPORTED.to_string());
+                    }
+                    // Checked and held in one step: the sweep keeps them from now until the
+                    // grace after the reply's final state.
+                    let (paths, held) = d.drops.reserve(&d.ctx, &files)?;
+                    let typing = terminal::Typing::reply(&paths, text.as_deref());
+                    let observed = offered(&d.cfg, xshell_protocol::cap::TERM_COMPLETION_ATTENTION)
+                        .then_some(handled_completion_id)
+                        .flatten();
+                    Ok(replies::Payload {
+                        typing,
+                        handled: observed,
+                        hold: Some(replies::hold(held)),
+                        expect: replies::Expect::of(text.as_deref(), files.len()),
+                    })
+                };
+                let mobile = role::sees(Role::Mobile, &t.spec());
+                let ob = self.ob.clone();
+                d.replies.submit(&d, &t, rid, mobile, check, |r| {
+                    let r = r.and_then(|state| {
+                        serde_json::to_value(SubmitAccepted { state }).map_err(|e| e.to_string())
+                    });
+                    reply(&ob, id, r);
+                });
+            }
+            // A reply's state: `unknown` for an id the queue does not know, also once the
+            // Terminal was closed (its queue went with it).
+            ClientMsg::TermSubmitStatus { terminal, replies } => {
+                let r = if replies.len() > SUBMIT_STATUS_MAX {
+                    Err(SUBMIT_STATUS_TOO_MANY.to_string())
+                } else {
+                    self.reply_queue(&terminal).and_then(|listed| {
+                        let states = if listed {
+                            d.replies.status(terminal, &replies)
+                        } else {
+                            replies
+                                .iter()
+                                .map(|&reply| ReplyStatusEntry {
+                                    reply,
+                                    state: ReplyState::Unknown,
+                                })
+                                .collect()
+                        };
+                        serde_json::to_value(states).map_err(|e| e.to_string())
+                    })
+                };
+                reply(&self.ob, id, r);
+            }
+            // Take a reply back while it is queued; its state after the call either way.
+            ClientMsg::TermSubmitCancel {
+                terminal,
+                reply: rid,
+            } => {
+                let r = self.reply_queue(&terminal).and_then(|listed| {
+                    let state = if listed {
+                        d.replies.cancel(terminal, rid)
+                    } else {
+                        ReplyState::Unknown
+                    };
+                    serde_json::to_value(SubmitAccepted { state }).map_err(|e| e.to_string())
+                });
+                reply(&self.ob, id, r);
             }
             // From agent hooks on this Host; role::check refuses it for a Mobile (#6).
             ClientMsg::TermEvent {
@@ -1106,7 +1173,7 @@ impl Conn {
                         d.try_persist(&reg)?;
                         xshell_core::server::write_windows_selected(&d.cfg.home, &dir)
                             .map_err(|e| e.to_string())?;
-                        reg.frozen = true;
+                        d.freeze(&mut reg);
                         Ok(tx)
                     }
                 })();
@@ -1405,7 +1472,7 @@ impl Conn {
                                 None => crate::upgrade::restart(&d.cfg.home),
                             }
                         }
-                        reg.frozen = true;
+                        d.freeze(&mut reg);
                     }
                     Ok(())
                 })();
@@ -1562,7 +1629,7 @@ fn selected_linux(
         .map_err(|e| e.to_string())?;
     d.try_persist(&reg)?;
     crate::upgrade::begin(&d.cfg.home, &dir, ring, desktop.as_ref())?;
-    reg.frozen = true;
+    d.freeze(&mut reg);
     Ok(tx)
 }
 

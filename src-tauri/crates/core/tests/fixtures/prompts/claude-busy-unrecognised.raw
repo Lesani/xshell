@@ -1,0 +1,14 @@
+[?25l╭──────────────────────────────────────────────────────────╮
+│ ✻ Welcome to Claude Code!                                │
+│                                                          │
+│   cwd: /home/dev/proj                                    │
+╰──────────────────────────────────────────────────────────╯
+
+> fix the bug
+
+⏺ Fixed the off-by-one in parse().
+
+⏺ Bash(cargo build)
+  ⎿  Compiling xshell v0.1.0
+
+[38;5;220m✻ Thinking… [0m[2m(esc to interrupt)[0m

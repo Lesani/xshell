@@ -186,6 +186,8 @@ fn what(msg: &ClientMsg) -> &'static str {
         ClientMsg::SessionUnsubscribe { .. } => "session.unsubscribe",
         ClientMsg::TermAnswer { .. } => "term.answer",
         ClientMsg::TermSubmit { .. } => "term.submit",
+        ClientMsg::TermSubmitStatus { .. } => "term.submit-status",
+        ClientMsg::TermSubmitCancel { .. } => "term.submit-cancel",
     }
 }
 
@@ -616,6 +618,8 @@ impl Link {
                 Ok(ServerMsg::Hello(_)) => {}
                 // The Desktop subscribes to no conversation yet.
                 Ok(ServerMsg::SessionAppend { .. }) => {}
+                // Sent to Mobiles only: a Desktop polls `term.submit-status`.
+                Ok(ServerMsg::TermSubmitState { .. }) => {}
                 // A newer Daemon's message type: additive, skip it.
                 Err(DecodeError::UnknownType { .. }) => {}
                 Err(e) => return Err(format!("protocol error: {e}")),

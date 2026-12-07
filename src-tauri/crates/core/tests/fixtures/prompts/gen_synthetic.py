@@ -226,6 +226,11 @@ def claude_fixtures(cols):
     out["claude-composer-idle"] = (hist + "\r\n".join(claude_composer(cols)), None)
     working = [WARN + "✻ Thinking… " + RESET + DIM + "(esc to interrupt)" + RESET, ""] + claude_composer(cols)
     out["claude-composer-working"] = (hist + "\r\n".join(working), None)
+    # Busy without the composer on its last rows (a tool's output streaming under the
+    # spinner): a reply waits for the composer (Lesani/xshell#106).
+    busy = ["⏺ Bash(cargo build)", "  ⎿  Compiling xshell v0.1.0", "",
+            WARN + "✻ Thinking… " + RESET + DIM + "(esc to interrupt)" + RESET]
+    out["claude-busy-unrecognised"] = (hist + "\r\n".join(busy), None)
     draft = claude_composer(cols, ("first line of a draft", "second line"))
     out["claude-composer-draft"] = (hist + "\r\n".join(draft), None)
     # A pasted image path being read (`Pasting…` in place of the footer hints: not the
@@ -353,6 +358,9 @@ def codex_fixtures(cols):
     out["codex-composer-idle"] = (base + codex_viewport(cols, codex_composer()), None)
     working = codex_composer(status="• Working (3s • esc to interrupt)")
     out["codex-composer-working"] = (base + codex_viewport(cols, working), None)
+    # Busy with no composer drawn (Lesani/xshell#106): only the status line.
+    busy = ["", "• Working (3s • esc to interrupt)", ""]
+    out["codex-busy-unrecognised"] = (base + codex_viewport(cols, busy), None)
     draft = codex_composer(("first line of a draft", "second line"))
     out["codex-composer-draft"] = (base + codex_viewport(cols, draft), None)
     image = codex_composer(("[Image #1] ",))
@@ -421,12 +429,13 @@ def main():
                                          "claude-composer-draft", "claude-bash-mode",
                                          "claude-model-picker", "claude-composer-question",
                                          "claude-composer-statusline",
-                                         "claude-composer-pasting", "claude-composer-image"]),
+                                         "claude-composer-pasting", "claude-composer-image",
+                                         "claude-busy-unrecognised"]),
         ("claude", CLAUDE_VERSION, 50, ["claude-bash"]),
         ("codex", CODEX_VERSION, 100, ["codex-exec", "codex-edits", "codex-composer-idle",
                                        "codex-composer-working", "codex-composer-draft",
                                        "codex-model-picker", "codex-unnumbered-picker",
-                                       "codex-composer-image"]),
+                                       "codex-composer-image", "codex-busy-unrecognised"]),
         ("codex", CODEX_VERSION, 50, ["codex-exec"]),
     ]
     for agent, version, cols, names in plan:

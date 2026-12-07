@@ -26,14 +26,120 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+/// What [`try_outcome`] gives a reply that is still queued after the wait, and was taken
+/// back: nothing was typed (before Lesani/xshell#106 the Daemon refused such a reply as not
+/// ready).
+const STILL_QUEUED: &str = "still queued; cancelled";
 use win::*;
 use xshell_core::agent_status::HookAgent;
 use xshell_core::launch::LaunchSpec;
 use xshell_core::prompt::{composer, composer_images, extract, ScreenModel};
 use xshell_protocol::msg::{
-    AgentStatus, ClientMsg, SUBMIT_MAX_BYTES, SUBMIT_NEEDS_YOU, SUBMIT_NOT_READY,
-    SUBMIT_NO_VT_INPUT, SUBMIT_STUCK, SUBMIT_UNCONFIRMED, SUBMIT_UNSUPPORTED,
+    AgentStatus, ClientMsg, ReplyState, ReplyStatusEntry, ReturnReason, SubmitAccepted,
+    SUBMIT_MAX_BYTES, SUBMIT_NEEDS_YOU, SUBMIT_NO_VT_INPUT, SUBMIT_STUCK, SUBMIT_UNCONFIRMED,
+    SUBMIT_UNSUPPORTED,
 };
+
+/// A reply sent (`term.submit`), its admission answer not read yet.
+struct SentReply {
+    req: u64,
+    terminal: Uuid,
+    reply: Uuid,
+    admitted: Option<Result<ReplyState, String>>,
+}
+
+fn send_reply(c: &mut Client, msg: ClientMsg) -> SentReply {
+    let ClientMsg::TermSubmit {
+        terminal, reply, ..
+    } = &msg
+    else {
+        panic!("not a reply")
+    };
+    let (terminal, reply) = (*terminal, *reply);
+    SentReply {
+        req: c.send_req(&msg),
+        terminal,
+        reply,
+        admitted: None,
+    }
+}
+
+/// A final state as `term.submit` answered before replies were queued (#106).
+fn legacy(s: ReplyState) -> Result<Value, String> {
+    match s {
+        ReplyState::Sent => Ok(Value::Null),
+        ReplyState::Unconfirmed => Err(SUBMIT_UNCONFIRMED.into()),
+        ReplyState::Returned { reason } => Err(match reason {
+            ReturnReason::NeedsYou => SUBMIT_NEEDS_YOU.into(),
+            ReturnReason::Ended => "terminal has exited".into(),
+            ReturnReason::Stuck => SUBMIT_STUCK.into(),
+            ReturnReason::NoVtInput => SUBMIT_NO_VT_INPUT.into(),
+            r => format!("returned {r:?}"),
+        }),
+        s => panic!("not final: {s:?}"),
+    }
+}
+
+/// The reply's outcome if it has one within `within` (as [`legacy`]): its admission's
+/// refusal, or its final state (`term.submit-status`, polled). `None` while it waits.
+fn try_outcome(
+    c: &mut Client,
+    r: &mut SentReply,
+    within: Duration,
+) -> Option<Result<Value, String>> {
+    let deadline = Instant::now() + within;
+    if r.admitted.is_none() {
+        let a = c.try_res(r.req, within)?;
+        r.admitted = Some(a.map(|v| serde_json::from_value::<SubmitAccepted>(v).unwrap().state));
+    }
+    if let Some(Err(e)) = &r.admitted {
+        return Some(Err(e.clone()));
+    }
+    loop {
+        let v = c
+            .request(&ClientMsg::TermSubmitStatus {
+                terminal: r.terminal,
+                replies: vec![r.reply],
+            })
+            .unwrap();
+        let mut list: Vec<ReplyStatusEntry> = serde_json::from_value(v).unwrap();
+        let s = list.remove(0).state;
+        if s.is_final() {
+            return Some(legacy(s));
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(ms(20));
+    }
+}
+
+/// [`try_outcome`] within `within`; a reply still waiting then is taken back
+/// ([`STILL_QUEUED`]) unless it is being typed, whose outcome is then awaited.
+fn outcome_or_cancel(c: &mut Client, mut r: SentReply, within: Duration) -> Result<Value, String> {
+    if let Some(o) = try_outcome(c, &mut r, within) {
+        return o;
+    }
+    let deadline = Instant::now() + T;
+    loop {
+        let v = c
+            .request(&ClientMsg::TermSubmitCancel {
+                terminal: r.terminal,
+                reply: r.reply,
+            })
+            .unwrap();
+        match serde_json::from_value::<SubmitAccepted>(v).unwrap().state {
+            ReplyState::Returned {
+                reason: ReturnReason::Cancelled,
+            } => return Err(STILL_QUEUED.into()),
+            s if s.is_final() => return legacy(s),
+            _ => {}
+        }
+        assert!(Instant::now() < deadline, "never cancelled");
+        std::thread::sleep(ms(20));
+    }
+}
 
 const START: &[u8] = b"\x1b[200~";
 const END: &[u8] = b"\x1b[201~";
@@ -770,13 +876,19 @@ impl Probe {
         self.submit_files(f, text, &[])
     }
 
+    /// The reply's outcome; one still queued after 5 s is cancelled ([`STILL_QUEUED`]).
     fn submit_files(&mut self, f: &Fake, text: &str, files: &[&str]) -> Result<Value, String> {
-        self.c.request(&ClientMsg::TermSubmit {
-            handled_completion_id: None,
-            terminal: f.t,
-            text: text.into(),
-            files: files.iter().map(|s| s.to_string()).collect(),
-        })
+        let r = send_reply(
+            &mut self.c,
+            ClientMsg::TermSubmit {
+                reply: Uuid::new_v4(),
+                handled_completion_id: None,
+                terminal: f.t,
+                text: text.into(),
+                files: files.iter().map(|s| s.to_string()).collect(),
+            },
+        );
+        outcome_or_cancel(&mut self.c, r, Duration::from_secs(5))
     }
 }
 
@@ -1037,7 +1149,7 @@ fn node_reader_is_safe() {
             assert!(input.is_empty(), "{}", esc(&input));
         }
         Err(e) => {
-            assert_eq!(e, SUBMIT_NOT_READY);
+            assert_eq!(e, STILL_QUEUED);
             assert!(input.is_empty(), "{}", esc(&input));
         }
         Ok(_) => {
@@ -1072,7 +1184,7 @@ fn bracketed_paste_off_propagates() {
     let r = p.submit(&f, "not now");
     fact("P3", &format!("reader=vt visible={off} reply={r:?}"));
     assert!(off);
-    assert_eq!(r, Err(SUBMIT_NOT_READY.into()));
+    assert_eq!(r, Err(STILL_QUEUED.into()));
     std::thread::sleep(ms(500));
     assert!(f.input().is_empty(), "{}", esc(&f.input()));
 }
@@ -1187,7 +1299,7 @@ fn refused_without_composer() {
     ] {
         let f = p.open(agent, 100, 30);
         p.show(&f, name, Some('h'));
-        assert_eq!(p.submit(&f, "hi"), Err(SUBMIT_NOT_READY.into()), "{name}");
+        assert_eq!(p.submit(&f, "hi"), Err(STILL_QUEUED.into()), "{name}");
         std::thread::sleep(ms(300));
         assert!(f.input().is_empty(), "{name}: {}", esc(&f.input()));
     }
@@ -1639,12 +1751,16 @@ fn mode_helper_ignores_ctrl_break_and_ends_with_the_console() {
         ],
     );
     let f = p.ready("claude");
-    let id = p.c.send_req(&ClientMsg::TermSubmit {
-        handled_completion_id: None,
-        terminal: f.t,
-        text: "hi".into(),
-        files: vec![],
-    });
+    let id = send_reply(
+        &mut p.c,
+        ClientMsg::TermSubmit {
+            reply: Uuid::new_v4(),
+            handled_completion_id: None,
+            terminal: f.t,
+            text: "hi".into(),
+            files: vec![],
+        },
+    );
     let helper = read_pid_file(&pidfile);
     f.run("ctrl-break");
     std::thread::sleep(ms(1500));
@@ -1652,7 +1768,24 @@ fn mode_helper_ignores_ctrl_break_and_ends_with_the_console() {
     let t0 = Instant::now();
     p.c.close(f.t);
     let ended = wait_dead(helper, Duration::from_secs(15));
-    let r = p.c.try_res(id, T);
+    // Its answer came before the Close. Once the Terminal is closed and unlisted, the
+    // queue went with it: the reply is `unknown`, whatever it was (#106).
+    let admitted = p.c.try_res(id.req, T);
+    let deadline = Instant::now() + T;
+    let r = loop {
+        let v =
+            p.c.request(&ClientMsg::TermSubmitStatus {
+                terminal: f.t,
+                replies: vec![id.reply],
+            })
+            .unwrap();
+        let mut list: Vec<ReplyStatusEntry> = serde_json::from_value(v).unwrap();
+        let s = list.remove(0).state;
+        if s == ReplyState::Unknown || Instant::now() >= deadline {
+            break s;
+        }
+        std::thread::sleep(ms(20));
+    };
     fact(
         "A3",
         &format!(
@@ -1667,7 +1800,11 @@ fn mode_helper_ignores_ctrl_break_and_ends_with_the_console() {
     );
     assert!(survived, "Ctrl+Break ended the helper");
     assert!(ended, "the helper outlived its console");
-    assert!(matches!(r, Some(Err(_))), "{r:?}");
+    assert!(
+        matches!(&admitted, Some(Ok(_))),
+        "answered before the close: {admitted:?}"
+    );
+    assert_eq!(r, ReplyState::Unknown, "closed: the queue went with it");
     assert!(f.input().is_empty(), "{}", esc(&f.input()));
 }
 
@@ -1920,19 +2057,23 @@ fn reply_waits_out_output_backpressure() {
     let answers = still_answers(&mut p, &f);
     p.c.input(f.t, "x");
     let text = "after the stall\nsecond line";
-    let id = p.c.send_req(&ClientMsg::TermSubmit {
-        handled_completion_id: None,
-        terminal: f.t,
-        text: text.into(),
-        files: vec![],
-    });
+    let mut id = send_reply(
+        &mut p.c,
+        ClientMsg::TermSubmit {
+            reply: Uuid::new_v4(),
+            handled_completion_id: None,
+            terminal: f.t,
+            text: text.into(),
+            files: vec![],
+        },
+    );
     // Still blocked: everything above happened inside the blocked interval.
     let still = !traced(&p, mark, |l| {
         l.starts_with("block done") || l.starts_with("block err")
     });
     let interval = t0.elapsed();
     fs::remove_file(&p.pause).unwrap();
-    let r = p.c.try_res(id, Duration::from_secs(40));
+    let r = try_outcome(&mut p.c, &mut id, Duration::from_secs(40));
     let want = [witness.as_bytes(), b"x", &typed(text)].concat();
     let input = f.wait_input(read_before + want.len());
     let trace = p.trace();
@@ -1987,12 +2128,16 @@ fn reply_waits_out_backpressure_mid_paste() {
     let f = p.ready("claude");
     f.run("flood 40000");
     let text = long_text(SUBMIT_MAX_BYTES);
-    let id = p.c.send_req(&ClientMsg::TermSubmit {
-        handled_completion_id: None,
-        terminal: f.t,
-        text: text.clone(),
-        files: vec![],
-    });
+    let mut id = send_reply(
+        &mut p.c,
+        ClientMsg::TermSubmit {
+            reply: Uuid::new_v4(),
+            handled_completion_id: None,
+            terminal: f.t,
+            text: text.clone(),
+            files: vec![],
+        },
+    );
     assert!(wait_until(T, || traced(&p, 0, |l| l == "paused")));
     let paused_at = p.trace().len();
     assert!(
@@ -2003,7 +2148,7 @@ fn reply_waits_out_backpressure_mid_paste() {
     let during = p.trace()[paused_at..].to_vec();
     let answers = still_answers(&mut p, &f);
     fs::remove_file(&p.pause).unwrap();
-    let r = p.c.try_res(id, Duration::from_secs(60));
+    let r = try_outcome(&mut p.c, &mut id, Duration::from_secs(60));
     let input = f.wait_input(typed(&text).len());
     fact(
         "B1b",
@@ -2084,12 +2229,16 @@ fn stopped_mid_paste(gate: bool) {
     f.run("flood 40000");
     let text = long_text(SUBMIT_MAX_BYTES);
     let paste = typed(&text);
-    let id = p.c.send_req(&ClientMsg::TermSubmit {
-        handled_completion_id: None,
-        terminal: f.t,
-        text: text.clone(),
-        files: vec![],
-    });
+    let mut id = send_reply(
+        &mut p.c,
+        ClientMsg::TermSubmit {
+            reply: Uuid::new_v4(),
+            handled_completion_id: None,
+            terminal: f.t,
+            text: text.clone(),
+            files: vec![],
+        },
+    );
     // The boundary: the reply wrote `at` bytes; the agent has read exactly those.
     let mut at = None;
     assert!(wait_until(T, || {
@@ -2114,7 +2263,7 @@ fn stopped_mid_paste(gate: bool) {
     );
     // Held through the delivery's stall deadline and the completion's.
     let t0 = Instant::now();
-    let r = p.c.try_res(id, Duration::from_secs(60));
+    let r = try_outcome(&mut p.c, &mut id, Duration::from_secs(60));
     let took = t0.elapsed();
     let next = p.submit(&f, "next");
     let mark = p.trace().len();
@@ -2249,12 +2398,16 @@ fn daemon_answers_while_a_reply_retries_a_full_pipe() {
     f.run("flood 40000");
     let text = format!("{}\n", "b".repeat(99)).repeat(160);
     let paste = typed(&text);
-    let id = p.c.send_req(&ClientMsg::TermSubmit {
-        handled_completion_id: None,
-        terminal: f.t,
-        text: text.clone(),
-        files: vec![],
-    });
+    let mut id = send_reply(
+        &mut p.c,
+        ClientMsg::TermSubmit {
+            reply: Uuid::new_v4(),
+            handled_completion_id: None,
+            terminal: f.t,
+            text: text.clone(),
+            files: vec![],
+        },
+    );
     let mut at = None;
     assert!(wait_until(T, || {
         at = p.trace().iter().find_map(|l| {
@@ -2303,13 +2456,13 @@ fn daemon_answers_while_a_reply_retries_a_full_pipe() {
     let before = full(&p);
     let read_before = f.input().len();
     let answers = still_answers(&mut p, &f);
-    let pending = p.c.try_res(id, ms(0)).is_none();
+    let pending = try_outcome(&mut p.c, &mut id, ms(0)).is_none();
     std::thread::sleep(ms(200));
     let after = full(&p);
     let read_during = f.input().len() - read_before;
     let sample: Vec<_> = nowaits(&p, paused).into_iter().rev().take(3).collect();
     fs::remove_file(&p.pause).unwrap();
-    let r = p.c.try_res(id, Duration::from_secs(60));
+    let r = try_outcome(&mut p.c, &mut id, Duration::from_secs(60));
     let input = f.wait_input(paste.len());
     fact(
         "B4",
@@ -2369,20 +2522,24 @@ fn mode_helper_under_output_backpressure() {
     p.note_for_parent();
     let f = p.ready("claude");
     stall_output(&p, &f);
-    let id = p.c.send_req(&ClientMsg::TermSubmit {
-        handled_completion_id: None,
-        terminal: f.t,
-        text: "during the stall".into(),
-        files: vec![],
-    });
+    let mut id = send_reply(
+        &mut p.c,
+        ClientMsg::TermSubmit {
+            reply: Uuid::new_v4(),
+            handled_completion_id: None,
+            terminal: f.t,
+            text: "during the stall".into(),
+            files: vec![],
+        },
+    );
     let t0 = Instant::now();
-    let mut r = p.c.try_res(id, Duration::from_secs(5));
+    let mut r = try_outcome(&mut p.c, &mut id, Duration::from_secs(5));
     let answered_stalled = r.is_some();
     let answers = still_answers(&mut p, &f);
     let during = p.readings();
     fs::remove_file(&p.pause).unwrap();
     if r.is_none() {
-        r = p.c.try_res(id, Duration::from_secs(40));
+        r = try_outcome(&mut p.c, &mut id, Duration::from_secs(40));
     }
     let r = r.expect("no outcome");
     std::thread::sleep(ms(1500));
@@ -2557,12 +2714,17 @@ fn hitl_real_agent_probe() {
     let raw = p.c.output(t).to_vec();
     let (rows_before, paste) = screen(&raw);
     fs::write(out.join(format!("{agent}-composer.raw")), &raw).unwrap();
-    let r = p.c.request(&ClientMsg::TermSubmit {
-        handled_completion_id: None,
-        terminal: t,
-        text: "Reply with the single word ok.\nThis is the second line.".into(),
-        files: vec![],
-    });
+    let sent = send_reply(
+        &mut p.c,
+        ClientMsg::TermSubmit {
+            reply: Uuid::new_v4(),
+            handled_completion_id: None,
+            terminal: t,
+            text: "Reply with the single word ok.\nThis is the second line.".into(),
+            files: vec![],
+        },
+    );
+    let r = outcome_or_cancel(&mut p.c, sent, Duration::from_secs(5));
     p.c.settle(t, ms(3000));
     let after = p.c.output(t).to_vec();
     fs::write(out.join(format!("{agent}-after.raw")), &after).unwrap();

@@ -112,7 +112,7 @@ A computer **Desktop** and its **Local Host**'s **Daemon** treated as one unit o
 A one-time sequence of eight independently random words from one fixed, versioned 4,096-word English list shared by all platforms and UI languages, offered by an unpaired **Computer Device** or standalone headless **Daemon** to request its **Pairing**, rather than an alphanumeric code.
 
 **Chat View**:
-A **Mobile**'s rendering of an agent **Terminal** as the conversation read from the agent's session, with replies sent as input to the **Terminal**.
+A **Mobile**'s rendering of an agent **Terminal** as the conversation read from the agent's session, with replies sent as input to the **Terminal**. A reply the agent cannot take yet waits in the **Daemon**'s queue for that **Terminal** and is typed once the agent shows its chat composer; it is never typed into a question or a menu.
 _Avoid_: transcript view, remote control
 
 **Inbox**:
@@ -212,6 +212,7 @@ A **Desktop**'s personal arrangement of pinned **Projects** into folders, with t
 - A **Host** runs an agent session in at most one live **Terminal**: resuming a session that a **Terminal** runs, or is relaunching, is that **Terminal**
 - Several **Desktops** may show the same **Terminal** at once; all may type into it, and its size follows whichever **Desktop** last interacted with it
 - A **Mobile** only claims a **Terminal**'s size when typing into its **Terminal View**; viewing, and replying from the **Chat View**, never resize it. When a **Mobile** that holds the size leaves, the size returns to the **Desktop** that last held it
+- A **Chat View** reply belongs to the **Daemon** once it is accepted: queued per **Terminal**, typed in order, each only after the agent took the one before, and returned untyped when the agent needs you, the **Terminal** ends, or it waits too long. The **Mobile** that sent it may leave meanwhile and learns the outcome later
 - An agent **Terminal** that starts again comes back where the user left it: in the agent session, and at the point of it, that was on screen before, whatever the user did inside the agent since the **Terminal** started (a new chat, a resume, a fork) and whatever caused the start (a **Daemon** restart or update, a **Desktop** update, a Relaunch). This holds for every agent; the user never has to resume by hand
 - A **Daemon** that restarts relaunches its **Terminals**, resuming each agent's session; on Windows the **Local Host**'s come back this way when the **Desktop** starts its **GUI-bound Daemon** again
 - Devices of different versions keep working together: a **Terminal** can always be seen, interacted with and remotely updated; a feature one side lacks is not offered or answers with a message. A **Desktop** can update any machine of its **Ring** to the latest release: that machine's **Daemon** and, where one is installed, its **Desktop**, open or closed

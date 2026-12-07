@@ -63,6 +63,21 @@ pub(crate) struct Daemon {
     pub session_streams: super::session_stream::SessionStreams,
     /// The dropped files replies hold, kept out of the sweep.
     pub drops: Arc<super::drops::Drops>,
+    /// The platform's part of a Terminal's readiness for a Chat View reply.
+    pub reply_gate: Box<dyn super::reply_gate::ReplyGate>,
+    /// The Chat View replies waiting for their Terminals, and their worker.
+    pub replies: super::replies::Replies,
+    /// The Daemon's reply write fence, `true` while the registry is frozen for an update or
+    /// a stop: no reply writes a byte (`Terminal::write_if_ready`) until a thaw clears it. A
+    /// reply write holds it shared from its checks through its syscall; it is set holding
+    /// it exclusive ([`Daemon::fence_replies`]).
+    pub reply_fence: std::sync::RwLock<bool>,
+    /// Bumped by every change of `reply_fence` (a freeze, a thaw): the reply queue's idle
+    /// clock restarts, also when both came and went between two of its looks.
+    pub reply_pauses: std::sync::atomic::AtomicU64,
+    /// Each Terminal UUID's reply watch count ([`super::terminal::WatchHold`]), shared by
+    /// all its runs while any of them or a hold keeps it.
+    pub reply_watches: Mutex<HashMap<Uuid, std::sync::Weak<std::sync::atomic::AtomicUsize>>>,
     /// A build being received over a link (`daemon.stage-*`, S4).
     pub staging: super::staging::Staging,
     /// Terminal records the last restore could not start again (an update trial fails on
@@ -499,6 +514,37 @@ impl Daemon {
     /// Send `f`, a message about `terminal` (running `spec`), to every connection that
     /// [`sees`](role::sees) that Terminal: a barrier its output never crosses
     /// ([`Outbox::push_about`]).
+    /// Freeze the registry for an update or a stop: also no reply writes from now on.
+    pub fn freeze(&self, reg: &mut Registry) {
+        reg.frozen = true;
+        self.fence_replies(true);
+    }
+
+    /// Set the reply write fence (`frozen`): taken exclusive, so a reply write already
+    /// checked has its syscall behind it, and every later one sees the change
+    /// (`Terminal::write_if_ready`).
+    ///
+    /// A thaw (`false`) after the Daemon began to exit leaves it frozen: the exit's fence is
+    /// never undone by a thaw that passed an earlier check.
+    pub fn fence_replies(&self, frozen: bool) {
+        let mut f = super::terminal::fence_exclusive(&self.reply_fence);
+        *f = frozen || self.exiting.load(std::sync::atomic::Ordering::SeqCst);
+        self.reply_pauses
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The reply watch count of Terminal `id` (every run of it shares one).
+    pub fn reply_watch(&self, id: Uuid) -> Arc<std::sync::atomic::AtomicUsize> {
+        let mut w = self.reply_watches.lock().unwrap();
+        if let Some(c) = w.get(&id).and_then(std::sync::Weak::upgrade) {
+            return c;
+        }
+        w.retain(|_, c| c.strong_count() > 0);
+        let c = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        w.insert(id, Arc::downgrade(&c));
+        c
+    }
+
     pub fn broadcast_about(&self, reg: &Registry, terminal: Uuid, spec: &LaunchSpec, f: Arc<[u8]>) {
         for p in reg.conns.values() {
             if role::sees(p.role, spec) {
@@ -868,6 +914,8 @@ impl Daemon {
         if !self.store_admission.close(&self.exiting) {
             return;
         }
+        // First: no reply write from here on (a thaw cannot undo it, `fence_replies`).
+        self.fence_replies(true);
         // No registry/Ring/handler lock is held while cancellation drains workers. The
         // endpoint and all admitted requests end before the elected owner can transfer.
         #[cfg(any(unix, windows))]
@@ -884,6 +932,11 @@ impl Daemon {
         self.last_lines.stop();
         self.prompts.stop();
         self.session_streams.stop();
+        // Before the connections close: the replies still waiting are returned to them. No
+        // reply write is between its check and its syscall once the fence is up, and none
+        // starts after it.
+        self.fence_replies(true);
+        self.replies.stop();
         // An upgrade exits right after answering the request that started it: let queued
         // answers reach the transports first (bounded), so the goodbye (which closes the
         // Relay sessions) does not overtake them.
@@ -914,7 +967,7 @@ impl Daemon {
         };
         let terms: Vec<Arc<Terminal>> = {
             let mut reg = self.reg.lock().unwrap();
-            reg.frozen = true;
+            self.freeze(&mut reg);
             reg.terminals.values().cloned().collect()
         };
         let hung_up = Instant::now();
