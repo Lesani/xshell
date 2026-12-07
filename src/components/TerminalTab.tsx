@@ -31,6 +31,7 @@ import { WebglAddon } from "@xterm/addon-webgl";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { trackUserInput } from "../tabs/emulatorReplies";
 import { MIN_FOLLOW_FONT, SizeFollower, fitGrid, followFontSize, letterbox, sameSize, type Box, type Size } from "../tabs/terminalSize";
+import { TabNotice } from "./TabNotices";
 import { GitBranch, ArrowUp, ArrowDown, RefreshCw, ChevronRight, ChevronDown, Plus, Minus, History, GitFork, Pencil, X as XIcon, Check, Search, AlertTriangle, Cloud, FolderTree, FileDiff, RotateCcw, ShieldOff, SlidersHorizontal } from "lucide-react";
 import { FileExplorerPanel, DRAG_PATH_MIME } from "./FileExplorerPanel";
 import { fileIconUrl, plainFolderIconUrl } from "../lib/fileIcons";
@@ -164,6 +165,9 @@ interface TerminalTabProps {
   tab: Tab;
   observedCompletionId?: string;
   isActive: boolean;
+  // The Tab is on screen: the active Tab, or any leaf of the selected split group, focused or not.
+  // Terminal notices follow this; `isActive` stays for focus and sizing. Defaults to `isActive`.
+  onScreen?: boolean;
   // The Desktop window has focus (and is not minimised). With `isActive`, it makes this Tab
   // take its Daemon Terminal's size (#127).
   windowForeground?: boolean;
@@ -246,7 +250,7 @@ const PANEL_EDGE_RESERVE = 140; // = the CSS max-width reserve on .terminal-side
 // In-process Tabs never show Startup Parameters; their Agent Status map is not needed here.
 const NO_LOCAL_STATUS: ReadonlyMap<string, AgentStatus> = new Map();
 
-export function TerminalTab({ tab, observedCompletionId, isActive, windowForeground, gitLazyPolling, gitChangesTree, rightPanel, onRightPanelChange, terminalBgColor, defaultFontSize, defaultShellId, fullscreenRendering, forceSyncOutput, webglRendering, terminalFontWeight, eagerInit, theme, projectEncodedName, showTerminalHeaderStats, onBranchSwitch, onSkipPermissionsChange, onCloseDeparted }: TerminalTabProps) {
+export function TerminalTab({ tab, observedCompletionId, isActive, onScreen = isActive, windowForeground, gitLazyPolling, gitChangesTree, rightPanel, onRightPanelChange, terminalBgColor, defaultFontSize, defaultShellId, fullscreenRendering, forceSyncOutput, webglRendering, terminalFontWeight, eagerInit, theme, projectEncodedName, showTerminalHeaderStats, onBranchSwitch, onSkipPermissionsChange, onCloseDeparted }: TerminalTabProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const terminalRef = useRef<Terminal | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
@@ -1127,6 +1131,7 @@ export function TerminalTab({ tab, observedCompletionId, isActive, windowForegro
   const showSkipError = useCallback((msg: string) => {
     if (skipErrorTimerRef.current) window.clearTimeout(skipErrorTimerRef.current);
     setSkipError(msg);
+    // 7 s, as before this became a corner notice (the issue's "6 s" is a slip: "as now").
     skipErrorTimerRef.current = window.setTimeout(() => setSkipError(null), 7000);
   }, []);
   const dismissSkipError = useCallback(() => {
@@ -1537,37 +1542,9 @@ export function TerminalTab({ tab, observedCompletionId, isActive, windowForegro
           <span className="terminal-header-path" data-tauri-drag-region>{tab.projectPath}</span>
         ) : null}
       </div>
-      {branchNotice && (
-        <div className="branch-banner">
-          <GitFork size={13} className="branch-banner-icon" />
-          <span className="branch-banner-text">
-            <span className="branch-banner-lead">Branch detected — switched from</span>
-            <span className="branch-banner-title">{branchNotice.oldTitle}</span>
-            <span className="branch-banner-lead">to</span>
-            <span className="branch-banner-title">{branchNotice.newTitle}</span>
-          </span>
-          <button className="branch-banner-btn" onClick={dismissBranchNotice} aria-label="Dismiss"><XIcon size={12} /></button>
-        </div>
-      )}
-      {renameNotice && (
-        <div className="branch-banner">
-          <Pencil size={13} className="branch-banner-icon" />
-          <span className="branch-banner-text">
-            <span className="branch-banner-lead">Rename detected — renamed from</span>
-            <span className="branch-banner-title">{renameNotice.oldTitle}</span>
-            <span className="branch-banner-lead">to</span>
-            <span className="branch-banner-title">{renameNotice.newTitle}</span>
-          </span>
-          <button className="branch-banner-btn" onClick={dismissRenameNotice} aria-label="Dismiss"><XIcon size={12} /></button>
-        </div>
-      )}
-      {skipError && (
-        <div className="branch-error-banner">
-          <AlertTriangle size={11} className="branch-error-icon" />
-          <span className="branch-error-text">{skipError}</span>
-          <button className="branch-error-dismiss" onClick={dismissSkipError} aria-label="Dismiss"><XIcon size={11} /></button>
-        </div>
-      )}
+      {branchNotice && <TabNotice kind="branch" tabId={tab.id} onScreen={onScreen} oldTitle={branchNotice?.oldTitle} newTitle={branchNotice?.newTitle} onDismiss={dismissBranchNotice} />}
+      {renameNotice && <TabNotice kind="rename" tabId={tab.id} onScreen={onScreen} oldTitle={renameNotice?.oldTitle} newTitle={renameNotice?.newTitle} onDismiss={dismissRenameNotice} />}
+      {skipError && <TabNotice kind="skip-error" tabId={tab.id} onScreen={onScreen} text={skipError ?? undefined} onDismiss={dismissSkipError} />}
       <div className="terminal-body">
         <div
           className="terminal-container"

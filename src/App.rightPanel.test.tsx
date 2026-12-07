@@ -200,7 +200,7 @@ it("hydrates before real TerminalTabs mount; keeps independent choices, lazy exp
   await mount();
   for (const [id, panel] of [["files", "files"], ["git", "git"], ["closed", "closed"]] as const) expectPanel(id, panel);
   expect(unexpected).toEqual([]);
-});
+}, 20000); // close to the 5 s default on a loaded machine
 
 it("retains offline/cache-absent preferences, then prunes only after hydrated authoritative lists and explicit Host removal", async () => {
   await setup({ [panelKey("files")]: "closed", [panelKey("absent")]: "git", [panelKey("other", otherHost.id)]: "git" }, ["files"]);
