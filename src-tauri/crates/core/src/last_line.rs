@@ -19,12 +19,117 @@ pub(crate) const TAIL_WINDOW: u64 = 256 * 1024;
 /// on a valid session id, whose session file is a regular file (not a symlink) that resolves
 /// inside the agent's session storage (`~/.claude/projects` or `~/.codex/sessions`).
 pub fn last_line(ctx: &HostCtx, spec: &LaunchSpec) -> Option<LastLine> {
-    let sf = chat::session_file(ctx, spec)?;
-    let mut f = chat::open(&sf)?;
-    match sf.agent {
+    last_line_and_title(ctx, spec, false).0
+}
+
+/// [`last_line`], and with `title` also the session's [`session_title`], both read from the
+/// one confined file handle (the session file is found and checked once).
+pub fn last_line_and_title(
+    ctx: &HostCtx,
+    spec: &LaunchSpec,
+    title: bool,
+) -> (Option<LastLine>, Option<String>) {
+    let Some(sf) = chat::session_file(ctx, spec) else {
+        return (None, None);
+    };
+    let Some(mut f) = chat::open(&sf) else {
+        return (None, None);
+    };
+    let line = match sf.agent {
         ChatAgent::Claude => claude::last_line_from(&mut f, TAIL_WINDOW),
         ChatAgent::Codex => codex::last_line_from(&mut f, TAIL_WINDOW),
+    };
+    let title = title
+        .then(|| title_from(ctx, sf.agent, chat::stream_session(spec)?, &mut f))
+        .flatten();
+    (line, title)
+}
+
+/// The automatic title a session listing falls back to for session `sid` without a prompt:
+/// `Session ` and the id's first 8 characters (`claude::parse_session`,
+/// `codex::parse_codex_session`).
+pub fn fallback_title(sid: &str) -> String {
+    format!("Session {}", sid.chars().take(8).collect::<String>())
+}
+
+/// How much of a session file's start [`session_title`] reads: the first prompt comes after
+/// the agent's instructions and context (about 150 KiB in a Codex 0.174 rollout).
+pub(crate) const TITLE_PREFIX: u64 = 1024 * 1024;
+
+/// The title the session `spec` runs is listed with, as `get_sessions` gives it: Codex, its
+/// rename (`session_index.jsonl`) else its first prompt; Claude, its `/rename`, branch name or
+/// summary, else its first prompt. Read like [`last_line`], from the first [`TITLE_PREFIX`]
+/// bytes only, and only from a file that names the same session inside (Codex: the
+/// `session_meta` id; Claude: every `sessionId`). `None` while there is no prompt (the listing
+/// shows only [`fallback_title`]), for a file of another session, and for other agents.
+pub fn session_title(ctx: &HostCtx, spec: &LaunchSpec) -> Option<String> {
+    last_line_and_title(ctx, spec, true).1
+}
+
+fn title_from(ctx: &HostCtx, agent: ChatAgent, sid: &str, f: &mut File) -> Option<String> {
+    f.seek(SeekFrom::Start(0)).ok()?;
+    let mut buf = Vec::new();
+    f.take(TITLE_PREFIX).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 == TITLE_PREFIX {
+        // Only whole lines.
+        let end = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        buf.truncate(end);
     }
+    let lines = buf
+        .split(|&b| b == b'\n')
+        .filter_map(|l| serde_json::from_slice::<Value>(l).ok());
+    let title = match agent {
+        ChatAgent::Codex => {
+            let mut meta_ok = false;
+            let mut first = None;
+            for json in lines {
+                if json.get("type").and_then(Value::as_str) == Some("session_meta") {
+                    meta_ok = json["payload"]["id"].as_str() == Some(sid);
+                    if !meta_ok {
+                        return None;
+                    }
+                    continue;
+                }
+                if let Some(m) = codex::message(&json).filter(|m| m.from == Speaker::User) {
+                    first = Some(m.text.trim().replace('\n', " ").chars().take(120).collect());
+                    break;
+                }
+            }
+            let renamed = codex::session_names_for(ctx, &[sid]).remove(sid);
+            if !meta_ok {
+                return None;
+            }
+            renamed.or(first)?
+        }
+        ChatAgent::Claude => {
+            let (mut named, mut agent_name, mut summary, mut first) =
+                (None, None, None, None::<String>);
+            for json in lines {
+                if json
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s != sid)
+                {
+                    return None;
+                }
+                let text = |k: &str| json.get(k).and_then(Value::as_str).map(str::to_string);
+                match json.get("type").and_then(Value::as_str) {
+                    Some("custom-title") => named = text("customTitle").or(named),
+                    Some("agent-name") => agent_name = text("agentName").or(agent_name),
+                    Some("ai-title") => summary = text("aiTitle").or(summary),
+                    Some("human" | "user") if first.is_none() => {
+                        first = claude::user_prompt(&json).filter(|t| !t.is_empty())
+                    }
+                    _ => {}
+                }
+            }
+            [named, agent_name, summary, first]
+                .into_iter()
+                .flatten()
+                .find(|t| !t.is_empty())?
+        }
+    };
+    (!title.trim().is_empty() && title != fallback_title(sid)).then_some(title)
 }
 
 /// A test's action between the checks on a path and its open.
@@ -356,6 +461,119 @@ mod tests {
             line(Speaker::Agent, "Fixed: the build")
         );
     }
+
+    #[test]
+    fn claude_2139_last_line_unwraps_pasted_and_reads_queued_messages() {
+        // A real Claude Code 2.1.339 excerpt (Lesani/xshell#161), cut at three points.
+        let body = include_str!("../tests/fixtures/claude/session-2.1.339-queued-pasted.jsonl");
+        let lines: Vec<&str> = body.lines().collect();
+        let upto = |n: usize| lines[..n].join("\n") + "\n";
+        let fx = Fixture::new();
+        let sid = "0199c161-0004-4000-8000-000000000004";
+        let p = fx.write(claude_rel(sid), body);
+        assert_eq!(
+            last_line(&fx.ctx(), &claude_spec(sid)),
+            line(Speaker::Agent, "read")
+        );
+        // Before the answer: the pasted reply, without its wrapper.
+        fx.write(claude_rel(sid), upto(18));
+        let got = claude::last_line_in(&p).unwrap();
+        assert_eq!(got.from, Speaker::User);
+        assert!(
+            got.text
+                .starts_with("Reply with the single word read. The rest is test text"),
+            "{}",
+            got.text
+        );
+        assert!(!got.text.contains("pasted_content"));
+        // While the two queued messages wait for the turn's answer: the newest of them.
+        fx.write(claude_rel(sid), upto(13));
+        assert_eq!(
+            claude::last_line_in(&p),
+            line(Speaker::User, "say only word threeb")
+        );
+    }
+
+    #[test]
+    fn session_title_is_the_listed_title_never_the_fallback() {
+        let fx = Fixture::new();
+        let sid = "0199f154-0001-7000-8000-000000000001";
+        fx.write(
+            format!("home/.codex/sessions/2026/01/15/rollout-2026-01-15T22-05-07-{sid}.jsonl"),
+            include_str!("../tests/fixtures/codex/rollout-0.174.jsonl"),
+        );
+        assert_eq!(fallback_title(sid), "Session 0199f154");
+        assert_eq!(
+            session_title(&fx.ctx(), &codex_spec(sid)).as_deref(),
+            Some("Reply with only the word ready.")
+        );
+        // No prompt yet: only the fallback, so none.
+        let bare = "0199f154-0001-7000-8000-0000000000b1";
+        codex_rollout(
+            &fx,
+            "2026/01/15",
+            bare,
+            &[json!({"type": "session_meta", "payload": {"id": bare, "cwd": CWD}})],
+        );
+        assert_eq!(session_title(&fx.ctx(), &codex_spec(bare)), None);
+        // Claude: the same title its listing has.
+        fx.write(claude_rel(SID_T), format!("{}\n", user("fix the tests")));
+        assert_eq!(
+            session_title(&fx.ctx(), &claude_spec(SID_T)).as_deref(),
+            Some("fix the tests")
+        );
+        // ... but not from a file whose lines name another session.
+        let mut other = user("not this one");
+        other["sessionId"] = json!("0199c161-0000-4000-8000-0000000000ff");
+        fx.write(claude_rel(SID_T), format!("{}\n", other));
+        assert_eq!(session_title(&fx.ctx(), &claude_spec(SID_T)), None);
+    }
+
+    #[test]
+    fn session_title_checks_the_rollouts_id_reads_a_bounded_prefix_and_takes_renames() {
+        let fx = Fixture::new();
+        let real = include_str!("../tests/fixtures/codex/rollout-0.174.jsonl");
+        let base = "0199f154-0001-7000-8000-000000000001";
+        // A rollout named for one session that holds another session's meta.
+        let named = "0199f154-0001-7000-8000-0000000000d1";
+        fx.write(
+            format!("home/.codex/sessions/2026/01/15/rollout-2026-01-15T22-05-07-{named}.jsonl"),
+            real,
+        );
+        assert_eq!(session_title(&fx.ctx(), &codex_spec(named)), None);
+        // The first prompt past the bounded prefix is not read.
+        let far = "0199f154-0001-7000-8000-0000000000d2";
+        let mut body = real.replace(base, far);
+        let first = body.find('\n').unwrap() + 1;
+        let pad = json!({"type": "response_item", "payload": {"type": "message", "role": "developer",
+            "content": [{"type": "input_text", "text": "x".repeat(TITLE_PREFIX as usize)}]}});
+        body.insert_str(first, &format!("{pad}\n"));
+        fx.write(
+            format!("home/.codex/sessions/2026/01/15/rollout-2026-01-15T22-05-07-{far}.jsonl"),
+            body,
+        );
+        assert_eq!(session_title(&fx.ctx(), &codex_spec(far)), None);
+        // The last line is still read from the same file.
+        assert_eq!(
+            last_line(&fx.ctx(), &codex_spec(far)),
+            line(Speaker::Agent, "done")
+        );
+        // A Codex rename wins over the first prompt.
+        fx.write(
+            format!("home/.codex/sessions/2026/01/15/rollout-2026-01-15T22-05-07-{base}.jsonl"),
+            real,
+        );
+        fx.write(
+            "home/.codex/session_index.jsonl",
+            format!("{}\n", json!({"id": base, "thread_name": "Named in Codex"})),
+        );
+        assert_eq!(
+            session_title(&fx.ctx(), &codex_spec(base)).as_deref(),
+            Some("Named in Codex")
+        );
+    }
+
+    const SID_T: &str = "0199c161-0000-4000-8000-0000000000c1";
 
     #[test]
     fn codex_0174_last_line_from_items() {

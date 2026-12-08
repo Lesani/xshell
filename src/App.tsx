@@ -45,7 +45,7 @@ import { registry } from "./hosts/registry";
 import { pollDue, startPoll } from "./hosts/poll";
 import { cache } from "./hosts/cache";
 import { adoptTab, applyFocusRemovals, dissolveSmallGroups, keepsFocusWhenListed, applyGroupRemovals, applyTabDeltas, focusOf, reconcileHosts, remoteTabId, type Focus } from "./hosts/reconcile";
-import { localEdits, metaSync } from "./hosts/metaSync";
+import { localEdits, metaSync, polledTitle } from "./hosts/metaSync";
 import { knownTerminalLists, offeredParameters } from "./tabs/offeredParameters";
 import { heldByAgent } from "./tabs/startupParameters";
 import { refusal, planNewChat, planNewShell, planOpenSession, type OpenContext, type Plan } from "./hosts/sessionOps";
@@ -653,12 +653,13 @@ export default function App() {
               // Linked tab: keep its title in sync — picks up `/rename`, ai-title, first-prompt alike.
               if (!tab.sessionId) return tab;
               const match = sessions.find(s => sessionKeyOf({ ...s, host }) === sessionKeyOfTab(tab));
-              if (match && match.title !== tab.title) { changed = true; return { ...tab, title: match.title }; }
+              const title = match ? polledTitle(tab.title, match.title, tab.sessionId) : null;
+              if (title !== null) { changed = true; return { ...tab, title }; }
               return tab;
             });
             if (!changed) return prev;
             // Remote tabs: a link or rename is a local edit → pushed to the Terminal's meta.
-            for (const e of localEdits(prev, next)) metaSync.markDirty(e.tabId, e.field, e.value);
+            for (const e of localEdits(prev, next)) metaSync.markDirty(e.tabId, e.field, e.value, e.session);
             return next;
           });
         } catch (_) {}
@@ -840,7 +841,7 @@ export default function App() {
   const handleSwitchTabToBranch = useCallback((tabId: string, newSessionId: string, newTitle: string) => {
     setTabs(prev => {
       const next = prev.map(t => t.id === tabId ? { ...t, sessionId: newSessionId, title: newTitle } : t);
-      for (const e of localEdits(prev, next)) metaSync.markDirty(e.tabId, e.field, e.value);
+      for (const e of localEdits(prev, next)) metaSync.markDirty(e.tabId, e.field, e.value, e.session);
       return next;
     });
   }, []);

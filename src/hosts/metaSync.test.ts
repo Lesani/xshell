@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { MAX_FREEZE_RETRIES, MetaSync, freezeBackoff, isFreezeRefusal, localEdits } from "./metaSync";
+import { MAX_FREEZE_RETRIES, MetaSync, fallbackTitle, freezeBackoff, isFreezeRefusal, localEdits, polledTitle } from "./metaSync";
 import { reconcile, applyReconcile, tabFromTerminal } from "./reconcile";
 import type { Tab } from "../types";
 import type { TerminalInfo } from "./types";
@@ -304,5 +304,57 @@ describe("metaSync: a frozen Daemon (B17)", () => {
     }
     expect(isFreezeRefusal({ code: "remote", message: "restart failed: xshelld is upgrading or shutting down" })).toBe(true);
     expect(isFreezeRefusal({ code: "offline", message: "xshelld is upgrading or shutting down" })).toBe(false);
+  });
+});
+
+// Lesani/xshell#161: the bare `Session <id>` fallback never replaces a real title, and a title
+// write is bound to its session and skipped when the Terminal already has it.
+describe("title sync of fallback titles", () => {
+  const sid = "01a2528a-0312-7391-8fe1-e36fbafe41f7";
+
+  it("the poll never puts the fallback over another title", () => {
+    expect(fallbackTitle(sid)).toBe("Session 01a2528a");
+    expect(polledTitle("Reply with only the word ready.", "Session 01a2528a", sid)).toBeNull();
+    expect(polledTitle("New Chat", "Session 01a2528a", sid)).toBeNull();
+    // No title yet, or the fallback already: the listing's title.
+    expect(polledTitle("", "Session 01a2528a", sid)).toBe("Session 01a2528a");
+    expect(polledTitle("Session 01a2528a", "Fix the build", sid)).toBe("Fix the build");
+    expect(polledTitle("Old", "Renamed", sid)).toBe("Renamed");
+    expect(polledTitle("Same", "Same", sid)).toBeNull();
+    // Another session's fallback form is an ordinary title.
+    expect(polledTitle("Real", "Session 99999999", sid)).toBe("Session 99999999");
+  });
+
+  it("a title computed for another session is dropped before it is sent", () => {
+    const m = new MetaSync();
+    const t = tabFromTerminal(H, info("u", "s1", "Old"));
+    for (const e of localEdits([t], [{ ...t, title: "For s1" }])) m.markDirty(e.tabId, e.field, e.value, e.session);
+    // Relinked to s2 before the edit went out.
+    const relinked: Tab = { ...t, sessionId: "s2", title: "For s1" };
+    expect(m.takeUpdates([relinked])).toEqual([]);
+    expect(m.isDirty(t.id, "title")).toBe(false);
+    // On the same session it is sent.
+    m.markDirty(t.id, "title", "For s1", "s1");
+    expect(m.takeUpdates([{ ...t, title: "For s1" }])[0]).toMatchObject({ meta: { title: "For s1" } });
+  });
+
+  it("a title the Terminal is already listed with is not written", () => {
+    const m = new MetaSync();
+    const t = tabFromTerminal(H, info("u", "s1", "Old"));
+    // The Daemon replaced the fallback itself; the list says so before this Desktop writes.
+    m.observe(H, [info("u", "s1", "Real title")], [t]);
+    m.markDirty(t.id, "title", "Real title", "s1");
+    expect(m.takeUpdates([{ ...t, title: "Real title" }])).toEqual([]);
+    expect(m.isDirty(t.id, "title")).toBe(false);
+  });
+
+  it("A -> B -> A is still written while B is in flight", () => {
+    const m = new MetaSync();
+    const t = tabFromTerminal(H, info("u", "s1", "A"));
+    m.observe(H, [info("u", "s1", "A")], [t]);
+    m.markDirty(t.id, "title", "B", "s1");
+    expect(m.takeUpdates([{ ...t, title: "B" }])[0]).toMatchObject({ meta: { title: "B" } });
+    m.markDirty(t.id, "title", "A", "s1");
+    expect(m.takeUpdates([{ ...t, title: "A" }])[0]).toMatchObject({ meta: { title: "A" } });
   });
 });

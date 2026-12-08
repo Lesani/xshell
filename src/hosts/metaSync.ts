@@ -24,6 +24,12 @@ export type MetaField = "sessionId" | "title";
 
 interface Entry {
   value: string;
+  // A title's session: the session the title was computed for. The edit is dropped if the
+  // Tab is linked to another session before it is sent (Lesani/xshell#161).
+  session?: string;
+  // Replaced an edit already sent: the Terminal's listed value may still be the older one, so
+  // a write equal to it is not skipped (A -> B -> A).
+  afterSent?: boolean;
   state: "dirty" | "inflight" | "acked";
   attempts: number;
   token: number;   // of the attempt in flight (or the last one)
@@ -74,13 +80,17 @@ export class MetaSync {
     private log: (msg: string) => void = m => console.warn(m),
   ) {}
 
+  // The newest title each Tab's Terminal was listed with (by Tab id), from `observe`.
+  private listedTitles = new Map<string, string>();
+
   // A local edit of a remote tab. Re-marking the same value is a no-op (setState updaters may
-  // run twice under StrictMode).
-  markDirty(tabId: string, field: MetaField, value: string) {
+  // run twice under StrictMode). `session`: for a title, the session it was computed for.
+  markDirty(tabId: string, field: MetaField, value: string, session?: string) {
     const fields = this.entries.get(tabId) ?? {};
     const cur = fields[field];
-    if (cur && cur.value === value) return;
-    fields[field] = { value, state: "dirty", attempts: 0, token: 0 };
+    if (cur && cur.value === value && cur.session === session) return;
+    const afterSent = !!cur && (cur.state !== "dirty" || cur.attempts > 0 || !!cur.afterSent);
+    fields[field] = { value, state: "dirty", attempts: 0, token: 0, ...(session ? { session } : {}), ...(afterSent ? { afterSent } : {}) };
     this.entries.set(tabId, fields);
   }
 
@@ -118,6 +128,19 @@ export class MetaSync {
       for (const f of ["sessionId", "title"] as const) {
         const e = fields[f];
         if (!e || e.state !== "dirty") continue;
+        if (f === "title") {
+          // Computed for another session than the Tab's now: stale, never sent.
+          if (e.session !== undefined && e.session !== tab.sessionId) {
+            delete fields[f];
+            this.log("metaSync: dropped a title edit: the Tab is linked to another session now");
+            continue;
+          }
+          // The Terminal is already listed with it: nothing to write.
+          if (!e.afterSent && e.attempts === 0 && this.listedTitles.get(tab.id) === e.value) {
+            delete fields[f];
+            continue;
+          }
+        }
         if (e.kept) {
           // A kept edit goes only where it was made for.
           if (e.kept.host !== this.resolve(host) || e.kept.terminal !== tab.terminal) {
@@ -175,10 +198,13 @@ export class MetaSync {
     const byUuid = new Map(list.map(i => [i.terminal, i]));
     for (const tab of tabs) {
       if (!tab.terminal || registry.resolveAlias(daemonHost(tab) ?? "") !== registry.resolveAlias(host)) continue;
-      const fields = this.entries.get(tab.id);
-      if (!fields) continue;
       const info = byUuid.get(tab.terminal);
       if (!info) continue;
+      const listed = listedValue(info, "title");
+      if (listed === undefined) this.listedTitles.delete(tab.id);
+      else this.listedTitles.set(tab.id, listed);
+      const fields = this.entries.get(tab.id);
+      if (!fields) continue;
       for (const f of ["sessionId", "title"] as const) {
         const e = fields[f];
         if (!e) continue;
@@ -191,6 +217,7 @@ export class MetaSync {
 
   forget(tabId: string) {
     this.entries.delete(tabId);
+    this.listedTitles.delete(tabId);
   }
 
   private prune(tabId: string) {
@@ -201,17 +228,33 @@ export class MetaSync {
 
 // Which remote-tab fields changed between two tab lists — the local-edit detector used by
 // App's setters (title-sync link/rename, branch switch).
-export function localEdits(prev: Tab[], next: Tab[]): { tabId: string; field: MetaField; value: string }[] {
+export function localEdits(prev: Tab[], next: Tab[]): { tabId: string; field: MetaField; value: string; session?: string }[] {
   const before = new Map(prev.map(t => [t.id, t]));
-  const out: { tabId: string; field: MetaField; value: string }[] = [];
+  const out: { tabId: string; field: MetaField; value: string; session?: string }[] = [];
   for (const t of next) {
     if (!t.terminal) continue;
     const p = before.get(t.id);
     if (!p) continue;
     if (t.sessionId && t.sessionId !== p.sessionId) out.push({ tabId: t.id, field: "sessionId", value: t.sessionId });
-    if (t.title !== p.title) out.push({ tabId: t.id, field: "title", value: t.title });
+    if (t.title !== p.title) out.push({ tabId: t.id, field: "title", value: t.title, ...(t.sessionId ? { session: t.sessionId } : {}) });
   }
   return out;
+}
+
+// The bare title a session listing gives a session it cannot name yet: "Session " and the
+// id's first 8 characters (Rust `last_line::fallback_title`).
+export function fallbackTitle(sessionId: string): string {
+  return `Session ${[...sessionId].slice(0, 8).join("")}`;
+}
+
+// The title the title poll gives a linked Tab now listed as `listed` for `sessionId`, or null
+// to keep `current`: the same title, or the bare fallback where the Tab already has another
+// title (a poll that read the session before its prompt could be read must not undo the
+// real title the Daemon or another Desktop has written, Lesani/xshell#161).
+export function polledTitle(current: string, listed: string, sessionId: string): string | null {
+  if (listed === current) return null;
+  if (listed === fallbackTitle(sessionId) && current.trim() !== "" && current !== fallbackTitle(sessionId)) return null;
+  return listed;
 }
 
 export const metaSync = new MetaSync();

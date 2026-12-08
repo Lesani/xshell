@@ -230,7 +230,7 @@ fn claude_user_text(s: &str) -> Option<String> {
     if t.is_empty() || WRAPPERS.iter().any(|w| t.starts_with(w)) {
         return None;
     }
-    Some(t.to_string())
+    Some(crate::claude::unwrap_pasted(t).to_string())
 }
 
 /// The first string among the usual "what it acts on" arguments of a tool, else the whole
@@ -292,6 +292,12 @@ fn claude_result_text(content: Option<&Value>) -> String {
 }
 
 fn claude_items(json: &Value) -> Vec<ChatItem> {
+    if let Some(p) = crate::claude::queued_prompt(json) {
+        return claude_user_text(p)
+            .and_then(|t| text_item(Speaker::User, &t))
+            .into_iter()
+            .collect();
+    }
     let from = match json.get("type").and_then(Value::as_str) {
         Some("user") => Speaker::User,
         Some("assistant") => Speaker::Agent,
@@ -1437,6 +1443,133 @@ mod tests {
             assert!(pages.len() < 200, "no start");
         }
         pages.into_iter().rev().flatten().collect()
+    }
+
+    /// An excerpt of a real Claude Code 2.1.339 session (Lesani/xshell#161): two messages
+    /// sent while it was working (`queued_command` attachments, beside `queue-operation`
+    /// lines and the reminder sent to the model), then a long reply stored as one
+    /// `<pasted_content>` block. The pasted prompt's parent is set to the line before it in
+    /// the excerpt (lines between were cut).
+    const CLAUDE_2139: &str =
+        include_str!("../tests/fixtures/claude/session-2.1.339-queued-pasted.jsonl");
+
+    #[test]
+    fn claude_queued_messages_and_a_pasted_reply_show_as_the_user_wrote_them() {
+        let fx = Fixture::new();
+        let p = fx.write("s/claude.jsonl", CLAUDE_2139);
+        let mut f = File::open(&p).unwrap();
+        let n = len(&f);
+        let fwd = read_forward(&mut f, ChatAgent::Claude, 1, 0, n, 500, None);
+        assert!(!fwd.fork && !fwd.more);
+        let pasted = CLAUDE_2139
+            .lines()
+            .find_map(|l| {
+                let v: Value = serde_json::from_str(l).ok()?;
+                let c = v["message"]["content"].as_str()?;
+                c.contains("<pasted_content").then(|| c.to_string())
+            })
+            .unwrap();
+        let inner = pasted
+            .trim()
+            .strip_prefix("<pasted_content id=\"38d2\">\n")
+            .and_then(|s| s.strip_suffix("\n</pasted_content id=\"38d2\">"))
+            .unwrap();
+        assert!(inner.starts_with("Reply with the single word read.") && inner.len() > 1000);
+        assert_eq!(
+            brief(&fwd.items),
+            [
+                ("user", "Run the shell command `./busy.sh 60` and wait until it prints slept (it takes 60 seconds), then reply with only the word done."),
+                ("call", "Bash"),
+                ("result", "slept"),
+                ("user", "say only word threea"),
+                ("user", "say only word threeb"),
+                ("agent", "threea\nthreeb"),
+                ("user", inner),
+                ("agent", "read"),
+            ]
+            .map(|(k, t)| (k, t.to_string(), false))
+        );
+        // Pages back read the same branch and entries.
+        let mut upper = n;
+        let mut back = Back::Free;
+        let mut pages = Vec::new();
+        loop {
+            let pg = page(&mut f, ChatAgent::Claude, 1, upper, 2, back);
+            pages.push(pg.items);
+            match pg.before {
+                Some(b) => (upper, back) = (b, pg.back),
+                None => break,
+            }
+        }
+        let all: Vec<ChatEntry> = pages.into_iter().rev().flatten().collect();
+        assert_eq!(all, fwd.items);
+    }
+
+    #[test]
+    fn pasted_wrapper_only_in_its_exact_form() {
+        let wrapped =
+            "\n\n<pasted_content id=\"38d2\">\nlong\ntext\n</pasted_content id=\"38d2\">\n";
+        assert_eq!(claude_user_text(wrapped).as_deref(), Some("long\ntext"));
+        for kept in [
+            // Typed in the middle of a message.
+            "see <pasted_content id=\"38d2\">\nx\n</pasted_content id=\"38d2\">",
+            "<pasted_content id=\"38d2\">\nx\n</pasted_content id=\"38d2\"> and more",
+            // Ids that differ; ids not of four lowercase hex digits; no newlines; a second
+            // block, or only an opening tag, inside.
+            "<pasted_content id=\"38d2\">\nx\n</pasted_content id=\"38d3\">",
+            "<pasted_content id=\"3 8\">\nx\n</pasted_content id=\"3 8\">",
+            "<pasted_content id=\"38d\">\nx\n</pasted_content id=\"38d\">",
+            "<pasted_content id=\"38d2a\">\nx\n</pasted_content id=\"38d2a\">",
+            "<pasted_content id=\"38D2\">\nx\n</pasted_content id=\"38D2\">",
+            "<pasted_content id=\"zz12\">\nx\n</pasted_content id=\"zz12\">",
+            "<pasted_content id=\"38d2\">\nx <pasted_content id=\"0000\">\ny\n</pasted_content id=\"38d2\">",
+            "<pasted_content id=\"38d2\">x</pasted_content id=\"38d2\">",
+            "<pasted_content id=\"38d2\">\nx\n</pasted_content id=\"38d2\">\n<pasted_content id=\"38d2\">\ny\n</pasted_content id=\"38d2\">",
+        ] {
+            assert_eq!(claude_user_text(kept).as_deref(), Some(kept.trim()), "{kept}");
+        }
+        // A queued message that is not a prompt the user typed is not shown.
+        // Only a human prompt queued while working is the user's: as the real records carry it.
+        let queued = |mode: &str, origin: Value, side: bool, meta: Option<bool>| {
+            let mut v = json!({"type": "attachment", "isSidechain": side, "attachment": {
+                "type": "queued_command", "prompt": "hi", "commandMode": mode,
+                "origin": origin, "humanTurn": true}});
+            if let Some(m) = meta {
+                v["isMeta"] = json!(m);
+            }
+            v
+        };
+        let human = || json!({"kind": "human"});
+        assert_eq!(
+            claude(&queued("prompt", human(), false, None)),
+            vec![u("hi")]
+        );
+        assert_eq!(
+            claude(&queued("prompt", human(), false, Some(false))),
+            vec![u("hi")]
+        );
+        for (mode, origin, side, meta) in [
+            (
+                "task-notification",
+                json!({"kind": "task-notification", "producer": "session-task"}),
+                false,
+                None,
+            ),
+            // A subagent's hand-back is queued as a prompt too.
+            (
+                "prompt",
+                json!({"kind": "peer", "name": "Plan"}),
+                false,
+                None,
+            ),
+            ("prompt", json!({"kind": "coordinator"}), false, None),
+            ("prompt", json!(null), false, None),
+            ("prompt", human(), true, None),
+            ("prompt", human(), false, Some(true)),
+        ] {
+            let v = queued(mode, origin, side, meta);
+            assert_eq!(claude(&v), vec![], "{v}");
+        }
     }
 
     #[test]

@@ -414,6 +414,62 @@ pub fn parse_session(
     Some(info)
 }
 
+/// The user's text of a prompt Claude Code (2.1.337+) stored as one pasted block, in the form
+/// seen in its session files: the whole message (ends trimmed) is `<pasted_content id="ID">`
+/// newline, the text, newline, `</pasted_content id="ID">`, where `ID` is four lowercase hex
+/// digits, the same in both tags, and the text holds no other opening or closing tag. Any
+/// other text is returned as it is: a tag typed in a message stays.
+pub(crate) fn unwrap_pasted(s: &str) -> &str {
+    let t = s.trim();
+    let Some(rest) = t.strip_prefix("<pasted_content id=\"") else {
+        return s;
+    };
+    let Some((id, rest)) = rest.split_once("\">\n") else {
+        return s;
+    };
+    if id.len() != 4 || !id.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
+        return s;
+    }
+    let close = format!("\n</pasted_content id=\"{id}\">");
+    match rest.strip_suffix(close.as_str()) {
+        Some(inner)
+            if !inner.contains("<pasted_content") && !inner.contains("</pasted_content") =>
+        {
+            inner
+        }
+        _ => s,
+    }
+}
+
+/// The prompt of a message the user sent while Claude Code was working: Claude Code
+/// (2.1.33x) takes it into the running turn and records it only as an `attachment` of type
+/// `queued_command` with `commandMode` `prompt`, `origin.kind` `human` and the text in
+/// `prompt`, not as a `user` line (its `queue-operation` lines are bookkeeping). Queued
+/// commands of other origins are not the user's words: task notifications, coordinator
+/// messages and a subagent's hand-back (`origin.kind` `peer`, also `commandMode` `prompt`);
+/// nor are meta or sidechain lines. Not de-duplicated against `user` lines: no sampled
+/// session holds both forms for one message (Lesani/xshell#161 review).
+pub(crate) fn queued_prompt(json: &serde_json::Value) -> Option<&str> {
+    let flag = |k: &str| json.get(k).and_then(|v| v.as_bool()) == Some(true);
+    if json.get("type").and_then(|v| v.as_str()) != Some("attachment")
+        || flag("isSidechain")
+        || flag("isMeta")
+    {
+        return None;
+    }
+    let a = json.get("attachment")?;
+    fn s(v: Option<&serde_json::Value>) -> Option<&str> {
+        v.and_then(|v| v.as_str())
+    }
+    if s(a.get("type")) != Some("queued_command")
+        || s(a.get("commandMode")) != Some("prompt")
+        || s(a.get("origin").and_then(|o| o.get("kind"))) != Some("human")
+    {
+        return None;
+    }
+    s(a.get("prompt")).map(unwrap_pasted)
+}
+
 /// The start (at most 120 characters, possibly empty) of the prompt a `user` line carries, if
 /// it is one the user typed. Both real user prompts AND tool-result responses arrive as
 /// `type: "user"`. Tool results are NOT something the user typed — Claude requested a tool,
@@ -426,7 +482,7 @@ pub(crate) fn user_prompt(json: &serde_json::Value) -> Option<String> {
         .and_then(|m| m.get("content"))
         .or_else(|| json.get("content"))?;
     if let Some(s) = content.as_str() {
-        return (!s.is_empty()).then(|| s.chars().take(120).collect());
+        return (!s.is_empty()).then(|| unwrap_pasted(s).chars().take(120).collect());
     }
     let arr = content.as_array()?;
     // Real prompt = at least one text/image part AND no tool_result parts.
@@ -444,7 +500,7 @@ pub(crate) fn user_prompt(json: &serde_json::Value) -> Option<String> {
         .iter()
         .find_map(|item| item.get("text").and_then(|t| t.as_str()))
         .unwrap_or_default();
-    Some(text.chars().take(120).collect())
+    Some(unwrap_pasted(text).chars().take(120).collect())
 }
 
 pub fn list_claude_projects(ctx: &HostCtx) -> Vec<ProjectInfo> {
@@ -631,11 +687,11 @@ pub(crate) fn last_line_from(f: &mut std::fs::File, window: u64) -> Option<LastL
         if json.get("isMeta").and_then(|v| v.as_bool()) == Some(true) {
             return None;
         }
-        let (role, text) = message_text(json)?;
-        let from = match role {
-            "user" => Speaker::User,
-            "assistant" => Speaker::Agent,
-            _ => return None,
+        let (from, text) = match message_text(json) {
+            Some(("user", text)) => (Speaker::User, unwrap_pasted(text)),
+            Some(("assistant", text)) => (Speaker::Agent, text),
+            // A message typed while Claude Code was working (see `queued_prompt`).
+            _ => (Speaker::User, queued_prompt(json)?),
         };
         Some((from, text.to_string()))
     })

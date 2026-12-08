@@ -1172,6 +1172,88 @@ fn restore_recomputes_last_line() {
     assert_eq!((i.agent_status, i.status_at_ms), (None, None));
 }
 
+/// Lesani/xshell#161: Terminals of Codex 0.174 sessions that a Desktop titled with the bare
+/// fallback (`Session <id>`) while the Daemon could not read 0.174 rollouts get the session's
+/// real title (its first prompt) once the Daemon reads them again (here: after a restart);
+/// a custom name stays, and another automatic title is left alone. The rollout is the real
+/// 0.174.0 excerpt of xshell-core's tests.
+#[test]
+fn a_fallback_title_becomes_the_sessions_title_and_names_stay() {
+    let mut e = env();
+    let real = include_str!("../../core/tests/fixtures/codex/rollout-0.174.jsonl");
+    let base = "0199f154-0001-7000-8000-000000000001";
+    let sids = [
+        base,
+        "0199f154-0001-7000-8000-0000000000a2",
+        "0199f154-0001-7000-8000-0000000000a3",
+    ];
+    let mut ts = Vec::new();
+    for sid in sids {
+        let p = e.h.home().join(format!(
+            ".codex/sessions/2026/01/15/rollout-2026-01-15T22-05-07-{sid}.jsonl"
+        ));
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, real.replace(base, sid)).unwrap();
+        ts.push(e.open("codex", Some(sid)));
+    }
+    let set = |e: &mut Env, t: Uuid, meta: Value| {
+        e.c.request(&ClientMsg::TermUpdate {
+            terminal: t,
+            session_id: None,
+            meta: Some(meta.as_object().unwrap().clone()),
+        })
+        .unwrap();
+    };
+    set(
+        &mut e,
+        ts[0],
+        serde_json::json!({"title": "Session 0199f154"}),
+    );
+    set(
+        &mut e,
+        ts[1],
+        serde_json::json!({"title": "Session 0199f154", "customTitle": "My name"}),
+    );
+    set(
+        &mut e,
+        ts[2],
+        serde_json::json!({"title": "Picked by a Desktop"}),
+    );
+    let n = e.fake.pids().len();
+    e.srv.stopper().shutdown();
+    assert!(e.srv.wait_timeout(T).is_some());
+    e.srv = start(&e.h, |_| {});
+    e.fake.wait_pids(n + 3);
+    let first = "Reply with only the word ready.";
+    let deadline = Instant::now() + T;
+    let (a, b, c) = loop {
+        let (a, b, c) = (e.info(ts[0]), e.info(ts[1]), e.info(ts[2]));
+        let title = |i: &TerminalInfo| {
+            i.meta
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        if title(&a).as_deref() == Some(first) && title(&b).as_deref() == Some(first) {
+            break (a, b, c);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "titles not updated: {:?} {:?}",
+            a.meta,
+            b.meta
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(a.last_line, line(Speaker::Agent, "done"));
+    assert_eq!(b.meta["customTitle"], "My name");
+    assert_eq!(c.meta["title"], "Picked by a Desktop");
+    // Saved: a further restart starts from the real title.
+    let state = fs::read_to_string(e.h.paths().state).unwrap();
+    assert_eq!(state.matches(first).count(), 2, "{state}");
+    assert!(!state.contains("Session 0199f154"), "{state}");
+}
+
 /// A list filled to its budget, then every entry given the widest last line: the frame
 /// still fits the list budget and the connection queue, and no connection is dropped.
 #[test]

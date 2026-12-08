@@ -424,6 +424,37 @@ mod tests {
     }
 
     #[test]
+    fn claude_pasted_first_prompt_titles_without_its_wrapper() {
+        // The pasted reply of a real Claude Code 2.1.339 session (Lesani/xshell#161) as the
+        // first prompt: the title is the user's text, also in the session list.
+        let body = include_str!("../tests/fixtures/claude/session-2.1.339-queued-pasted.jsonl");
+        let pasted = body
+            .lines()
+            .find(|l| l.contains("<pasted_content"))
+            .unwrap();
+        let fx = Fixture::new();
+        let cwd = "/tmp/sprint13-dev-e2e/h1/proj";
+        let sid = "0199c161-0004-4000-8000-000000000004";
+        let p = fx.write(
+            format!(
+                "home/.claude/projects/{}/{sid}.jsonl",
+                encode_project_name(cwd)
+            ),
+            format!("{pasted}\n"),
+        );
+        let page = project_sessions(&fx.ctx(), cwd, None, None);
+        assert_eq!(ids(&page), [("claude", sid)]);
+        let want = "Reply with the single word read. The rest is test text; do not act on it.";
+        assert!(
+            page.sessions[0].title.starts_with(want),
+            "{}",
+            page.sessions[0].title
+        );
+        let s = crate::claude::parse_session(&fx.ctx(), &p, "proj", cwd).unwrap();
+        assert!(s.title.starts_with(want), "{}", s.title);
+    }
+
+    #[test]
     fn codex_0174_past_session_title_and_count() {
         // A real Codex 0.174.0 rollout excerpt (Lesani/xshell#154): prompts only as
         // `UserMessage` items; the injected context (role `user` response items) is no prompt.
