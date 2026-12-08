@@ -623,6 +623,16 @@ pub struct Loaded {
     pub moved_aside: Option<PathBuf>,
 }
 
+/// A store step's error for callers: the step and the OS error, with no path (paths carry the
+/// account name). The full path is written to the local log (stderr).
+fn step_error(path: &Path, step: &str, e: &dyn std::fmt::Display) -> String {
+    eprintln!(
+        "xshell: Ring store: cannot {step} ({}): {e}",
+        path.display()
+    );
+    format!("cannot {step}: {e}")
+}
+
 impl Store {
     pub fn new(dir: PathBuf) -> Store {
         Store {
@@ -722,15 +732,22 @@ impl Store {
         let _g = self.tx.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(test)]
         self.profile_loads.fetch_add(1, Ordering::SeqCst);
+        // Each failure names its step: a bare OS error (Windows: "Access is denied") does not
+        // say which file refused. The returned text names the file only (it can reach the
+        // Desktop and the phone); the full path goes to the local log.
         if let Err(e) = ensure_private_dir(&self.dir) {
-            return (Err(e.to_string()), None);
+            return (
+                Err(step_error(&self.dir, "make the Ring directory private", &e)),
+                None,
+            );
         }
-        let lock = match open_lock(&self.dir.join("ring.lock")) {
+        let lock_path = self.dir.join("ring.lock");
+        let lock = match open_lock(&lock_path) {
             Ok(l) => l,
-            Err(e) => return (Err(e.to_string()), None),
+            Err(e) => return (Err(step_error(&lock_path, "open ring.lock", &e)), None),
         };
         if let Err(e) = lock.lock() {
-            return (Err(e.to_string()), None);
+            return (Err(step_error(&lock_path, "lock ring.lock", &e)), None);
         }
         let out = match self.load_locked() {
             Err(e) => (Err(e), None),
@@ -1196,7 +1213,8 @@ impl Store {
             old_ring: profile.old_ring,
         };
         let json = encode(&f)?;
-        write_private(&self.file(), &json).map_err(|e| e.to_string())
+        write_private(&self.file(), &json)
+            .map_err(|e| step_error(&self.file(), "write ring.json", &e))
     }
 }
 
@@ -1562,6 +1580,15 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 mod tests {
     use super::*;
     use xshell_protocol::ring::SignedRoster;
+
+    #[test]
+    fn a_step_error_names_the_step_not_the_path() {
+        let path = Path::new("/home/alice-account/.local/share/xshell/ring/ring.lock");
+        let e = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let msg = step_error(path, "open ring.lock", &e);
+        assert!(msg.starts_with("cannot open ring.lock: "), "{msg}");
+        assert!(!msg.contains("alice-account"), "{msg}");
+    }
 
     fn state() -> RingState {
         let keys = Arc::new(DeviceKeys::generate().unwrap());

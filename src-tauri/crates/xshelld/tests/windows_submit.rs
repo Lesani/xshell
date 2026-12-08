@@ -34,7 +34,7 @@ const STILL_QUEUED: &str = "still queued; cancelled";
 use win::*;
 use xshell_core::agent_status::HookAgent;
 use xshell_core::launch::LaunchSpec;
-use xshell_core::prompt::{composer, composer_images, extract, ScreenModel};
+use xshell_core::prompt::{composer, composer_images_on, composer_on, extract, ScreenModel};
 use xshell_protocol::msg::{
     AgentStatus, ClientMsg, ReplyState, ReplyStatusEntry, ReturnReason, SubmitAccepted,
     SUBMIT_MAX_BYTES, SUBMIT_NEEDS_YOU, SUBMIT_NO_VT_INPUT, SUBMIT_STUCK, SUBMIT_UNCONFIRMED,
@@ -239,7 +239,14 @@ impl Parse {
 /// - `flood <ms>`: set the window title, two long ones in turn, for `<ms>`; `flood.state`
 ///   says how long the write in progress has been blocked and the longest one was
 ///   (`<blocked ms> <longest ms> <writes>`, every 20 ms);
-/// - `ctrl-break`: Ctrl+Break to every process on the console (the fake ignores it).
+/// - `ctrl-break`: Ctrl+Break to every process on the console (the fake ignores it);
+/// - `echo on|hold|off`: after each submit, draw the fixture last shown with what it
+///   submitted in its composer, then (300 ms later) the composer empty again, as an agent
+///   takes a reply. The Daemon types the next reply only after that evidence (#106). `hold`
+///   draws the empty composer only once the file `release.echo` exists (and removes it);
+///   `echo.log` has a line `full` and `empty` for each draw;
+/// - `hold-read`: after its next read the reader waits until the file `release.read`
+///   exists; `latch.log` says `held` and `released`.
 ///
 /// Readers: `vt` (`ReadFile`), `vtw` (`ReadConsoleW`) and `vtw-records` (`ReadConsoleW`,
 /// but without VT input until `mode vt`) take VT input; `records` reads key events.
@@ -332,6 +339,66 @@ mod console {
         stall: AtomicU64,
         on_end: Mutex<Option<PathBuf>>,
         on_end_mode: Mutex<Option<bool>>,
+        /// The fixture last drawn by `show`, and whether submits are echoed (`echo`).
+        shown: Mutex<Option<PathBuf>>,
+        /// 0 off, 1 on, 2 hold.
+        echo: std::sync::atomic::AtomicU8,
+        hold_read: std::sync::atomic::AtomicBool,
+    }
+
+    /// Wait until `dir/name` exists, then remove it.
+    fn released(dir: &Path, name: &str) {
+        let path = dir.join(name);
+        while !path.exists() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    /// Fixture `raw` (a composer) with `input` in its composer: Claude Code's prompt line,
+    /// Codex's placeholder replaced. A long or multi-line input shows as a collapsed paste,
+    /// as both agents show one.
+    fn with_input(raw: &str, input: &str) -> String {
+        let lines = input.matches('\n').count();
+        let input = if lines > 0 || input.chars().count() > 60 {
+            format!("[Pasted text #1 +{lines} lines]")
+        } else {
+            input.to_string()
+        };
+        let placeholder = "\x1b[2mAsk Codex to do anything\x1b[0m";
+        if raw.contains(placeholder) {
+            if input.is_empty() {
+                return raw.to_string();
+            }
+            return raw.replace(placeholder, &input);
+        }
+        raw.replace("\u{276f} \r\n", &format!("\u{276f} {input}\r\n"))
+    }
+
+    /// `echo`: the agent takes `submitted` (see the control).
+    fn echo(sh: &Shared, submitted: &str) {
+        let mode = sh.echo.load(Ordering::SeqCst);
+        if mode == 0 {
+            return;
+        }
+        let Some(path) = sh.shown.lock().unwrap().clone() else {
+            return;
+        };
+        let raw = String::from_utf8(fs::read(&path).unwrap()).unwrap();
+        let (full, empty) = (with_input(&raw, submitted), with_input(&raw, ""));
+        let (conout, dir) = (sh.conout, sh.dir.clone());
+        std::thread::spawn(move || {
+            out(conout, b"\x1b[H\x1b[2J");
+            out(conout, full.as_bytes());
+            append(&dir, "echo.log", b"full\n");
+            std::thread::sleep(Duration::from_millis(300));
+            if mode == 2 {
+                released(&dir, "release.echo");
+            }
+            out(conout, b"\x1b[H\x1b[2J");
+            out(conout, empty.as_bytes());
+            append(&dir, "echo.log", b"empty\n");
+        });
     }
 
     unsafe extern "system" fn ignore_ctrl(kind: u32) -> windows_sys::core::BOOL {
@@ -405,6 +472,9 @@ mod console {
             stall: AtomicU64::new(0),
             on_end: Mutex::new(None),
             on_end_mode: Mutex::new(None),
+            shown: Mutex::new(None),
+            echo: std::sync::atomic::AtomicU8::new(0),
+            hold_read: std::sync::atomic::AtomicBool::new(false),
         });
         {
             let sh = sh.clone();
@@ -429,7 +499,19 @@ mod console {
             let line = line.trim();
             let (cmd, arg) = line.split_once(' ').unwrap_or((line, ""));
             match cmd {
-                "show" => show(conout, Path::new(arg)),
+                "show" => {
+                    show(conout, Path::new(arg));
+                    *sh.shown.lock().unwrap() = Some(PathBuf::from(arg));
+                }
+                "echo" => sh.echo.store(
+                    match arg {
+                        "on" => 1,
+                        "hold" => 2,
+                        _ => 0,
+                    },
+                    Ordering::SeqCst,
+                ),
+                "hold-read" => sh.hold_read.store(true, Ordering::SeqCst),
                 "paste" => out(conout, format!("\x1b[?2004{arg}").as_bytes()),
                 "stall" => sh.stall.store(arg.parse().unwrap(), Ordering::SeqCst),
                 "on-end" => *sh.on_end.lock().unwrap() = Some(PathBuf::from(arg)),
@@ -509,10 +591,16 @@ mod console {
                 "submits.jsonl",
                 format!("{}\n", json!(s)).as_bytes(),
             );
+            echo(sh, &s);
         }
         let stall = sh.stall.swap(0, Ordering::SeqCst);
         if stall > 0 {
             std::thread::sleep(Duration::from_millis(stall));
+        }
+        if sh.hold_read.swap(false, Ordering::SeqCst) {
+            append(&sh.dir, "latch.log", b"held\n");
+            released(&sh.dir, "release.read");
+            append(&sh.dir, "latch.log", b"released\n");
         }
     }
 
@@ -1029,6 +1117,7 @@ fn records_reader_sees_bracketed_paste_mode_too() {
     let mut p = Probe::new("records", &[("XSHELLD_TEST_CONSOLE_MODE", "off")]);
     let f = p.open("claude", 100, 30);
     let out = p.show(&f, "claude-composer-idle", Some('h'));
+    f.run("echo on");
     let visible = shows_mode(&out, 'h');
     fact(
         "P1",
@@ -1116,9 +1205,11 @@ fn node_reader_is_safe() {
     fact(
         "P1",
         &format!(
-            "reader=node node={version} visible={visible} reply={r:?} modes={} input={} submits={submits:?}",
+            "reader=node node={version} visible={visible} reply={r:?} modes={} input={} submits={submits:?} reads={:?} errors={:?}",
             String::from_utf8_lossy(&f.file("modes.json")),
-            esc(&input)
+            esc(&input),
+            String::from_utf8_lossy(&f.file("reads.log")),
+            String::from_utf8_lossy(&f.file("errors.log")),
         ),
     );
     // M7: the input mode Node's raw mode gives its console, as the gate read it.
@@ -1426,6 +1517,7 @@ fn files_refused_on_windows() {
 fn split_replies_reach_vt_reader_whole() {
     let mut p = Probe::new("vtw", &[("XSHELLD_TEST_SUBMIT_PIECE", "1")]);
     let f = p.ready("claude");
+    f.run("echo on");
     let one = "aé🚀\nb\tc";
     assert_eq!(p.submit(&f, one), Ok(Value::Null));
     let want = typed(one);
@@ -1501,50 +1593,157 @@ fn stopped_split_paste_is_closed_whole() {
 
 // ── A5: a reader that stops, output that floods ───────────────────────────
 
-/// Bounded: while the agent stops reading and floods its output, replies of the most bytes
-/// are each answered within the stall limit and the Daemon stays responsive; each reply
-/// the Daemon called delivered arrives whole once the agent reads again.
+/// Bounded: while the agent's reader is held and its output cannot drain (the Daemon reads
+/// none of it), replies of the most bytes are each admitted (queued) at once and a new
+/// Desktop is served; only then is the agent let go. The first reply is typed, the rest wait
+/// in the queue until the agent took the one before (#106). Every reply then arrives whole,
+/// once, in order.
 #[test]
 fn full_input_and_output_backpressure_are_bounded() {
-    let mut p = Probe::new("vtw", &[]);
+    // The input-mode readings wait out the stalled output (as B1).
+    let mut p = Probe::new("vtw", &[("XSHELLD_TEST_CONSOLE_MODE_TIMEOUT_MS", "30000")]);
     let f = p.ready("claude");
-    f.run("stall 8000");
-    // The first read happens on the first reply; the pause follows it.
-    f.run("flood 8000");
-    let mut outcomes = Vec::new();
-    let mut delivered = Vec::new();
+    f.run("echo on");
+    f.run("hold-read");
+    stall_output(&p, &f);
+    let mut sent = Vec::new();
+    let mut admitted = Vec::new();
     for i in 0..4 {
         let text = format!("{i}{}", long_text(SUBMIT_MAX_BYTES - 1));
         let t0 = Instant::now();
-        let r = p.submit(&f, &text);
-        outcomes.push(format!("{r:?}@{}ms", t0.elapsed().as_millis()));
-        assert!(t0.elapsed() < Duration::from_secs(25), "{outcomes:?}");
-        if r.is_ok() {
-            delivered.push(text);
-        }
+        let mut r = send_reply(
+            &mut p.c,
+            ClientMsg::TermSubmit {
+                reply: Uuid::new_v4(),
+                handled_completion_id: None,
+                terminal: f.t,
+                text: text.clone(),
+                files: vec![],
+            },
+        );
+        let a = p.c.try_res(r.req, ADMIT);
+        admitted.push(format!(
+            "{:?}@{}ms",
+            a.as_ref().map(|a| a.is_ok()),
+            t0.elapsed().as_millis()
+        ));
+        assert!(
+            matches!(a, Some(Ok(_))),
+            "not admitted under pressure: {admitted:?}"
+        );
+        r.admitted =
+            a.map(|a| a.map(|v| serde_json::from_value::<SubmitAccepted>(v).unwrap().state));
+        sent.push((r, text));
     }
     // Still responsive: a new Desktop is served and told the Terminal list.
     let t0 = Instant::now();
     let mut other = Client::connect(&p.h.pipe);
     assert!(other.hello().1.iter().any(|i| i.terminal == f.t));
     let responsive = t0.elapsed();
-    wait_until(Duration::from_secs(40), || {
-        f.submits().len() >= delivered.len()
-    });
-    let submits = f.submits();
+    assert!(responsive < ADMIT, "hello took {responsive:?}");
+    // All of that happened under pressure: the output still cannot drain, the reader is held.
+    let pressure = f.flood();
+    assert!(pressure.0 >= 1000, "the output drained: {pressure:?}");
+    assert!(
+        !String::from_utf8(f.file("latch.log"))
+            .unwrap()
+            .contains("released"),
+        "the reader was let go early"
+    );
+    fs::remove_file(&p.pause).unwrap();
+    fs::write(f.dir.join("release.read"), b"").unwrap();
+    let mut outcomes = Vec::new();
+    for (r, _) in &mut sent {
+        let t0 = Instant::now();
+        let o = try_outcome(&mut p.c, r, Duration::from_secs(40));
+        outcomes.push(format!("{o:?}@{}ms", t0.elapsed().as_millis()));
+    }
+    let want: Vec<String> = sent.iter().map(|(_, t)| t.clone()).collect();
+    let submits = f.wait_submits(want.len());
     fact(
         "A5",
         &format!(
-            "outcomes={outcomes:?} helloAnsweredMs={} submitted={} delivered={}",
+            "admitted={admitted:?} helloMs={} pressure={pressure:?} outcomes={outcomes:?} submitted={}",
             responsive.as_millis(),
             submits.len(),
-            delivered.len()
         ),
     );
-    // Measured on 20348 and 26100: conhost keeps taking input while the agent does not
-    // read, so every reply is delivered (in well under a second) and arrives whole.
-    assert_eq!(delivered.len(), 4, "{outcomes:?}");
-    assert_eq!(submits, delivered);
+    assert!(
+        outcomes.iter().all(|o| o.starts_with("Some(Ok(Null))")),
+        "{outcomes:?}"
+    );
+    assert_eq!(submits, want);
+}
+
+/// How long a reply's admission (and a new Desktop's hello) may take while the Terminal is
+/// under input and output pressure: it queues, it never waits for the agent.
+const ADMIT: Duration = Duration::from_secs(5);
+
+/// The queue on Windows (#106): a reply behind another is not typed while the agent still
+/// shows the first in its composer, and is typed once the composer is empty again.
+#[test]
+fn queued_reply_waits_until_the_agent_took_the_one_before() {
+    let mut p = Probe::new("vtw", &[]);
+    let f = p.ready("claude");
+    f.run("echo hold");
+    let mut sent = Vec::new();
+    for text in ["first reply", "second reply"] {
+        let mut r = send_reply(
+            &mut p.c,
+            ClientMsg::TermSubmit {
+                reply: Uuid::new_v4(),
+                handled_completion_id: None,
+                terminal: f.t,
+                text: text.into(),
+                files: vec![],
+            },
+        );
+        let a = p.c.try_res(r.req, ADMIT);
+        assert!(matches!(a, Some(Ok(_))), "{text}: {a:?}");
+        r.admitted =
+            a.map(|a| a.map(|v| serde_json::from_value::<SubmitAccepted>(v).unwrap().state));
+        sent.push(r);
+    }
+    let pastes = |f: &Fake| count(&f.input(), START);
+    // The first is typed and submitted; the agent shows it in its composer and holds it.
+    assert_eq!(f.wait_submits(1), ["first reply"]);
+    assert!(wait_until(T, || String::from_utf8(f.file("echo.log"))
+        .unwrap()
+        .contains("full")));
+    // Long enough for the Daemon to look at the screen several times.
+    std::thread::sleep(ms(3000));
+    let held = (
+        pastes(&f),
+        f.submits(),
+        try_outcome(&mut p.c, &mut sent[1], ms(0)),
+    );
+    fs::write(f.dir.join("release.echo"), b"").unwrap();
+    let outcomes: Vec<_> = sent
+        .iter_mut()
+        .map(|r| try_outcome(&mut p.c, r, Duration::from_secs(20)))
+        .collect();
+    let submits = f.wait_submits(2);
+    fact(
+        "Q1",
+        &format!(
+            "held={held:?} outcomes={outcomes:?} submits={submits:?} input={}",
+            esc(&f.input())
+        ),
+    );
+    assert_eq!(
+        held.0, 1,
+        "the second reply was pasted while the first was in the composer"
+    );
+    assert_eq!(held.1, ["first reply"]);
+    assert_eq!(held.2, None, "the second reply ended while it had to wait");
+    assert_eq!(outcomes, [Some(Ok(Value::Null)), Some(Ok(Value::Null))]);
+    assert_eq!(pastes(&f), 2);
+    assert_eq!(submits, ["first reply", "second reply"]);
+}
+
+/// How often `needle` occurs in `hay`.
+fn count(hay: &[u8], needle: &[u8]) -> usize {
+    hay.windows(needle.len()).filter(|w| *w == needle).count()
 }
 
 // ── M: the input-mode gate (PR2a) ─────────────────────────────────────────
@@ -1559,6 +1758,7 @@ fn full_input_and_output_backpressure_are_bounded() {
 fn vt_reader_is_allowed() {
     let mut p = Probe::new("vtw", &[]);
     let f = p.ready("claude");
+    f.run("echo on");
     let mut want = Vec::new();
     for i in 0..10 {
         let text = format!("reply {i}");
@@ -2627,19 +2827,35 @@ fn conpty_renders_fixtures() {
                 .map(|a| a.iter().map(|s| s.as_str().unwrap().to_string()).collect())
                 .unwrap_or_default()
         };
+        // As the Daemon classifies: on the model (its grid width, cells and caret), and the
+        // image count as `prompt_fixtures.rs` compares it.
         let got = json!({
-            "composer": composer(agent, &screen),
-            "images": composer_images(agent, &screen),
+            "composer": composer_on(agent, &m),
+            "images": composer_images_on(agent, &m),
             "options": found.as_ref().map(|f| f.options.iter().map(|o| o.label.clone()).collect::<Vec<_>>()).unwrap_or_default(),
         });
         let want = json!({
             "composer": meta["composer"],
-            "images": meta.get("images").cloned().unwrap_or(Value::Null),
+            "images": meta["images"].as_u64(),
             "options": labels(&meta),
         });
         if got != want {
+            // What ConPTY delivered against the source as a Linux PTY gives it, row by row.
+            let mut linux = ScreenModel::new(cols, rows);
+            linux.feed(&fs::read(fixture(name)).unwrap());
+            let linux_rows = linux.rows();
+            let diff: Vec<String> = (0..screen.len().max(linux_rows.len()))
+                .filter_map(|i| {
+                    let (c, l) = (screen.get(i), linux_rows.get(i));
+                    (c != l).then(|| format!("r{i}: conpty={c:?}\n     linux ={l:?}"))
+                })
+                .collect();
             bad.push(format!(
-                "{name}: got {got} want {want}\n{}",
+                "{name}: got {got} want {want} caret conpty={:?} linux={:?} linuxComposer={}\n{}\n-- conpty rows --\n{}",
+                m.caret_past_blank(),
+                linux.caret_past_blank(),
+                composer_on(agent, &linux),
+                diff.join("\n"),
                 screen.join("\n")
             ));
         }

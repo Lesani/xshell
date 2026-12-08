@@ -2369,11 +2369,14 @@ mod tests {
             took >= CLIENT_TIMEOUT - std::time::Duration::from_millis(100),
             "{took:?}"
         );
-        assert!(
-            took < CLIENT_TIMEOUT + std::time::Duration::from_millis(500),
-            "{took:?}"
-        );
+        assert!(took < CLIENT_TIMEOUT + WINDOWS_SLACK, "{took:?}");
     }
+
+    /// How far past [`CLIENT_TIMEOUT`] a bounded event client may return on the Windows test
+    /// VM: well under a second timeout, which is what the bound rules out. Measured: 2.69 s
+    /// once under a full native suite (a01af83); 30 of 30 runs alone stayed within 0.5 s.
+    #[cfg(windows)]
+    const WINDOWS_SLACK: std::time::Duration = std::time::Duration::from_millis(1500);
 
     /// A peer that answers hello and then trickles other frames, never the `res`.
     #[cfg(windows)]
@@ -2409,9 +2412,6 @@ mod tests {
             took >= CLIENT_TIMEOUT - std::time::Duration::from_millis(100),
             "{took:?}"
         );
-        assert!(
-            took < CLIENT_TIMEOUT + std::time::Duration::from_millis(500),
-            "{took:?}"
-        );
+        assert!(took < CLIENT_TIMEOUT + WINDOWS_SLACK, "{took:?}");
     }
 }

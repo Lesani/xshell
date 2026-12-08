@@ -153,6 +153,15 @@ impl RelaunchChange {
 /// changing nothing else) on an agent without a [`permission_flag`], and when the resulting
 /// Startup Parameters are refused ([`check_startup_parameters`]).
 pub fn relaunch_spec(spec: &LaunchSpec, change: &RelaunchChange) -> Result<LaunchSpec, String> {
+    relaunch_spec_with(spec, change, windows_resolver())
+}
+
+/// [`relaunch_spec`], finding the agent with `direct` (Windows) as the planner will.
+fn relaunch_spec_with(
+    spec: &LaunchSpec,
+    change: &RelaunchChange,
+    direct: Option<Resolver>,
+) -> Result<LaunchSpec, String> {
     if change.skip_permissions.is_none() && change.startup_parameters.is_none() {
         return Err("term.relaunch needs skipPermissions or startupParameters".into());
     }
@@ -183,7 +192,7 @@ pub fn relaunch_spec(spec: &LaunchSpec, change: &RelaunchChange) -> Result<Launc
         },
         ..spec.clone()
     };
-    check_startup_parameters(&next)?;
+    check_startup_parameters_with(&next, direct)?;
     Ok(next)
 }
 
@@ -243,16 +252,25 @@ fn check_parameter_shape(spec: &LaunchSpec, windows: bool) -> Result<(), String>
 /// the agent's rules (`startup_params::words`), and on Windows that the agent starts without
 /// `cmd.exe`. `Ok` without parameters. The Daemon calls it to refuse early.
 pub fn check_startup_parameters(spec: &LaunchSpec) -> Result<(), String> {
+    check_startup_parameters_with(spec, windows_resolver())
+}
+
+/// [`check_startup_parameters`] with `direct` the Windows resolver (`None` elsewhere), as
+/// the planner gets it.
+fn check_startup_parameters_with(
+    spec: &LaunchSpec,
+    direct: Option<Resolver>,
+) -> Result<(), String> {
     if !has_startup_parameters(spec) {
         return Ok(());
     }
-    check_parameter_shape(spec, cfg!(windows))?;
+    check_parameter_shape(spec, direct.is_some())?;
     let agent_bin = agent_binary(spec.agent.as_deref());
     startup_params::words(
         agent_bin,
         spec.startup_parameters.as_deref().unwrap_or_default(),
     )?;
-    if let Some(resolve) = windows_resolver() {
+    if let Some(resolve) = direct {
         resolve(agent_bin)?;
     }
     Ok(())
@@ -2617,6 +2635,19 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
         }
     }
 
+    /// The resolver the planner gets on this platform (`windows_resolver`), with every agent
+    /// installed natively (`C:\\agents\\<bin>.exe`) on Windows: a Windows launch is never
+    /// planned without one, and with none it would run through `cmd.exe /C` instead.
+    fn native() -> Option<Resolver<'static>> {
+        fn exe(bin: &str) -> Result<DirectExec, String> {
+            Ok(DirectExec {
+                program: PathBuf::from(format!(r"C:\agents\{bin}.exe")),
+                lead_args: Vec::new(),
+            })
+        }
+        cfg!(windows).then_some(&exe)
+    }
+
     fn plan_inner(
         ctx: &HostCtx,
         s: &LaunchSpec,
@@ -2650,7 +2681,7 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
             },
             &["--model opus"],
         );
-        let p = plan_inner(&fx.ctx(), &s, None, true, None).unwrap();
+        let p = plan_inner(&fx.ctx(), &s, None, true, native()).unwrap();
         assert_eq!(
             p.args,
             strings(&[
@@ -2677,7 +2708,7 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
             &["-m o3"],
         );
         let overrides = hooks().codex_overrides();
-        let p = plan_inner(&fx.ctx(), &base, None, false, None).unwrap();
+        let p = plan_inner(&fx.ctx(), &base, None, false, native()).unwrap();
         let mut want = strings(&["--dangerously-bypass-approvals-and-sandbox"]);
         want.extend(overrides.clone());
         want.extend(strings(&["-m", "o3"]));
@@ -2686,7 +2717,7 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
             session_id: Some("SID".into()),
             ..base
         };
-        let p = plan_inner(&fx.ctx(), &resumed, None, false, None).unwrap();
+        let p = plan_inner(&fx.ctx(), &resumed, None, false, native()).unwrap();
         let mut want = strings(&[
             "resume",
             "--dangerously-bypass-approvals-and-sandbox",
@@ -2720,7 +2751,7 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
             }),
             None,
             &|_, _| false,
-            None,
+            native(),
         )
         .unwrap();
         assert_eq!(
@@ -2805,11 +2836,17 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
                 shell_command: Some(cmd.into()).filter(|s: &String| !s.is_empty()),
                 ..base.clone()
             };
-            let e = plan_inner(&fx.ctx(), &s, None, false, None).unwrap_err();
+            let e = plan_inner(&fx.ctx(), &s, None, false, native()).unwrap_err();
             let r = Refusal::parse(&e).unwrap_or_else(|| panic!("{id}: {e}"));
             assert_eq!(r.code, RefusalCode::Wrapped, "{id}");
             assert_eq!(r.entry, "--append-system-prompt \"it's\"");
-            assert_eq!(check_startup_parameters(&s).unwrap_err(), e);
+            assert_eq!(check_startup_parameters_with(&s, native()).unwrap_err(), e);
+            // The Daemon's early check refuses alike (on Windows it names the stricter rule).
+            assert_eq!(
+                Refusal::parse(&check_startup_parameters(&s).unwrap_err()).map(|r| r.code),
+                Some(RefusalCode::Wrapped),
+                "{id}"
+            );
             // Without parameters the same launch plans as before.
             let plain = LaunchSpec {
                 startup_parameters: None,
@@ -2817,7 +2854,7 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
             };
             if id != "gitbash" {
                 assert!(
-                    plan_inner(&fx.ctx(), &plain, None, false, None).is_ok(),
+                    plan_inner(&fx.ctx(), &plain, None, false, native()).is_ok(),
                     "{id}"
                 );
             }
@@ -3005,33 +3042,36 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
             skip_permissions: skip,
             startup_parameters: params.map(strings),
         };
+        // As the planner finds the agent: on Windows a natively installed one (the real
+        // resolver would depend on what this machine has installed).
+        let relaunch = |s: &LaunchSpec, c: &RelaunchChange| relaunch_spec_with(s, c, native());
         // None keeps the parameters.
-        let next = relaunch_spec(&claude, &change(Some(true), None)).unwrap();
+        let next = relaunch(&claude, &change(Some(true), None)).unwrap();
         assert_eq!(next.startup_parameters, claude.startup_parameters);
         assert_eq!(next.skip_permissions, Some(true));
         // Some([]) clears to None; skip absent keeps the spec's.
-        let next = relaunch_spec(&skipping(claude.clone()), &change(None, Some(&[]))).unwrap();
+        let next = relaunch(&skipping(claude.clone()), &change(None, Some(&[]))).unwrap();
         assert_eq!(next.startup_parameters, None);
         assert_eq!(next.skip_permissions, Some(true));
         // Some replaces and trims.
-        let next = relaunch_spec(&claude, &change(None, Some(&[" --effort high "]))).unwrap();
+        let next = relaunch(&claude, &change(None, Some(&[" --effort high "]))).unwrap();
         assert_eq!(next.startup_parameters, Some(strings(&["--effort high"])));
         // Neither field: refused.
-        assert!(relaunch_spec(&claude, &change(None, None)).is_err());
+        assert!(relaunch(&claude, &change(None, None)).is_err());
         // Pi: parameters only is allowed; skip true refused; nothing to change refused.
         let pi = LaunchSpec {
             agent: Some("pi".into()),
             ..claude.clone()
         };
-        let next = relaunch_spec(&pi, &change(Some(false), Some(&["--thinking high"]))).unwrap();
+        let next = relaunch(&pi, &change(Some(false), Some(&["--thinking high"]))).unwrap();
         assert_eq!(next.startup_parameters, Some(strings(&["--thinking high"])));
         assert_eq!(next.skip_permissions, None);
         assert_eq!(
-            relaunch_spec(&pi, &change(Some(true), Some(&["--thinking high"]))).unwrap_err(),
+            relaunch(&pi, &change(Some(true), Some(&["--thinking high"]))).unwrap_err(),
             "pi has no flag to skip permission prompts"
         );
         assert_eq!(
-            relaunch_spec(&pi, &change(Some(false), None)).unwrap_err(),
+            relaunch(&pi, &change(Some(false), None)).unwrap_err(),
             "pi has no flag to skip permission prompts"
         );
         // No session: refused.
@@ -3040,11 +3080,11 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
             ..claude.clone()
         };
         assert_eq!(
-            relaunch_spec(&new_chat, &change(None, Some(&["--a"]))).unwrap_err(),
+            relaunch(&new_chat, &change(None, Some(&["--a"]))).unwrap_err(),
             "no session to resume"
         );
         // A refused entry fails the Relaunch.
-        let e = relaunch_spec(&claude, &change(None, Some(&["--resume x"]))).unwrap_err();
+        let e = relaunch(&claude, &change(None, Some(&["--resume x"]))).unwrap_err();
         assert_eq!(Refusal::parse(&e).unwrap().code, RefusalCode::Managed);
     }
 

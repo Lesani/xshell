@@ -326,9 +326,13 @@ mod tests {
         assert!(s.ends_with(
             "exec '/h/.xshell/server/1.6.0/xshelld' open-url --socket '/run/x'\\''s.sock' -- \"$@\"\n"
         ));
-        assert!(usable_as_browser(Path::new(
-            "/home/u/.xshell/daemon/xshell-browser"
-        )));
+        // `BROWSER` is Unix only (the Daemon sets none on Windows), and there `/home/…` is
+        // not absolute.
+        if cfg!(unix) {
+            assert!(usable_as_browser(Path::new(
+                "/home/u/.xshell/daemon/xshell-browser"
+            )));
+        }
         for bad in ["relative/x", "/a b/x", "/a:b/x", "/a%s/x", "/a'b", "/a$b"] {
             assert!(!usable_as_browser(Path::new(bad)), "{bad}");
         }

@@ -48,6 +48,22 @@ fn start(h: &TestHome, restart: bool, get_base: String) -> ServerHandle {
     Server::start(cfg).unwrap()
 }
 
+/// [`start`] with selected restart and Terminals launched as a real Daemon launches them
+/// (this build's `xshelld job-exec`).
+fn start_with_terminals(h: &TestHome) -> ServerHandle {
+    let paths = xshelld::paths::resolve(&h.home(), None, Some(&h.pipe));
+    let mut cfg = Config::new(h.home(), paths);
+    cfg.gui_bound = Some(GuiBound {
+        parent_pid: std::process::id(),
+    });
+    cfg.supports_selected_restart = true;
+    cfg.get_base = closed_get_url();
+    cfg.update_key = get_stub::test_public_key();
+    cfg.job_launcher = Some(bin().into());
+    cfg.event_exe = Some(bin().into());
+    Server::start(cfg).unwrap()
+}
+
 fn root(h: &TestHome) -> PathBuf {
     xshell_core::server::server_root(&h.home())
 }
@@ -259,6 +275,75 @@ fn staged_build_is_installed_where_the_selected_restart_reads() {
         xshell_core::server::windows_spawn_target(&h.home(), Path::new(bin())).unwrap(),
         file
     );
+}
+
+/// The opt-in selected restart (`--supports-selected-restart`, the CLI's): a selection that
+/// fails (its record cannot be written, or the Terminals cannot be saved) is answered with
+/// an error before anything is selected or stopped, and the open Terminal stays usable. The
+/// selection then succeeds, and a Daemon started afterwards (as the Desktop starts the
+/// selected build) restores the Terminal. (Moved from `windows.rs`: a Desktop-started
+/// Daemon no longer offers selected restart.)
+#[test]
+fn failed_selection_keeps_the_terminal_and_selects_nothing() {
+    let h = TestHome::new_private_home();
+    let srv = start_with_terminals(&h);
+    let mut c = Client::connect(&h.pipe);
+    c.hello();
+    let terminal = Uuid::new_v4();
+    let pid = c.open(terminal, cmd_spec(&h.home()));
+    c.attach(terminal);
+    c.marker(terminal, 901);
+    let (bytes, build) = patched(1, VERSION);
+    let dir = stage(&mut c, VERSION, &build, &bytes).unwrap();
+    let request = ClientMsg::DaemonUpgradeSelected {
+        version: VERSION.into(),
+        build: build.clone(),
+        channel: None,
+        desktop: None,
+    };
+    let still_serving = |srv: &ServerHandle, c: &mut Client, n: u32| {
+        assert_eq!(
+            srv.wait_timeout(std::time::Duration::from_millis(300)),
+            None
+        );
+        assert!(alive(pid));
+        c.marker(terminal, n);
+    };
+    // The record cannot be written.
+    let record = root(&h).join("selected");
+    fs::create_dir_all(&record).unwrap();
+    assert!(c.request(&request).is_err());
+    still_serving(&srv, &mut c, 902);
+    fs::remove_dir(&record).unwrap();
+    // The Terminals cannot be saved: reported before the selection.
+    let state = h.home().join(".xshell/daemon/terminals.json");
+    let _ = fs::remove_file(&state);
+    fs::create_dir(&state).unwrap();
+    assert!(c.request(&request).is_err());
+    assert_eq!(selected(&h), None);
+    still_serving(&srv, &mut c, 903);
+    fs::remove_dir(&state).unwrap();
+    // Now it selects and exits for its Desktop to start the selected build.
+    c.request(&request).unwrap();
+    assert_eq!(srv.wait_timeout(T), Some(ExitReason::Upgrade));
+    assert_eq!(selected(&h).as_deref(), Some(dir.as_str()));
+    let next = start_with_terminals(&h);
+    let mut c = Client::connect(&h.pipe);
+    let (_, list) = c.hello();
+    let restored = list
+        .iter()
+        .find(|t| t.terminal == terminal)
+        .unwrap_or_else(|| panic!("the Terminal was not restored: {list:?}"));
+    assert!(restored.pid.is_some_and(|p| p != pid), "{restored:?}");
+    c.attach(terminal);
+    c.marker(terminal, 904);
+    next.shutdown();
+    for t in list {
+        if let Some(pid) = t.pid {
+            assert!(wait_dead(pid, T));
+        }
+    }
+    assert!(wait_dead(pid, T));
 }
 
 /// D3: bytes that fail a check (SHA-256, the build stamp against the announcement, the

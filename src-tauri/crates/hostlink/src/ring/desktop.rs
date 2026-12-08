@@ -4192,7 +4192,10 @@ mod tests {
     use xshell_protocol::ring::relay::contract;
     use xshell_protocol::ring::relay::test_relay::{TestRelay, TestRelayOptions};
 
-    const WAIT: Duration = Duration::from_secs(5);
+    /// How long a test waits for what must happen. Longer on Windows: on the loaded test VM a
+    /// pairing (debug-build crypto, fsync, ACL writes) took over 5 s now and then (2 of 9
+    /// stressed runs of the pairing tests failed with 5 s, none idle).
+    const WAIT: Duration = Duration::from_secs(if cfg!(windows) { 15 } else { 5 });
 
     #[derive(Default)]
     struct Views {
@@ -5945,11 +5948,14 @@ mod tests {
         }
     }
 
+    /// The phone's pairing bounds: tighter than the product's (15 s steps), but not so tight
+    /// that the loaded Windows test VM misses them (see [`WAIT`]).
     fn guest_opts() -> PairOptions {
+        let secs = if cfg!(windows) { 10 } else { 3 };
         PairOptions {
-            step: Duration::from_secs(3),
+            step: Duration::from_secs(secs),
             ring: RingTimeouts {
-                connect: Duration::from_secs(3),
+                connect: Duration::from_secs(secs),
                 ..RingTimeouts::default()
             },
             ..PairOptions::default()
@@ -6657,7 +6663,7 @@ mod tests {
         let r = relay();
         let t = tempfile::tempdir().unwrap();
         let mut c = cfg(t.path(), &r.url());
-        // Below the guest's 3 s step.
+        // Below the guest's step (`guest_opts`).
         c.pair_publish_wait = Duration::from_millis(1500);
         let (ring, _real, waiting) = unauthenticated(&r, c);
         let obs = Arc::new(Pairings::default());

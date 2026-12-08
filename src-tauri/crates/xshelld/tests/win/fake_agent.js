@@ -6,6 +6,11 @@ const fs = require('fs');
 const path = require('path');
 const dir = process.cwd();
 const at = (f) => path.join(dir, f);
+// Anything that would end the fake unseen is logged first (errors.log).
+process.on('uncaughtException', (e) => {
+  fs.appendFileSync(at('errors.log'), `${e && e.stack}\n`);
+  process.exit(70);
+});
 const START = Buffer.from('\x1b[200~');
 const END = Buffer.from('\x1b[201~');
 

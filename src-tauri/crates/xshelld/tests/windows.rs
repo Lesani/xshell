@@ -1304,76 +1304,69 @@ fn base64_text(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
+/// The Daemon a Desktop starts no longer offers the rjw.9 selected restart (slice 5,
+/// amendment 1: `--supports-selected-restart` is not asked for, see
+/// `gui_bound_update_flags`), with or without owner updates. A selected-restart request is
+/// refused before it selects or stops anything: no `selected` record, the Daemon and its
+/// Terminal keep running. (The selected restart itself, still in `xshelld` behind that flag,
+/// is covered in-process by `windows_update_link.rs`.)
 #[test]
-fn selected_update_owner_restart_restores_uuid_and_preserves_quit() {
-    let h = TestHome::new_private_home();
-    let owner = LocalDaemon::new(LocalDaemonConfig {
-        bin: bin().into(),
-        env: h.daemon_env(),
-        home: h.home(),
-        socket: h.pipe.clone(),
-        version: env!("CARGO_PKG_VERSION").into(),
-        build: None,
-    })
-    .unwrap();
-    let old_pid = owner.ensure_spawned().unwrap();
-    let mut c = Client::connect(&h.pipe);
-    let hello = c.hello().0;
-    assert!(hello
-        .capabilities
-        .iter()
-        .any(|s| s == xshell_protocol::cap::DAEMON_DESKTOP_OWNED));
-    assert!(hello
-        .capabilities
-        .iter()
-        .any(|s| s == xshell_protocol::cap::DAEMON_UPGRADE_SELECTED));
-    let terminal = Uuid::new_v4();
-    // Use the established persistent cmd fixture. "terminal" is not raw mode and
-    // would start the short-lived fake agent instead of a shell.
-    let pid = c.open(terminal, cmd_spec(&h.home()));
-    c.attach(terminal);
-    c.marker(terminal, 901);
-    let (bytes, build) = update_fixture_bytes();
-    let dir = stage_fixture(&h, &bytes, &build);
-    let request = ClientMsg::DaemonUpgradeSelected {
-        version: env!("CARGO_PKG_VERSION").into(),
-        build: build.clone(),
-        channel: None,
-        desktop: None,
-    };
-    // A failed selection does not freeze or stop the current Terminals.
-    let record = xshell_core::server::server_root(&h.home()).join("selected");
-    fs::create_dir(&record).unwrap();
-    assert!(c.request(&request).is_err());
-    assert!(alive(pid) && alive(old_pid));
-    fs::remove_dir(&record).unwrap();
-    // Likewise, a persistence failure is reported before selection and stop.
-    let state = h.home().join(".xshell/daemon/terminals.json");
-    fs::remove_file(&state).unwrap();
-    fs::create_dir(&state).unwrap();
-    assert!(c.request(&request).is_err());
-    assert!(!record.exists());
-    assert!(alive(pid) && alive(old_pid));
-    fs::remove_dir(&state).unwrap();
-    c.request(&request).unwrap();
-    assert_eq!(fs::read_to_string(&record).unwrap(), format!("{dir}\n"));
-    assert!(wait_dead(old_pid, T));
-    let new_pid = owner.ensure_spawned().unwrap();
-    assert_ne!(new_pid, old_pid);
-    let mut next = Client::connect(&h.pipe);
-    let (hello, list) = next.hello();
-    assert!(hello.build.unwrap().same(&build));
-    assert!(list
-        .iter()
-        .any(|t| t.terminal == terminal && t.pid.is_some() && t.pid != Some(pid)));
-    next.attach(terminal);
-    next.marker(terminal, 902);
-    owner.terminate(T);
-    assert!(wait_dead(new_pid, T));
-    for t in list {
-        if let Some(pid) = t.pid {
-            assert!(wait_dead(pid, T));
+fn desktop_started_daemon_refuses_selected_restart() {
+    for owner_updates in [false, true] {
+        let h = TestHome::new_private_home();
+        let owner = LocalDaemon::new(LocalDaemonConfig {
+            bin: bin().into(),
+            env: h.daemon_env(),
+            home: h.home(),
+            socket: h.pipe.clone(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            build: None,
+        })
+        .unwrap();
+        owner.set_owner_updates(owner_updates);
+        let daemon = owner.ensure_spawned().unwrap();
+        let mut c = Client::connect(&h.pipe);
+        let hello = c.hello().0;
+        let has = |cap: &str| hello.capabilities.iter().any(|s| s == cap);
+        assert!(
+            has(xshell_protocol::cap::DAEMON_DESKTOP_OWNED),
+            "{owner_updates}"
+        );
+        for cap in [
+            xshell_protocol::cap::DAEMON_UPGRADE_SELECTED,
+            xshell_protocol::cap::DAEMON_STAGE,
+            xshell_protocol::cap::DAEMON_UPDATE_LATEST,
+        ] {
+            assert!(!has(cap), "{cap} owner_updates={owner_updates}");
         }
+        assert_eq!(
+            has(xshell_protocol::cap::DAEMON_UPDATE_MACHINE),
+            owner_updates
+        );
+        let terminal = Uuid::new_v4();
+        let pid = c.open(terminal, cmd_spec(&h.home()));
+        c.attach(terminal);
+        c.marker(terminal, 901);
+        let (bytes, build) = update_fixture_bytes();
+        stage_fixture(&h, &bytes, &build);
+        let e = c
+            .request(&ClientMsg::DaemonUpgradeSelected {
+                version: env!("CARGO_PKG_VERSION").into(),
+                build,
+                channel: None,
+                desktop: None,
+            })
+            .unwrap_err();
+        assert_eq!(e, xshell_protocol::DESKTOP_OWNED_UPGRADE_REFUSED);
+        let record = xshell_core::server::server_root(&h.home()).join("selected");
+        assert!(!record.exists());
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(alive(pid) && alive(daemon));
+        assert_eq!(owner.ensure_spawned().unwrap(), daemon);
+        c.marker(terminal, 902);
+        owner.terminate(T);
+        assert!(wait_dead(daemon, T));
+        assert!(wait_dead(pid, T));
     }
 }
 
@@ -1418,7 +1411,7 @@ fn native_selected_record_validation_and_valid_older_bundle_fallback() {
 /// where the Desktop installs it, that build starts and the record is rewritten to it; a
 /// sidecar elsewhere wins the start but leaves the record; a record of exactly this build
 /// is used. (A same-version build that is not older is an update and stays selected:
-/// `selected_update_owner_restart_restores_uuid_and_preserves_quit`.)
+/// `windows_update_link.rs`.)
 #[test]
 fn same_version_older_build_selected_record_yields_to_the_embedded_build() {
     a5_selected_record_yields(older_build_fixture_bytes());
