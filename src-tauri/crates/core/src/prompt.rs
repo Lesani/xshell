@@ -813,7 +813,9 @@ fn is_composer_head(agent: HookAgent, row: &str) -> bool {
 ///   (`claude-2.1.337-slash-menu`, `-at-popup`). Its longer hints
 ///   ([`CLAUDE_BOX_HINTS_FOOTED`]) end the same way but may start in the left half: they
 ///   count only with independent evidence of its composer, its own footer below the box
-///   (`footer`).
+///   (`footer`). So do its notices there (2.1.339: `✔ Update installed · /restart to apply`
+///   after a background update, the login notice, possibly cut with `…`) and a row of
+///   several items ([`claude_box_row`]).
 ///
 /// The box at the screen's top row leaves no row to tell (a menu may have scrolled off):
 /// not clear.
@@ -835,10 +837,66 @@ fn menu_region_clear(agent: HookAgent, r: &[&str], top: usize, footer: bool) -> 
     if end > width || end + 2 < width || lead == 0 {
         return false;
     }
-    if CLAUDE_BOX_HINTS_FOOTED.contains(&text) {
-        return footer;
+    match claude_box_row(text) {
+        Some(BoxRow::Short) => lead * 2 >= width,
+        Some(BoxRow::Footed) => footer,
+        None => false,
     }
-    lead * 2 >= width && is_claude_box_hint(text)
+}
+
+/// What the row right above Claude Code's input box holds ([`claude_box_row`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BoxRow {
+    /// One short hint ([`is_claude_box_hint`]): clear when in the right half.
+    Short,
+    /// A long hint or notice, or several items: clear only with Claude Code's own footer.
+    Footed,
+}
+
+/// Claude Code's row right above its input box: one or more items joined by ` · `, each a
+/// short hint ([`is_claude_box_hint`]), a long hint ([`CLAUDE_BOX_HINTS_FOOTED`]) or a
+/// notice ([`is_claude_notice`]), a notice possibly cut with `…` when the row is narrow
+/// (2.1.339 at 60 columns: `Your login expires in… · ✔ Update installed · /restart …`,
+/// `claude-2.1.339-update-notice-*`). Items hold ` · ` themselves, so every split is tried.
+fn claude_box_row(text: &str) -> Option<BoxRow> {
+    let parts: Vec<&str> = text.split(" · ").collect();
+    // items(i): the fewest items parts[i..] split into, and whether all are footed-free.
+    fn items(parts: &[&str], i: usize) -> Option<(usize, bool)> {
+        if i == parts.len() {
+            return Some((0, true));
+        }
+        let mut best: Option<(usize, bool)> = None;
+        for j in i + 1..=parts.len() {
+            let item = parts[i..j].join(" · ");
+            let Some(short) = claude_box_item(&item) else {
+                continue;
+            };
+            if let Some((n, s)) = items(parts, j) {
+                let cand = (n + 1, s && short);
+                if best.is_none_or(|b| cand.0 < b.0) {
+                    best = Some(cand);
+                }
+            }
+        }
+        best
+    }
+    match items(&parts, 0)? {
+        (1, true) => Some(BoxRow::Short),
+        _ => Some(BoxRow::Footed),
+    }
+}
+
+/// One item of [`claude_box_row`]: `Some(true)` a short hint, `Some(false)` a long hint or
+/// a (possibly cut) notice.
+fn claude_box_item(item: &str) -> Option<bool> {
+    if is_claude_box_hint(item) {
+        return Some(true);
+    }
+    if CLAUDE_BOX_HINTS_FOOTED.contains(&item) || is_claude_notice(item) {
+        return Some(false);
+    }
+    let cut = item.strip_suffix('…')?;
+    (cut.trim().chars().count() >= 8 && claude_notice_cut(cut)).then_some(false)
 }
 
 /// Claude Code 2.1.337's hints right above its input box that may be longer than half a
@@ -849,6 +907,46 @@ const CLAUDE_BOX_HINTS_FOOTED: &[&str] = &[
     "esc again to clear",
     "no image over SSH · copy the file over, paste its path",
 ];
+
+/// Claude Code's native auto-updater's notice once it installed a newer version in the
+/// background (2.1.339, `claude-2.1.339-update-notice-*`; the binary's strings `Update
+/// installed`, ` · `, `/restart to apply`, the check mark drawn before it).
+const CLAUDE_UPDATE_INSTALLED: &str = "✔ Update installed · /restart to apply";
+
+/// The login notice's ends (2.1.339 recorded `Your login expires in 1 day · run /login to
+/// renew`; the binary's strings `Your login expires in ` and ` · run /login to renew`).
+const CLAUDE_LOGIN_EXPIRES: (&str, &str) = ("Your login expires in ", " · run /login to renew");
+
+/// A notice Claude Code draws right above its input box ([`claude_box_row`]): the update
+/// notice, or the login notice with `<n> day` or `<n> days` (only `1 day` is recorded).
+fn is_claude_notice(item: &str) -> bool {
+    item == CLAUDE_UPDATE_INSTALLED || claude_login_notices(item).iter().any(|n| n == item)
+}
+
+/// The whole login notices `item` may be (or be the start of): its day count, else 1.
+fn claude_login_notices(item: &str) -> Vec<String> {
+    let (head, tail) = CLAUDE_LOGIN_EXPIRES;
+    let n: String = item
+        .strip_prefix(head)
+        .unwrap_or("")
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .take(3)
+        .collect();
+    let n = if n.is_empty() { "1".to_string() } else { n };
+    ["day", "days"]
+        .iter()
+        .map(|unit| format!("{head}{n} {unit}{tail}"))
+        .collect()
+}
+
+/// `cut` (an item without its final `…`, at least its first word: 8 characters) is a
+/// notice's start, shorter than the notice.
+fn claude_notice_cut(cut: &str) -> bool {
+    let mut whole = claude_login_notices(cut);
+    whole.push(CLAUDE_UPDATE_INSTALLED.to_string());
+    whole.iter().any(|w| w.starts_with(cut) && w != cut)
+}
 
 /// Claude Code 2.1.337's own hints right above its input box, as recorded: the reasoning
 /// effort (`◐ medium · /effort`: a one-character gauge, an effort, its command) and the
@@ -2294,6 +2392,14 @@ $ ";
             // Recorded on Windows (#40): a paste's hint in a session over SSH, one Esc.
             format!("{}no image over SSH · copy the file over, paste its path\n{r}\n❯\u{a0}hi\n{r}\n  ⏸ manual mode on", " ".repeat(4)),
             format!("{}esc again to clear\n{r}\n❯\u{a0}hi\n{r}\n  ⏸ manual mode on", " ".repeat(40)),
+            // Claude Code 2.1.339's notices (`claude-2.1.339-update-notice-*`), alone, with
+            // the effort hint or the login notice, cut at a narrow width; empty or a draft.
+            format!("{}✔ Update installed · /restart to apply\n{r}\n❯\u{a0}\n{r}\n  ⏸ manual mode on · ? for shortcuts", " ".repeat(22)),
+            format!("{}✔ Update installed · /restart to apply\n{r}\n❯\u{a0}Create file\n{r}\n  ⏸ manual mode on · ? for shortcuts", " ".repeat(22)),
+            format!(" ◐ medium · /effort · ✔ Update installed · /restart to apply\n{r}\n❯\u{a0}x\n{r}\n  ? for shortcuts"),
+            format!("  Your login expires in… · ✔ Update installed · /restart …\n{r}\n❯\u{a0}x\n{r}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)"),
+            format!("{}Your login expires in 3 days · run /login to renew\n{r}\n❯\u{a0}x\n{r}\n  ? for shortcuts", " ".repeat(9)),
+            format!("{}✔ Update installed · /re…\n{r}\n❯\u{a0}x\n{r}\n  ? for shortcuts", " ".repeat(35)),
             // No menu drawn: a path, a command with its arguments, a mention inside.
             format!("\n{r}\n❯\u{a0}/tmp/readme\n{r}\n  ? for shortcuts"),
             format!("\n{r}\n❯\u{a0}/re view diff\n{r}\n  ? for shortcuts"),
@@ -2353,6 +2459,19 @@ $ ";
             // Claude Code's footer is no evidence the menu region is clear.
             format!("{}no image over SSH · copy the file over, paste its path\n{r}\n❯\u{a0}x\n{r}", " ".repeat(4)),
             format!("{}esc again to clear\n{r}\n❯\u{a0}x\n{r}", " ".repeat(40)),
+            // The update notice: never without Claude Code's own footer, never left-aligned
+            // or short of the edge, never another text or a cut that is not its start.
+            format!("{}✔ Update installed · /restart to apply\n{r}\n❯\u{a0}x\n{r}", " ".repeat(22)),
+            format!("{}✔ Update installed · /restart to apply\n{r}\n❯\u{a0}x\n{r}\n  Continue? [y/N]", " ".repeat(22)),
+            format!("✔ Update installed · /restart to apply\n{r}\n❯\u{a0}x\n{r}\n  ? for shortcuts"),
+            format!("{}✔ Update installed · /restart to apply\n{r}\n❯\u{a0}x\n{r}\n  ? for shortcuts", " ".repeat(12)),
+            format!("{}✔ Update installed · /restart to apply now\n{r}\n❯\u{a0}x\n{r}\n  ? for shortcuts", " ".repeat(18)),
+            format!("{}✔ Update failed · /restart to apply\n{r}\n❯\u{a0}x\n{r}\n  ? for shortcuts", " ".repeat(25)),
+            format!("{}✔ Update installed · /restart …\n{r}\n❯\u{a0}x\n{r}", " ".repeat(28)),
+            format!("{}✔ Update installed · /retry …\n{r}\n❯\u{a0}x\n{r}\n  ? for shortcuts", " ".repeat(30)),
+            format!("{}✔ U…\n{r}\n❯\u{a0}x\n{r}\n  ? for shortcuts", " ".repeat(55)),
+            format!("{}Your login expires in soon · run /login to renew\n{r}\n❯\u{a0}x\n{r}\n  ? for shortcuts", " ".repeat(11)),
+            format!("{}◐ medium · /effort · and more\n{r}\n❯\u{a0}x\n{r}\n  ? for shortcuts", " ".repeat(30)),
             // A list's focus among the input's rows.
             format!("\n{r}\n❯\u{a0}Choose one:\n    1. Yes\n  ❯ 2. No\n{r}\n  ? for shortcuts"),
             format!("\n{r}\n❯\u{a0}Choose one:\n  › 2. No\n{r}\n  ? for shortcuts"),
@@ -2367,6 +2486,28 @@ $ ";
             composer_text(HookAgent::Claude, &rows(&s), &rows(&s)).as_deref(),
             Some("Please do this:\n  1. Check logs")
         );
+    }
+
+    /// Claude Code's update notice is no evidence by itself: above Codex's frame, or as a
+    /// dialog's text (a Permission Prompt quoting it), there is no composer.
+    #[test]
+    fn claude_update_notice_is_no_composer_alone() {
+        let r = rule(60);
+        let n = format!("{}✔ Update installed · /restart to apply", " ".repeat(22));
+        let codex = [
+            format!("{n}\n{r}\n› x\n{r}\n  gpt-6-luna medium · /tmp/p\n  ? for shortcuts"),
+            format!("{n}\n› x\n\n  ? for shortcuts"),
+        ];
+        for s in &codex {
+            assert!(!composer(HookAgent::Codex, &rows(s)), "{s}");
+        }
+        let dialogs = [
+            format!("{r}\n Bash command\n\n   echo \"✔ Update installed · /restart to apply\"\n\n Do you want to proceed?\n{n}\n{r}\n ❯ 1. Yes\n   2. No\n{r}\n Esc to cancel · Tab to amend"),
+            format!("{r}\n Do you want to proceed?\n{n}\n{r}\n❯\u{a0}1. Yes\n{r}\n  ? for shortcuts"),
+        ];
+        for s in &dialogs {
+            assert!(!composer(HookAgent::Claude, &rows(s)), "{s}");
+        }
     }
 
     /// `text`'s rows drawn on a screen `cols` wide (as many rows as it has).

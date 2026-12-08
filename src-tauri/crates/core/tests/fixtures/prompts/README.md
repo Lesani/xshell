@@ -224,3 +224,13 @@ option it picks. Record it here:
 
 If a digit only moves the focus, the extractor must send arrows from the focused option and
 then Enter instead (`FoundOption::keys`); nothing else changes.
+
+## Claude Code 2.1.339's notices above the input box
+
+`claude-2.1.339-update-notice-*` (recorded 2026-12-09 with `record.py`, 60x40 and 100x40)
+ran the 2.1.339 binary while 2.1.340 was installed, so its native auto-updater drew
+`✔ Update installed · /restart to apply` right-aligned above the input box. Claude Code
+joins the items of that row with ` · ` (the effort hint `◐ medium · /effort`, the login
+notice `Your login expires in 1 day · run /login to renew`, the update notice) and cuts
+items with `…` when the row is narrow (`-effort-cut-60x40`, `-login-cut-60x40`). The
+recogniser accepts such a row only with Claude Code's own footer below the box.
