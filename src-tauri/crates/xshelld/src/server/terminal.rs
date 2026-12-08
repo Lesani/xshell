@@ -46,6 +46,18 @@ pub(crate) const FROZEN: &str = "xshelld is upgrading or shutting down";
 /// queue chose to start it (or output not yet read into the screen): nothing is written, and
 /// the reply goes back to the head of its queue.
 pub(crate) const CHANGED: &str = "the screen changed before the reply";
+/// A reply's later write (a piece of the paste after the first, its end, Enter) found output
+/// read but not yet on the screen: the write waits until the screen has it, for at most
+/// `Submit::stall` (Enter: `Submit::settle_max`), so every write is checked against what
+/// the agent last drew (fine-windows-replies A2). Internal; never an answer.
+pub(crate) const UNFED: &str = "output not yet on the screen";
+/// The gate's refusal of a stopped paste's completion on Windows when the reader that took
+/// its start cannot be verified (fine-windows-replies B1). Never an outcome.
+pub(crate) const CLOSE_UNVERIFIED: &str = "the reader of the paste cannot be verified";
+
+/// How long the composer must stay empty and unchanged, with all output fed, before replies
+/// blocked by a paste left open go on (fine-windows-replies B1, `Terminal::readiness`).
+const UNBLOCK_QUIET: Duration = Duration::from_millis(500);
 const INPUT_BACKLOG: usize = 1024;
 /// Replay is queued in pieces so the per-connection output cap applies to it as well.
 const REPLAY_CHUNK: usize = 256 * 1024;
@@ -395,6 +407,11 @@ pub(crate) struct Submit {
     pub vet: Option<SubmitVet>,
     done: Option<SubmitDone>,
     stuck: Option<Box<dyn FnOnce() + Send>>,
+    /// Windows (fine-windows-replies B1): a stopped paste is completed only after a fresh
+    /// reading of its own, and only while the gate verifies the same reader; otherwise
+    /// nothing is written and `blocked` is called.
+    pub close_verified: bool,
+    blocked: Option<Box<dyn FnOnce() + Send>>,
     /// Some of the paste was written.
     pasted: bool,
     /// Set by the gate right after a positive write of the paste, before anything else.
@@ -424,6 +441,8 @@ impl Submit {
             vet: None,
             done: Some(done),
             stuck: None,
+            close_verified: false,
+            blocked: None,
             pasted: false,
             wrote: Arc::default(),
             markers_alone: false,
@@ -448,6 +467,20 @@ impl Submit {
     pub fn on_stuck(mut self, stuck: Box<dyn FnOnce() + Send>) -> Self {
         self.stuck = Some(stuck);
         self
+    }
+
+    /// Complete a stopped paste only for the same verified reader (`close_verified`); call
+    /// `blocked` when that cannot be verified and nothing was written.
+    pub fn on_blocked(mut self, blocked: Box<dyn FnOnce() + Send>) -> Self {
+        self.close_verified = true;
+        self.blocked = Some(blocked);
+        self
+    }
+
+    fn block(&mut self) {
+        if let Some(b) = self.blocked.take() {
+            b();
+        }
     }
 
     /// Report how the reply ended: `Ok` once Enter was written; an `Err` is
@@ -601,11 +634,7 @@ impl Typing {
                 .filter(|(_, c)| !c.is_control())
                 .map(|(i, c)| body + i..body + i + c.len_utf8())
                 .collect();
-            if ends_in_mention(text) {
-                paste(&mut t, &format!("{text} "));
-            } else {
-                paste(&mut t, text);
-            }
+            paste(&mut t, &pasted_text(text));
         }
         t
     }
@@ -627,6 +656,17 @@ fn ends_in_mention(text: &str) -> bool {
     text.rsplit(char::is_whitespace)
         .next()
         .is_some_and(|w| w.len() > 1 && w.starts_with('@'))
+}
+
+/// What a reply's paste carries for its text: the text, with a space after a final `@` word
+/// ([`ends_in_mention`]). An agent's collapsed paste counts these characters
+/// (`replies::Expect::of`).
+pub(crate) fn pasted_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if ends_in_mention(text) {
+        format!("{text} ").into()
+    } else {
+        text.into()
+    }
 }
 
 /// How the path of a dropped file is typed: as it is when every character is one no agent
@@ -817,6 +857,12 @@ fn gated(
 /// Complete a paste stopped after its first `off` bytes ([`paste_close`]), under the gate's
 /// locks but whatever the readiness, then report the unknown outcome. If the PTY takes
 /// nothing of it for `stall`, the Terminal's replies are stuck.
+///
+/// With `close_verified` (Windows, fine-windows-replies B1) every write of it follows a
+/// fresh reading of its own (VT input, the reader attached), and the gate writes it only for
+/// the same live reader (`Terminal::write_if_ready`); a reading or a gate that refuses ends
+/// it with nothing more written (no end marker, no rest of a split character), and
+/// `blocked` stops automatic delivery to the Terminal.
 fn close_paste(
     mut s: Box<Submit>,
     w: &mut dyn PtyIn,
@@ -824,16 +870,25 @@ fn close_paste(
     sleep: &dyn Fn(Duration),
 ) -> std::io::Result<()> {
     let rest = s.close_at(off);
-    let (mut done, mut waited) = (0, Duration::ZERO);
+    let (mut done, mut waited, mut stale) = (0, Duration::ZERO, 0);
     while done < rest.len() {
+        if s.close_verified && vet(&mut s, SubmitStep::Close).is_err() {
+            s.block();
+            break;
+        }
         match gated(&mut s, SubmitStep::Close, w, &rest[done..])? {
             Step::Wrote(n) => {
                 done += n;
-                waited = Duration::ZERO;
+                (waited, stale) = (Duration::ZERO, 0);
             }
             Step::Full if waited < s.stall => {
                 sleep(SUBMIT_WAIT);
                 waited += SUBMIT_WAIT;
+            }
+            Step::Refused(e) if e == MODE_STALE && stale < MODE_STALE_MAX => stale += 1,
+            Step::Refused(_) if s.close_verified => {
+                s.block();
+                break;
             }
             Step::Full | Step::Refused(_) => {
                 if let Some(stuck) = s.stuck.take() {
@@ -953,6 +1008,11 @@ pub(crate) fn write_item(
                 stale += 1;
                 continue;
             }
+            Step::Refused(e) if e == UNFED && waited < s.stall => {
+                sleep(SUBMIT_WAIT);
+                waited += SUBMIT_WAIT;
+                continue;
+            }
             Step::Refused(e) if e == MODE_STALE && off == 0 => s.stop(SUBMIT_NO_VT_INPUT.into()),
             Step::Refused(e) if off == 0 => s.stop(e),
             Step::Full if off == 0 => s.stop("input backlog full".into()),
@@ -981,7 +1041,7 @@ pub(crate) fn write_item(
                 waited += SUBMIT_WAIT;
             }
             Step::Refused(e) if e == MODE_STALE && stale < MODE_STALE_MAX => stale += 1,
-            Step::Refused(e) if e == SETTLING && settling < s.settle_max => {
+            Step::Refused(e) if (e == SETTLING || e == UNFED) && settling < s.settle_max => {
                 sleep(SUBMIT_WAIT);
                 settling += SUBMIT_WAIT;
             }
@@ -1048,17 +1108,26 @@ fn drain_pause(d: &Daemon) {
     probe_trace(seams.trace.as_deref(), &|| "drain resumed".into());
 }
 
-/// What a reply's last reading of the input mode allows: one write of its paste or its
-/// Enter, while the reading is fresh. Shared by the reply's vet, which sets it, and its gate,
-/// which checks it with the agent's readiness held. Locked last, never across another lock.
+/// What a reply's last reading of the input mode allows: one write of its paste, its Enter
+/// or the completion of a stopped paste, while the reading is fresh. Shared by the reply's
+/// vet, which sets it, and its gate, which checks it with the agent's readiness held. Locked
+/// last, never across another lock.
 #[derive(Default)]
-struct ReplyMode(Mutex<Option<(bool, Instant)>>);
+struct ReplyMode(Mutex<Option<(SubmitStep, Instant)>>);
+
+/// The kind of write a reading allows (a file's paste is a paste).
+fn mode_kind(step: SubmitStep) -> SubmitStep {
+    match step {
+        SubmitStep::PasteFile => SubmitStep::Paste,
+        s => s,
+    }
+}
 
 impl ReplyMode {
-    /// A reading allows one write of the paste, or Enter (`enter`). It is as old as `from`:
-    /// a time no later than the mode was sampled (the helper's start).
-    fn allow(&self, enter: bool, from: Instant) {
-        *self.0.lock().unwrap() = Some((enter, from));
+    /// A reading allows one write of `step`'s kind. It is as old as `from`: a time no later
+    /// than the mode was sampled (the helper's start).
+    fn allow(&self, step: SubmitStep, from: Instant) {
+        *self.0.lock().unwrap() = Some((mode_kind(step), from));
     }
 
     /// The reading allows nothing more.
@@ -1067,14 +1136,9 @@ impl ReplyMode {
     }
 
     /// Whether a write of `step` is allowed: by a reading for it no older than `fresh`.
-    /// [`SubmitStep::Close`] never needs one.
     fn allows(&self, step: SubmitStep, fresh: Duration) -> bool {
-        let enter = match step {
-            SubmitStep::Close => return true,
-            SubmitStep::Enter => true,
-            SubmitStep::Paste | SubmitStep::PasteFile => false,
-        };
-        matches!(*self.0.lock().unwrap(), Some((e, at)) if e == enter && at.elapsed() <= fresh)
+        let want = mode_kind(step);
+        matches!(*self.0.lock().unwrap(), Some((k, at)) if k == want && at.elapsed() <= fresh)
     }
 }
 
@@ -1126,6 +1190,10 @@ pub(crate) struct Terminal {
     reply_writes: bool,
     /// A reply's stopped paste could not be completed: replies are refused from now on.
     reply_stuck: AtomicBool,
+    /// Windows (fine-windows-replies B1): a stopped paste was left open, unverified; no reply
+    /// is typed until the composer reads empty at a reply revision from this one on (the
+    /// revision at the stop, plus one; 0 when not blocked).
+    reply_blocked: AtomicU64,
     /// The last reading of the agent console's input mode, by a reply: whether it showed VT
     /// input (`false` also when there was none), and when. A refusal refuses the next
     /// replies at once while it is recent (`Config::mode_refusal_ttl`). Locked last, never
@@ -1568,6 +1636,7 @@ pub(crate) fn spawn_with(
         escalations: d.escalations.clone(),
         reply_writes,
         reply_stuck: AtomicBool::new(false),
+        reply_blocked: AtomicU64::new(0),
         input_mode: Mutex::new(None),
         reply_watch: d.reply_watch(id),
         reply_probe: Mutex::new(std::sync::Weak::new()),
@@ -1720,28 +1789,33 @@ impl Terminal {
         self.life_cv.notify_all();
     }
 
-    /// The reply gate's reading of the agent console's input mode: the console's mode, and
-    /// how many processes it had attached (`None` when unknown).
-    fn read_input_mode(&self, d: &Daemon) -> Result<(u32, Option<u32>), String> {
+    /// The reply gate's reading of the agent console's input mode: the console's mode, how
+    /// many processes it had attached, and how many of them run the reader's executable
+    /// (each `None` when unknown: the test hook's fake reading).
+    fn read_input_mode(&self, d: &Daemon) -> Result<(u32, Option<u32>, Option<u32>), String> {
         match &d.cfg.input_mode {
             super::InputModeGate::Off => Err("no input mode gate".into()),
             #[cfg(windows)]
-            super::InputModeGate::Helper { exe, timeout } => {
+            super::InputModeGate::Helper {
+                exe,
+                timeout,
+                reader,
+            } => {
                 let leader = self.pid.ok_or("the terminal has no process")?;
                 let job = self.job.as_ref().ok_or("the terminal has no job")?;
                 #[cfg(any(test, debug_assertions))]
                 let sim = d.cfg.submit_probe.seams.mode_sim.as_deref();
                 #[cfg(not(any(test, debug_assertions)))]
                 let sim = None;
-                crate::console_mode::read(exe, leader, job, *timeout, sim)
-                    .map(|r| (r.mode, Some(r.procs)))
+                crate::console_mode::read(exe, leader, job, reader, *timeout, sim)
+                    .map(|r| (r.mode, Some(r.procs), Some(r.reader)))
             }
             #[cfg(not(windows))]
             super::InputModeGate::Helper { .. } => {
                 Err("a console input mode is Windows only".into())
             }
             #[cfg(any(test, debug_assertions))]
-            super::InputModeGate::Fake(f) => (f.0)(self.pid).map(|m| (m, None)),
+            super::InputModeGate::Fake(f) => (f.0)(self.pid).map(|m| (m, None, None)),
         }
     }
 
@@ -1789,7 +1863,9 @@ impl Terminal {
             .store(stamp_of(Instant::now()), Ordering::SeqCst);
         self.unfed.fetch_sub(1, Ordering::SeqCst);
         d.test_point(self.id, TestPoint::ScreenFed);
-        let watched = self.reply_watch.load(Ordering::SeqCst) > 0;
+        // Blocked by a paste left open (B1): its screen changes count for when replies go on.
+        let watched = self.reply_watch.load(Ordering::SeqCst) > 0
+            || self.reply_blocked.load(Ordering::SeqCst) != 0;
         // The delivery whose composer is watched, while the reply queue keeps it.
         let probe = {
             let mut w = self.reply_probe.lock().unwrap();
@@ -2108,8 +2184,15 @@ impl Terminal {
     /// or when any of the locks had to be waited for, it is refused with [`MODE_STALE`], and
     /// the mode is read again. Every write spends the reading.
     ///
-    /// Completing a stopped paste ([`SubmitStep::Close`]) is none of this: it is written
-    /// whatever the readiness, outside the fences.
+    /// Completing a stopped paste ([`SubmitStep::Close`]) is none of this on Unix: it is
+    /// written whatever the readiness, outside the fences. On Windows (`claude_only`) it is
+    /// written only for the same live reader (fine-windows-replies B1): under the fences, not
+    /// frozen, the process alive and of the reply's run, Claude Code's composer on the screen,
+    /// its Agent Status not `Ended`, and a fresh reading for it; otherwise refused with
+    /// [`CLOSE_UNVERIFIED`] (or [`MODE_STALE`]). Its bracketed paste mode on, no prompt or
+    /// needs-you, none since the reply started, and no output unfed count there too.
+    ///
+    /// On Windows every write also needs an Agent Status other than `Ended` (B2).
     fn write_if_ready(
         &self,
         d: &Daemon,
@@ -2119,9 +2202,11 @@ impl Terminal {
         mode: Option<&ReplyMode>,
         at: &Attempt,
     ) -> Result<std::io::Result<usize>, String> {
-        // Completing a stopped paste is written whatever the readiness: its end marker is
-        // what keeps the next key out of the paste.
+        // Completing a stopped paste is written whatever the readiness on Unix: its end marker
+        // is what keeps the next key out of the paste. On Windows only for the same reader.
         let check = step != SubmitStep::Close;
+        let verify_close = !check && d.reply_gate.claude_only();
+        let fenced = check || verify_close;
         if check {
             // Early and cheap; the check under the fences below is the one that counts.
             self.reply_life()?;
@@ -2130,7 +2215,7 @@ impl Terminal {
         // With a reading of the input mode, a wait for any of the locks makes it stale: the
         // agent ran meanwhile.
         let mut waited = false;
-        let gated_write = check && mode.is_some();
+        let gated_write = fenced && mode.is_some();
         let g = lock_noting_wait(&self.screen, gated_write, &mut waited, || {
             #[cfg(any(test, debug_assertions))]
             d.test_point(self.id, TestPoint::SubmitScreenWait);
@@ -2138,7 +2223,7 @@ impl Terminal {
         let mut p = lock_noting_wait(&self.prompt, gated_write, &mut waited, || {});
         let mut c = lock_noting_wait(&self.status, gated_write, &mut waited, || {});
         // Held through the write; nothing that takes the registry is done under them.
-        let fences = check.then(|| {
+        let fences = fenced.then(|| {
             (
                 fence_shared(&d.reply_fence),
                 fence_shared(&self.write_fence),
@@ -2156,16 +2241,49 @@ impl Terminal {
                 return Err(FROZEN.into());
             }
             self.reply_life()?;
-            if step == SubmitStep::Enter && !self.settled(d, at) {
-                return Err(SETTLING.into());
+            let ended = c.tracker.status() == Some(AgentStatus::Ended);
+            if verify_close {
+                // The same live reader, and nothing in its way: the reply's run, not ended,
+                // Claude Code's composer with bracketed paste on and no prompt or needs-you
+                // (`reply_ready`), no prompt since the reply started, and all output read on
+                // the screen (Sol's second review). Otherwise nothing is written: the paste
+                // stays open and replies are blocked (`close_paste`).
+                if self.run != at.basis.run
+                    || ended
+                    || !Self::claude_composer(&g)
+                    || Self::reply_ready(&g, &p, &c).is_err()
+                    || self.prompt_epoch.load(Ordering::SeqCst) > at.basis.epoch
+                    || !self.all_fed()
+                {
+                    return Err(CLOSE_UNVERIFIED.into());
+                }
+            } else {
+                if step == SubmitStep::Enter && !self.settled(d, at, input.as_deref()) {
+                    return Err(SETTLING.into());
+                }
+                Self::reply_ready(&g, &p, &c)?;
+                // Windows: Claude Code said its session ended; nobody reads the console.
+                if d.reply_gate.claude_only() && ended {
+                    return Err(SUBMIT_NO_VT_INPUT.into());
+                }
             }
-            Self::reply_ready(&g, &p, &c)?;
-            if self.prompt_epoch.load(Ordering::SeqCst) > at.basis.epoch {
+            // Windows: the composer on the screen is Claude Code's, whatever the spec says.
+            if check && d.reply_gate.claude_only() && !Self::claude_composer(&g) {
+                return Err(SUBMIT_NO_VT_INPUT.into());
+            }
+            if check && self.prompt_epoch.load(Ordering::SeqCst) > at.basis.epoch {
                 return Err(SUBMIT_NEEDS_YOU.into());
             }
             stale = waited || mode.is_some_and(|m| !m.allows(step, d.cfg.mode_fresh));
-            if !stale && first && step != SubmitStep::Enter {
-                if !Self::composer_empty(&g) {
+            if verify_close && !stale {
+                d.test_point(self.id, TestPoint::SubmitChecked);
+            }
+            // Every later write too is checked against a screen that has all output read.
+            if check && !stale && !first && !self.all_fed() {
+                return Err(UNFED.into());
+            }
+            if check && !stale && first && step != SubmitStep::Enter {
+                if !Self::composer_empty(&g) || self.reply_blocked.load(Ordering::SeqCst) != 0 {
                     return Err(NOT_YET.into());
                 }
                 let b = &at.basis;
@@ -2177,7 +2295,7 @@ impl Terminal {
                     return Err(CHANGED.into());
                 }
             }
-            if !stale {
+            if check && !stale {
                 d.test_point(self.id, TestPoint::SubmitChecked);
             }
         }
@@ -2256,9 +2374,13 @@ impl Terminal {
     /// changed after the last piece of the paste was written (its echo arrived), has not
     /// changed for `Config::submit_settle_quiet` since, and no output read is left unfed to
     /// the screen model. Output elsewhere on the screen (a busy agent's spinner and timer)
-    /// does not count, so a working agent settles too. Under the screen lock, with the key
-    /// just read.
-    fn settled(&self, d: &Daemon, at: &Attempt) -> bool {
+    /// does not count, so a working agent settles too. And the composer, `input` as just
+    /// read, shows the whole reply (`Evidence::shows`: its text, whitespace aside, or its
+    /// collapsed paste chip): a changed revision alone is no evidence, as a partial redraw
+    /// (the first letter only) or a held echo is not (fine-windows-replies A3, all
+    /// platforms). Under the screen lock, with the key just read. The test switch
+    /// (`Config::submit_settle` off) skips all of this.
+    fn settled(&self, d: &Daemon, at: &Attempt, input: Option<&str>) -> bool {
         if !d.cfg.submit_settle {
             return true;
         }
@@ -2269,6 +2391,7 @@ impl Terminal {
             && pasted != 0
             && changed > pasted
             && now.saturating_sub(changed) >= d.cfg.submit_settle_quiet.as_nanos() as u64
+            && at.evidence.shows(input)
     }
 
     /// The refusals of a reply that do not depend on the screen (`term.submit` admission):
@@ -2295,7 +2418,42 @@ impl Terminal {
         if self.reply_stuck.load(Ordering::SeqCst) {
             return Err(SUBMIT_STUCK.into());
         }
-        Ok(())
+        d.reply_gate.admit(self)
+    }
+
+    /// Whether this Terminal runs Claude Code directly (its spec and its status tracker).
+    pub(crate) fn is_claude(&self) -> bool {
+        xshell_core::chat::chat_agent(&self.spec()) == Some(xshell_core::chat::ChatAgent::Claude)
+            && self.status.lock().unwrap().tracker.agent() == Some(HookAgent::Claude)
+    }
+
+    /// Whether the agent's Agent Status is `Ended` (Claude Code's session-end hook): the
+    /// console may outlive it in a wrapper shell, with its last frame on the screen.
+    pub(crate) fn agent_ended(&self) -> bool {
+        self.status.lock().unwrap().tracker.status() == Some(AgentStatus::Ended)
+    }
+
+    /// A stopped paste was left open for a reader that could not be verified (Windows,
+    /// fine-windows-replies B1): no reply is typed until the composer is seen empty, with all
+    /// output fed, and settled for [`UNBLOCK_QUIET`] after the stop ([`Self::readiness`]).
+    /// `reply_blocked` holds when it stopped (a [`stamp_of`]).
+    fn block_replies(&self) {
+        self.reply_blocked
+            .store(stamp_of(Instant::now()), Ordering::SeqCst);
+        crate::log!(
+            "WARN",
+            "terminal {}: a stopped reply's paste was left open for a reader that could not be verified; replies wait until the composer reads empty again",
+            self.id
+        );
+    }
+
+    /// Whether the screen ends with Claude Code's composer, and not one Codex would draw.
+    fn claude_composer(screen: &Option<Screen>) -> bool {
+        screen.as_ref().is_some_and(|s| {
+            s.agent == HookAgent::Claude
+                && composer_on(HookAgent::Claude, &s.model)
+                && !composer_on(HookAgent::Codex, &s.model)
+        })
     }
 
     /// Whether a reply may be typed now, from the Terminal's lifecycle, then its screen,
@@ -2318,6 +2476,13 @@ impl Terminal {
             let g = self.screen.lock().unwrap();
             let p = self.prompt.lock().unwrap();
             let c = self.status.lock().unwrap();
+            // While blocked (B1), every look at the screen counts for when it last changed,
+            // a draft's too.
+            let blocked = self.reply_blocked.load(Ordering::SeqCst);
+            let now = stamp_of(Instant::now());
+            if let (true, Some(s)) = (blocked != 0, g.as_ref()) {
+                self.sync_reply_key(s, &s.model.rows(), now);
+            }
             match Self::reply_ready(&g, &p, &c) {
                 Ok(()) => {}
                 Err(e) if e == SUBMIT_NEEDS_YOU => return Readiness::Never(ReturnReason::NeedsYou),
@@ -2325,6 +2490,25 @@ impl Terminal {
             }
             if !Self::composer_empty(&g) {
                 return Readiness::Later(None);
+            }
+            // Blocked by a paste left open (B1): the composer reads empty now on a screen the
+            // agent drew after the stop (output fed since), with all output fed, and what a
+            // reply depends on (the reply key: the composer, its input, the bracketed paste
+            // mode, a prompt) has not changed for `UNBLOCK_QUIET`, counted from the stop at
+            // the earliest. By time and feed, not by revision: an identical empty redraw
+            // moves no revision, and a mode toggle may move it while output is still unfed
+            // (Sol's second review). A screen nothing was fed to since the stop (the output
+            // stalled) is the one from before it.
+            if blocked != 0 {
+                let since = blocked.max(self.reply_changed_at.load(Ordering::SeqCst));
+                let quiet = now.saturating_sub(since) >= UNBLOCK_QUIET.as_nanos() as u64;
+                let drawn = self.fed_at.load(Ordering::SeqCst) > blocked;
+                if !self.all_fed() || !quiet || !drawn {
+                    // Looked at again then, also with nothing on the screen changing.
+                    let at = moment_of(if quiet { now } else { since }) + UNBLOCK_QUIET;
+                    return Readiness::Later(Some(at));
+                }
+                self.reply_blocked.store(0, Ordering::SeqCst);
             }
         }
         d.reply_gate.check(self)
@@ -2506,6 +2690,9 @@ impl Terminal {
         // holding nothing (it starts a helper).
         let vet: Option<SubmitVet> = gated_mode.then(|| {
             let (weak, dv) = (Arc::downgrade(self), d.clone());
+            // The Claude Code process the reply's first reading found attached: every later
+            // reading of this reply must find the same one (B2, Sol's second review).
+            let mut pinned: Option<u32> = None;
             Box::new(move |step: SubmitStep| -> Result<Duration, String> {
                 let t0 = Instant::now();
                 mode.spend();
@@ -2518,24 +2705,60 @@ impl Terminal {
                 // and may take any time to answer.
                 let sampled_from = Instant::now();
                 let reading = t.read_input_mode(&dv);
-                let vt = matches!(reading, Ok((m, _)) if m & crate::console_mode::VT_INPUT != 0);
+                let vt = matches!(reading, Ok((m, ..)) if m & crate::console_mode::VT_INPUT != 0);
+                // Windows: the Claude Code process the Terminal started is attached to the
+                // console (B2, `console_mode::launched_readers`): a wrapper shell left with
+                // Claude Code's last frame and its mode reads nothing of ours, and another
+                // process of that name is not it. Within one reply it stays the same process.
+                // A console-reading child of Claude Code is not what the pin covers: the
+                // gate's check that Claude Code's own composer is on the screen does.
+                let reader = match reading {
+                    Ok((_, _, r)) => r,
+                    Err(_) => None,
+                };
+                let changed = match (pinned, reader) {
+                    (Some(p), Some(r)) if r != 0 => p != r,
+                    _ => false,
+                };
+                if let (None, Some(r)) = (pinned, reader) {
+                    if r != 0 {
+                        pinned = Some(r);
+                    }
+                }
+                let no_reader = dv.reply_gate.claude_only() && (reader == Some(0) || changed);
+                let vt = vt && !no_reader;
                 *t.input_mode.lock().unwrap() = Some((vt, Instant::now()));
                 #[cfg(any(test, debug_assertions))]
                 probe_trace(dv.cfg.submit_probe.seams.trace.as_deref(), &|| {
                     let ms = t0.elapsed().as_millis();
                     let leader = t.pid.map_or("-".into(), |p| p.to_string());
                     match &reading {
-                        Ok((m, procs)) => format!(
-                            "mode step={step:?} leader={leader} raw=0x{m:08x} vt={} procs={} ms={ms}",
+                        Ok((m, procs, reader)) => format!(
+                            "mode step={step:?} leader={leader} raw=0x{m:08x} vt={} procs={} reader={} ms={ms}",
                             u8::from(vt),
-                            procs.map_or("-".into(), |p| p.to_string())
+                            procs.map_or("-".into(), |p| p.to_string()),
+                            reader.map_or("-".into(), |p| p.to_string())
                         ),
                         Err(e) => format!("mode step={step:?} leader={leader} error={e} ms={ms}"),
                     }
                 });
                 match &reading {
                     Ok(_) if vt => {}
-                    Ok((m, _)) => {
+                    Ok(_) if no_reader && changed => {
+                        crate::log!(
+                            "INFO",
+                            "terminal {id}: another Claude Code process is attached to the agent's console than the reply started with; reply refused"
+                        );
+                        return Err(SUBMIT_NO_VT_INPUT.into());
+                    }
+                    Ok(_) if no_reader => {
+                        crate::log!(
+                            "INFO",
+                            "terminal {id}: the Claude Code process the terminal started is not attached to the agent's console; reply refused"
+                        );
+                        return Err(SUBMIT_NO_VT_INPUT.into());
+                    }
+                    Ok((m, ..)) => {
                         crate::log!(
                             "INFO",
                             "terminal {id}: the agent's console does not take VT input (mode 0x{m:08x}); reply refused"
@@ -2550,7 +2773,7 @@ impl Terminal {
                         return Err(SUBMIT_NO_VT_INPUT.into());
                     }
                 }
-                mode.allow(step == SubmitStep::Enter, sampled_from);
+                mode.allow(step, sampled_from);
                 drop(t);
                 dv.test_point(id, TestPoint::SubmitModeRead);
                 Ok(t0.elapsed())
@@ -2591,6 +2814,14 @@ impl Terminal {
         let mut item = Submit::new(typing, d.cfg.submit_enter_delay, gate, done)
             .on_stuck(stuck)
             .on_attach(attach);
+        if d.reply_gate.claude_only() && gated_mode {
+            let weak = Arc::downgrade(self);
+            item = item.on_blocked(Box::new(move || {
+                if let Some(t) = weak.upgrade() {
+                    t.block_replies();
+                }
+            }));
+        }
         if let Some(observed) = handled_completion_id {
             let (weak, da) = (Arc::downgrade(self), d.clone());
             item.on_text = Some(Box::new(move || {
@@ -3753,6 +3984,7 @@ fn without_process(d: &Arc<Daemon>, p: PersistedTerminal) -> Arc<Terminal> {
         escalations: d.escalations.clone(),
         reply_writes: false,
         reply_stuck: AtomicBool::new(false),
+        reply_blocked: AtomicU64::new(0),
         input_mode: Mutex::new(None),
         reply_watch: d.reply_watch(p.terminal),
         reply_probe: Mutex::new(std::sync::Weak::new()),
@@ -4257,6 +4489,263 @@ mod status_tests {
     fn event(c: &mut StatusCell, s: AgentStatus, now: u64) -> bool {
         let changed = c.tracker.on_event(s).unwrap();
         c.stamp(changed, now)
+    }
+
+    /// W1 (fine-windows-replies B3, A6, B2): the Windows gate takes Claude Code only, by
+    /// launch identity: a direct Claude Code Terminal is admitted whatever its screen shows
+    /// (a menu, a dialog or no screen model yet: the reply waits); another agent is
+    /// `no-vt-input`. Its readiness and a no-VT delivery are never for another agent (a
+    /// Relaunch may have put one in the Terminal's place), nor for a Claude Code whose
+    /// session ended (`ended`), and every write wants Claude Code's composer, never Codex's.
+    #[test]
+    fn windows_gate_takes_claude_only() {
+        use super::super::reply_gate::{NoVt, ReplyGate, WindowsGate};
+        let dir = tempfile::tempdir().unwrap();
+        let d = super::super::role::tests::daemon(dir.path());
+        let raw = |name: &str| {
+            std::fs::read(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../core/tests/fixtures/prompts")
+                    .join(format!("{name}.raw")),
+            )
+            .unwrap()
+        };
+        let term = |agent: &str, screen: Option<&str>| {
+            let spec = LaunchSpec {
+                agent: Some(agent.into()),
+                ..Default::default()
+            };
+            let t = unresolved(
+                &d,
+                PersistedTerminal {
+                    terminal: Uuid::new_v4(),
+                    spec: spec.clone(),
+                    meta: Map::new(),
+                    cols: 100,
+                    rows: 30,
+                    created_at_ms: 0,
+                    leader: None,
+                    prompt_id_floor: None,
+                    closing: false,
+                },
+            );
+            t.life.lock().unwrap().exited = None;
+            t.status.lock().unwrap().tracker = Tracker::new(&spec);
+            if let Some(name) = screen {
+                let mut model = ScreenModel::new(100, 30);
+                model.feed(&raw(name));
+                model.feed(b"\x1b[?2004h");
+                *t.screen.lock().unwrap() = Some(Screen {
+                    model,
+                    agent: if agent == "codex" {
+                        HookAgent::Codex
+                    } else {
+                        HookAgent::Claude
+                    },
+                });
+            }
+            t
+        };
+        let gate = WindowsGate {
+            refusal_ttl: Duration::from_secs(5),
+            no_vt: NoVt::Never,
+        };
+        assert!(gate.claude_only());
+        let no_vt = Err(SUBMIT_NO_VT_INPUT.to_string());
+        for name in [
+            "claude-composer-idle",
+            "claude-2.1.337-win-notepad-draft",
+            "claude-busy-unrecognised",
+            "claude-edit-100x30",
+            "claude-bash-100x30",
+        ] {
+            let t = term("claude", Some(name));
+            assert!(t.is_claude(), "{name}");
+            assert_eq!(gate.admit(&t), Ok(()), "{name}");
+            assert_eq!(gate.check(&t), Readiness::Now, "{name}");
+        }
+        for name in [
+            "claude-model-picker",
+            "claude-2.1.337-model-picker",
+            "claude-2.1.337-slash-menu",
+        ] {
+            assert_eq!(gate.admit(&term("claude", Some(name))), Ok(()), "{name}");
+        }
+        assert_eq!(gate.admit(&term("claude", None)), Ok(()), "no screen model");
+        // Claude Code's session ended: whatever its screen shows, nobody reads it.
+        let ended = term("claude", Some("claude-composer-idle"));
+        ended
+            .status
+            .lock()
+            .unwrap()
+            .tracker
+            .on_event(AgentStatus::Ended)
+            .unwrap();
+        assert!(ended.agent_ended());
+        assert_eq!(gate.check(&ended), Readiness::Never(ReturnReason::Ended));
+        let t = term("codex", Some("codex-composer-idle"));
+        assert!(!t.is_claude());
+        assert_eq!(gate.admit(&t), no_vt);
+        let never = Readiness::Never(ReturnReason::NoVtInput);
+        assert_eq!(gate.check(&t), never);
+        assert_eq!(gate.no_vt_input(&t), never);
+        // The per-write check: Claude Code's composer, not a Codex-shaped one.
+        let claude = term("claude", Some("claude-composer-idle"));
+        assert!(Terminal::claude_composer(&claude.screen.lock().unwrap()));
+        assert!(!Terminal::claude_composer(&t.screen.lock().unwrap()));
+        let shown_codex = term("claude", Some("codex-composer-idle"));
+        assert!(!Terminal::claude_composer(
+            &shown_codex.screen.lock().unwrap()
+        ));
+        assert_eq!(gate.admit(&shown_codex), Ok(()), "admitted by its launch");
+        // B1: a paste left open blocks replies until the composer is seen empty, all output
+        // fed, unchanged for UNBLOCK_QUIET after the stop (Sol's second review).
+        let later = |r: Readiness| matches!(r, Readiness::Later(Some(_)));
+        let quiet = || std::thread::sleep(UNBLOCK_QUIET + Duration::from_millis(50));
+        let t = term("claude", Some("claude-composer-idle"));
+        let _ = t.look(&d);
+        assert_eq!(t.readiness(&d), Readiness::Now);
+        t.block_replies();
+        assert!(later(t.readiness(&d)), "right after the stop");
+        let fed = || t.fed_at.store(stamp_of(Instant::now()), Ordering::SeqCst);
+        // Nothing drawn since the stop (the output stalled): the screen is the old one.
+        quiet();
+        assert!(later(t.readiness(&d)), "nothing fed since the stop");
+        // An identical empty redraw moves no revision: drawn and settled ends the block.
+        let rev = t.reply_rev.load(Ordering::SeqCst);
+        fed();
+        quiet();
+        assert_eq!(
+            t.readiness(&d),
+            Readiness::Now,
+            "the same screen, redrawn, settled"
+        );
+        assert_eq!(t.reply_rev.load(Ordering::SeqCst), rev);
+        assert_eq!(t.reply_blocked.load(Ordering::SeqCst), 0);
+        let feed = |bytes: &[u8]| {
+            let mut g = t.screen.lock().unwrap();
+            g.as_mut().unwrap().model.feed(bytes);
+            fed();
+        };
+        let show = |name: &str| {
+            feed(b"\x1b[H\x1b[2J");
+            feed(&raw(name));
+        };
+        // A draft keeps it blocked, however long.
+        t.block_replies();
+        show("claude-composer-draft");
+        quiet();
+        assert_eq!(t.readiness(&d), Readiness::Later(None), "a draft");
+        show("claude-composer-idle");
+        assert!(later(t.readiness(&d)), "empty again, not settled yet");
+        quiet();
+        assert_eq!(t.readiness(&d), Readiness::Now, "empty again, settled");
+        // A paste-mode toggle moves the revision while output is still unfed: not enough.
+        t.block_replies();
+        quiet();
+        feed(b"\x1b[?2004l\x1b[?2004h");
+        t.unfed.store(1, Ordering::SeqCst);
+        assert!(later(t.readiness(&d)), "a toggle, output unfed");
+        quiet();
+        assert!(later(t.readiness(&d)), "settled, output still unfed");
+        t.unfed.store(0, Ordering::SeqCst);
+        assert_eq!(t.readiness(&d), Readiness::Now, "all fed, settled");
+    }
+
+    /// B1 (Sol's second review): completing a stopped paste on Windows is refused, writing
+    /// nothing, while output is unfed, the bracketed paste mode is off, a prompt came since
+    /// the reply started, or the agent needs you; with none of these it is written.
+    #[test]
+    fn windows_close_needs_nothing_in_the_way() {
+        use super::super::reply_gate::{NoVt, WindowsGate};
+        let dir = tempfile::tempdir().unwrap();
+        let d = super::super::role::tests::daemon_gated(
+            dir.path(),
+            Box::new(WindowsGate {
+                refusal_ttl: Duration::from_secs(5),
+                no_vt: NoVt::Never,
+            }),
+        );
+        let raw = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../core/tests/fixtures/prompts/claude-composer-idle.raw"),
+        )
+        .unwrap();
+        let spec = LaunchSpec {
+            agent: Some("claude".into()),
+            ..Default::default()
+        };
+        let t = unresolved(
+            &d,
+            PersistedTerminal {
+                terminal: Uuid::new_v4(),
+                spec: spec.clone(),
+                meta: Map::new(),
+                cols: 100,
+                rows: 30,
+                created_at_ms: 0,
+                leader: None,
+                prompt_id_floor: None,
+                closing: false,
+            },
+        );
+        t.life.lock().unwrap().exited = None;
+        t.status.lock().unwrap().tracker = Tracker::new(&spec);
+        let mut model = ScreenModel::new(100, 30);
+        model.feed(&raw);
+        model.feed(b"\x1b[?2004h");
+        *t.screen.lock().unwrap() = Some(Screen {
+            model,
+            agent: HookAgent::Claude,
+        });
+        let at = Attempt::new(
+            Basis {
+                run: t.run,
+                rev: 0,
+                written: 0,
+                epoch: t.prompt_epoch.load(Ordering::SeqCst),
+            },
+            Expect::of(Some("x"), 0, Some(xshell_core::chat::ChatAgent::Claude)),
+        );
+        let close = || {
+            let mut wrote = 0;
+            let r = t.write_if_ready(
+                &d,
+                SubmitStep::Close,
+                &mut || {
+                    wrote += 1;
+                    Ok(1)
+                },
+                &AtomicUsize::new(0),
+                None,
+                &at,
+            );
+            (r.map(|w| w.unwrap()), wrote)
+        };
+        assert_eq!(close(), (Ok(1), 1), "nothing in the way");
+        let refused = (Err(CLOSE_UNVERIFIED.to_string()), 0);
+        t.unfed.store(1, Ordering::SeqCst);
+        assert_eq!(close(), refused, "output unfed");
+        t.unfed.store(0, Ordering::SeqCst);
+        let paste = |on: bool| {
+            let mut g = t.screen.lock().unwrap();
+            let m = &mut g.as_mut().unwrap().model;
+            m.feed(if on { b"\x1b[?2004h" } else { b"\x1b[?2004l" });
+        };
+        paste(false);
+        assert_eq!(close(), refused, "bracketed paste off");
+        paste(true);
+        assert_eq!(close(), (Ok(1), 1), "on again");
+        t.prompt_epoch.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(close(), refused, "a prompt since the reply started");
+        t.prompt_epoch.fetch_sub(1, Ordering::SeqCst);
+        t.status
+            .lock()
+            .unwrap()
+            .tracker
+            .on_event(AgentStatus::NeedsYou)
+            .unwrap();
+        assert_eq!(close(), refused, "needs you");
     }
 
     /// The reply queue's readiness from the Terminal's life, then its screen, prompt and
@@ -5001,6 +5490,59 @@ mod status_tests {
         assert!(pieces >= 5, "{pieces}: {ops:?}");
     }
 
+    /// A2: a later write that finds output not yet on the screen ([`UNFED`]) waits for it
+    /// and is checked again, holding nothing: a piece of the paste and Enter each go only
+    /// once a check passes, the bytes are those of one reply, and a wait that outlasts its
+    /// bound stops the reply as any refusal does (the paste completed, no Enter).
+    #[test]
+    fn unfed_output_holds_a_later_write_until_the_screen_has_it() {
+        let text = "x".repeat(SUBMIT_CHUNK + 10);
+        let mut w = Recorder::default();
+        let ops = w.ops.clone();
+        let out = Outcome::default();
+        let unfed = || Err(UNFED.to_string());
+        // The first piece passes; the second waits twice; Enter waits once.
+        let item = submit_of(
+            &text,
+            &ops,
+            &out,
+            vec![Ok(()), unfed(), unfed(), Ok(()), unfed()],
+        );
+        write_item(&mut w, item, &sleeper(&ops)).unwrap();
+        let mut want = bracketed(&text);
+        want.push(b'\r');
+        assert_eq!(w.input, want);
+        assert_eq!(*out.lock().unwrap(), [SubmitOutcome::Typed]);
+        let ops = ops.lock().unwrap();
+        for (i, op) in ops.iter().enumerate() {
+            if op.starts_with("write") {
+                assert!(ops[i - 1].starts_with("gate"), "{i}: {ops:?}");
+            }
+        }
+        let wait = format!("sleep {}ms", SUBMIT_WAIT.as_millis());
+        assert_eq!(ops.iter().filter(|o| **o == wait).count(), 3, "{ops:?}");
+        drop(ops);
+        // Never fed within the bound: the paste is completed, Enter withheld.
+        let mut w = Recorder::default();
+        let ops = w.ops.clone();
+        let out = Outcome::default();
+        // Three waits fit the bound, the fourth refusal stops it; the completion passes.
+        let mut gates = vec![Ok(())];
+        gates.extend((0..4).map(|_| unfed()));
+        let mut item = submit_of(&text, &ops, &out, gates);
+        if let Input::Submit(s) = &mut item {
+            s.stall = SUBMIT_WAIT * 3;
+        }
+        write_item(&mut w, item, &sleeper(&ops)).unwrap();
+        assert!(
+            w.input.ends_with(PASTE_END),
+            "{:?}",
+            String::from_utf8_lossy(&w.input)
+        );
+        assert!(!w.input.contains(&b'\r'));
+        assert_eq!(*out.lock().unwrap(), [SubmitOutcome::Unconfirmed]);
+    }
+
     #[test]
     fn submit_item_stops_where_the_gate_refuses() {
         let enter = "write \"\\r\"".to_string();
@@ -5461,6 +6003,91 @@ mod status_tests {
         assert_eq!(*stuck.lock().unwrap(), 1);
         assert_eq!(*out.lock().unwrap(), [SubmitOutcome::Unconfirmed]);
         assert_eq!(w.input.len(), 10);
+    }
+
+    /// B1 (Windows, `close_verified`): a paste stopped part way is completed only after a
+    /// fresh reading for the completion and with the gate's verification of the same reader.
+    /// A reading or a gate that refuses leaves it open: nothing more is written (not the end
+    /// marker, not the rest of a split character), the reply is `unconfirmed`, the Terminal
+    /// is blocked (never stuck). Verified, it is completed as on Unix.
+    #[test]
+    fn windows_closes_a_stopped_paste_only_for_the_verified_reader() {
+        // (the vet's answers, the gate's answers, the close written?)
+        let refuse = || Err::<(), String>(CLOSE_UNVERIFIED.into());
+        type Case = (Vec<Result<Duration, String>>, Vec<Result<(), String>>, bool);
+        let cases: Vec<Case> = vec![
+            // Both paste vets allow, then the completion's vet refuses.
+            (
+                vec![
+                    Ok(Duration::ZERO),
+                    Ok(Duration::ZERO),
+                    Err(SUBMIT_NO_VT_INPUT.into()),
+                ],
+                vec![Ok(()), Err(SUBMIT_NEEDS_YOU.into())],
+                false,
+            ),
+            // The completion's vet allows, the gate cannot verify the reader.
+            (
+                vec![],
+                vec![Ok(()), Err(SUBMIT_NEEDS_YOU.into()), refuse()],
+                false,
+            ),
+            // A stale reading is read again; then verified.
+            (
+                vec![],
+                vec![
+                    Ok(()),
+                    Err(SUBMIT_NEEDS_YOU.into()),
+                    Err(MODE_STALE.into()),
+                    Ok(()),
+                ],
+                true,
+            ),
+            // Verified at once.
+            (vec![], vec![Ok(()), Err(SUBMIT_NEEDS_YOU.into())], true),
+        ];
+        for (vets, gates, closed) in cases {
+            // "é" split by the 9-byte first piece: the close would carry its second byte.
+            let mut w = Recorder {
+                take: Some(9),
+                ..Default::default()
+            };
+            let ops = w.ops.clone();
+            let out = Outcome::default();
+            let Input::Submit(s) = submit_typing(Typing::text("ab\u{e9}cd"), &ops, &out, gates)
+            else {
+                unreachable!()
+            };
+            let (blocked, stuck) = (Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0)));
+            let (b, st) = (blocked.clone(), stuck.clone());
+            let s = s
+                .on_stuck(Box::new(move || *st.lock().unwrap() += 1))
+                .on_blocked(Box::new(move || *b.lock().unwrap() += 1));
+            let mut item = Input::Submit(Box::new(s));
+            item = vetted(item, &ops, vets);
+            if let Input::Submit(s) = &mut item {
+                s.markers_alone = false;
+            }
+            write_item(&mut w, item, &sleeper(&ops)).unwrap();
+            let first = b"\x1b[200~ab\xc3".to_vec();
+            let mut want = first.clone();
+            if closed {
+                want.extend_from_slice(b"\xa9");
+                want.extend_from_slice(PASTE_END);
+            }
+            assert_eq!(w.input, want, "{:?}", ops.lock().unwrap());
+            assert_eq!(*out.lock().unwrap(), [SubmitOutcome::Unconfirmed]);
+            assert_eq!(*blocked.lock().unwrap(), usize::from(!closed));
+            assert_eq!(*stuck.lock().unwrap(), 0);
+            assert!(!ops.lock().unwrap().iter().any(|o| o.contains("\\r")));
+            let vets_close = ops
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|o| *o == "vet Close")
+                .count();
+            assert!(vets_close >= 1, "{:?}", ops.lock().unwrap());
+        }
     }
 
     /// `item` with a vet that logs `vet <step>` to `ops` and answers from `answers` (one per

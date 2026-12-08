@@ -112,7 +112,7 @@ A computer **Desktop** and its **Local Host**'s **Daemon** treated as one unit o
 A one-time sequence of eight independently random words from one fixed, versioned 4,096-word English list shared by all platforms and UI languages, offered by an unpaired **Computer Device** or standalone headless **Daemon** to request its **Pairing**, rather than an alphanumeric code.
 
 **Chat View**:
-A **Mobile**'s rendering of an agent **Terminal** as the conversation read from the agent's session, with replies sent as input to the **Terminal**. A reply the agent cannot take yet waits in the **Daemon**'s queue for that **Terminal** and is typed once the agent shows its chat composer; it is never typed into a question or a menu.
+A **Mobile**'s rendering of an agent **Terminal** as the conversation read from the agent's session, with replies sent as input to the **Terminal**. A reply the agent cannot take yet waits in the **Daemon**'s queue for that **Terminal** and is typed once the agent shows its chat composer; it is never typed into a question or a menu. On a Windows **Host** only Claude Code takes replies; another agent's **Terminal** refuses them.
 _Avoid_: transcript view, remote control
 
 **Inbox**:

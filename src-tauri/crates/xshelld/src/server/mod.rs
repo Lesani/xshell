@@ -211,7 +211,7 @@ pub struct Config {
     /// A reply whose PTY takes nothing of it for this long is ended (10 s).
     pub submit_stall: Duration,
     /// Whether this Host takes Chat View replies (`term.submit`): Unix Hosts do; Windows
-    /// Hosts from build [`SUBMIT_MIN_BUILD`] on. Without it the capability is not offered and
+    /// Hosts from build [`SUBMIT_MIN_BUILD`] on, for Claude Code only. Without it the capability is not offered and
     /// a reply is refused with `SUBMIT_UNSUPPORTED`.
     pub submit: bool,
     /// Whether a reply may carry files (`term.submit-files`): Unix Hosts only. Without it the
@@ -468,13 +468,24 @@ pub enum TestPoint {
 pub enum InputModeGate {
     /// No reading: every reply is written as on Unix.
     Off,
-    /// The `xshelld console-mode` helper `exe`, ended after `timeout` (Windows).
-    Helper { exe: PathBuf, timeout: Duration },
+    /// The `xshelld console-mode` helper `exe`, ended after `timeout` (Windows). `reader`:
+    /// the executable a reply's reader runs (`claude.exe`, [`READER_IMAGE`]); a write needs
+    /// one attached to the console.
+    Helper {
+        exe: PathBuf,
+        timeout: Duration,
+        reader: String,
+    },
     /// Test hook: the mode is whatever this answers, given the Terminal's process id.
     #[cfg(any(test, debug_assertions))]
     #[doc(hidden)]
     Fake(ModeReader),
 }
+
+/// The executable that reads a reply on a Windows Host: Claude Code's native build (its
+/// installer's and its npm package's `claude.exe`). A Claude Code run by another executable
+/// (`node` with its JavaScript build) cannot be told from another program, and is refused.
+pub const READER_IMAGE: &str = "claude.exe";
 
 impl InputModeGate {
     /// The Windows Host's gate: this executable's helper, 2 s. Elsewhere off.
@@ -483,12 +494,14 @@ impl InputModeGate {
             Ok(exe) if cfg!(windows) => InputModeGate::Helper {
                 exe,
                 timeout: Duration::from_secs(2),
+                reader: READER_IMAGE.into(),
             },
             // Without its own executable a Windows Daemon cannot read the mode: a helper
             // that does not exist fails every reading, so every reply is refused.
             Err(_) if cfg!(windows) => InputModeGate::Helper {
                 exe: PathBuf::new(),
                 timeout: Duration::from_secs(2),
+                reader: READER_IMAGE.into(),
             },
             _ => InputModeGate::Off,
         }
@@ -499,10 +512,15 @@ impl std::fmt::Debug for InputModeGate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             InputModeGate::Off => f.write_str("Off"),
-            InputModeGate::Helper { exe, timeout } => f
+            InputModeGate::Helper {
+                exe,
+                timeout,
+                reader,
+            } => f
                 .debug_struct("Helper")
                 .field("exe", exe)
                 .field("timeout", timeout)
+                .field("reader", reader)
                 .finish(),
             #[cfg(any(test, debug_assertions))]
             InputModeGate::Fake(_) => f.write_str("Fake"),
@@ -584,11 +602,11 @@ pub struct ProbeSeams {
 }
 
 /// The lowest Windows build whose ConPTY is known to give the Daemon what a reply needs
-/// (the agent's bracketed paste mode, and its input as written). `u32::MAX`: none yet; the
-/// CI probes (`tests/windows_submit.rs`) measure it (Lesani/xshell#40). Besides the build,
-/// offering replies waits for an answer to the input-mode gate's residual race (see
-/// `console_mode`).
-pub const SUBMIT_MIN_BUILD: u32 = u32::MAX;
+/// (the agent's bracketed paste mode, and its input as written): 22631, Windows 11 23H2,
+/// the build measured with real agents (Lesani/xshell#40, `plans/fine-windows-replies.md`).
+/// Windows 10 is not measured and stays refused. Even then only Claude Code takes replies
+/// (`reply_gate::WindowsGate`).
+pub const SUBMIT_MIN_BUILD: u32 = 22631;
 
 /// Whether this Host takes Chat View replies (see [`Config::submit`]).
 pub fn submit_supported() -> bool {

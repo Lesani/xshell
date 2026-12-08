@@ -1,0 +1,12 @@
+{
+  "agent": "claude",
+  "version": "2.1.337",
+  "cols": 100,
+  "rows": 30,
+  "synthetic": false,
+  "source": "recorded 2026-12-08 on Windows 11 build 22631 (xshell-win-test): Claude Code 2.1.337 (native claude.exe, --model haiku --permission-mode default) started by xshelld.exe through ConPTY; the Daemon's own PTY output up to the dump, vm/c3 dump 02-r1-sent: a two-line reply pasted by the Daemon, left unsent (BUG 1) (fine-windows-replies F7)",
+  "expect": null,
+  "composer": true,
+  "images": 0,
+  "input": "Reply with only the word ok.\nThis is line two of r1-zq."
+}

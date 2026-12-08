@@ -1002,7 +1002,11 @@ impl Conn {
                         typing,
                         handled: observed,
                         hold: Some(replies::hold(held)),
-                        expect: replies::Expect::of(text.as_deref(), files.len()),
+                        expect: replies::Expect::of(
+                            text.as_deref(),
+                            files.len(),
+                            xshell_core::chat::chat_agent(&t.spec()),
+                        ),
                     })
                 };
                 let mobile = role::sees(Role::Mobile, &t.spec());

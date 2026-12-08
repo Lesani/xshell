@@ -127,7 +127,7 @@ pub fn main_entry() -> i32 {
             return xshell_core::open_url::open_url_cli(&args, &|k| std::env::var_os(k), default);
         }
         Command::JobExec { job, program, args } => return job_exec::run(&job, &program, &args),
-        Command::ConsoleMode { pid } => return console_mode::run(pid),
+        Command::ConsoleMode { pid, reader } => return console_mode::run(pid, reader),
         Command::CompanionRegistration(o) => {
             #[cfg(unix)]
             {
@@ -405,9 +405,11 @@ fn submit_probe(cfg: &mut server::Config) {
 /// - `XSHELLD_TEST_SUBMIT_TRACE=<path>`: readings and writes are logged there;
 /// - `XSHELLD_TEST_SUBMIT_STALL_MS`, `XSHELLD_TEST_SUBMIT_ENTER_DELAY_MS`: the reply's stall
 ///   limit and its pause before Enter;
-/// - `XSHELLD_TEST_CONSOLE_MODE=off|missing|garbage|fail|hang:<pidfile>|slow:<ms>`: no gate, a helper
+/// - `XSHELLD_TEST_CONSOLE_MODE=off|missing|garbage|fail|hang:<pidfile>|slow:<ms>|slow-while:<file>:<ms>`:
+///   no gate, a helper
 ///   that does not exist, or one that misbehaves (`console_mode::SIM_ENV`);
-/// - `XSHELLD_TEST_CONSOLE_MODE_TIMEOUT_MS`: the helper's timeout.
+/// - `XSHELLD_TEST_CONSOLE_MODE_TIMEOUT_MS`: the helper's timeout;
+/// - `XSHELLD_TEST_READER_IMAGE`: the executable a reply's reader runs (the console fake's).
 #[cfg(debug_assertions)]
 fn probe_seams(cfg: &mut server::Config) {
     use std::time::Duration;
@@ -440,6 +442,11 @@ fn probe_seams(cfg: &mut server::Config) {
         (&mut cfg.input_mode, timeout)
     {
         *t = d;
+    }
+    if let (server::InputModeGate::Helper { reader, .. }, Some(r)) =
+        (&mut cfg.input_mode, var("XSHELLD_TEST_READER_IMAGE"))
+    {
+        *reader = r;
     }
     match var("XSHELLD_TEST_CONSOLE_MODE").as_deref() {
         None => {}

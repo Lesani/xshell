@@ -66,7 +66,6 @@ pub const CAPABILITIES: &[&str] = &[
     cap::PROJECT_SESSIONS,
     cap::TERM_OPEN_EXISTING,
     cap::FILE_TRANSFER,
-    #[cfg(unix)]
     cap::TERM_SUBMIT,
     #[cfg(unix)]
     cap::TERM_SUBMIT_FILES,
@@ -208,16 +207,16 @@ pub mod cap {
     /// needs you, returned when it starts to while the reply waits
     /// (`msg::ClientMsg::TermSubmit`). With it come `term.submit-status`,
     /// `term.submit-cancel` and the `term.submit-state` event (Lesani/xshell#106); there is
-    /// no capability of their own: a Daemon that offers `term.submit` queues. Unix Hosts
-    /// only: a ConPTY re-renders the agent's output, so the Daemon cannot see whether the
-    /// agent turned bracketed paste on.
-    #[cfg(unix)]
+    /// no capability of their own: a Daemon that offers `term.submit` queues. Windows Hosts
+    /// offer it from build 22631 on (`xshelld::server::SUBMIT_MIN_BUILD`) and take replies
+    /// for Claude Code only: any other agent's Terminal refuses them with
+    /// `msg::SUBMIT_NO_VT_INPUT` (Lesani/xshell#40).
     pub const TERM_SUBMIT: &str = "term.submit";
     /// `term.submit` takes `files`: photos a Mobile saved with `save_dropped_file` (at most
     /// `msg::MOBILE_DROP_MAX_BYTES`, an image name), typed as their paths before the reply's
     /// text, each its own bracketed paste; the text may then be blank. The drop directory is
     /// private to the Daemon's user and swept of files older than three days. Unix Hosts
-    /// only, like [`TERM_SUBMIT`].
+    /// only (files with replies are not measured on Windows).
     #[cfg(unix)]
     pub const TERM_SUBMIT_FILES: &str = "term.submit-files";
     /// The file-transfer `call` methods: `file_stat`, `file_read`, `make_dir` and
@@ -346,7 +345,8 @@ mod tests {
         assert_eq!(cap::AGENT_PROMPT, "agent.prompt");
     }
 
-    #[cfg(unix)]
+    /// Every platform lists `term.submit` (a Windows Daemon offers it by build, W1); files
+    /// with replies stay Unix-only.
     #[test]
     fn capabilities_include_term_submit() {
         assert!(CAPABILITIES.contains(&"term.submit"));
@@ -355,8 +355,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn capabilities_exclude_term_submit_on_windows() {
-        assert!(!CAPABILITIES.contains(&"term.submit"));
+    fn capabilities_exclude_term_submit_files_on_windows() {
         assert!(!CAPABILITIES.contains(&"term.submit-files"));
     }
 

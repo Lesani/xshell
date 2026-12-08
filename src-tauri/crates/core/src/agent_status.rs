@@ -290,23 +290,17 @@ pub fn posix_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// A path as one word of a hook command, which Claude Code runs through the shell: POSIX
-/// single quotes on Unix, double quotes on Windows (where paths cannot contain `"`).
-fn shell_word(p: &Path) -> String {
-    let s = p.to_string_lossy();
-    if cfg!(windows) {
-        format!("\"{s}\"")
-    } else {
-        posix_quote(&s)
-    }
-}
-
-/// The Claude Code hook command reporting `status`. `-` reads the Terminal from
-/// [`TERMINAL_ID_ENV`], so the command expands no variables and reads the same in every
-/// shell. `--stdin`: Claude Code writes the hook's JSON input there, which names the session
-/// the agent is in now (it changes with `/new`, `/clear` and `/resume`).
+/// The Claude Code hook command reporting `status`, run through the POSIX shell on Unix.
+/// `-` reads the Terminal from [`TERMINAL_ID_ENV`], so the command expands no variables.
+/// `--stdin`: Claude Code writes the hook's JSON input there, which names the session the
+/// agent is in now (it changes with `/new`, `/clear` and `/resume`). Windows uses
+/// [`claude_hook_entry`]'s exec form instead.
 pub fn hook_command(exe: &Path, status: AgentStatus) -> String {
-    format!("{} event - {} --stdin", shell_word(exe), status.as_str())
+    format!(
+        "{} event - {} --stdin",
+        posix_quote(&exe.to_string_lossy()),
+        status.as_str()
+    )
 }
 
 /// Claude Code `Notification` types that block the turn on the user. `idle_prompt` (waiting
@@ -318,7 +312,31 @@ pub const CLAUDE_NEEDS_YOU_MATCHER: &str =
 /// The Claude Code `SessionStart` hook command: link-only and fail-closed. Without a valid
 /// `SessionStart` input on stdin it sends nothing, never a status.
 pub fn link_only_command(exe: &Path) -> String {
-    format!("{} event --link-only - --stdin", shell_word(exe))
+    format!(
+        "{} event --link-only - --stdin",
+        posix_quote(&exe.to_string_lossy())
+    )
+}
+
+/// One Claude Code hook entry running `exe` with `args`.
+///
+/// Unix: a command string for the POSIX shell ([`hook_command`], [`link_only_command`]).
+/// Windows: the exec form, `command` the executable and `args` its arguments, so no shell
+/// parses the path. Claude Code 2.1.337 runs a plain command string through PowerShell
+/// when Git Bash is missing and through Git Bash when it is present, and a quoted path
+/// followed by arguments is a parse error in PowerShell (#153). The exec form was checked
+/// on Windows 11 with 2.1.337 for a path holding spaces and `$`.
+fn claude_hook_entry(exe: &Path, args: &[&str]) -> serde_json::Value {
+    if cfg!(windows) {
+        serde_json::json!({ "type": "command", "command": exe.to_string_lossy(), "args": args, "timeout": 5 })
+    } else {
+        let mut cmd = posix_quote(&exe.to_string_lossy());
+        for a in args {
+            cmd.push(' ');
+            cmd.push_str(a);
+        }
+        serde_json::json!({ "type": "command", "command": cmd, "timeout": 5 })
+    }
 }
 
 /// Claude Code `SessionStart` sources after which the Terminal runs another session: an
@@ -331,7 +349,12 @@ pub const CLAUDE_SESSION_START_MATCHER: &str = "resume|clear|fork";
 /// shape are verified against Claude Code 2.1.295; `SessionStart` against 2.1.337. Its
 /// command is [`link_only_command`].
 pub fn claude_settings_json(exe: &Path) -> String {
-    let cmd = |s: AgentStatus| serde_json::json!([{ "type": "command", "command": hook_command(exe, s), "timeout": 5 }]);
+    let cmd = |s: AgentStatus| {
+        serde_json::json!([claude_hook_entry(
+            exe,
+            &["event", "-", s.as_str(), "--stdin"]
+        )])
+    };
     let v = serde_json::json!({
         "hooks": {
             "UserPromptSubmit": [{ "hooks": cmd(AgentStatus::Working) }],
@@ -340,7 +363,7 @@ pub fn claude_settings_json(exe: &Path) -> String {
             "Notification": [{ "matcher": CLAUDE_NEEDS_YOU_MATCHER, "hooks": cmd(AgentStatus::NeedsYou) }],
             "Stop": [{ "hooks": cmd(AgentStatus::Finished) }],
             "SessionEnd": [{ "hooks": cmd(AgentStatus::Ended) }],
-            "SessionStart": [{ "matcher": CLAUDE_SESSION_START_MATCHER, "hooks": [{ "type": "command", "command": link_only_command(exe), "timeout": 5 }] }],
+            "SessionStart": [{ "matcher": CLAUDE_SESSION_START_MATCHER, "hooks": [claude_hook_entry(exe, &["event", "--link-only", "-", "--stdin"])] }],
         }
     });
     serde_json::to_string_pretty(&v).expect("settings serialize")
@@ -1590,6 +1613,32 @@ mod tests {
         assert_eq!(v.as_object().unwrap().len(), 1);
     }
 
+    /// Windows: the exec form, so neither PowerShell nor Git Bash parses the path (#153).
+    #[cfg(windows)]
+    #[test]
+    fn claude_settings_json_golden_windows() {
+        let exe = r"C:\Users\a b\$x it's\xshelld.exe";
+        let v: serde_json::Value =
+            serde_json::from_str(&claude_settings_json(Path::new(exe))).unwrap();
+        let cmd = |s: &str| {
+            serde_json::json!([{"type":"command","command":exe,
+            "args":["event","-",s,"--stdin"],"timeout":5}])
+        };
+        assert_eq!(
+            v,
+            serde_json::json!({"hooks":{
+                "UserPromptSubmit":[{"hooks":cmd("working")}],
+                "PostToolUse":[{"matcher":"*","hooks":cmd("working")}],
+                "Notification":[{"matcher":"permission_prompt|elicitation_dialog|elicitation_url_dialog",
+                    "hooks":cmd("needs-you")}],
+                "Stop":[{"hooks":cmd("finished")}],
+                "SessionEnd":[{"hooks":cmd("ended")}],
+                "SessionStart":[{"matcher":"resume|clear|fork","hooks":[{"type":"command",
+                    "command":exe,"args":["event","--link-only","-","--stdin"],"timeout":5}]}],
+            }})
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn hook_command_quotes_path_with_spaces() {
@@ -2178,7 +2227,15 @@ mod tests {
             serde_json::from_str(&claude_settings_json(Path::new("/x/xshelld"))).unwrap();
         let g = &v["hooks"]["SessionStart"][0];
         assert_eq!(g["matcher"], CLAUDE_SESSION_START_MATCHER);
-        let cmd = g["hooks"][0]["command"].as_str().unwrap();
+        let h = &g["hooks"][0];
+        let cmd = match h["args"].as_array() {
+            Some(args) => args
+                .iter()
+                .map(|a| a.as_str().unwrap())
+                .collect::<Vec<_>>()
+                .join(" "),
+            None => h["command"].as_str().unwrap().to_string(),
+        };
         assert!(cmd.ends_with("event --link-only - --stdin"), "{cmd}");
         assert!(!cmd.contains(" -v"), "{cmd}");
     }

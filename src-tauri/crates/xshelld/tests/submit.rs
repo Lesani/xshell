@@ -1320,7 +1320,7 @@ fn an_unclosable_paste_makes_replies_stuck() {
         } else {
             // Taken (as far as the screen tells: Claude Code shows a long paste collapsed):
             // the next reply may follow.
-            submit_after(&mut m, &t, "[Pasted text #1 +0 lines]", &big)
+            submit_after(&mut m, &t, "[Pasted text #1]", &big)
         };
         if outcome.is_err() {
             break;
@@ -2615,11 +2615,29 @@ mod mode_gate {
     fn mode_gate_refuses_a_records_reader_before_anything_is_typed() {
         let fake = Fake::new(RECORDS);
         let mut e = gated_env(&fake, |_| {});
-        let t = e.ready("codex");
+        let t = e.ready("claude");
         let mut m = e.mobile();
         assert_eq!(submit(&mut m, &t, "hi"), Err(SUBMIT_NO_VT_INPUT.into()));
         assert_eq!(fake.calls(), 1);
         t.expect_input(b"");
+    }
+
+    /// W1 A6: with the Windows gate, a Codex Terminal is refused at admission with the
+    /// `no-vt-input` error, before any reading, even when its console takes VT input and its
+    /// composer shows; nothing is typed.
+    #[test]
+    fn windows_gate_refuses_codex_at_admission() {
+        let fake = Fake::new(VT);
+        let mut e = gated_env(&fake, |_| {});
+        let t = e.ready("codex");
+        let mut m = e.mobile();
+        assert_eq!(submit(&mut m, &t, "hi"), Err(SUBMIT_NO_VT_INPUT.into()));
+        assert_eq!(fake.calls(), 0);
+        t.expect_input(b"");
+        // Claude Code on the same Host takes it.
+        let t = e.ready("claude");
+        assert_eq!(submit(&mut m, &t, "hi"), Ok(Value::Null));
+        t.expect_input(&typed("hi"));
     }
 
     /// S3: the agent stops reading VT input before Enter: no Enter, the outcome unknown.
@@ -2705,7 +2723,7 @@ mod mode_gate {
                 false
             })));
         });
-        let t = e.ready("codex");
+        let t = e.ready("claude");
         let mut m = e.mobile();
         assert_eq!(submit(&mut m, &t, "1"), Err(SUBMIT_NO_VT_INPUT.into()));
         assert_eq!(fake.calls(), 1);
@@ -2795,8 +2813,9 @@ mod mode_gate {
     }
 
     /// A1: a flip while the reply waits for a PTY that takes nothing stops it at its next
-    /// write: the mode is read again before each retry. The paste is completed, never more
-    /// of the text, and Enter withheld.
+    /// write: the mode is read again before each retry. Never more of the text, and Enter
+    /// withheld. B1 (Windows): a reader without VT input is not the one that took the
+    /// paste's start, so the paste is left open: nothing more at all is written.
     #[test]
     fn a_flip_during_retries_stops_at_the_next_write() {
         let fake = Fake::new(VT);
@@ -2837,7 +2856,7 @@ mod mode_gate {
             assert_eq!(admission(&mut m, &p), Ok(ReplyState::Queued));
             if delivered > 0 {
                 // The agent took the one before (shown collapsed): this one may follow.
-                t.took("[Pasted text #1 +0 lines]");
+                t.took("[Pasted text #1]");
             }
             let deadline = Instant::now() + T;
             let r = loop {
@@ -2864,8 +2883,8 @@ mod mode_gate {
             fs::read_to_string(&trace).unwrap().contains("wouldblock"),
             "stopped before the PTY was full"
         );
-        // Stopped part way (the usual case): the paste completed, no Enter. Stopped before
-        // its first byte (the PTY was full right at its start): nothing typed.
+        // Stopped part way (the usual case): the paste left open (B1), no Enter. Stopped
+        // before its first byte (the PTY was full right at its start): nothing typed.
         let typed_some = outcome == Err(SUBMIT_UNCONFIRMED.into());
         if !typed_some {
             assert_eq!(outcome, Err(SUBMIT_NO_VT_INPUT.into()));
@@ -2874,7 +2893,7 @@ mod mode_gate {
         let deadline = Instant::now() + T;
         loop {
             let (pastes, keys, inside) = as_agent_reads(&t.input());
-            if !inside && pastes.len() == pastes_want {
+            if inside == typed_some && pastes.len() == pastes_want {
                 assert_eq!(
                     keys,
                     vec![b'\r'; delivered],
@@ -2887,13 +2906,17 @@ mod mode_gate {
                 }
                 break;
             }
-            assert!(Instant::now() < deadline, "the paste was not completed");
+            assert!(Instant::now() < deadline, "the input never settled");
             std::thread::sleep(ms(50));
         }
+        // Left open, it stays open: nothing is written for it later.
+        std::thread::sleep(ms(500));
+        assert_eq!(as_agent_reads(&t.input()).2, typed_some);
     }
 
     /// A1: a reading allows one write. The mode flips after the first piece of a long
     /// paste was written (within the reading's freshness): the next piece is not written.
+    /// B1: nor the paste's end: the reader without VT input is not verified.
     #[test]
     fn a_flip_between_written_pieces_stops_at_the_next_piece() {
         flip_between_written_pieces(false);
@@ -2940,11 +2963,12 @@ mod mode_gate {
             wait.contend(&t);
         }
         assert_eq!(outcome(&mut m, &id), Err(SUBMIT_UNCONFIRMED.into()));
-        // The first write (the PTY may take less than a piece: macOS), then the frame closed.
+        // The first write (the PTY may take less than a piece: macOS), and nothing more:
+        // the frame is left open (B1).
         std::thread::sleep(ms(300));
         let (pastes, keys, inside) = as_agent_reads(&t.input());
         assert!(
-            !inside && keys.is_empty(),
+            inside && keys.is_empty(),
             "{:?}",
             String::from_utf8_lossy(&t.input())
         );
@@ -2953,9 +2977,10 @@ mod mode_gate {
         assert!(pastes[0].iter().all(|b| *b == b'p'));
         let b = boundary.lock().unwrap();
         assert_eq!(b.positives, 1, "exactly one positive Paste boundary");
-        assert!(b.closes != 0, "partial frame was not closed");
+        assert_eq!(b.closes, 0, "the gate was never asked to close it");
         assert_eq!(b.enters, 0, "no Enter attempt after the flip");
-        assert_eq!(fake.calls(), b.calls.expect("no positive Paste") + 1);
+        // The next piece's reading, then the completion's own (B1), both refused.
+        assert_eq!(fake.calls(), b.calls.expect("no positive Paste") + 2);
     }
 
     /// A1: a wait for the agent's locks spends a reading, however short: the reader holds
@@ -3790,6 +3815,152 @@ fn the_settle_sends_once_quiet_and_withholds_without_an_echo() {
         &[ReplyState::Typing, ReplyState::Unconfirmed],
     );
     t.expect_input(b"\x1b[200~say hi\x1b[201~");
+}
+
+/// W1 A3 (all platforms): Enter goes only once the composer shows the whole reply (its
+/// text, whitespace aside, or its collapsed paste chip). A changed screen alone is no
+/// evidence: an echo of the first letter only (the partial redraw of fine-windows-replies
+/// F16) withholds Enter at the bound, and the reply ends `unconfirmed`. A wrapped echo,
+/// emoji and CJK, and Claude Code's paste chip are evidence.
+/// 1200 characters: Codex collapses it.
+static LONG_CODEX: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| "abcdefghij".repeat(120));
+/// 1198 characters ending in an `@` word: pasted with a space after it (1199), which Codex
+/// counts in its collapsed paste (Sol's second review).
+static LONG_CODEX_AT: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| format!("{} @readme", "abcdefghij".repeat(119)));
+
+/// What the paste carries for `text`: a space after a final `@` word.
+fn wire(text: &str) -> String {
+    let last = text.rsplit(char::is_whitespace).next().unwrap_or("");
+    if last.len() > 1 && last.starts_with('@') {
+        format!("{text} ")
+    } else {
+        text.to_string()
+    }
+}
+/// A reply longer than two rows of a 100-column composer, and how Claude Code wraps it
+/// (two spaces of indent on each further row).
+static LONG_WRAPPED: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    (0..40)
+        .map(|i| format!("word{i}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+});
+static LONG_WRAPPED_DRAWN: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let words: Vec<String> = (0..40).map(|i| format!("word{i}")).collect();
+    let rows: Vec<String> = words.chunks(14).map(|c| c.join(" ")).collect();
+    rows.join("\r\n  ")
+});
+
+#[test]
+fn enter_needs_the_whole_reply_in_the_composer() {
+    let cases: &[(&str, &str, &str, bool)] = &[
+        // (agent, reply, what the agent draws in its composer after the paste, Enter?)
+        ("codex", "say hi now", "s", false),
+        ("codex", "say hi now", "say hi", false),
+        (
+            "codex",
+            "h\u{e9}llo \u{1f680} \u{6f22}\u{5b57}",
+            "h\u{e9}llo \u{1f680} \u{6f22}\u{5b57}",
+            true,
+        ),
+        (
+            "claude",
+            "fix the build please",
+            "fix the\r\n  build please",
+            true,
+        ),
+        (
+            "claude",
+            "one\ntwo\nthree\nfour",
+            "[Pasted text #1 +3 lines]",
+            true,
+        ),
+        // B4: a chip counts only in the agent's syntax with this reply's count.
+        (
+            "claude",
+            "one\ntwo\nthree\nfour",
+            "[Pasted text #1 +2 lines]",
+            false,
+        ),
+        (
+            "claude",
+            "one\ntwo\nthree\nfour",
+            "[Pasted Content 18 chars]",
+            false,
+        ),
+        ("codex", LONG_CODEX.as_str(), "[Pasted Content 1200 chars]", true),
+        ("codex", LONG_CODEX.as_str(), "[Pasted Content 1199 chars]", false),
+        ("codex", LONG_CODEX_AT.as_str(), "[Pasted Content 1199 chars]", true),
+        ("codex", LONG_CODEX_AT.as_str(), "[Pasted Content 1198 chars]", false),
+        // Claude Code shows one long line collapsed without a count (recorded, S13).
+        ("claude", LONG_CODEX.as_str(), "[Pasted text #1]", true),
+        ("claude", LONG_CODEX_AT.as_str(), "[Pasted text #2]", true),
+        ("claude", LONG_CODEX.as_str(), "[Pasted text #1 +1 lines]", false),
+        // A chip-shaped prefix of a longer reply is no chip.
+        (
+            "claude",
+            "[Pasted text #1 +0 lines] and the rest of it",
+            "[Pasted text #1 +0 lines]",
+            false,
+        ),
+        (
+            "claude",
+            "[ Pasted text #1 +0 lines] and the rest of it",
+            "[ Pasted text #1 +0 lines]",
+            false,
+        ),
+        // What a cell may lose: combining marks stacked on one cell, a joined emoji, a
+        // variation selector, a skin tone, a keycap.
+        (
+            "claude",
+            "ok e\u{301}\u{302}\u{303}\u{304}\u{305}\u{306}\u{307}\u{308} \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} \u{2764}\u{fe0f} \u{1f44d}\u{1f3fd} 1\u{fe0f}\u{20e3}",
+            "ok e\u{301}\u{302}\u{303}\u{304}\u{305}\u{306}\u{307}\u{308} \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} \u{2764}\u{fe0f} \u{1f44d}\u{1f3fd} 1\u{fe0f}\u{20e3}",
+            true,
+        ),
+        (
+            "codex",
+            "na\u{ef}ve caf\u{e9} \u{1f3f3}\u{fe0f}\u{200d}\u{1f308}",
+            "na\u{ef}ve caf\u{e9} \u{1f3f3}\u{fe0f}\u{200d}\u{1f308}",
+            true,
+        ),
+        // A reply wrapped over three rows of the composer.
+        (
+            "claude",
+            LONG_WRAPPED.as_str(),
+            LONG_WRAPPED_DRAWN.as_str(),
+            true,
+        ),
+    ];
+    for &(agent, text, drawn, enter) in cases {
+        let mut e = env_with(|c| {
+            c.submit_settle = true;
+            c.submit_settle_max = ms(600);
+        });
+        let mut m = e.mobile();
+        let t = e.open(agent);
+        t.show(&format!("{agent}-composer-idle"), true);
+        e.wait_ready(&t, Ok(()));
+        let echo = t.cwd.join("echo.raw");
+        fs::write(&echo, screen(agent, drawn, false)).unwrap();
+        e.hold.at(Some(TestPoint::SubmitPaste));
+        let a = queue(&mut m, &t, text);
+        e.hold.wait_held();
+        draw_later(&t, 0.02, &echo, 0.0, &echo);
+        e.hold.at(None);
+        if enter {
+            expect_states(&mut m, a.reply, &[ReplyState::Typing, ReplyState::Sent]);
+            t.expect_input(&typed(&wire(text)));
+        } else {
+            expect_states(
+                &mut m,
+                a.reply,
+                &[ReplyState::Typing, ReplyState::Unconfirmed],
+            );
+            t.expect_input(&pasted(&wire(text)));
+        }
+    }
 }
 
 /// A reply whose last word starts with `@` is typed with a space after it, inside the paste:

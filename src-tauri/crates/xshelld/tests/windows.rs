@@ -21,7 +21,10 @@ use xshell_core::launch::LaunchSpec;
 use xshell_hostlink::{
     CancelToken, Dialer, LocalDaemon, LocalDaemonConfig, LocalDialer, NamedPipeDialer,
 };
-use xshell_protocol::msg::{AgentStatus, ClientMsg, ServerMsg, SUBMIT_UNSUPPORTED};
+use xshell_protocol::msg::{
+    AgentStatus, ClientMsg, ReplyState, ReplyStatusEntry, ReturnReason, ServerMsg, SubmitAccepted,
+    SUBMIT_NOT_CHAT, SUBMIT_NO_VT_INPUT, SUBMIT_UNSUPPORTED,
+};
 
 /// A unique word a fake agent prints, so a test matches its output and not argv text.
 fn nonce() -> String {
@@ -292,33 +295,109 @@ fn first_message_advertised_on_windows() {
     );
 }
 
-/// Chat View replies are Unix only for now: not advertised, and a reply to a running direct
-/// agent Terminal is refused with its own reason.
+/// W1 (Lesani/xshell#40, fine-windows-replies step 4, B3, A6): a Windows Daemon from build
+/// 22631 offers `term.submit` (not `term.submit-files`) and takes replies for Claude Code
+/// only, by launch identity. Through the Desktop's own connection (the pipe): a reply to a
+/// Codex Terminal is refused at admission with `no-vt-input`; one to a Claude Code
+/// Terminal is queued and waits while its screen shows no composer (here a script printing
+/// a word), and is cancelled with nothing typed; one to a prefixed launch is not a chat.
 #[test]
-fn submit_not_offered_on_windows() {
+fn submit_offered_for_claude_only_on_windows() {
     let h = TestHome::new();
     let word = nonce();
-    h.script("claude", &format!("echo {word}\n{SLEEP}"));
+    for agent in ["claude", "codex"] {
+        h.script(agent, &format!("echo {word}\n{SLEEP}"));
+    }
     let _d = Daemon::start(&h);
     let mut c = Client::connect(&h.pipe);
     let (hello, _) = c.hello();
-    assert!(
-        !hello.capabilities.iter().any(|c| c == "term.submit"),
+    let offered = hello.capabilities.iter().any(|c| c == "term.submit");
+    // The VM is build 22631: offered there; a lower build would not be.
+    assert_eq!(
+        offered,
+        xshelld::server::submit_supported(),
         "{:?}",
         hello.capabilities
     );
-    let t = Uuid::new_v4();
-    c.open(t, claude_spec(&h.project("p")));
-    c.attach(t);
-    c.output_until(t, &word);
-    let r = c.request(&ClientMsg::TermSubmit {
-        reply: Uuid::new_v4(),
-        handled_completion_id: None,
-        terminal: t,
-        text: "hi".into(),
-        files: vec![],
-    });
-    assert_eq!(r, Err(SUBMIT_UNSUPPORTED.to_string()));
+    assert_eq!(xshelld::server::SUBMIT_MIN_BUILD, 22631);
+    assert!(
+        !hello.capabilities.iter().any(|c| c == "term.submit-files"),
+        "{:?}",
+        hello.capabilities
+    );
+    let reply = |c: &mut Client, t: Uuid, reply: Uuid| {
+        c.request(&ClientMsg::TermSubmit {
+            reply,
+            handled_completion_id: None,
+            terminal: t,
+            text: "hi".into(),
+            files: vec![],
+        })
+    };
+    let want = if offered {
+        SUBMIT_NO_VT_INPUT
+    } else {
+        SUBMIT_UNSUPPORTED
+    };
+    for agent in ["codex", "claude"] {
+        let t = Uuid::new_v4();
+        c.open(
+            t,
+            LaunchSpec {
+                agent: (agent != "claude").then(|| agent.to_string()),
+                ..claude_spec(&h.project(&format!("p-{agent}")))
+            },
+        );
+        c.attach(t);
+        c.output_until(t, &word);
+        let id = Uuid::new_v4();
+        let got = reply(&mut c, t, id);
+        if agent != "claude" || !offered {
+            assert_eq!(got, Err(want.to_string()), "{agent}");
+            continue;
+        }
+        // Claude Code by its launch: queued, and it waits (no composer on the screen).
+        let state =
+            |v: serde_json::Value| serde_json::from_value::<SubmitAccepted>(v).unwrap().state;
+        assert_eq!(state(got.expect("queued")), ReplyState::Queued);
+        std::thread::sleep(Duration::from_millis(1500));
+        let v = c
+            .request(&ClientMsg::TermSubmitStatus {
+                terminal: t,
+                replies: vec![id],
+            })
+            .unwrap();
+        let list: Vec<ReplyStatusEntry> = serde_json::from_value(v).unwrap();
+        assert_eq!(list[0].state, ReplyState::Queued, "still waiting");
+        let v = c
+            .request(&ClientMsg::TermSubmitCancel {
+                terminal: t,
+                reply: id,
+            })
+            .unwrap();
+        assert_eq!(
+            state(v),
+            ReplyState::Returned {
+                reason: ReturnReason::Cancelled
+            }
+        );
+    }
+    if offered {
+        let t = Uuid::new_v4();
+        c.open(
+            t,
+            LaunchSpec {
+                launch_prefix: Some(vec!["cmd.exe".into(), "/C".into()]),
+                ..claude_spec(&h.project("p-prefixed"))
+            },
+        );
+        c.attach(t);
+        c.output_until(t, &word);
+        assert_eq!(
+            reply(&mut c, t, Uuid::new_v4()),
+            Err(SUBMIT_NOT_CHAT.to_string())
+        );
+    }
 }
 
 /// Acceptance: the message reaches an npm-installed Claude Code as one argv word, byte for

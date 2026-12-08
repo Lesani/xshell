@@ -66,6 +66,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+use xshell_core::chat::ChatAgent;
 use xshell_protocol::msg::{
     ReplyState, ReplyStatusEntry, ReturnReason, SUBMIT_NEEDS_YOU, SUBMIT_NO_NONBLOCK,
     SUBMIT_NO_VT_INPUT, SUBMIT_QUEUE_FULL, SUBMIT_QUEUE_MAX, SUBMIT_STUCK,
@@ -105,33 +106,129 @@ pub(crate) struct Payload {
     pub expect: Expect,
 }
 
-/// What the agent's composer shows when it holds a reply: its text (whitespace removed,
-/// compared whole), and how many files it has.
+/// What the agent's composer shows when it holds a reply: its text (squashed, compared
+/// whole), how many files it has, and the collapsed paste the agent shows for its text
+/// instead (squashed; `None`: no agent known, or text that itself looks like one).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Expect {
     text: String,
     files: usize,
+    chips: Vec<String>,
 }
 
-/// `s` without whitespace: a composer wraps and indents what was typed.
+/// Whether `c` combines with the character before it, so a terminal cell holding that
+/// character may lose it: combining marks, variation selectors, joiners and other zero-width
+/// format characters, emoji modifiers and tag characters (fine-windows-replies B4: a screen
+/// model keeps a cell's base character but may drop what combines with it).
+fn combines(c: char) -> bool {
+    matches!(c as u32,
+            0x0300..=0x036F      // combining diacritical marks
+            | 0x0483..=0x0489    // Cyrillic combining
+            | 0x0591..=0x05BD | 0x05BF | 0x05C1..=0x05C2 | 0x05C4..=0x05C5 | 0x05C7
+            | 0x0610..=0x061A | 0x064B..=0x065F | 0x0670 | 0x06D6..=0x06DC | 0x06DF..=0x06E4
+            | 0x0900..=0x0903 | 0x093A..=0x094F | 0x0951..=0x0957 | 0x0962..=0x0963
+            | 0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E
+            | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF  // combining extended and supplement
+            | 0x200B..=0x200F    // zero width space, non-joiner, joiner, marks
+            | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F
+            | 0x20D0..=0x20FF    // combining marks for symbols (keycap)
+            | 0x3099..=0x309A
+            | 0xFE00..=0xFE0F    // variation selectors
+            | 0xFE20..=0xFE2F    // combining half marks
+            | 0xFEFF
+            | 0x1F3FB..=0x1F3FF  // emoji skin tone modifiers
+            | 0xE0000..=0xE007F  // tags
+            | 0xE0100..=0xE01EF) // variation selectors supplement
+}
+
+/// `s` without what a cell may lose: whitespace (a composer wraps and indents what was
+/// typed, and drops the space typed after an `@` word), and what combines ([`combines`]) with
+/// a character before it that is not whitespace: only there can a cell lose it. One standing
+/// alone (at the start, after a space) is drawn in a cell of its own and is kept (Sol's
+/// second review). The one normalisation for a reply's text, its collapsed paste's guard and
+/// the composer's input.
 fn squash(s: &str) -> String {
-    s.chars().filter(|c| !c.is_whitespace()).collect()
+    let mut out = String::with_capacity(s.len());
+    let mut prev: Option<char> = None;
+    for c in s.chars() {
+        let lost = c.is_whitespace() || (combines(c) && prev.is_some_and(|p| !p.is_whitespace()));
+        if !lost {
+            out.push(c);
+        }
+        prev = Some(c);
+    }
+    out
 }
 
-/// Whether `s` (squashed) ends with a collapsed paste: Claude Code's
-/// `[Pasted text #1 +40 lines]`, Codex's `[Pasted Content 1234 chars]`.
-fn ends_with_paste_chip(s: &str) -> bool {
-    s.ends_with(']')
-        && s.rfind('[')
-            .is_some_and(|i| s[i..].starts_with("[Pasted") && s[i..].matches(']').count() == 1)
+/// How many line breaks `text` has (`\r\n`, `\r` or `\n`, each one).
+fn line_breaks(text: &str) -> usize {
+    text.replace("\r\n", "\n").matches(['\n', '\r']).count()
+}
+
+/// The collapsed paste `agent` shows for `text` (squashed): Claude Code's
+/// `[Pasted text #<n> +<line breaks> lines]` for any paste number `n` is matched by
+/// [`Expect::chip_shown`]; here its fixed part. Codex's `[Pasted Content <chars> chars]`,
+/// counted with and without its line endings normalised. `text` is what the paste carries
+/// (`terminal::pasted_text`: with the space typed after a final `@` word, which Codex
+/// counts). Nothing for text that has a chip's start in it as the composer is compared
+/// ([`squash`]ed: `[ Pasted` too): a redraw of such a text could look like one.
+fn chips_of(agent: Option<ChatAgent>, text: &str) -> Vec<String> {
+    if squash(text).contains("[Pasted") {
+        return Vec::new();
+    }
+    match agent {
+        // Claude Code 2.1.337: `[Pasted text #1]` for one line (recorded on Linux, S13),
+        // `[Pasted text #1 +3 lines]` for three line breaks. The part after the number.
+        Some(ChatAgent::Claude) => vec![match line_breaks(text) {
+            0 => "#]".to_string(),
+            n => format!("#+{n}lines]"),
+        }],
+        Some(ChatAgent::Codex) => {
+            let n = text.chars().count();
+            let crlf = text.matches("\r\n").count();
+            let mut v = vec![format!("[PastedContent{n}chars]")];
+            if crlf > 0 {
+                v.push(format!("[PastedContent{}chars]", n - crlf));
+            }
+            v
+        }
+        _ => Vec::new(),
+    }
 }
 
 impl Expect {
-    pub fn of(text: Option<&str>, files: usize) -> Expect {
+    pub fn of(text: Option<&str>, files: usize, agent: Option<ChatAgent>) -> Expect {
+        let raw = text.unwrap_or_default();
         Expect {
-            text: squash(text.unwrap_or_default()),
+            text: squash(raw),
             files,
+            chips: if raw.is_empty() {
+                Vec::new()
+            } else {
+                chips_of(agent, &super::terminal::pasted_text(raw))
+            },
         }
+    }
+
+    /// Whether `s` (squashed) is exactly this reply's collapsed paste, in its agent's syntax
+    /// with this reply's count: Claude Code's `[Pastedtext#<n>+<k>lines]` (any paste number),
+    /// Codex's `[PastedContent<k>chars]`.
+    fn chip_is(&self, s: &str) -> bool {
+        self.chips.iter().any(|c| {
+            if let Some(tail) = c.strip_prefix('#') {
+                s.strip_prefix("[Pastedtext#").is_some_and(|r| {
+                    let digits = r.bytes().take_while(u8::is_ascii_digit).count();
+                    digits > 0 && &r[digits..] == tail
+                })
+            } else {
+                s == c
+            }
+        })
+    }
+
+    /// Whether `s` (squashed) ends with this reply's collapsed paste.
+    fn ends_with_chip(&self, s: &str) -> bool {
+        s.rfind('[').is_some_and(|i| self.chip_is(&s[i..]))
     }
 
     /// Whether composer text `input` ([`Look::input`], the prompt mark and placeholder
@@ -149,10 +246,9 @@ impl Expect {
             return base_empty;
         }
         if self.files == 0 {
-            let one_chip = s.starts_with("[Pasted") && s.matches('[').count() == 1;
-            return s == self.text || (base_empty && one_chip && ends_with_paste_chip(&s));
+            return s == self.text || (base_empty && self.chip_is(&s));
         }
-        base_empty && (self.text.is_empty() || s.ends_with(&self.text) || ends_with_paste_chip(&s))
+        base_empty && (self.text.is_empty() || s.ends_with(&self.text) || self.ends_with_chip(&s))
     }
 }
 
@@ -225,6 +321,17 @@ impl Evidence {
         if base_empty {
             e.shown_any = true;
             e.taken_any = None;
+        }
+    }
+
+    /// Whether composer text `input` (read now) shows the whole reply ([`Expect::shown_by`],
+    /// against the composer as it was right before the first write): Enter's evidence
+    /// (fine-windows-replies A3). Not readable, or nothing written yet: no.
+    pub fn shows(&self, input: Option<&str>) -> bool {
+        let base_empty = self.sightings().base_empty;
+        match (input, base_empty) {
+            (Some(input), Some(base_empty)) => self.expect.shown_by(input, base_empty, false),
+            _ => false,
         }
     }
 
@@ -1684,7 +1791,7 @@ mod tests {
             typing: Typing::reply(&[], Some(text)),
             handled: None,
             hold: None,
-            expect: Expect::of(Some(text), 0),
+            expect: Expect::of(Some(text), 0, Some(ChatAgent::Claude)),
         }
     }
 
@@ -1780,7 +1887,7 @@ mod tests {
         }
         assert_eq!(f.started(), 1, "a revision alone is no evidence");
         // The agent draws it (collapsed, typed into an empty composer: the same reply)…
-        f.set(|l| l.input = Some("[Pasted text #1 +3 lines]".into()));
+        f.set(|l| l.input = Some("[Pasted text #1]".into()));
         r.kick(T);
         std::thread::sleep(Duration::from_millis(60));
         assert_eq!(f.started(), 1);
@@ -1792,7 +1899,7 @@ mod tests {
 
     #[test]
     fn evidence_is_the_whole_input_never_a_part() {
-        let e = Expect::of(Some("  fix the\nbuild please"), 0);
+        let e = Expect::of(Some("  fix the\nbuild please"), 0, Some(ChatAgent::Claude));
         assert!(e.shown_by("fix the build please", false, false));
         assert!(
             e.shown_by("fix the\n  build please", false, false),
@@ -1801,28 +1908,119 @@ mod tests {
         assert!(!e.shown_by("fix the build ple", true, false), "clipped");
         assert!(!e.shown_by("fix the build please and more", true, false));
         assert!(!e.shown_by("", true, false), "empty");
-        // A collapsed paste only where the composer was empty before the paste.
-        assert!(e.shown_by("[Pasted text #1 +2 lines]", true, false));
-        assert!(!e.shown_by("[Pasted text #1 +2 lines]", false, false));
-        assert!(!e.shown_by("draft [Pasted text #1 +2 lines]", true, false));
+        // A collapsed paste only where the composer was empty before the paste, in the
+        // agent's syntax with the reply's count (one line break; any paste number).
+        assert!(e.shown_by("[Pasted text #1 +1 lines]", true, false));
+        assert!(e.shown_by("[Pasted text #12 +1 lines]", true, false));
+        assert!(!e.shown_by("[Pasted text #1 +1 lines]", false, false));
+        assert!(!e.shown_by("draft [Pasted text #1 +1 lines]", true, false));
+        assert!(
+            !e.shown_by("[Pasted text #1 +2 lines]", true, false),
+            "count"
+        );
+        assert!(!e.shown_by("[Pasted text # +1 lines]", true, false));
+        assert!(
+            !e.shown_by("[Pasted Content 21 chars]", true, false),
+            "Codex's"
+        );
+        let codex = Expect::of(Some("ab\r\ncd"), 0, Some(ChatAgent::Codex));
+        assert!(codex.shown_by("[Pasted Content 6 chars]", true, false));
+        assert!(
+            codex.shown_by("[Pasted Content 5 chars]", true, false),
+            "CRLF as one"
+        );
+        assert!(!codex.shown_by("[Pasted Content 7 chars]", true, false));
+        assert!(!codex.shown_by("[Pasted text #1 +1 lines]", true, false));
+        // No agent known: no chip. A text with a chip's start in it: only itself.
+        assert!(!Expect::of(Some("a\nb"), 0, None).shown_by(
+            "[Pasted text #1 +1 lines]",
+            true,
+            false
+        ));
+        let lookalike = Expect::of(
+            Some("[Pasted text #1 +0 lines] and more"),
+            0,
+            Some(ChatAgent::Claude),
+        );
+        assert!(!lookalike.shown_by("[Pasted text #1 +0 lines]", true, false));
+        assert!(lookalike.shown_by("[Pasted text #1 +0 lines] and more", true, false));
+        // What a cell may lose: combining marks, joiners, variation selectors, modifiers.
+        let u = Expect::of(
+            Some("e\u{301}\u{302} \u{1f468}\u{200d}\u{1f469} \u{2764}\u{fe0f} \u{1f44d}\u{1f3fd}"),
+            0,
+            Some(ChatAgent::Claude),
+        );
+        assert!(u.shown_by("e \u{1f468}\u{1f469} \u{2764} \u{1f44d}", false, false));
+        assert!(u.shown_by(
+            "e\u{301} \u{1f468}\u{200d}\u{1f469} \u{2764}\u{fe0f} \u{1f44d}\u{1f3fd}",
+            false,
+            false
+        ));
+        assert!(!u.shown_by("e \u{1f468}", false, false), "a part");
+        // Sol's second review: a modifier standing alone is drawn, never lost; the composer
+        // showing it bare is not a reply that has it after a base character, nor the other
+        // way round.
+        let alone = Expect::of(Some("tone \u{1f3fd} ok"), 0, Some(ChatAgent::Claude));
+        assert!(alone.shown_by("tone \u{1f3fd} ok", false, false));
+        assert!(
+            !alone.shown_by("tone ok", false, false),
+            "dropped where it stands alone"
+        );
+        assert!(
+            !Expect::of(Some("tone ok"), 0, Some(ChatAgent::Claude)).shown_by(
+                "tone \u{1f3fd} ok",
+                false,
+                false
+            )
+        );
+        // The chip guard uses the same normalisation: a reply with a spaced chip in it gets
+        // no chip, so its partial redraw (the chip alone) is not the reply.
+        let spaced = Expect::of(
+            Some("[ Pasted text #1 +0 lines] and much more"),
+            0,
+            Some(ChatAgent::Claude),
+        );
+        assert!(!spaced.shown_by("[ Pasted text #1 +0 lines]", true, false));
+        assert!(!spaced.shown_by("[Pasted text #1 +0 lines]", true, false));
+        assert!(!spaced.shown_by("[Pasted text #1]", true, false));
+        assert!(spaced.shown_by("[ Pasted text #1 +0 lines] and much more", true, false));
+        // Codex counts the space typed after a final `@` word in its collapsed paste.
+        let long = format!("{} @readme", "x".repeat(1200));
+        let at = Expect::of(Some(&long), 0, Some(ChatAgent::Codex));
+        assert!(
+            at.shown_by("[Pasted Content 1209 chars]", true, false),
+            "with the space"
+        );
+        assert!(!at.shown_by("[Pasted Content 1208 chars]", true, false));
+        // Claude Code shows one line collapsed without a count (recorded, S13 on Linux).
+        let claude = Expect::of(Some(&long), 0, Some(ChatAgent::Claude));
+        assert!(claude.shown_by("[Pasted text #1]", true, false));
+        assert!(claude.shown_by("[Pasted text #3]", true, false));
+        assert!(!claude.shown_by("[Pasted text #1 +0 lines]", true, false));
+        assert!(!claude.shown_by("[Pasted text #]", true, false));
+        assert!(!claude.shown_by("[Pasted text #1 +1 lines]", true, false));
         // A one-character reply that is the prompt mark: an empty composer (the mark
         // removed) never shows it.
-        let mark = Expect::of(Some("\u{203a}"), 0);
+        let mark = Expect::of(Some("\u{203a}"), 0, Some(ChatAgent::Claude));
         assert!(!mark.shown_by("", true, false));
         assert!(mark.shown_by("\u{203a}", true, false));
         // Two replies sharing a long prefix are told apart.
-        let first = Expect::of(Some("please run the whole test suite now"), 0);
+        let first = Expect::of(
+            Some("please run the whole test suite now"),
+            0,
+            Some(ChatAgent::Claude),
+        );
         assert!(!first.shown_by(
             "please run the whole test suite now and report",
             true,
             false
         ));
         // Files: typed into an empty composer, ending with the text.
-        let f = Expect::of(Some("what is this"), 1);
+        let f = Expect::of(Some("what is this"), 1, Some(ChatAgent::Claude));
         assert!(f.shown_by("[Image #1] what is this", true, false));
         assert!(!f.shown_by("[Image #1] what is this", false, false));
         assert!(!f.shown_by("[Image #1]", true, false));
-        assert!(Expect::of(None, 1).shown_by("[Image #1]", true, false));
+        assert!(Expect::of(None, 1, Some(ChatAgent::Claude)).shown_by("[Image #1]", true, false));
         // A paste stopped part way: anything typed into an empty composer.
         assert!(first.shown_by("please run", true, true));
         assert!(!first.shown_by("please run", false, true));
@@ -1836,7 +2034,7 @@ mod tests {
             rev,
             ..l.clone()
         };
-        let e = Expect::of(Some("go"), 0);
+        let e = Expect::of(Some("go"), 0, Some(ChatAgent::Claude));
         // A delivery whose composer was `before` right before its first write.
         let guard = |before: Option<&str>| {
             let at = Arc::new(Attempt::new(

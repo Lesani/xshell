@@ -1,0 +1,12 @@
+{
+  "agent": "claude",
+  "version": "2.1.337",
+  "cols": 60,
+  "rows": 30,
+  "synthetic": false,
+  "source": "recorded 2026-12-08 on Windows 11 build 22631 (xshell-win-test): Claude Code 2.1.337 (native claude.exe, --model haiku --permission-mode default) started by xshelld.exe through ConPTY at 60x30; the Daemon's own PTY output up to the dump, W1 phase-2 run s60 dump 05-notepad-draft: a three-line draft pasted by the test driver under 'ctrl+g to edit in Notepad'",
+  "expect": null,
+  "composer": true,
+  "images": 0,
+  "input": "alpha one\nbeta two\ngamma three"
+}

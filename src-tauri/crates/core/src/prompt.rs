@@ -810,11 +810,14 @@ fn is_composer_head(agent: HookAgent, row: &str) -> bool {
 /// - **Claude Code** 2.1.337: blank, or one of its own recorded right-aligned hints
 ///   (`is_claude_box_hint`), in the right half and ending at most two columns before the
 ///   edge (`claude-2.1.337-composer-*`); a menu's rows start at the left
-///   (`claude-2.1.337-slash-menu`, `-at-popup`).
+///   (`claude-2.1.337-slash-menu`, `-at-popup`). Its longer hints
+///   ([`CLAUDE_BOX_HINTS_FOOTED`]) end the same way but may start in the left half: they
+///   count only with independent evidence of its composer, its own footer below the box
+///   (`footer`).
 ///
 /// The box at the screen's top row leaves no row to tell (a menu may have scrolled off):
 /// not clear.
-fn menu_region_clear(agent: HookAgent, r: &[&str], top: usize) -> bool {
+fn menu_region_clear(agent: HookAgent, r: &[&str], top: usize, footer: bool) -> bool {
     if top == 0 {
         return false;
     }
@@ -829,13 +832,29 @@ fn menu_region_clear(agent: HookAgent, r: &[&str], top: usize) -> bool {
     let lead = above.chars().take_while(|c| *c == ' ').count();
     let text = above.trim();
     let end = lead + text.chars().count();
-    lead * 2 >= width && end <= width && end + 2 >= width && is_claude_box_hint(text)
+    if end > width || end + 2 < width || lead == 0 {
+        return false;
+    }
+    if CLAUDE_BOX_HINTS_FOOTED.contains(&text) {
+        return footer;
+    }
+    lead * 2 >= width && is_claude_box_hint(text)
 }
+
+/// Claude Code 2.1.337's hints right above its input box that may be longer than half a
+/// row (recorded on Windows, #40): after one Esc on a draft, and after a paste in a session
+/// it takes for SSH. Neither establishes a composer: they clear the menu region only with
+/// Claude Code's own footer below the box ([`menu_region_clear`]).
+const CLAUDE_BOX_HINTS_FOOTED: &[&str] = &[
+    "esc again to clear",
+    "no image over SSH · copy the file over, paste its path",
+];
 
 /// Claude Code 2.1.337's own hints right above its input box, as recorded: the reasoning
 /// effort (`◐ medium · /effort`: a one-character gauge, an effort, its command) and the
-/// external editor's (`ctrl+g to edit in nano`: one lowercase word for the editor), and
-/// `ctrl+y to paste deleted text` after a draft was cleared.
+/// external editor's (`ctrl+g to edit in nano`, on Windows `ctrl+g to edit in Notepad`: one
+/// ASCII word for the editor), and `ctrl+y to paste deleted text` after a draft was
+/// cleared. Its longer hints: [`CLAUDE_BOX_HINTS_FOOTED`].
 fn is_claude_box_hint(text: &str) -> bool {
     if text == "ctrl+y to paste deleted text" {
         return true;
@@ -849,12 +868,9 @@ fn is_claude_box_hint(text: &str) -> bool {
                     && !g.chars().all(char::is_alphanumeric)
                     && EFFORTS.contains(&e));
     }
-    text.strip_prefix("ctrl+g to edit in ").is_some_and(|ed| {
-        !ed.is_empty()
-            && ed
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-    })
+    // One ASCII word: `nano`, `vim`, and on Windows `Notepad` (#40).
+    text.strip_prefix("ctrl+g to edit in ")
+        .is_some_and(|ed| !ed.is_empty() && ed.chars().all(|c| c.is_ascii_alphanumeric()))
 }
 
 /// Claude Code draws its `@` menu (files, agents) a frame or more after the text it
@@ -1632,7 +1648,7 @@ fn claude_span(r: &[&str], g: Grid) -> Option<Span> {
     if !is_composer_head(agent, &input[0]) {
         return None;
     }
-    if !menu_region_clear(agent, r, top) {
+    if !menu_region_clear(agent, r, top, own_rows > 0) {
         return None;
     }
     let verified = !boxed && own_rows > 0;
@@ -1697,7 +1713,7 @@ fn codex_span(r: &[&str], g: Grid) -> Option<Span> {
 /// status row may stand alone).
 fn codex_framed_span(r: &[&str], head: usize, g: Grid) -> Option<Span> {
     let top = head - 1;
-    if !menu_region_clear(HookAgent::Codex, r, top) {
+    if !menu_region_clear(HookAgent::Codex, r, top, false) {
         return None;
     }
     let mut bottom = head + 1;
@@ -2275,6 +2291,9 @@ $ ";
             format!("\n{r}\n❯\u{a0}hello\n{r}\n{status}\n  ⏵⏵ auto mode on (shift+tab to cycle)"),
             format!("{effort}\n{r}\n❯\u{a0}hello\n{r}\n  ? for shortcuts"),
             format!("{nano}\n{r}\n❯\u{a0}a\n  b\n{r}\n  ? for shortcuts"),
+            // Recorded on Windows (#40): a paste's hint in a session over SSH, one Esc.
+            format!("{}no image over SSH · copy the file over, paste its path\n{r}\n❯\u{a0}hi\n{r}\n  ⏸ manual mode on", " ".repeat(4)),
+            format!("{}esc again to clear\n{r}\n❯\u{a0}hi\n{r}\n  ⏸ manual mode on", " ".repeat(40)),
             // No menu drawn: a path, a command with its arguments, a mention inside.
             format!("\n{r}\n❯\u{a0}/tmp/readme\n{r}\n  ? for shortcuts"),
             format!("\n{r}\n❯\u{a0}/re view diff\n{r}\n  ? for shortcuts"),
@@ -2326,6 +2345,14 @@ $ ";
             format!("    + readme-notes.txt\n{}ctrl+x to select\n{r}\n❯\u{a0}x\n{r}\n  ? for shortcuts", " ".repeat(44)),
             format!("{}ctrl+x to select\n{r}\n❯\u{a0}x\n{r}\n  ? for shortcuts", " ".repeat(44)),
             format!("{}◐ fast · /effort\n{r}\n❯\u{a0}x\n{r}\n  ? for shortcuts", " ".repeat(44)),
+            // A whole-string hint left-aligned or not ending the row, or another text.
+            format!("no image over SSH · copy the file over, paste its path\n{r}\n❯\u{a0}x\n{r}\n  ? for shortcuts"),
+            format!("{}esc again to clear\n{r}\n❯\u{a0}x\n{r}\n  ? for shortcuts", " ".repeat(20)),
+            format!("{}no image over SSH · copy it\n{r}\n❯\u{a0}x\n{r}\n  ? for shortcuts", " ".repeat(31)),
+            // Sol's second review: either long hint above a composer-shaped frame without
+            // Claude Code's footer is no evidence the menu region is clear.
+            format!("{}no image over SSH · copy the file over, paste its path\n{r}\n❯\u{a0}x\n{r}", " ".repeat(4)),
+            format!("{}esc again to clear\n{r}\n❯\u{a0}x\n{r}", " ".repeat(40)),
             // A list's focus among the input's rows.
             format!("\n{r}\n❯\u{a0}Choose one:\n    1. Yes\n  ❯ 2. No\n{r}\n  ? for shortcuts"),
             format!("\n{r}\n❯\u{a0}Choose one:\n  › 2. No\n{r}\n  ? for shortcuts"),

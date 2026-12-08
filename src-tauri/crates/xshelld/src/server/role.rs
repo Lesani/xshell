@@ -1048,6 +1048,14 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn daemon(dir: &Path) -> Arc<Daemon> {
+        daemon_gated(dir, Box::new(crate::server::reply_gate::UnixGate))
+    }
+
+    /// [`daemon`] with the platform gate of replies `gate`.
+    pub(crate) fn daemon_gated(
+        dir: &Path,
+        gate: Box<dyn crate::server::reply_gate::ReplyGate>,
+    ) -> Arc<Daemon> {
         let paths = crate::paths::resolve(dir, None, None);
         let ownership =
             match crate::server::ring::ownership::StoreOwnershipLease::acquire(&paths.ring_dir)
@@ -1062,7 +1070,7 @@ pub(crate) mod tests {
             cfg: Config::new(dir.into(), paths),
             ctx: Arc::new(HostCtx::with_home(dir, dir)),
             drops: crate::server::drops::Drops::new(std::time::Duration::from_secs(600)),
-            reply_gate: Box::new(crate::server::reply_gate::UnixGate),
+            reply_gate: gate,
             replies: crate::server::replies::Replies::new(crate::server::replies::Bounds {
                 wait: std::time::Duration::from_secs(60),
                 idle: std::time::Duration::from_secs(20),

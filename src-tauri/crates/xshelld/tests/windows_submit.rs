@@ -34,9 +34,11 @@ const STILL_QUEUED: &str = "still queued; cancelled";
 use win::*;
 use xshell_core::agent_status::HookAgent;
 use xshell_core::launch::LaunchSpec;
-use xshell_core::prompt::{composer, composer_images_on, composer_on, extract, ScreenModel};
+use xshell_core::prompt::{
+    composer, composer_images_on, composer_on, composer_text_on, extract, ScreenModel,
+};
 use xshell_protocol::msg::{
-    AgentStatus, ClientMsg, ReplyState, ReplyStatusEntry, ReturnReason, SubmitAccepted,
+    AgentStatus, ClientMsg, ReplyState, ReplyStatusEntry, ReturnReason, ServerMsg, SubmitAccepted,
     SUBMIT_MAX_BYTES, SUBMIT_NEEDS_YOU, SUBMIT_NO_VT_INPUT, SUBMIT_STUCK, SUBMIT_UNCONFIRMED,
     SUBMIT_UNSUPPORTED,
 };
@@ -246,7 +248,12 @@ impl Parse {
 ///   draws the empty composer only once the file `release.echo` exists (and removes it);
 ///   `echo.log` has a line `full` and `empty` for each draw;
 /// - `hold-read`: after its next read the reader waits until the file `release.read`
-///   exists; `latch.log` says `held` and `released`.
+///   exists; `latch.log` says `held` and `released`;
+/// - `echo-paste on|hold|off`: at the end of each paste, draw the fixture last shown with the
+///   pasted text in its composer (`echo.log`: `paste`), as both agents show a paste before
+///   Enter: the echo the Daemon's settle waits for. `hold` latches that echo: `echo.log`
+///   says `paste-held`, and the echo is drawn only once the file `release.paste` exists
+///   (which it removes).
 ///
 /// Readers: `vt` (`ReadFile`), `vtw` (`ReadConsoleW`) and `vtw-records` (`ReadConsoleW`,
 /// but without VT input until `mode vt`) take VT input; `records` reads key events.
@@ -328,8 +335,9 @@ mod console {
     }
 
     fn show(h: H, path: &Path) {
-        out(h, b"\x1b[H\x1b[2J");
-        out(h, &fs::read(path).unwrap());
+        let mut frame = b"\x1b[H\x1b[2J".to_vec();
+        frame.extend_from_slice(&fs::read(path).unwrap());
+        out(h, &frame);
     }
 
     struct Shared {
@@ -344,6 +352,9 @@ mod console {
         /// 0 off, 1 on, 2 hold.
         echo: std::sync::atomic::AtomicU8,
         hold_read: std::sync::atomic::AtomicBool,
+        /// `echo-paste`: each paste's end draws the fixture last shown with the pasted text
+        /// in its composer, as a real agent shows a paste before Enter. 0 off, 1 on, 2 hold.
+        echo_paste: std::sync::atomic::AtomicU8,
     }
 
     /// Wait until `dir/name` exists, then remove it.
@@ -387,16 +398,17 @@ mod console {
         let raw = String::from_utf8(fs::read(&path).unwrap()).unwrap();
         let (full, empty) = (with_input(&raw, submitted), with_input(&raw, ""));
         let (conout, dir) = (sh.conout, sh.dir.clone());
+        // Each frame in one write, as the real agents draw (synchronized output): a reply's
+        // admission never sees the cleared screen between two writes (A1).
+        let frame = |s: &str| format!("\x1b[H\x1b[2J{s}").into_bytes();
         std::thread::spawn(move || {
-            out(conout, b"\x1b[H\x1b[2J");
-            out(conout, full.as_bytes());
+            out(conout, &frame(&full));
             append(&dir, "echo.log", b"full\n");
             std::thread::sleep(Duration::from_millis(300));
             if mode == 2 {
                 released(&dir, "release.echo");
             }
-            out(conout, b"\x1b[H\x1b[2J");
-            out(conout, empty.as_bytes());
+            out(conout, &frame(&empty));
             append(&dir, "echo.log", b"empty\n");
         });
     }
@@ -475,6 +487,7 @@ mod console {
             shown: Mutex::new(None),
             echo: std::sync::atomic::AtomicU8::new(0),
             hold_read: std::sync::atomic::AtomicBool::new(false),
+            echo_paste: std::sync::atomic::AtomicU8::new(0),
         });
         {
             let sh = sh.clone();
@@ -499,6 +512,11 @@ mod console {
             let line = line.trim();
             let (cmd, arg) = line.split_once(' ').unwrap_or((line, ""));
             match cmd {
+                // The agent ends (its console goes with it).
+                "exit" => {
+                    fs::write(dir.join(format!("ack.{n}")), "").unwrap();
+                    std::process::exit(0);
+                }
                 "show" => {
                     show(conout, Path::new(arg));
                     *sh.shown.lock().unwrap() = Some(PathBuf::from(arg));
@@ -512,6 +530,14 @@ mod console {
                     Ordering::SeqCst,
                 ),
                 "hold-read" => sh.hold_read.store(true, Ordering::SeqCst),
+                "echo-paste" => sh.echo_paste.store(
+                    match arg {
+                        "on" => 1,
+                        "hold" => 2,
+                        _ => 0,
+                    },
+                    Ordering::SeqCst,
+                ),
                 "paste" => out(conout, format!("\x1b[?2004{arg}").as_bytes()),
                 "stall" => sh.stall.store(arg.parse().unwrap(), Ordering::SeqCst),
                 "on-end" => *sh.on_end.lock().unwrap() = Some(PathBuf::from(arg)),
@@ -575,6 +601,31 @@ mod console {
     }
 
     fn after_read(sh: &Shared, parse: &mut Parse, ends_before: usize) {
+        let echo_paste = sh.echo_paste.load(Ordering::SeqCst);
+        if parse.ends > ends_before && echo_paste != 0 {
+            let shown = sh.shown.lock().unwrap().clone();
+            if let Some(path) = shown {
+                let raw = String::from_utf8(fs::read(&path).unwrap()).unwrap();
+                let pasted = String::from_utf8_lossy(&parse.draft).into_owned();
+                let frame = format!("\x1b[H\x1b[2J{}", with_input(&raw, &pasted));
+                let (conout, dir) = (sh.conout, sh.dir.clone());
+                let draw = move || {
+                    out(conout, frame.as_bytes());
+                    append(&dir, "echo.log", b"paste\n");
+                };
+                if echo_paste == 2 {
+                    // Latched: drawn later, the reader goes on reading meanwhile.
+                    append(&sh.dir, "echo.log", b"paste-held\n");
+                    let dir = sh.dir.clone();
+                    std::thread::spawn(move || {
+                        released(&dir, "release.paste");
+                        draw();
+                    });
+                } else {
+                    draw();
+                }
+            }
+        }
         if parse.ends > ends_before {
             if let Some(vt) = sh.on_end_mode.lock().unwrap().take() {
                 let m = set_vt(sh.conin, vt);
@@ -854,25 +905,29 @@ impl Probe {
             trace.to_string_lossy().into_owned(),
             pause.to_string_lossy().into_owned(),
         );
+        // The console fake is this test executable: the reader a write needs attached (B2),
+        // unless the test names another (Node, the real Claude Code).
+        let fake_exe = std::env::current_exe()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         let mut all = vec![
             ("XSHELLD_TEST_SUBMIT", "1"),
             ("XSHELLD_TEST_SUBMIT_SETTLE", "off"),
             ("XSHELLD_TEST_SUBMIT_TRACE", ts.as_str()),
             ("XSHELLD_TEST_DRAIN_PAUSE", ps.as_str()),
         ];
+        if !env.iter().any(|(k, _)| *k == "XSHELLD_TEST_READER_IMAGE") {
+            all.push(("XSHELLD_TEST_READER_IMAGE", fake_exe.as_str()));
+        }
         all.extend_from_slice(env);
         let d = Daemon::start_with(&h, &all);
+        // The probes' replies come through the test hook (`XSHELLD_TEST_SUBMIT`), whatever
+        // this build offers: the offer is `windows.rs`'s to check (A5).
         let mut c = Client::connect(&h.pipe);
-        let (hello, _) = c.hello();
-        // The probes' replies come through the test hook, never through an offer.
-        assert!(
-            !hello
-                .capabilities
-                .iter()
-                .any(|c| c.starts_with("term.submit")),
-            "{:?}",
-            hello.capabilities
-        );
+        c.hello();
         Probe {
             h,
             d,
@@ -908,10 +963,16 @@ impl Probe {
 
     /// Open `agent` (direct, as the Desktop does) at `cols` x `rows` and wait for the fake.
     fn open(&mut self, agent: &str, cols: u16, rows: u16) -> Fake {
+        self.open_in(agent, cols, rows, None)
+    }
+
+    /// [`Self::open`], in agent session `session` (a Relaunch resumes it).
+    fn open_in(&mut self, agent: &str, cols: u16, rows: u16, session: Option<String>) -> Fake {
         self.n += 1;
         let dir = self.h.project(&format!("p{}", self.n));
         let spec = LaunchSpec {
             agent: (agent != "claude").then(|| agent.to_string()),
+            session_id: session,
             ..claude_spec(&dir)
         };
         let t = Uuid::new_v4();
@@ -982,7 +1043,7 @@ impl Probe {
 }
 
 /// One reading of the input mode in the Daemon's trace (`mode step=… leader=… raw=… vt=…
-/// procs=… ms=…`, or `… error=… ms=…`).
+/// procs=… reader=… ms=…`, or `… error=… ms=…`).
 #[derive(Debug, Clone)]
 struct Reading {
     step: String,
@@ -990,6 +1051,8 @@ struct Reading {
     raw: Option<u32>,
     vt: Option<bool>,
     procs: Option<u32>,
+    /// The pinned reader's process id when it was attached to the console, else 0 (B2).
+    reader: Option<u32>,
     error: Option<String>,
     ms: u64,
 }
@@ -1009,6 +1072,7 @@ impl Reading {
                 .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok()),
             vt: field("vt").map(|v| v == "1"),
             procs: field("procs").and_then(|v| v.parse().ok()),
+            reader: field("reader").and_then(|v| v.parse().ok()),
             error: head.split_once(" error=").map(|(_, e)| e.to_string()),
             ms: ms.parse().ok()?,
         })
@@ -1193,7 +1257,8 @@ fn node_reader_is_safe() {
             js.display()
         ),
     );
-    let mut p = Probe::with(h, &[]);
+    // The reader here is Node (B2: the executable a write needs attached).
+    let mut p = Probe::with(h, &[("XSHELLD_TEST_READER_IMAGE", "node.exe")]);
     let f = p.open("claude", 100, 30);
     p.c.settle(f.t, ms(1500));
     let visible = shows_mode(p.c.output(f.t), 'h');
@@ -1281,31 +1346,33 @@ fn bracketed_paste_off_propagates() {
     assert!(f.input().is_empty(), "{}", esc(&f.input()));
 }
 
-/// P2: a VT reader (the W console API) reads the reply byte for byte, Enter in a read of
-/// its own after the paste, and submits it once.
+/// P2 (#65, criterion A7): a VT reader (the W console API) reads the reply byte for byte
+/// and submits it once, with the Daemon settling as for a real agent: Enter goes only after
+/// the composer shows the whole paste (the fake draws it, `echo-paste on`). Whether Enter
+/// had a read of its own is a FACT only: ConPTY does not guarantee it (F17).
 #[test]
 fn reply_reaches_vt_reader_verbatim_and_once() {
-    let mut p = Probe::new("vtw", &[]);
+    let mut p = Probe::new("vtw", &[("XSHELLD_TEST_SUBMIT_SETTLE", "on")]);
     let f = p.ready("claude");
+    f.run("echo-paste on");
     let text = "first line\nsecond é 🚀\ttab";
     let r = p.submit(&f, text);
     let want = typed(text);
     let input = f.wait_input(want.len());
     let starts = f.read_starts();
+    let own = starts.contains(&(want.len() - 1));
     fact(
         "P2",
         &format!(
-            "reader=vtw reply={r:?} input={} reads={starts:?} submits={:?}",
+            "reader=vtw settle=on reply={r:?} input={} reads={starts:?} enterOwnRead={own} submits={:?}",
             esc(&input),
             f.submits()
         ),
     );
     assert_eq!(r, Ok(Value::Null));
     assert_eq!(esc(&input), esc(&want));
-    assert!(
-        starts.contains(&(want.len() - 1)),
-        "Enter shares a read with the paste: {starts:?}"
-    );
+    // Enter came after the composer showed the paste: the fake drew it before the submit.
+    assert_eq!(f.file("echo.log"), b"paste\n");
     assert_eq!(f.submits(), [text]);
 }
 
@@ -1380,18 +1447,19 @@ fn max_length_reply_arrives_whole() {
 
 // ── The reply rules through ConPTY ────────────────────────────────────────
 
-/// No reply while the agent's screen is not its composer (a model picker), though it takes
-/// bracketed paste.
+/// No reply typed while the agent's screen is not its composer (a model picker), though it
+/// takes bracketed paste: Claude Code's reply is admitted by its launch and waits (B3; taken
+/// back here after 5 s), Codex's is refused at admission (A6). Nothing typed either way.
 #[test]
 fn refused_without_composer() {
     let mut p = Probe::new("vt", &[]);
-    for (agent, name) in [
-        ("claude", "claude-model-picker"),
-        ("codex", "codex-model-picker"),
+    for (agent, name, want) in [
+        ("claude", "claude-model-picker", STILL_QUEUED),
+        ("codex", "codex-model-picker", SUBMIT_NO_VT_INPUT),
     ] {
         let f = p.open(agent, 100, 30);
         p.show(&f, name, Some('h'));
-        assert_eq!(p.submit(&f, "hi"), Err(STILL_QUEUED.into()), "{name}");
+        assert_eq!(p.submit(&f, "hi"), Err(want.into()), "{name}");
         std::thread::sleep(ms(300));
         assert!(f.input().is_empty(), "{name}: {}", esc(&f.input()));
     }
@@ -1401,16 +1469,339 @@ fn refused_without_composer() {
 #[test]
 fn refused_while_prompt_shows() {
     let mut p = Probe::new("vt", &[]);
-    for (agent, name) in [
-        ("claude", "claude-bash-100x30"),
-        ("codex", "codex-exec-100x30"),
+    for (agent, name, want) in [
+        ("claude", "claude-bash-100x30", SUBMIT_NEEDS_YOU),
+        // Codex on Windows is refused before its screen counts (A6).
+        ("codex", "codex-exec-100x30", SUBMIT_NO_VT_INPUT),
     ] {
         let f = p.open(agent, 100, 30);
         p.show(&f, name, Some('h'));
-        assert_eq!(p.submit(&f, "hi"), Err(SUBMIT_NEEDS_YOU.into()), "{name}");
+        assert_eq!(p.submit(&f, "hi"), Err(want.into()), "{name}");
         std::thread::sleep(ms(300));
         assert!(f.input().is_empty(), "{name}: {}", esc(&f.input()));
     }
+}
+
+/// A1: Claude Code ends while a reply waits for it (held behind a draft): the reply is
+/// returned (`ended`) and nothing is typed.
+#[test]
+fn reply_waiting_when_the_agent_exits_is_returned_untyped() {
+    let mut p = Probe::new("vtw", &[]);
+    let f = p.open("claude", 100, 30);
+    p.show(&f, "claude-composer-draft", Some('h'));
+    let mut r = send_reply(
+        &mut p.c,
+        ClientMsg::TermSubmit {
+            reply: Uuid::new_v4(),
+            handled_completion_id: None,
+            terminal: f.t,
+            text: "while it ends".into(),
+            files: vec![],
+        },
+    );
+    // Admitted (Claude Code's composer shows) and waiting (not empty).
+    assert_eq!(try_outcome(&mut p.c, &mut r, ms(500)), None);
+    assert_eq!(r.admitted, Some(Ok(ReplyState::Queued)));
+    f.run("exit");
+    let out = try_outcome(&mut p.c, &mut r, Duration::from_secs(10));
+    assert_eq!(out, Some(Err("terminal has exited".to_string())));
+    assert!(f.input().is_empty(), "{}", esc(&f.input()));
+}
+
+/// Writes the Daemon traced (`nowait …`): every write a reply made.
+fn writes(p: &Probe) -> usize {
+    p.trace().iter().filter(|l| l.starts_with("nowait")).count()
+}
+
+/// A Daemon with the console fake as `claude`, run by `cmd.exe` under a script that stays
+/// (`ping`, its output nowhere) after the fake ended: a wrapper shell that outlives Claude
+/// Code and keeps its console, its last frame and its input mode.
+fn wrapper_probe() -> Probe {
+    let h = TestHome::new();
+    let exe = std::env::current_exe().unwrap();
+    h.script(
+        "claude",
+        &format!(
+            "set XSHELLD_WIN_FAKE=vtw\n\"{}\" --exact helper_console_agent --nocapture --test-threads=1 >NUL 2>&1\nping -n 120 127.0.0.1 >NUL",
+            exe.display()
+        ),
+    );
+    Probe::with(h, &[])
+}
+
+/// B2: the wrapper shell outlives Claude Code, with Claude Code's last frame (its empty
+/// composer, bracketed paste on) still on the screen and the console's mode unchanged: the
+/// reply is admitted (by the launch) but nothing is written, because no Claude Code process
+/// is attached to the console any more; it is returned `no-vt-input`.
+#[test]
+fn a_wrapper_shell_that_outlives_claude_gets_nothing() {
+    let mut p = wrapper_probe();
+    let f = p.ready("claude");
+    // The agent takes a reply (its composer shows it, then empty): the next may follow.
+    f.run("echo on");
+    // Alive: a reading counts the reader.
+    assert_eq!(p.submit(&f, "while it lives"), Ok(Value::Null));
+    assert!(
+        p.readings().iter().all(|r| r.reader.is_some_and(|n| n > 0)),
+        "{:?}",
+        p.readings()
+    );
+    f.wait_submits(1);
+    std::thread::sleep(ms(500));
+    let (input, n) = (f.input(), writes(&p));
+    let readings = p.readings().len();
+    f.run("exit");
+    std::thread::sleep(ms(1000));
+    let r = p.submit(&f, "after it ended");
+    let after: Vec<Reading> = p.readings().into_iter().skip(readings).collect();
+    fact(
+        "B2",
+        &format!(
+            "reply={r:?} readings={:?}",
+            after
+                .iter()
+                .map(|r| format!(
+                    "{}:{:?}:procs={:?}:reader={:?}",
+                    r.step, r.vt, r.procs, r.reader
+                ))
+                .collect::<Vec<_>>()
+        ),
+    );
+    assert_eq!(r, Err(SUBMIT_NO_VT_INPUT.into()));
+    assert!(
+        !after.is_empty() && after.iter().all(|r| r.reader == Some(0)),
+        "{after:?}"
+    );
+    assert_eq!(writes(&p), n, "nothing written");
+    assert_eq!(f.input(), input);
+}
+
+/// B2 (Sol's second review): the reader is pinned to the process the Terminal started (its
+/// child, or its `cmd.exe`'s). A process of the reader's image further down (here started
+/// by a nested `cmd.exe`, as one Claude Code started would be) is attached to the console
+/// with its composer on the screen, but it is not the pinned reader: nothing is written.
+#[test]
+fn a_reader_the_terminal_did_not_start_gets_nothing() {
+    let h = TestHome::new();
+    let exe = std::env::current_exe().unwrap();
+    h.script(
+        "claude",
+        &format!(
+            "set XSHELLD_WIN_FAKE=vtw\ncmd /d /c \"\"{}\" --exact helper_console_agent --nocapture --test-threads=1 >NUL 2>&1\"",
+            exe.display()
+        ),
+    );
+    let mut p = Probe::with(h, &[]);
+    let f = p.ready("claude");
+    let r = p.submit(&f, "not for a grandchild");
+    let readings = p.readings();
+    fact("B2", &format!("nested reply={r:?} readings={readings:?}"));
+    assert_eq!(r, Err(SUBMIT_NO_VT_INPUT.into()));
+    assert!(
+        !readings.is_empty() && readings.iter().all(|r| r.reader == Some(0)),
+        "{readings:?}"
+    );
+    assert_eq!(writes(&p), 0, "nothing written");
+    assert!(f.input().is_empty() || !String::from_utf8_lossy(&f.input()).contains("grandchild"));
+}
+
+/// B2: Claude Code's Agent Status is `Ended` (its session-end hook) while its process and
+/// screen are still there: a reply is refused, nothing written.
+#[test]
+fn a_reply_after_claude_ended_is_refused() {
+    let mut p = Probe::new("vtw", &[]);
+    let f = p.ready("claude");
+    let id = String::from_utf8(f.file("terminal.id")).unwrap();
+    let run: u64 = id.trim().rsplit_once('.').unwrap().1.parse().unwrap();
+    p.c.request(&ClientMsg::TermEvent {
+        terminal: f.t,
+        run,
+        status: AgentStatus::Ended,
+        session_id: None,
+        session_reason: None,
+        session_incarnation: None,
+        session_seq: None,
+        link_only: false,
+        session_cwd: None,
+    })
+    .unwrap();
+    p.c.terminals_where(|l| {
+        l.iter()
+            .any(|i| i.terminal == f.t && i.agent_status == Some(AgentStatus::Ended))
+    });
+    let n = writes(&p);
+    let r = p.submit(&f, "after the end");
+    assert!(r.is_err(), "{r:?}");
+    std::thread::sleep(ms(300));
+    assert_eq!(writes(&p), n, "nothing written");
+    assert!(f.input().is_empty(), "{}", esc(&f.input()));
+}
+
+/// B2: a reply waiting behind a draft through a Relaunch is typed once, into the new run's
+/// Claude Code, once its composer shows empty; never into the old one.
+#[test]
+fn a_queued_reply_crosses_a_relaunch_into_the_new_claude() {
+    let mut p = Probe::new("vtw", &[]);
+    // A session, so the Relaunch has one to resume (the fake ignores its arguments).
+    let f = p.open_in("claude", 100, 30, Some(Uuid::new_v4().to_string()));
+    p.show(&f, "claude-composer-draft", Some('h'));
+    let text = "after the relaunch";
+    let mut r = send_reply(
+        &mut p.c,
+        ClientMsg::TermSubmit {
+            reply: Uuid::new_v4(),
+            handled_completion_id: None,
+            terminal: f.t,
+            text: text.into(),
+            files: vec![],
+        },
+    );
+    assert_eq!(try_outcome(&mut p.c, &mut r, ms(800)), None);
+    // The new fake starts its controls afresh in the same directory.
+    for e in fs::read_dir(&f.dir).unwrap().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name == "started" || name.starts_with("ctl.") || name.starts_with("ack.") {
+            fs::remove_file(e.path()).unwrap();
+        }
+    }
+    // A changed setting: a Relaunch to the same settings is a no-op.
+    let relaunched = p.c.request(&ClientMsg::TermRelaunch {
+        terminal: f.t,
+        skip_permissions: Some(true),
+        startup_parameters: None,
+    });
+    let started = wait_until(T, || f.dir.join("started").exists());
+    if !started {
+        let files: Vec<String> = fs::read_dir(&f.dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        let out = p.c.output(f.t).to_vec();
+        panic!(
+            "not relaunched: {relaunched:?} files={files:?} output tail={:?}",
+            String::from_utf8_lossy(&out[out.len().saturating_sub(600)..]),
+        );
+    }
+    // Not typed into the old run, nor into the new one before its composer shows.
+    std::thread::sleep(ms(1000));
+    assert_eq!(try_outcome(&mut p.c, &mut r, ms(0)), None);
+    assert!(f.input().is_empty(), "{}", esc(&f.input()));
+    wait_until(Duration::from_secs(10), || f.size() == "100 30");
+    p.c.settle(f.t, ms(500));
+    p.show(&f, "claude-composer-idle", Some('h'));
+    let out = try_outcome(&mut p.c, &mut r, Duration::from_secs(10));
+    assert_eq!(out, Some(Ok(Value::Null)));
+    let want = typed(text);
+    assert_eq!(esc(&f.wait_input(want.len())), esc(&want));
+    assert_eq!(f.submits(), [text]);
+}
+
+/// B3: a Claude Code reply is admitted by its launch and waits while the screen shows no
+/// empty composer: its command menu, its file menu, a dialog (the model picker), or a
+/// screen nothing recognises (a notice, a trust dialog). Held well beyond 500 ms, nothing
+/// is written; once the empty composer comes back the reply is typed exactly once.
+#[test]
+fn blocking_screens_hold_a_reply_then_it_goes_once() {
+    let mut p = Probe::new("vtw", &[]);
+    let unknown = p.h.dir.path().join("unknown.raw");
+    fs::write(
+        &unknown,
+        "\x1b[H\x1b[2J\x1b[1mDo you trust the files in this folder?\x1b[0m\r\n\r\n  1. Yes, proceed\r\n  2. No, exit\r\n",
+    )
+    .unwrap();
+    let screens = [
+        fixture("claude-2.1.337-slash-menu"),
+        fixture("claude-2.1.337-at-popup"),
+        fixture("claude-2.1.337-model-picker"),
+        unknown.clone(),
+    ];
+    for (i, screen) in screens.iter().enumerate() {
+        let f = p.open("claude", 100, 30);
+        f.run(&format!("show {}", screen.display()));
+        f.run("paste h");
+        p.c.settle(f.t, ms(700));
+        let n = writes(&p);
+        // The console's own answers to the screen's queries (`ESC [?1;0c`) come as input.
+        let base = f.input();
+        let text = format!("held reply {i}");
+        let mut r = send_reply(
+            &mut p.c,
+            ClientMsg::TermSubmit {
+                reply: Uuid::new_v4(),
+                handled_completion_id: None,
+                terminal: f.t,
+                text: text.clone(),
+                files: vec![],
+            },
+        );
+        assert_eq!(try_outcome(&mut p.c, &mut r, ms(1500)), None, "{screen:?}");
+        assert_eq!(r.admitted, Some(Ok(ReplyState::Queued)), "{screen:?}");
+        assert_eq!(writes(&p), n, "{screen:?}: written while blocked");
+        assert_eq!(esc(&f.input()), esc(&base), "{screen:?}");
+        p.show(&f, "claude-composer-idle", Some('h'));
+        let out = try_outcome(&mut p.c, &mut r, Duration::from_secs(10));
+        assert_eq!(out, Some(Ok(Value::Null)), "{screen:?}");
+        let want = [base.as_slice(), &typed(&text)].concat();
+        assert_eq!(esc(&f.wait_input(want.len())), esc(&want), "{screen:?}");
+        // One submit: the reply (after the fake's reading of the console's answers).
+        let submits = f.submits();
+        assert_eq!(submits.len(), 1, "{screen:?}: {submits:?}");
+        assert!(submits[0].ends_with(&text), "{screen:?}: {submits:?}");
+    }
+}
+
+/// B3: a reply held by a menu is cancelled (nothing typed, also once the composer is back),
+/// and one held by a menu when a Permission Prompt comes is returned `needs-you`, nothing
+/// typed. A reply sent while the prompt shows is refused `needs-you`, as on Linux.
+#[test]
+fn a_held_reply_is_cancelled_or_returned_by_a_prompt() {
+    let mut p = Probe::new("vtw", &[]);
+    // Cancelled. (The console's answers to the screen's queries come as input: `base`.)
+    let f = p.open("claude", 100, 30);
+    p.show(&f, "claude-2.1.337-slash-menu", Some('h'));
+    let base = f.input();
+    let r = send_reply(
+        &mut p.c,
+        ClientMsg::TermSubmit {
+            reply: Uuid::new_v4(),
+            handled_completion_id: None,
+            terminal: f.t,
+            text: "cancel me".into(),
+            files: vec![],
+        },
+    );
+    std::thread::sleep(ms(800));
+    assert_eq!(
+        outcome_or_cancel(&mut p.c, r, ms(0)),
+        Err(STILL_QUEUED.into())
+    );
+    p.show(&f, "claude-composer-idle", Some('h'));
+    std::thread::sleep(ms(1000));
+    assert_eq!(esc(&f.input()), esc(&base));
+    // Held, then a prompt: returned needs-you.
+    let f = p.open("claude", 100, 30);
+    p.show(&f, "claude-2.1.337-slash-menu", Some('h'));
+    let base = f.input();
+    let mut r = send_reply(
+        &mut p.c,
+        ClientMsg::TermSubmit {
+            reply: Uuid::new_v4(),
+            handled_completion_id: None,
+            terminal: f.t,
+            text: "held for a prompt".into(),
+            files: vec![],
+        },
+    );
+    assert_eq!(try_outcome(&mut p.c, &mut r, ms(800)), None);
+    p.show(&f, "claude-bash-100x30", Some('h'));
+    let out = try_outcome(&mut p.c, &mut r, Duration::from_secs(10));
+    assert_eq!(out, Some(Err(SUBMIT_NEEDS_YOU.into())));
+    // Sent while the prompt shows: refused.
+    assert_eq!(p.submit(&f, "while asked"), Err(SUBMIT_NEEDS_YOU.into()));
+    p.show(&f, "claude-composer-idle", Some('h'));
+    std::thread::sleep(ms(1000));
+    assert_eq!(esc(&f.input()), esc(&base));
 }
 
 /// No reply while the agent's hook says it needs you.
@@ -1800,7 +2191,8 @@ fn vt_reader_is_allowed() {
 #[test]
 fn records_reader_is_refused_before_anything_is_typed() {
     let mut p = Probe::new("records", &[]);
-    let f = p.ready("codex");
+    // A Claude Code Terminal whose reader reads key events: the reading refuses it.
+    let f = p.ready("claude");
     // The console's own records before the reply (its window resized at the start).
     let events = f.file("events.jsonl");
     assert_eq!(p.submit(&f, "two\nlines"), Err(SUBMIT_NO_VT_INPUT.into()));
@@ -2079,7 +2471,7 @@ fn console_mode_cli_never_writes_input() {
     for _ in 0..20 {
         let (code, out, took) = console_mode_cli(f.pid);
         assert_eq!(code, 0, "{out:?}");
-        assert!(out.starts_with("xshelld-console-mode 1 mode=0x"), "{out:?}");
+        assert!(out.starts_with("xshelld-console-mode 3 mode=0x"), "{out:?}");
         times.push(took.as_millis() as u64);
         lines.push(out.trim().to_string());
     }
@@ -2109,7 +2501,7 @@ fn console_mode_cli_never_writes_input() {
         ),
     );
     for l in &lines {
-        let m = u32::from_str_radix(&l["xshelld-console-mode 1 mode=0x".len()..][..8], 16).unwrap();
+        let m = u32::from_str_radix(&l["xshelld-console-mode 3 mode=0x".len()..][..8], 16).unwrap();
         assert_eq!(m & 0x0200, 0, "{l}");
     }
     assert!(
@@ -2126,10 +2518,10 @@ fn console_mode_cli_never_writes_input() {
     // ERROR_INVALID_PARAMETER for a process that does not exist and ERROR_INVALID_HANDLE
     // for one without a console.
     assert_eq!(gone.0, 1, "{gone:?}");
-    assert_eq!(gone.1, "xshelld-console-mode 1 error=attach:87\n");
+    assert_eq!(gone.1, "xshelld-console-mode 3 error=attach:87\n");
     assert!(gone.2 < Duration::from_secs(1), "{gone:?}");
     assert_eq!(none.0, 1, "{none:?}");
-    assert_eq!(none.1, "xshelld-console-mode 1 error=attach:6\n");
+    assert_eq!(none.1, "xshelld-console-mode 3 error=attach:6\n");
     assert!(max < 1000, "the helper took {max} ms");
 }
 
@@ -2387,9 +2779,10 @@ fn reply_gives_up_under_output_backpressure_and_input_recovers() {
 
 /// B2 with the gate, as a Windows Host runs it: the reading the stall makes stale cannot be
 /// taken again while conhost is stalled (the helper does not answer), so the reply stops
-/// there, within the helper's timeout, with the pipe still empty: its paste is completed (the
-/// end marker reaches the agent once the output drains), and the next reply is refused by
-/// that failed reading, not as stuck.
+/// there, within the helper's timeout, with the pipe still empty. Its paste is left open
+/// (fine-windows-replies B1): the completion's own reading cannot verify the reader either,
+/// so nothing more is written, not even the end marker, and the next reply waits until the
+/// composer reads empty again (taken back here), not refused as stuck.
 #[test]
 fn gated_reply_stops_under_output_backpressure_and_completes_its_paste() {
     if in_child(
@@ -2505,17 +2898,17 @@ fn stopped_mid_paste(gate: bool) {
     assert_eq!(key, b"k");
     if gate {
         // Measured on 20348 and 26100: the helper does not answer while conhost is stalled,
-        // so the reading before the next piece fails at its timeout; nothing more of the
-        // text, the end marker at once.
-        assert_eq!(next, Err(SUBMIT_NO_VT_INPUT.into()));
+        // so the reading before the next piece fails at its timeout, and so does the
+        // completion's: nothing more of the text, no end marker (B1); replies wait.
+        assert_eq!(next, Err(STILL_QUEUED.into()));
         let last = p.readings().last().cloned().unwrap();
         assert_eq!(
             last.error.as_deref(),
             Some("the console-mode helper did not answer in time"),
             "{last:?}"
         );
-        assert!(took < Duration::from_secs(5), "{took:?}");
-        assert_eq!(esc(typed_before), esc(&[&paste[..at], END].concat()));
+        assert!(took < Duration::from_secs(8), "{took:?}");
+        assert_eq!(esc(typed_before), esc(&paste[..at]));
     } else {
         // A prefix of the paste (at least to the boundary, never its end marker).
         assert_eq!(next, Err(SUBMIT_STUCK.into()));
@@ -2903,7 +3296,7 @@ fn hitl_real_agent_probe() {
         .unwrap_or_else(|| std::env::temp_dir().join(format!("xshell-hitl-{}", Uuid::new_v4())));
     fs::create_dir_all(&out).unwrap();
     let h = TestHome::new();
-    let mut p = Probe::with(h, &[]);
+    let mut p = Probe::with(h, &[("XSHELLD_TEST_READER_IMAGE", "claude.exe")]);
     let dir = std::env::current_dir().unwrap();
     let spec = LaunchSpec {
         agent: (agent != "claude").then(|| agent.clone()),
@@ -2964,4 +3357,1160 @@ fn hitl_real_agent_probe() {
     println!("HITL dumps in {}", out.display());
     println!("{}", serde_json::to_string_pretty(&report).unwrap());
     p.c.close(t);
+}
+
+// ── W1 (Lesani/xshell#40, #65): real agents and load, env-gated ──────────
+//
+// None of these runs in the normal native suite: the helper returns at once without its
+// variable, and the rest are `#[ignore]` and also return without theirs. They measure what
+// the reply gate and the settle assume, on the agents themselves:
+// - `helper_mode_watch`: the input mode of a Terminal's console, sampled about every
+//   millisecond for its whole run (H4: does an agent change it while its composer is up);
+// - `real_agent_driver`: a Daemon that takes replies (the test hook), driven by a script
+//   against a real Claude Code or Codex, logging every change of what the Daemon reads on
+//   the screen, the replies' states and the input mode, with time stamps on one clock;
+// - `enter_own_read_under_load`: #65, replies to the console fake under CPU load, where
+//   each one's Enter must arrive in a read of its own.
+
+/// Not a test unless `XSHELLD_WIN_MODEWATCH=<pid>` (and `XSHELLD_WIN_MODEWATCH_OUT=<file>`):
+/// then it attaches to the console `<pid>` runs on and logs that console's input mode to the
+/// file: `<unix ms> start mode=0x…`, a line on each change, `alive` every 5 s, and `gone`
+/// when the console is. It only reads (`GetConsoleMode`); it stops when `<file>.stop`
+/// exists.
+#[test]
+fn helper_mode_watch() {
+    let Ok(pid) = std::env::var("XSHELLD_WIN_MODEWATCH") else {
+        return;
+    };
+    let out = PathBuf::from(std::env::var_os("XSHELLD_WIN_MODEWATCH_OUT").unwrap());
+    modewatch::run(pid.parse().unwrap(), &out);
+}
+
+mod modewatch {
+    use std::fs;
+    use std::io::Write;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::{GetLastError, GENERIC_READ, HANDLE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Console::*;
+
+    unsafe extern "system" fn ignore(_: u32) -> windows_sys::core::BOOL {
+        1
+    }
+
+    pub fn now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    }
+
+    fn log(out: &Path, line: &str) {
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(out) {
+            let _ = writeln!(f, "{} {line}", now_ms());
+        }
+    }
+
+    pub fn run(pid: u32, out: &Path) -> ! {
+        unsafe { FreeConsole() };
+        if unsafe { AttachConsole(pid) } == 0 {
+            log(out, &format!("error attach {}", unsafe { GetLastError() }));
+            std::process::exit(1);
+        }
+        unsafe { SetConsoleCtrlHandler(Some(ignore), 1) };
+        let name: Vec<u16> = "CONIN$".encode_utf16().chain([0]).collect();
+        let h = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if h.is_null() || h as isize == -1 {
+            log(out, &format!("error conin {}", unsafe { GetLastError() }));
+            std::process::exit(1);
+        }
+        let stop = out.with_extension("stop");
+        let mode = |h: HANDLE| {
+            let mut m = 0u32;
+            (unsafe { GetConsoleMode(h, &mut m) } != 0).then_some(m)
+        };
+        let Some(mut last) = mode(h) else {
+            log(out, &format!("error mode {}", unsafe { GetLastError() }));
+            std::process::exit(1);
+        };
+        log(
+            out,
+            &format!("start mode=0x{last:08x} vt={}", last & 0x200 != 0),
+        );
+        let (mut samples, mut alive) = (0u64, Instant::now());
+        loop {
+            std::thread::sleep(Duration::from_micros(500));
+            samples += 1;
+            let Some(m) = mode(h) else {
+                log(out, &format!("gone samples={samples}"));
+                std::process::exit(0);
+            };
+            if m != last {
+                log(
+                    out,
+                    &format!(
+                        "mode=0x{m:08x} vt={} prev=0x{last:08x} samples={samples}",
+                        m & 0x200 != 0
+                    ),
+                );
+                last = m;
+            }
+            if alive.elapsed() >= Duration::from_secs(5) {
+                alive = Instant::now();
+                log(out, &format!("alive mode=0x{last:08x} samples={samples}"));
+                if stop.exists() {
+                    std::process::exit(0);
+                }
+            }
+        }
+    }
+}
+
+/// CPU load: `n` threads spinning until dropped.
+struct Load {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    threads: Vec<std::thread::JoinHandle<u64>>,
+}
+
+impl Load {
+    fn start(n: usize) -> Load {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let threads = (0..n)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let mut x = 0u64;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        for i in 0..100_000u64 {
+                            x = std::hint::black_box(
+                                x.wrapping_mul(6364136223846793005).wrapping_add(i),
+                            );
+                        }
+                    }
+                    x
+                })
+            })
+            .collect();
+        Load { stop, threads }
+    }
+}
+
+impl Drop for Load {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+/// #65 (P5 as amended, A7, B6): 30 replies (`XSHELL_LOAD_REPLIES` to change it; a two-line
+/// text each) to the console fake (a `ReadConsoleW` VT reader) while 3 threads
+/// (`XSHELL_LOAD_THREADS`) spin, the Daemon settling as for real agents. The fake latches
+/// its echo of each paste (`echo-paste hold`): while it is held no Enter may arrive (the
+/// Daemon presses Enter only on the composer's evidence of the whole paste, A3); then it is
+/// released. Every third reply, the readings at Enter are made stale first (a helper slower
+/// than `mode_fresh` while the file `slow` exists, B6/A8): Enter waits for a fresh one. The
+/// next reply goes only after the submit's echo (`echo on`). Every reply must be sent,
+/// exactly once, and the console must read exactly the expected bytes. FACT `L65` per
+/// reply: whether Enter had a read of its own (not guaranteed by ConPTY, F17), the reads,
+/// the outcome; then a summary. Part of every native Windows run.
+#[test]
+fn replies_exact_once_under_load() {
+    let n = std::env::var("XSHELL_LOAD_REPLIES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(30);
+    let threads = std::env::var("XSHELL_LOAD_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3);
+    let settle = true;
+    let h = TestHome::new();
+    let slow = h.dir.path().join("slow");
+    let sim = format!("slow-while:{}:300", slow.display());
+    let exe = std::env::current_exe().unwrap();
+    for agent in ["claude", "codex"] {
+        h.script(
+            agent,
+            &format!(
+                "set XSHELLD_WIN_FAKE=vtw\n\"{}\" --exact helper_console_agent --nocapture --test-threads=1 >NUL 2>&1",
+                exe.display()
+            ),
+        );
+    }
+    let mut p = Probe::with(
+        h,
+        &[
+            ("XSHELLD_TEST_SUBMIT_SETTLE", "on"),
+            ("XSHELLD_TEST_CONSOLE_MODE", &sim),
+        ],
+    );
+    let f = p.ready("claude");
+    f.run("echo on");
+    f.run("echo-paste hold");
+    let start = f.input().len();
+    let mut want_bytes = Vec::new();
+    let load = Load::start(threads);
+    let (mut shared, mut failed, mut ms_all) = (0, 0, Vec::new());
+    let (mut early_enters, mut stale_enters) = (0, 0);
+    let mut want_submits = Vec::new();
+    let held = |f: &Fake| {
+        String::from_utf8(f.file("echo.log"))
+            .unwrap()
+            .lines()
+            .filter(|l| *l == "paste-held")
+            .count()
+    };
+    let stale_enter = |p: &Probe| p.trace().iter().filter(|l| *l == "stale Enter").count();
+    for i in 0..n {
+        let before = f.input().len();
+        let submits_before = f.submits().len();
+        let text = format!("load {i:02}\nsecond é line");
+        let t0 = Instant::now();
+        let r = send_reply(
+            &mut p.c,
+            ClientMsg::TermSubmit {
+                reply: Uuid::new_v4(),
+                handled_completion_id: None,
+                terminal: f.t,
+                text: text.clone(),
+                files: vec![],
+            },
+        );
+        // The whole paste read, its echo latched: no Enter while it is held (past the
+        // Daemon's pause before Enter).
+        assert!(wait_until(T, || held(&f) > i), "{i}: the paste never came");
+        std::thread::sleep(ms(250));
+        let early = f.submits().len() > submits_before || f.input()[before..].contains(&b'\r');
+        if early {
+            early_enters += 1;
+        }
+        let staled = i % 3 == 2;
+        let stale_before = stale_enter(&p);
+        if staled {
+            fs::write(&slow, "").unwrap();
+        }
+        fs::write(f.dir.join("release.paste"), b"").unwrap();
+        if staled {
+            // Enter's readings are stale until the file goes.
+            let seen = wait_until(Duration::from_secs(5), || stale_enter(&p) > stale_before);
+            fs::remove_file(&slow).unwrap();
+            if seen {
+                stale_enters += 1;
+            }
+        }
+        let r = outcome_or_cancel(&mut p.c, r, Duration::from_secs(10));
+        let took = t0.elapsed().as_millis() as u64;
+        let want = typed(&text);
+        want_bytes.extend_from_slice(&want);
+        wait_until(T, || f.input().len() >= before + want.len());
+        let input = f.input();
+        let starts = f.read_starts();
+        let enter_at = before + want.len() - 1;
+        let own = starts.contains(&enter_at) && input.get(enter_at) == Some(&b'\r');
+        let mine: Vec<usize> = starts
+            .iter()
+            .filter(|&&s| s >= before)
+            .map(|s| s - before)
+            .collect();
+        if r.is_ok() {
+            want_submits.push(text.clone());
+            ms_all.push(took);
+        } else {
+            failed += 1;
+        }
+        if !own && r.is_ok() {
+            shared += 1;
+        }
+        fact(
+            "L65",
+            &format!(
+                "i={i} settle={settle} threads={threads} reply={r:?} ms={took} earlyEnter={early} staleAtEnter={staled} enterOwnRead={own} reads={mine:?} len={}",
+                want.len()
+            ),
+        );
+        // The echo's empty composer comes 300 ms after the submit.
+        std::thread::sleep(ms(400));
+    }
+    drop(load);
+    let submits = f.wait_submits(want_submits.len());
+    let (p50, max) = spread(ms_all);
+    fact(
+        "L65",
+        &format!(
+            "summary n={n} settle={settle} threads={threads} sent={} failed={failed} earlyEnters={early_enters} staleAtEnter={stale_enters}/{} enterShared={shared} submits={} exact={} p50Ms={p50} maxMs={max}",
+            n - failed,
+            n / 3,
+            submits.len(),
+            submits == want_submits
+        ),
+    );
+    assert_eq!(early_enters, 0, "no Enter before the paste's echo");
+    assert_eq!(stale_enters, n / 3, "stale readings at Enter were injected");
+    assert_eq!(failed, 0, "every reply is sent");
+    assert_eq!(submits, want_submits);
+    assert_eq!(esc(&f.input()[start..]), esc(&want_bytes));
+}
+
+/// A8: a reading of the input mode that is stale by the time of the write (a helper slower
+/// than `mode_fresh`, simulated while a file exists) allows no write: the reply is not
+/// typed while the readings are stale, the readings are taken again, and once they are
+/// fresh the reply goes through once, byte for byte.
+#[test]
+fn stale_readings_then_fresh_deliver_once() {
+    let h = TestHome::new();
+    let slow = h.dir.path().join("slow");
+    fs::write(&slow, "").unwrap();
+    let sim = format!("slow-while:{}:300", slow.display());
+    let exe = std::env::current_exe().unwrap();
+    h.script(
+        "claude",
+        &format!(
+            "set XSHELLD_WIN_FAKE=vtw\n\"{}\" --exact helper_console_agent --nocapture --test-threads=1 >NUL 2>&1",
+            exe.display()
+        ),
+    );
+    let mut p = Probe::with(h, &[("XSHELLD_TEST_CONSOLE_MODE", &sim)]);
+    let f = p.ready("claude");
+    let text = "stale then fresh";
+    let r = send_reply(
+        &mut p.c,
+        ClientMsg::TermSubmit {
+            reply: Uuid::new_v4(),
+            handled_completion_id: None,
+            terminal: f.t,
+            text: text.into(),
+            files: vec![],
+        },
+    );
+    assert!(
+        wait_until(T, || p.trace().iter().any(|l| l == "stale Paste")),
+        "{:?}",
+        p.trace()
+    );
+    // Stale so far: nothing typed.
+    assert!(f.input().is_empty(), "{}", esc(&f.input()));
+    fs::remove_file(&slow).unwrap();
+    let out = outcome_or_cancel(&mut p.c, r, Duration::from_secs(10));
+    let readings = p.readings();
+    fact(
+        "M10",
+        &format!(
+            "reply={out:?} stale={} readings={:?}",
+            p.trace().iter().filter(|l| l.starts_with("stale")).count(),
+            readings
+                .iter()
+                .map(|r| format!("{}:{:?}:{}ms", r.step, r.vt, r.ms))
+                .collect::<Vec<_>>()
+        ),
+    );
+    assert_eq!(out, Ok(Value::Null));
+    let want = typed(text);
+    assert_eq!(esc(&f.wait_input(want.len())), esc(&want));
+    std::thread::sleep(ms(300));
+    assert_eq!(esc(&f.input()), esc(&want), "typed once");
+    assert_eq!(f.submits(), [text]);
+}
+
+/// `\r`, `\n`, `\t`, `\e` (ESC), `\xHH` and `\\` in a driver script's text.
+fn unesc(s: &str) -> String {
+    let mut out = String::new();
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('r') => out.push('\r'),
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('e') => out.push('\x1b'),
+            Some('x') => {
+                let h: String = [it.next().unwrap(), it.next().unwrap()].iter().collect();
+                out.push(char::from(u8::from_str_radix(&h, 16).unwrap()));
+            }
+            Some(o) => out.push(o),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// What the driver reads of the screen, as the Daemon would (its own model of the output).
+#[derive(Debug, Clone, PartialEq)]
+struct Seen {
+    composer: bool,
+    empty: bool,
+    paste: bool,
+    text: Option<String>,
+    /// A row says `esc to interrupt` (both agents, while they work).
+    busy: bool,
+    /// What the Daemon lists: the Agent Status and whether a Permission Prompt is current.
+    status: Option<String>,
+    prompt: bool,
+}
+
+struct DriverTerm {
+    t: Uuid,
+    agent: HookAgent,
+    label: String,
+    cols: u16,
+    rows: u16,
+    model: ScreenModel,
+    fed: usize,
+    watcher: Option<std::process::Child>,
+    watch_log: PathBuf,
+    status: Option<String>,
+    prompt: bool,
+    session: Option<String>,
+    session_mark: Option<String>,
+}
+
+/// The test home's `.claude\projects`, a junction to the real user's: the Daemon (whose home
+/// is the test home) reads the session files the real Claude Code writes (in the user's
+/// profile), as an installed Daemon does. Only the projects directory, never a credential.
+/// Removed (the link only) before the test home goes.
+struct ProjectsLink(PathBuf);
+
+impl ProjectsLink {
+    fn new(h: &TestHome) -> Option<ProjectsLink> {
+        let real = PathBuf::from(std::env::var_os("USERPROFILE")?)
+            .join(".claude")
+            .join("projects");
+        let link = h.home().join(".claude").join("projects");
+        fs::create_dir_all(link.parent()?).ok()?;
+        let ok = std::process::Command::new("cmd.exe")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(&link)
+            .arg(&real)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        ok.then_some(ProjectsLink(link))
+    }
+}
+
+impl Drop for ProjectsLink {
+    fn drop(&mut self) {
+        // A junction is removed as a directory, without its target's contents.
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+/// The scripted real-agent driver (see `real_agent_driver`).
+struct Driver {
+    /// Dropped before the test home.
+    link: Option<ProjectsLink>,
+    _h: TestHome,
+    env: Vec<(String, String)>,
+    d: Daemon,
+    c: Client,
+    out: PathBuf,
+    trace: PathBuf,
+    cwd: Option<PathBuf>,
+    term: Option<DriverTerm>,
+    seen: Option<Seen>,
+    settled_at: Instant,
+    log_at: usize,
+    replies: std::collections::HashMap<String, SentReply>,
+    load: Option<Load>,
+    start_ms: u64,
+    dumps: usize,
+}
+
+impl Driver {
+    fn new(out: &Path, env: &[(String, String)]) -> Driver {
+        let h = TestHome::new();
+        let trace = out.join("trace.log");
+        let ts = trace.to_string_lossy().into_owned();
+        let mut all: Vec<(&str, &str)> = vec![
+            ("XSHELLD_TEST_SUBMIT", "1"),
+            ("XSHELLD_TEST_SUBMIT_TRACE", ts.as_str()),
+        ];
+        all.extend(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        let link = ProjectsLink::new(&h);
+        let d = Daemon::start_with(&h, &all);
+        let mut c = Client::connect(&h.pipe);
+        c.hello();
+        let dr = Driver {
+            link,
+            _h: h,
+            env: env.to_vec(),
+            d,
+            c,
+            out: out.to_path_buf(),
+            trace,
+            cwd: None,
+            term: None,
+            seen: None,
+            settled_at: Instant::now(),
+            log_at: 0,
+            replies: Default::default(),
+            load: None,
+            start_ms: modewatch::now_ms(),
+            dumps: 0,
+        };
+        dr.ev(&format!(
+            "daemon build={} env={env:?} pid={} projectsLink={}",
+            windows_build(),
+            dr.d.pid(),
+            dr.link.is_some()
+        ));
+        dr
+    }
+
+    /// Stop the Daemon as the Desktop's quit does and start it again on the same home: the
+    /// open Terminal is restored (its agent resumed in its session), and re-attached.
+    fn restart(&mut self) {
+        let old = self.d.pid();
+        self.d.stop();
+        let code = self.d.wait_exit(Duration::from_secs(30));
+        let trace = self.trace.to_string_lossy().into_owned();
+        let mut all: Vec<(&str, &str)> = vec![
+            ("XSHELLD_TEST_SUBMIT", "1"),
+            ("XSHELLD_TEST_SUBMIT_TRACE", trace.as_str()),
+        ];
+        all.extend(self.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        self.d = Daemon::start_with(&self._h, &all);
+        self.c = Client::connect(&self._h.pipe);
+        let (_, list) = self.c.hello();
+        self.log_at = 0;
+        let pid = self.d.pid();
+        if let Some(t) = self.term.as_mut() {
+            let _ = fs::write(t.watch_log.with_extension("stop"), "");
+            t.watcher = None;
+            t.model = ScreenModel::new(t.cols, t.rows);
+            t.fed = 0;
+            t.status = None;
+            t.prompt = false;
+            let id = t.t;
+            let info = list.iter().find(|i| i.terminal == id);
+            let restored = info.map(|i| (i.pid, i.spec.session_id.clone()));
+            t.session = restored.as_ref().and_then(|r| r.1.clone());
+            self.ev(&format!(
+                "restored terminal={id} (pid, session)={restored:?}"
+            ));
+            if info.is_some() {
+                self.c.attach(id);
+            }
+        }
+        self.seen = None;
+        self.ev(&format!("restarted old={old} exit={code:?} pid={pid}"));
+    }
+
+    fn ev(&self, line: &str) {
+        let l = format!("{} {line}", modewatch::now_ms());
+        eprintln!("EV {l}");
+        if let Ok(mut f) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.out.join("events.log"))
+        {
+            use std::io::Write;
+            let _ = writeln!(f, "{l}");
+        }
+    }
+
+    fn term(&mut self) -> &mut DriverTerm {
+        self.term.as_mut().expect("no terminal open")
+    }
+
+    /// Read what came for `within`, then look at the screen.
+    fn pump(&mut self, within: Duration) {
+        self.c.try_msg(within, |_| false);
+        self.observe();
+    }
+
+    fn observe(&mut self) {
+        let Some(t) = self.term.as_mut() else {
+            return;
+        };
+        let id = t.t;
+        let out = self.c.output(id);
+        if out.len() > t.fed {
+            t.model.feed(&out[t.fed..]);
+            t.fed = out.len();
+        }
+        let mut notes = Vec::new();
+        while self.log_at < self.c.log.len() {
+            match &self.c.log[self.log_at] {
+                ServerMsg::Terminals { list } => {
+                    if let Some(i) = list.iter().find(|i| i.terminal == id) {
+                        if i.spec.session_id != t.session {
+                            notes.push(format!("listed session={:?}", i.spec.session_id));
+                            t.session = i.spec.session_id.clone();
+                        }
+                        let st = i.agent_status.map(|s| format!("{s:?}"));
+                        let pr = i.permission_prompt.is_some();
+                        if st != t.status || pr != t.prompt {
+                            notes.push(format!(
+                                "listed status={st:?} prompt={pr} detail={:?}",
+                                i.permission_prompt.as_ref().map(|p| format!("{p:?}")
+                                    .chars()
+                                    .take(300)
+                                    .collect::<String>())
+                            ));
+                            t.status = st;
+                            t.prompt = pr;
+                        }
+                    }
+                }
+                ServerMsg::TermExit { terminal, code } if *terminal == id => {
+                    notes.push(format!("exit code={code}"))
+                }
+                ServerMsg::TermSubmitState { .. } | ServerMsg::Error { .. } => {
+                    notes.push(format!("msg {:?}", self.c.log[self.log_at]))
+                }
+                _ => {}
+            }
+            self.log_at += 1;
+        }
+        let m = &t.model;
+        let rows = m.rows();
+        let seen = Seen {
+            composer: composer_on(t.agent, m),
+            empty: xshell_core::prompt::composer_empty_on(t.agent, m),
+            paste: m.bracketed_paste(),
+            text: composer_text_on(t.agent, m),
+            busy: rows.iter().any(|r| r.contains("esc to interrupt")),
+            status: t.status.clone(),
+            prompt: t.prompt,
+        };
+        for n in notes {
+            self.ev(&n);
+        }
+        if self.seen.as_ref() != Some(&seen) {
+            self.settled_at = Instant::now();
+            self.ev(&format!(
+                "seen composer={} empty={} paste={} busy={} status={:?} prompt={} text={:?}",
+                seen.composer,
+                seen.empty,
+                seen.paste,
+                seen.busy,
+                seen.status,
+                seen.prompt,
+                seen.text
+                    .as_deref()
+                    .map(|s| s.chars().take(120).collect::<String>())
+            ));
+            self.screens("change");
+            self.seen = Some(seen);
+        }
+    }
+
+    /// The screen rows as now, appended to `screens.jsonl`.
+    fn screens(&self, why: &str) {
+        let Some(t) = self.term.as_ref() else { return };
+        let line = json!({
+            "ms": modewatch::now_ms(),
+            "why": why,
+            "label": t.label,
+            "cols": t.cols,
+            "rows": t.model.rows(),
+            "caret": t.model.caret(),
+            "paste": t.model.bracketed_paste(),
+            "composer": composer_on(t.agent, &t.model),
+            "text": composer_text_on(t.agent, &t.model),
+        });
+        if let Ok(mut f) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.out.join("screens.jsonl"))
+        {
+            use std::io::Write;
+            let _ = writeln!(f, "{line}");
+        }
+    }
+
+    fn cond(&self, cond: &str) -> bool {
+        let Some(s) = &self.seen else { return false };
+        let quiet = self.settled_at.elapsed();
+        match cond {
+            "composer" => s.composer,
+            "empty" => s.composer && s.empty,
+            "idle" => s.composer && s.empty && !s.busy && quiet >= ms(1500),
+            "busy" => s.busy,
+            "notcomposer" => !s.composer,
+            "prompt" => s.prompt,
+            "never" => false,
+            // The listed Agent Status, e.g. `status:Working` (#153).
+            c if c.starts_with("status:") => s.status.as_deref() == Some(&c[7..]),
+            // The listed session id differs from the one at `session-mark`.
+            "session-changed" => self
+                .term
+                .as_ref()
+                .is_some_and(|t| t.session.is_some() && t.session != t.session_mark),
+            c if c.starts_with("text:") => {
+                let needle = &c[5..];
+                self.term
+                    .as_ref()
+                    .is_some_and(|t| t.model.rows().iter().any(|r| r.contains(needle)))
+            }
+            c => panic!("unknown condition {c}"),
+        }
+    }
+
+    /// Watch until `cond` holds (true) or `secs` passed (false).
+    fn until(&mut self, secs: u64, cond: &str) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        loop {
+            self.pump(ms(50));
+            if self.cond(cond) {
+                self.ev(&format!("until {cond} ok"));
+                return true;
+            }
+            if Instant::now() >= deadline {
+                self.ev(&format!("until {cond} timeout {secs}s"));
+                return false;
+            }
+        }
+    }
+
+    fn send(&mut self, label: &str, text: &str) {
+        let t = self.term().t;
+        let r = send_reply(
+            &mut self.c,
+            ClientMsg::TermSubmit {
+                reply: Uuid::new_v4(),
+                handled_completion_id: None,
+                terminal: t,
+                text: text.into(),
+                files: vec![],
+            },
+        );
+        self.ev(&format!("send {label} reply={} text={text:?}", r.reply));
+        self.replies.insert(label.to_string(), r);
+    }
+
+    /// Poll `label`'s state until it is final or `secs` passed; logs each state. The final
+    /// state, if any.
+    fn await_reply(&mut self, label: &str, secs: u64) -> Option<ReplyState> {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        let mut r = self.replies.remove(label).expect("no such reply");
+        let mut last: Option<String> = None;
+        let fin = loop {
+            if r.admitted.is_none() {
+                if let Some(a) = self.c.try_res(r.req, ms(50)) {
+                    let a = a.map(|v| serde_json::from_value::<SubmitAccepted>(v).unwrap().state);
+                    self.ev(&format!("reply {label} admitted {a:?}"));
+                    r.admitted = Some(a);
+                }
+            }
+            match &r.admitted {
+                Some(Err(_)) => break None,
+                Some(Ok(_)) => {
+                    let v = self
+                        .c
+                        .request(&ClientMsg::TermSubmitStatus {
+                            terminal: r.terminal,
+                            replies: vec![r.reply],
+                        })
+                        .unwrap();
+                    let mut list: Vec<ReplyStatusEntry> = serde_json::from_value(v).unwrap();
+                    let s = list.remove(0).state;
+                    let now = format!("{s:?}");
+                    if last.as_deref() != Some(now.as_str()) {
+                        self.ev(&format!("reply {label} state {now}"));
+                        last = Some(now);
+                    }
+                    if s.is_final() {
+                        break Some(s);
+                    }
+                }
+                None => {}
+            }
+            self.pump(ms(30));
+            if Instant::now() >= deadline {
+                self.ev(&format!("reply {label} not final after {secs}s"));
+                self.replies.insert(label.to_string(), r);
+                return None;
+            }
+        };
+        fin
+    }
+
+    fn open(&mut self, agent: &str, cols: u16, rows: u16, params: &str) {
+        self.open_session(agent, cols, rows, params, None)
+    }
+
+    /// The newest Claude Code session file's id (`~/.claude/projects/*/<id>.jsonl`).
+    fn last_claude_session(&self) -> Option<String> {
+        let home = PathBuf::from(std::env::var_os("USERPROFILE")?);
+        let mut best: Option<(std::time::SystemTime, String)> = None;
+        for d in fs::read_dir(home.join(".claude").join("projects"))
+            .ok()?
+            .flatten()
+        {
+            for f in fs::read_dir(d.path()).into_iter().flatten().flatten() {
+                let p = f.path();
+                if p.extension().is_some_and(|x| x == "jsonl") {
+                    let m = f.metadata().and_then(|m| m.modified()).ok()?;
+                    let id = p.file_stem()?.to_string_lossy().into_owned();
+                    if best.as_ref().is_none_or(|(t, _)| m > *t) {
+                        best = Some((m, id));
+                    }
+                }
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+
+    fn open_session(
+        &mut self,
+        agent: &str,
+        cols: u16,
+        rows: u16,
+        params: &str,
+        session: Option<String>,
+    ) {
+        let label = format!("{agent}{}", self.dumps);
+        let cwd = self
+            .cwd
+            .clone()
+            .unwrap_or_else(|| self._h.project(&format!("proj-{agent}")));
+        fs::create_dir_all(&cwd).unwrap();
+        let spec = LaunchSpec {
+            agent: (agent != "claude").then(|| agent.to_string()),
+            startup_parameters: (!params.is_empty()).then(|| vec![params.to_string()]),
+            session_id: session.clone(),
+            ..claude_spec(&cwd)
+        };
+        if let Some(sid) = &session {
+            self.ev(&format!("open session {sid}"));
+        }
+        let t = Uuid::new_v4();
+        let t0 = Instant::now();
+        let pid = self.c.open_sized(t, spec, cols, rows);
+        self.c.attach(t);
+        let watch_log = self.out.join(format!("modes-{label}.log"));
+        use std::os::windows::process::CommandExt;
+        let watcher = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "helper_mode_watch",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("XSHELLD_WIN_MODEWATCH", pid.to_string())
+            .env("XSHELLD_WIN_MODEWATCH_OUT", &watch_log)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x0000_0008)
+            .spawn()
+            .ok();
+        self.ev(&format!(
+            "open {agent} {cols}x{rows} params={params:?} cwd={} pid={pid} openMs={} terminal={t}",
+            cwd.display(),
+            t0.elapsed().as_millis()
+        ));
+        self.term = Some(DriverTerm {
+            t,
+            agent: if agent == "codex" {
+                HookAgent::Codex
+            } else {
+                HookAgent::Claude
+            },
+            label,
+            cols,
+            rows,
+            model: ScreenModel::new(cols, rows),
+            fed: 0,
+            watcher,
+            watch_log,
+            status: None,
+            prompt: false,
+            session: None,
+            session_mark: None,
+        });
+        self.seen = None;
+    }
+
+    fn close(&mut self) {
+        if let Some(mut t) = self.term.take() {
+            let _ = fs::write(t.watch_log.with_extension("stop"), "");
+            let _ = self.c.request(&ClientMsg::TermClose { terminal: t.t });
+            if let Some(w) = t.watcher.as_mut() {
+                if !wait_until(Duration::from_secs(8), || {
+                    matches!(w.try_wait(), Ok(Some(_)))
+                }) {
+                    let _ = w.kill();
+                }
+                let _ = w.wait();
+            }
+            self.ev(&format!("closed {}", t.label));
+        }
+        self.seen = None;
+    }
+
+    fn dump(&mut self, label: &str) {
+        self.pump(ms(10));
+        self.dumps += 1;
+        let Some(t) = self.term.as_ref() else { return };
+        let raw = self.c.output(t.t).to_vec();
+        fs::write(
+            self.out.join(format!("{:02}-{label}.raw", self.dumps)),
+            &raw,
+        )
+        .unwrap();
+        let m = &t.model;
+        let v = json!({
+            "label": label,
+            "agent": format!("{:?}", t.agent),
+            "cols": t.cols, "rows": t.rows,
+            "composer": composer_on(t.agent, m),
+            "empty": xshell_core::prompt::composer_empty_on(t.agent, m),
+            "text": composer_text_on(t.agent, m),
+            "paste": m.bracketed_paste(),
+            "caret": m.caret(),
+            "screen": m.rows(),
+            "rawLen": raw.len(),
+        });
+        fs::write(
+            self.out.join(format!("{:02}-{label}.json", self.dumps)),
+            serde_json::to_string_pretty(&v).unwrap(),
+        )
+        .unwrap();
+        self.ev(&format!(
+            "dump {label} composer={} empty={} paste={} text={:?}",
+            v["composer"], v["empty"], v["paste"], v["text"]
+        ));
+    }
+
+    /// Copy what the agents wrote since the driver started: Claude Code's and Codex's
+    /// session files (the conversation, never a credential).
+    fn collect(&self) {
+        let home = PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
+        let dst = self.out.join("transcripts");
+        fs::create_dir_all(&dst).unwrap();
+        fn walk(dir: &Path, since: u64, found: &mut Vec<PathBuf>) {
+            let Ok(rd) = fs::read_dir(dir) else { return };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, since, found);
+                } else if p.extension().is_some_and(|x| x == "jsonl") {
+                    let m = e
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_millis() as u64);
+                    if m >= since {
+                        found.push(p);
+                    }
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(
+            &home.join(".claude").join("projects"),
+            self.start_ms,
+            &mut found,
+        );
+        walk(
+            &home.join(".codex").join("sessions"),
+            self.start_ms,
+            &mut found,
+        );
+        for p in &found {
+            let name = p
+                .strip_prefix(&home)
+                .unwrap()
+                .to_string_lossy()
+                .replace(['\\', '/', ':'], "_");
+            let _ = fs::copy(p, dst.join(name));
+        }
+        self.ev(&format!("collected {} session files", found.len()));
+    }
+
+    fn step(&mut self, line: &str) {
+        self.ev(&format!("step {line}"));
+        let (cmd, rest) = line.split_once(' ').unwrap_or((line, ""));
+        let words: Vec<&str> = rest.split_whitespace().collect();
+        match cmd {
+            "cwd" => self.cwd = Some(PathBuf::from(rest)),
+            "open" => {
+                let mut it = rest.splitn(4, ' ');
+                let agent = it.next().unwrap();
+                let cols = it.next().unwrap().parse().unwrap();
+                let rows = it.next().unwrap().parse().unwrap();
+                self.open(agent, cols, rows, it.next().unwrap_or("").trim());
+            }
+            // Resume the newest Claude Code session, as a restored Terminal is started.
+            "open-last" => {
+                let mut it = rest.splitn(4, ' ');
+                let agent = it.next().unwrap();
+                let cols = it.next().unwrap().parse().unwrap();
+                let rows = it.next().unwrap().parse().unwrap();
+                let sid = self.last_claude_session();
+                self.open_session(agent, cols, rows, it.next().unwrap_or("").trim(), sid);
+            }
+            "until" => {
+                self.until(words[0].parse().unwrap(), &rest[words[0].len() + 1..]);
+            }
+            "watch" => {
+                self.until(words[0].parse().unwrap(), "never");
+            }
+            "sleep" => self.pump(ms(words[0].parse().unwrap())),
+            "dump" => self.dump(rest),
+            "mark" => self.ev(&format!("mark {rest}")),
+            "session-mark" => {
+                let t = self.term();
+                t.session_mark = t.session.clone();
+                let m = t.session_mark.clone();
+                self.ev(&format!("session-mark {m:?}"));
+            }
+            "input" => {
+                let t = self.term().t;
+                self.c.input(t, &unesc(rest));
+            }
+            "resize" => {
+                let (cols, rows) = (words[0].parse().unwrap(), words[1].parse().unwrap());
+                let t = self.term().t;
+                self.c
+                    .request(&ClientMsg::TermResize {
+                        terminal: t,
+                        cols,
+                        rows,
+                    })
+                    .unwrap();
+                let tm = self.term();
+                tm.cols = cols;
+                tm.rows = rows;
+                tm.model.resize(cols, rows);
+            }
+            "send" => {
+                let label = words[0];
+                self.send(label, &unesc(&rest[label.len() + 1..]));
+            }
+            "await" => {
+                let s = self.await_reply(words[0], words[1].parse().unwrap());
+                self.ev(&format!("FACT R {} final={s:?}", words[0]));
+            }
+            "submit" => {
+                let (label, secs) = (words[0], words[1]);
+                let text = unesc(&rest[label.len() + secs.len() + 2..]);
+                self.send(label, &text);
+                let t0 = Instant::now();
+                let s = self.await_reply(label, secs.parse().unwrap());
+                self.ev(&format!(
+                    "FACT R {label} final={s:?} ms={}",
+                    t0.elapsed().as_millis()
+                ));
+            }
+            "cancel" => {
+                let r = self.replies.get(words[0]).expect("no such reply");
+                let (terminal, reply) = (r.terminal, r.reply);
+                let a = self
+                    .c
+                    .request(&ClientMsg::TermSubmitCancel { terminal, reply });
+                self.ev(&format!("cancel {} -> {a:?}", words[0]));
+            }
+            "load" => {
+                let n: usize = words[0].parse().unwrap();
+                self.load = None;
+                if n > 0 {
+                    self.load = Some(Load::start(n));
+                }
+            }
+            "loop" => {
+                // loop <n> <secs> <template with {i}>
+                let (n, secs): (usize, u64) =
+                    (words[0].parse().unwrap(), words[1].parse().unwrap());
+                let tpl = unesc(&rest[words[0].len() + words[1].len() + 2..]);
+                let mut tally = std::collections::BTreeMap::<String, usize>::new();
+                for i in 0..n {
+                    if !self.until(secs, "idle") {
+                        self.dump(&format!("loop{i:02}-not-idle"));
+                    }
+                    let label = format!("loop{i:02}");
+                    let text = tpl.replace("{i}", &format!("{i:02}"));
+                    self.send(&label, &text);
+                    let t0 = Instant::now();
+                    let s = self.await_reply(&label, secs);
+                    let ms_ = t0.elapsed().as_millis();
+                    self.ev(&format!("FACT R {label} final={s:?} ms={ms_}"));
+                    *tally.entry(format!("{s:?}")).or_default() += 1;
+                    // Its turn starts (busy) and ends (idle) before the next.
+                    self.until(20, "busy");
+                }
+                self.until(secs, "idle");
+                self.ev(&format!("FACT LOOP n={n} tally={tally:?}"));
+            }
+            "close" => self.close(),
+            "restart" => self.restart(),
+            "collect" => self.collect(),
+            other => panic!("unknown step {other:?}"),
+        }
+    }
+
+    fn finish(mut self) {
+        self.load = None;
+        self.close();
+        self.collect();
+        let log = self._h.log_text();
+        fs::write(self.out.join("xshelld.log"), log).unwrap();
+        self.ev(&format!("done trace={}", self.trace.display()));
+    }
+}
+
+/// A Windows Host with real agents (W1): `XSHELL_REAL_SCRIPT=<file>` and
+/// `XSHELL_REAL_OUT=<dir>`. The script, one step a line (`#` comments): `env K=V` (Daemon
+/// environment, before anything else), `cwd <dir>`, `open <agent> <cols> <rows> [startup
+/// parameters]`, `until <secs> composer|empty|idle|busy|notcomposer|prompt|status:<S>|session-changed|text:<s>`,
+/// `session-mark`, `open-last <agent> <cols> <rows> [startup parameters]` (resume the newest
+/// Claude Code session),
+/// `watch <secs>`, `sleep <ms>`, `dump <label>`, `mark <text>`, `input <text>` (as a Desktop
+/// types; `\r`, `\n`, `\e`, `\xHH`), `resize <cols> <rows>`, `send <label> <text>`,
+/// `await <label> <secs>`, `submit <label> <secs> <text>`, `cancel <label>`, `load <threads>`,
+/// `loop <n> <secs> <text with {i}>`, `close`, `restart` (the Daemon stopped as the Desktop
+/// quits and started again: the Terminal restored), `collect`. Writes `events.log` (every change
+/// of what the Daemon would read on the screen, the listed status and prompt, the replies'
+/// states), `screens.jsonl`, `modes-*.log` (the console input mode, from
+/// `helper_mode_watch`), dumps, `trace.log` (the Daemon's readings and writes),
+/// `xshelld.log` and `transcripts/`.
+#[test]
+#[ignore]
+fn real_agent_driver() {
+    let Some(script) = std::env::var_os("XSHELL_REAL_SCRIPT") else {
+        return;
+    };
+    let out = PathBuf::from(std::env::var_os("XSHELL_REAL_OUT").expect("XSHELL_REAL_OUT"));
+    fs::create_dir_all(&out).unwrap();
+    let text = fs::read_to_string(script).unwrap();
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    let env: Vec<(String, String)> = lines
+        .iter()
+        .filter_map(|l| l.strip_prefix("env "))
+        .filter_map(|kv| kv.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let mut d = Driver::new(&out, &env);
+    for l in lines.iter().filter(|l| !l.starts_with("env ")) {
+        d.step(l);
+    }
+    d.finish();
 }

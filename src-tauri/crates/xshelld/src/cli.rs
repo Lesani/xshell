@@ -29,10 +29,12 @@ pub enum Command {
         program: OsString,
         args: Vec<OsString>,
     },
-    /// `console-mode <pid>`: print the input mode of the console `pid` runs on (Windows; the
-    /// Daemon's reply gate, see `console_mode`).
+    /// `console-mode <pid> [<reader pid>]`: print the input mode of the console `pid` runs
+    /// on, and whether process `<reader pid>` is attached to it (Windows; the Daemon's reply
+    /// gate, see `console_mode`).
     ConsoleMode {
         pid: u32,
+        reader: Option<u32>,
     },
     StageBuild {
         dir: String,
@@ -427,18 +429,23 @@ fn parse_service(
     Ok(Command::Service { action, opts })
 }
 
-/// `console-mode <pid>`.
+/// `console-mode <pid> [<reader pid>]`: both process ids.
 fn parse_console_mode(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
-    let usage = || "usage: xshelld console-mode <pid>".to_string();
-    let pid = args
-        .next()
-        .and_then(|p| p.to_str().and_then(|s| s.parse::<u32>().ok()))
-        .filter(|&p| p > 0)
-        .ok_or_else(usage)?;
+    let usage = || "usage: xshelld console-mode <pid> [<reader pid>]".to_string();
+    let id = |p: OsString| {
+        p.to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&p| p > 0)
+    };
+    let pid = args.next().and_then(id).ok_or_else(usage)?;
+    let reader = match args.next() {
+        None => None,
+        Some(r) => Some(id(r).ok_or_else(usage)?),
+    };
     if args.next().is_some() {
         return Err(usage());
     }
-    Ok(Command::ConsoleMode { pid })
+    Ok(Command::ConsoleMode { pid, reader })
 }
 
 /// `job-exec <job> -- <program> [args…]`.
@@ -792,14 +799,27 @@ mod tests {
     fn parses_console_mode() {
         assert_eq!(
             run(&["console-mode", "4242"], &[]),
-            Ok(Command::ConsoleMode { pid: 4242 })
+            Ok(Command::ConsoleMode {
+                pid: 4242,
+                reader: None
+            })
+        );
+        assert_eq!(
+            run(&["console-mode", "4242", "4343"], &[]),
+            Ok(Command::ConsoleMode {
+                pid: 4242,
+                reader: Some(4343)
+            })
         );
         for bad in [
             &["console-mode"][..],
             &["console-mode", "0"],
             &["console-mode", "-1"],
             &["console-mode", "x"],
-            &["console-mode", "12", "13"],
+            &["console-mode", "12", "13", "14"],
+            &["console-mode", "12", "claude.exe"],
+            &["console-mode", "12", "0"],
+            &["console-mode", "12", ""],
         ] {
             assert!(run(bad, &[]).is_err(), "{bad:?}");
         }
