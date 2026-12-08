@@ -61,6 +61,8 @@ mod session_stream;
 pub use role::Role;
 mod signals;
 pub(crate) use signals::watch_pair_signals;
+#[cfg(windows)]
+pub use signals::watch_session_end;
 pub use signals::{block_exit_signals, watch_exit_signals};
 mod size;
 mod staging;

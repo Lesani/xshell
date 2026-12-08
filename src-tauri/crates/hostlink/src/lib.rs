@@ -41,7 +41,7 @@ pub use errors::{HostError, HostErrorCode, HostErrorHint, SwitchError};
 pub use handle::{HostHandle, TermSink};
 pub use install::{BinarySource, ChainSource, DirSource, Fetched, FileSource, Origin, Wanted};
 pub use link::{OwnerPush, Waiter};
-pub use local::{LocalDaemon, LocalDaemonConfig, LocalDialer};
+pub use local::{LocalDaemon, LocalDaemonConfig, LocalDialer, StartGate};
 pub use manager::{Manager, ManagerConfig, Observer, OwnerAnswer, OwnerReply};
 pub use release::{
     Channel, LatestReleases, NoReleases, ReleaseDownload, ReleaseFetchError, ReleaseSource,

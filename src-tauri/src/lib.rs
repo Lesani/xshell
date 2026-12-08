@@ -3,6 +3,7 @@ mod agent_events;
 mod build_id;
 mod desktop_update;
 mod drag_out;
+mod exit;
 mod hosts;
 mod links;
 mod local_migration;
@@ -235,14 +236,9 @@ fn reveal_in_explorer(path: String) -> Result<(), String> {
     let mut cmd;
     #[cfg(target_os = "windows")]
     {
-        cmd = Command::new("explorer.exe");
-        if is_file {
-            // `/select,<path>` opens the parent folder and highlights the file.
-            cmd.arg(format!("/select,{}", path));
-        } else {
-            cmd.arg(&path);
-        }
         use std::os::windows::process::CommandExt;
+        cmd = Command::new("explorer.exe");
+        cmd.raw_arg(explorer_reveal_args(&path, is_file)?);
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
     #[cfg(target_os = "macos")]
@@ -268,6 +264,36 @@ fn reveal_in_explorer(path: String) -> Result<(), String> {
     cmd.spawn()
         .map_err(|e| format!("Failed to open explorer: {}", e))?;
     Ok(())
+}
+
+/// Windows: the command line after `explorer.exe` for Reveal, passed as it is (`raw_arg`).
+/// Explorer reads its command line itself: `/select,<path>` opens the parent folder and
+/// selects the file only when the path stands quoted after the comma. `Command::arg` quoted
+/// the whole `/select,…` argument once the path had a space, and Explorer then opened
+/// Documents (Lesani/xshell#157). A folder opens itself; its trailing separators go, so no
+/// `\"` ends the quoted path, except for a drive root, which has no space to quote.
+/// The line is passed raw, so only an absolute path (a drive or UNC path) without `"` or a
+/// control character is accepted (a Windows path has neither): it can neither end the quotes
+/// nor read as an Explorer option.
+#[cfg(any(windows, test))]
+fn explorer_reveal_args(path: &str, is_file: bool) -> Result<String, String> {
+    let path = path.replace('/', "\\");
+    let b = path.as_bytes();
+    let absolute = (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\')
+        || path.starts_with("\\\\");
+    if !absolute || path.chars().any(|c| c == '"' || c.is_control()) {
+        return Err(format!(
+            "cannot reveal {path:?}: not an absolute Windows path"
+        ));
+    }
+    if is_file {
+        return Ok(format!("/select,\"{path}\""));
+    }
+    let trimmed = path.trim_end_matches('\\');
+    if trimmed.ends_with(':') {
+        return Ok(path);
+    }
+    Ok(format!("\"{trimmed}\""))
 }
 
 /// What Settings → About shows: this Desktop's version and build (Lesani/xshell#49).
@@ -1108,6 +1134,8 @@ pub fn run() {
                 .enable_clipboard_access()
                 .build()?;
             disable_page_zoom(&window)?;
+            #[cfg(windows)]
+            watch_session_end(app.handle());
             Ok(())
         })
         // A GUI Device Code dies when its window loses focus (#87, BINDING AMENDMENT 3:
@@ -1258,43 +1286,218 @@ pub fn run() {
                 }
             }
             if let tauri::RunEvent::Exit = ev {
-                orderly_exit(app);
+                // At a logoff or shutdown the event loop may end before the session-end
+                // window hears WM_ENDSESSION: the same short bounds, and the cause named.
+                match session_end_pending() {
+                    Some(why) => {
+                        orderly_exit_within(app, SESSION_END_EXIT_WAIT, SESSION_END_EXIT_WAIT);
+                        log::write_within("INFO", log::exit_line(why), SESSION_END_LOG_WAIT);
+                    }
+                    None => {
+                        orderly_exit(app);
+                        crate::log!("INFO", "{}", log::exit_line("quit"));
+                    }
+                }
             }
         });
 }
 
-/// What every exit of this process does: the Relay hears goodbye while the Host links end
-/// (every ssh is killed; on Unix the always-on Daemon keeps running, on Windows the GUI-bound
-/// Daemon ends in order, so its outbox drains and its records are written). Run by
-/// `RunEvent::Exit`, and on Windows by the updater's `on_before_exit` before the installer
-/// starts (slice 5: the plugin then exits the process without `RunEvent::Exit`).
+/// Windows: logoff and shutdown (Lesani/xshell#160). They send no close request, and
+/// Windows may end this process as soon as it has answered `WM_ENDSESSION`. When the session
+/// may end, the start gate closes (no local Daemon starts: its own Daemon may already be
+/// ending); when it ends, the orderly exit runs within Windows' wait (the Daemon stops in
+/// order, no prompt) and the process exits with its exit line.
+///
+/// The window procedure's answer to `WM_QUERYENDSESSION` and to a cancelled end only sets
+/// atomics and wakes the logging thread: no lock and no I/O, so neither the answer nor the
+/// reopened gate can wait on a slow start or a stalled log write.
+///
+/// How long an exit at the end of the session may take, from its start: the local Daemon's
+/// stop and the Relay's goodbye run at once within it, inside the 5 s Windows gives.
+const SESSION_END_EXIT_WAIT: std::time::Duration = std::time::Duration::from_millis(3500);
+/// How long a line written at the end of the session may hold the exit.
+const SESSION_END_LOG_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// The end of the session Windows announced (`WM_QUERYENDSESSION`) and nobody called off:
+/// 0 none, 1 logoff, 2 shutdown.
+static SESSION_END: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// `logoff` or `shutdown` while the session may be ending.
+fn session_end_pending() -> Option<&'static str> {
+    session_end_name(SESSION_END.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn session_end_name(n: u8) -> Option<&'static str> {
+    match n {
+        1 => Some("logoff"),
+        2 => Some("shutdown"),
+        _ => None,
+    }
+}
+
+/// The session may end (`Some`) or goes on after all (`None`): atomics only, so a window
+/// procedure may call it.
+#[cfg(any(windows, test))]
+fn session_end_announced(kind: Option<u8>) {
+    use std::sync::atomic::Ordering;
+    match kind {
+        Some(n) => {
+            SESSION_END.store(n, Ordering::SeqCst);
+            hosts::START_GATE.store(true, Ordering::SeqCst);
+        }
+        None => {
+            SESSION_END.store(0, Ordering::SeqCst);
+            // An exit already under way keeps the gate closed.
+            if !exit::EXIT.started() {
+                hosts::START_GATE.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+/// Logs what [`session_end_announced`] changed, off the window's thread: woken by `unpark`.
+#[cfg(windows)]
+fn session_end_logger() -> std::io::Result<std::thread::Thread> {
+    let t = std::thread::Builder::new()
+        .name("session-end-log".into())
+        .spawn(|| {
+            let mut logged = 0u8;
+            loop {
+                std::thread::park();
+                let now = SESSION_END.load(std::sync::atomic::Ordering::SeqCst);
+                if now == logged {
+                    continue;
+                }
+                match session_end_name(now) {
+                    Some(kind) => crate::log!(
+                        "INFO",
+                        "xshell: the session may end ({kind}); no Daemon starts"
+                    ),
+                    None => crate::log!("INFO", "xshell: the session goes on"),
+                }
+                logged = now;
+            }
+        })?;
+    Ok(t.thread().clone())
+}
+
+#[cfg(windows)]
+fn watch_session_end(app: &tauri::AppHandle) {
+    use xshell_core::session_end::{watch, Handlers, SessionEnd};
+    let logger = match session_end_logger() {
+        Ok(t) => t,
+        Err(e) => {
+            crate::log!(
+                "WARN",
+                "xshell: cannot watch for the end of the session: {e}"
+            );
+            return;
+        }
+    };
+    let (q, c) = (logger.clone(), logger);
+    let e = app.clone();
+    let watched = watch(Handlers {
+        query: Box::new(move |kind| {
+            session_end_announced(Some(match kind {
+                SessionEnd::Logoff => 1,
+                SessionEnd::Shutdown => 2,
+            }));
+            q.unpark();
+        }),
+        cancelled: Box::new(move || {
+            session_end_announced(None);
+            c.unpark();
+        }),
+        ending: Box::new(move |kind| {
+            let why = kind.as_str();
+            orderly_exit_within(&e, SESSION_END_EXIT_WAIT, SESSION_END_EXIT_WAIT);
+            log::write_within(
+                "INFO",
+                format!("xshell: the session ends ({why}); exiting"),
+                SESSION_END_LOG_WAIT,
+            );
+            log::write_within("INFO", log::exit_line(why), SESSION_END_LOG_WAIT);
+            std::process::exit(0);
+        }),
+    });
+    if let Err(e) = watched {
+        crate::log!(
+            "WARN",
+            "xshell: cannot watch for the end of the session: {e}"
+        );
+    }
+}
+
+/// What every exit of this process does: the start gate closes, the Relay hears goodbye
+/// while the Host links end (every ssh is killed; on Unix the always-on Daemon keeps running,
+/// on Windows the GUI-bound Daemon ends in order, so its outbox drains and its records are
+/// written). Run by `RunEvent::Exit`, by the updater's `on_before_exit` before the installer
+/// starts (slice 5: the plugin then exits the process without `RunEvent::Exit`), and on
+/// Windows at the end of the session. However many of them run, the cleanup runs once and
+/// each returns when it has finished or its one deadline has passed ([`exit::EXIT`]).
 pub(crate) fn orderly_exit(app: &tauri::AppHandle) {
-    use tauri::Manager as _;
-    // Say goodbye to the Relay while the local Daemon ends (at most 2.5 s).
-    let a = app.clone();
-    let (tx, rx) = std::sync::mpsc::channel();
-    let bye = std::thread::Builder::new()
-        .name("ring-quit".into())
-        .spawn(move || {
-            ring::quit(&a);
-            let _ = tx.send(());
-        });
-    if let Some(h) = app.try_state::<hosts::Hosts>() {
-        h.quit();
-    }
-    if bye.is_ok() {
-        let _ = rx.recv_timeout(std::time::Duration::from_millis(2500));
-    }
-    #[cfg(unix)]
-    if let Some(s) = app.try_state::<AgentEventSocket>() {
-        s.0.remove();
-    }
+    orderly_exit_within(
+        app,
+        std::time::Duration::from_secs(10),
+        std::time::Duration::from_millis(2500),
+    );
+}
+
+/// [`orderly_exit`] with one deadline `within` from the first exit's start; the goodbye to
+/// the Relay is waited for at most `relay` of it.
+fn orderly_exit_within(
+    app: &tauri::AppHandle,
+    within: std::time::Duration,
+    relay: std::time::Duration,
+) {
+    let app = app.clone();
+    exit::EXIT.run(within, move |deadline| {
+        use tauri::Manager as _;
+        hosts::START_GATE.store(true, std::sync::atomic::Ordering::SeqCst);
+        let relay_until = std::cmp::min(deadline, std::time::Instant::now() + relay);
+        // Say goodbye to the Relay while the local Daemon ends.
+        let a = app.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let bye = std::thread::Builder::new()
+            .name("ring-quit".into())
+            .spawn(move || {
+                ring::quit(&a);
+                let _ = tx.send(());
+            });
+        if let Some(h) = app.try_state::<hosts::Hosts>() {
+            h.quit_by(deadline);
+        }
+        if bye.is_ok() {
+            let _ =
+                rx.recv_timeout(relay_until.saturating_duration_since(std::time::Instant::now()));
+        }
+        #[cfg(unix)]
+        if let Some(s) = app.try_state::<AgentEventSocket>() {
+            s.0.remove();
+        }
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    /// Lesani/xshell#160: the session may end, then goes on: the start gate closes and opens
+    /// again, and the pending cause is named while it may end.
+    #[test]
+    fn session_end_query_and_cancel_close_and_open_the_start_gate() {
+        use std::sync::atomic::Ordering;
+        session_end_announced(Some(1));
+        assert!(hosts::START_GATE.load(Ordering::SeqCst));
+        assert_eq!(session_end_pending(), Some("logoff"));
+        session_end_announced(Some(2));
+        assert_eq!(session_end_pending(), Some("shutdown"));
+        session_end_announced(None);
+        assert!(!hosts::START_GATE.load(Ordering::SeqCst));
+        assert_eq!(session_end_pending(), None);
+    }
 
     // The names inside `tauri::generate_handler![...]` in this file.
     fn registered_commands() -> BTreeSet<String> {
@@ -1307,6 +1510,52 @@ mod tests {
             .map(|s| s.trim().rsplit("::").next().unwrap_or("").to_string())
             .filter(|s| !s.is_empty())
             .collect()
+    }
+
+    #[test]
+    fn explorer_reveal_quotes_the_path_after_select() {
+        let a = |p: &str, f: bool| explorer_reveal_args(p, f).unwrap();
+        assert_eq!(
+            a(r"C:\Users\t\w4\big file.bin", true),
+            r#"/select,"C:\Users\t\w4\big file.bin""#
+        );
+        assert_eq!(
+            a(r"C:\t\a&b, c (1).txt", true),
+            r#"/select,"C:\t\a&b, c (1).txt""#
+        );
+        assert_eq!(
+            a("C:\\t\\Prüfung ü €.txt", true),
+            "/select,\"C:\\t\\Prüfung ü €.txt\""
+        );
+        assert_eq!(a("C:/t/small.txt", true), r#"/select,"C:\t\small.txt""#);
+        // Names that look like Explorer options stay inside the quoted path.
+        assert_eq!(a(r"C:\t\,select", true), r#"/select,"C:\t\,select""#);
+        assert_eq!(a(r"C:\t\-e, x.txt", true), r#"/select,"C:\t\-e, x.txt""#);
+        assert_eq!(a(r"C:\t\dir with space", false), r#""C:\t\dir with space""#);
+        assert_eq!(
+            a(r"C:\t\dir with space\\", false),
+            r#""C:\t\dir with space""#
+        );
+        // UNC: a share's root, a folder and a file in it.
+        assert_eq!(a(r"\\srv\share\", false), r#""\\srv\share""#);
+        assert_eq!(a(r"\\srv\share\a b\", false), r#""\\srv\share\a b""#);
+        assert_eq!(
+            a(r"\\srv\share\a b\c d.txt", true),
+            r#"/select,"\\srv\share\a b\c d.txt""#
+        );
+        assert_eq!(a(r"C:\", false), r"C:\");
+        // Not absolute, a quote or a control character: refused.
+        for bad in [
+            "",
+            "rel\\x",
+            "/e,C:\\",
+            "C:x",
+            "C:\\a\" /root,\"C:\\b",
+            "C:\\a\nb",
+        ] {
+            assert!(explorer_reveal_args(bad, true).is_err(), "{bad:?}");
+            assert!(explorer_reveal_args(bad, false).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

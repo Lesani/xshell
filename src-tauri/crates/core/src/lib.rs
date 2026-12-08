@@ -34,6 +34,7 @@ pub mod pipe;
 pub mod private_fs;
 pub mod prompt;
 pub mod server;
+pub mod session_end;
 pub mod sessions;
 pub mod skills;
 pub mod startup_params;

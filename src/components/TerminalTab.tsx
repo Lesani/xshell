@@ -41,6 +41,7 @@ import type { Tab, GitStatus, GitFile, GitCommit, BranchInfo, SessionInfo, GitBr
 import { AGENTS } from "../agents";
 import type { ThemeMode } from "./SettingsView";
 import { handlePiShiftEnter } from "./piInput";
+import { isWindowCloseKey } from "./windowKeys";
 import { activateLink, oscLinkHandler } from "../lib/terminalLinks";
 import { isPinchWheel } from "../tabs/pageZoom";
 
@@ -512,6 +513,7 @@ export function TerminalTab({ tab, observedCompletionId, isActive, onScreen = is
     // Intercept Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0 for zoom, and Ctrl+V for paste
     // (Windows Terminal convention — the terminal would otherwise swallow Ctrl+V as ^V).
     term.attachCustomKeyEventHandler((ev) => {
+      if (isWindowCloseKey(ev)) return false;
       if (!handlePiShiftEnter(tabRef.current, ev, (data, user) => term.input(data, user))) return false;
       if (!ev.ctrlKey || ev.type !== "keydown") return true;
       if (ev.key === "+" || ev.key === "=") { applyFontSize(fontSizeRef.current + 1); ev.preventDefault(); return false; }
@@ -1446,8 +1448,7 @@ export function TerminalTab({ tab, observedCompletionId, isActive, onScreen = is
     const first = stagedFiles[0] || unstagedFiles[0] || untrackedFiles[0];
     if (!first) return;
     const mode: DiffMode = first.staged === "?" ? "untracked" : first.staged !== " " ? "staged" : "unstaged";
-    const postRename = first.path.includes(" -> ") ? first.path.split(" -> ").pop()! : first.path;
-    setSelectedDiff({ path: postRename, mode });
+    setSelectedDiff({ path: first.path, mode });
     setPanelTab("changes");
   }, [showGitPanel, selectedDiff, stagedFiles, unstagedFiles, untrackedFiles]);
 
@@ -1832,7 +1833,7 @@ type DiffMode = "staged" | "unstaged" | "untracked";
 // ── Git changes folder tree ───────────────────────────────────────────
 // Each changed file is grouped under its directory (VS Code-style), with single-child folder
 // chains compacted (e.g. `src/ViewModels`). Built from the flat status list per section.
-type GitFileEntry = { name: string; path: string; gitPath: string; ch: string };
+type GitFileEntry = { name: string; path: string; gitPath: string; ch: string; from?: string };
 type GitTreeNode = { type: "dir"; name: string; path: string; children: GitTreeNode[] } | { type: "file"; entry: GitFileEntry };
 
 function buildGitTree(entries: GitFileEntry[]): GitTreeNode[] {
@@ -1872,8 +1873,9 @@ function GitSection({ label, files, column, tree, highlightedPaths, selectedPath
   const entries: GitFileEntry[] = files.map(f => {
     const raw = isStagedCol ? f.staged : column === "unstaged" ? f.unstaged : "?";
     const ch = raw === "?" ? "U" : (raw.trim() || "M");
-    const postRename = f.path.includes(" -> ") ? f.path.split(" -> ").pop()! : f.path;
-    return { name: basename(postRename), path: postRename, gitPath: f.path, ch };
+    // `path` is the file now; a rename's or copy's source comes separately (never parsed
+    // out of a name, which may itself contain " -> ").
+    return { name: basename(f.path), path: f.path, gitPath: f.path, ch, from: f.orig_path };
   }).filter(e => e.name.length > 0); // guard against directory entries (trailing-slash paths)
 
   // One file row, shared by the tree and the flat list. `dirHint` (flat mode) shows the file's
@@ -1895,6 +1897,7 @@ function GitSection({ label, files, column, tree, highlightedPaths, selectedPath
         <span className="git-tree-chev" />
         <img className="git-tree-icon" src={fileIconUrl(e.name)} alt="" draggable={false} />
         <span className="git-tree-name">{e.name}</span>
+        {e.from ? <span className="git-tree-dir-hint">← {e.from}</span> : null}
         {dirHint ? <span className="git-tree-dir-hint">{dirHint}</span> : null}
         <button className="git-file-action" onClick={(ev) => { ev.stopPropagation(); (isStagedCol ? onUnstage : onStage)(e.path); }} onMouseEnter={(ev) => showTt(isStagedCol ? "Unstage" : "Stage", ev.currentTarget)} onMouseLeave={hideTt} aria-label={isStagedCol ? "Unstage" : "Stage"}>{isStagedCol ? <Minus size={11} /> : <Plus size={11} />}</button>
         <span className={`git-tree-status gs-${e.ch}`}>{e.ch}</span>

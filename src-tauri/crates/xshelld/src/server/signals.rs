@@ -123,6 +123,42 @@ mod win {
     }
 }
 
+/// How long the session-end handler holds Windows off while the orderly exit runs (a
+/// normal stop takes up to 2 s; Windows lists a process that takes more than 5 s as one that
+/// prevents signing out). The exit ends the process first when it is done.
+#[cfg(windows)]
+const SESSION_END_WAIT: std::time::Duration = std::time::Duration::from_millis(4000);
+
+/// Fire `stop` when the session ends (logoff) or the machine shuts down: the Daemon loads
+/// `user32.dll`, so its console control handler never hears those events; a hidden window
+/// does ([`xshell_core::session_end`], Lesani/xshell#160). Best effort: without it the
+/// Desktop still stops its Daemon at the end of the session.
+#[cfg(windows)]
+pub fn watch_session_end(stop: Arc<StopLatch>) {
+    use xshell_core::session_end::{watch, Handlers};
+    let watched = watch(Handlers {
+        query: Box::new(|_| {}),
+        cancelled: Box::new(|| {}),
+        ending: Box::new(move |kind| {
+            // One deadline from now. The stop and its log line run on threads of their own,
+            // so neither a slow stop nor a stalled log write delays this answer past it.
+            let deadline = std::time::Instant::now() + SESSION_END_WAIT;
+            let s = stop.clone();
+            let _ = std::thread::Builder::new()
+                .name("session-end-exit".into())
+                .spawn(move || s.trigger());
+            let why = kind.as_str();
+            let _ = std::thread::Builder::new()
+                .name("session-end-log".into())
+                .spawn(move || crate::log!("INFO", "{why}: shutting down"));
+            std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
+        }),
+    });
+    if let Err(e) = watched {
+        crate::log!("WARN", "cannot watch for the end of the session: {e}");
+    }
+}
+
 /// Fire `stop` when the named stop event of this process is set (the Desktop's orderly
 /// quit), or on a console close or Ctrl+C when a console is attached. The stop event is
 /// required; the console handler is best effort.

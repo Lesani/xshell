@@ -110,7 +110,7 @@ pub(crate) fn git(dir: &Path, args: &[&str]) -> bool {
 /// A fresh repository at `dir` (created if missing) with one commit of `README.md`, or
 /// `None` when no usable `git` is on PATH (the caller should then skip). The repo-local
 /// config pins what core's own `git` calls depend on, since those inherit the global config:
-/// no hooks, no signing, no global excludes file.
+/// no hooks, no signing, no global excludes file, no line-ending conversion.
 pub(crate) fn git_repo(dir: &Path) -> Option<PathBuf> {
     if !std::process::Command::new("git")
         .arg("--version")
@@ -124,6 +124,8 @@ pub(crate) fn git_repo(dir: &Path) -> Option<PathBuf> {
     let ok = git(dir, &["init", "-q"])
         && git(dir, &["config", "commit.gpgsign", "false"])
         && git(dir, &["config", "core.excludesFile", ""])
+        // Files come back from git as they were written (Git for Windows turns LF into CRLF).
+        && git(dir, &["config", "core.autocrlf", "false"])
         && git(dir, &["config", "core.hooksPath", &hooks.to_string_lossy()])
         && {
             fs::write(dir.join("README.md"), "hello\n").unwrap();

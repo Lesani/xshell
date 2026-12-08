@@ -264,6 +264,9 @@ pub fn main_entry() -> i32 {
         crate::log!("ERROR", "cannot start: {e}");
         return 1;
     }
+    // Logoff and shutdown (Lesani/xshell#160); after the log is set up.
+    #[cfg(windows)]
+    server::watch_session_end(stop.clone());
     env::prepare(gui_bound.is_some() || opts.interactive_env, &|| {
         stop.is_set()
     });

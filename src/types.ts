@@ -150,7 +150,10 @@ export interface MessagePreview {
 }
 
 export interface GitFile {
+  /** The path now (a rename's or copy's destination), never "old -> new". */
   path: string;
+  /** A rename's or copy's source. */
+  orig_path?: string;
   staged: string;
   unstaged: string;
 }

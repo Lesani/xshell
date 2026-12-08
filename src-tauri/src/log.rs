@@ -35,6 +35,21 @@ pub fn write(level: &str, msg: std::fmt::Arguments<'_>) {
     }
 }
 
+/// One line, written on a thread of its own: waits for it at most `within`, so a stalled
+/// log write cannot hold an exit that has a deadline.
+pub fn write_within(level: &'static str, msg: String, within: std::time::Duration) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("log-line".into())
+        .spawn(move || {
+            write(level, format_args!("{msg}"));
+            let _ = tx.send(());
+        });
+    if spawned.is_ok() {
+        let _ = rx.recv_timeout(within);
+    }
+}
+
 /// Whether this process's stderr is the log file: then a child that may print what it was
 /// given (a browser helper echoing a login link) gets no stderr of ours.
 pub fn stderr_is_log() -> bool {
@@ -124,6 +139,16 @@ fn start_line() -> String {
     )
 }
 
+/// The last line of every orderly exit, `why` its cause: `xshell <version> exiting (<why>),
+/// pid <pid>`.
+pub fn exit_line(why: &str) -> String {
+    format!(
+        "xshell {} exiting ({why}), pid {}",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,5 +169,17 @@ mod tests {
         let l = start_line();
         assert!(l.starts_with(&format!("xshell {} (build ", env!("CARGO_PKG_VERSION"))));
         assert!(l.contains(std::env::consts::OS), "{l}");
+    }
+
+    #[test]
+    fn the_exit_line_names_version_cause_and_pid() {
+        assert_eq!(
+            exit_line("logoff"),
+            format!(
+                "xshell {} exiting (logoff), pid {}",
+                env!("CARGO_PKG_VERSION"),
+                std::process::id()
+            )
+        );
     }
 }

@@ -485,8 +485,8 @@ impl Hosts {
     /// Quitting: stop every Host link. On Unix the always-on Daemon keeps running (its
     /// Terminals too: the quit prompt already asked); on Windows the GUI-bound Daemon this app
     /// started ends (and with it every local Terminal), within about 8 s before it is killed.
-    pub fn quit(&self) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    /// The local Daemon is waited for until `deadline`.
+    pub fn quit_by(&self, deadline: std::time::Instant) {
         let d = self.local_daemon_now();
         if let Some(d) = &d {
             d.hang_up();
@@ -733,6 +733,11 @@ fn auto_replace_local(app: &AppHandle, s: &HostStatus) {
     let _ = tx.lock().unwrap().send(s.clone());
 }
 
+/// The one start gate of this process (Lesani/xshell#160): every Local Host Daemon object,
+/// also one a Retry sets up later, obeys it. Closed while the session may end.
+pub static START_GATE: std::sync::LazyLock<xshell_hostlink::StartGate> =
+    std::sync::LazyLock::new(Default::default);
+
 /// The Local Host's Daemon, reached on this user's Daemon socket (Windows: named pipe).
 fn local_daemon(
     bin: std::path::PathBuf,
@@ -748,14 +753,17 @@ fn local_daemon(
     #[cfg(windows)]
     let socket = xshell_hostlink::local::local_pipe_name()
         .map_err(|e| format!("cannot name this user's Daemon pipe: {e}"))?;
-    xshell_hostlink::LocalDaemon::new(xshell_hostlink::LocalDaemonConfig {
-        bin,
-        env: vec![],
-        home,
-        socket,
-        version: version.into(),
-        build: crate::build_id::BUILD.clone(),
-    })
+    xshell_hostlink::LocalDaemon::new_with_gate(
+        xshell_hostlink::LocalDaemonConfig {
+            bin,
+            env: vec![],
+            home,
+            socket,
+            version: version.into(),
+            build: crate::build_id::BUILD.clone(),
+        },
+        START_GATE.clone(),
+    )
     .map(|d| {
         // Slice 5 (Windows): only the registered installation updates the machine itself.
         d.set_owner_updates(crate::desktop_update::registered_installation());
@@ -1129,6 +1137,17 @@ mod channel_sink_tests {
 #[cfg(test)]
 mod lifetime_tests {
     use super::*;
+
+    /// Lesani/xshell#160: every Local Host Daemon object this process sets up, the first
+    /// and any a Retry installs later, obeys the one start gate.
+    #[test]
+    fn every_local_daemon_shares_the_start_gate() {
+        let t = tempfile::tempdir().unwrap();
+        let a = local_daemon(t.path().join("xshelld"), "1.0.0", Some(t.path().into())).unwrap();
+        let b = local_daemon(t.path().join("xshelld"), "1.0.0", Some(t.path().into())).unwrap();
+        assert!(Arc::ptr_eq(&a.start_gate(), &START_GATE));
+        assert!(Arc::ptr_eq(&b.start_gate(), &START_GATE));
+    }
 
     struct Quiet;
     impl Observer for Quiet {

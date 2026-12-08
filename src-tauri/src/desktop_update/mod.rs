@@ -1259,6 +1259,7 @@ pub fn setup(app: &tauri::App) {
             q.set_bypass();
         }
         crate::orderly_exit(&exiting);
+        crate::log!("INFO", "{}", crate::log::exit_line("update"));
         exiting.cleanup_before_exit();
     });
     let check = plugin::PluginCheck::new(app.handle().clone(), get, current.clone())

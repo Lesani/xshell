@@ -309,6 +309,14 @@ pub fn gui_bound_update_flags(owner_updates: bool) -> &'static [&'static str] {
     }
 }
 
+/// Closed (`true`) while no local Daemon may start, e.g. while the session may end
+/// (Lesani/xshell#160). Shared by every [`LocalDaemon`] built with it; plain atomic, so a
+/// window procedure may set it.
+pub type StartGate = Arc<AtomicBool>;
+
+/// The error of a start the app refuses because it is quitting.
+const QUITTING: &str = "xshell is quitting";
+
 pub struct LocalDaemonConfig {
     /// The app's `xshelld` (the sidecar).
     pub bin: PathBuf,
@@ -347,6 +355,9 @@ pub struct LocalDaemon {
     child: Mutex<Option<Spawned>>,
     /// Shared, so a registration request in flight is cancelled by quitting too.
     quitting: Arc<AtomicBool>,
+    /// The start gate (Lesani/xshell#160): while set, no Daemon is prepared or started. The
+    /// keeper checks it again right before it starts a process.
+    gate: StartGate,
     /// Windows (slice 5): this Desktop is the registered installation and updates the
     /// machine itself; its GUI-bound Daemons start with `--owner-updates`.
     owner_updates: AtomicBool,
@@ -388,12 +399,26 @@ pub struct LocalDaemon {
 
 impl LocalDaemon {
     pub fn new(cfg: LocalDaemonConfig) -> io::Result<Self> {
+        Self::new_with_gate(cfg, StartGate::default())
+    }
+
+    /// [`LocalDaemon::new`] behind `gate`, which the caller may share with the Daemon objects
+    /// that replace this one (a Retry) and set from anywhere without a lock.
+    pub fn new_with_gate(cfg: LocalDaemonConfig, gate: StartGate) -> io::Result<Self> {
         let (tx, rx) = mpsc::channel::<(Command, SpawnReply)>();
+        let keeper_gate = gate.clone();
         std::thread::Builder::new()
             .name("daemon-keeper".into())
             .spawn(move || {
                 for (mut cmd, reply) in rx {
-                    let _ = reply.send(cmd.spawn());
+                    // Last check: a start that began (and probed a build) before the gate
+                    // closed must not start a process after it.
+                    let r = if keeper_gate.load(Ordering::SeqCst) {
+                        Err(io::Error::other(QUITTING))
+                    } else {
+                        cmd.spawn()
+                    };
+                    let _ = reply.send(r);
                 }
             })?;
         #[cfg(windows)]
@@ -418,6 +443,7 @@ impl LocalDaemon {
             keeper: Mutex::new(tx),
             child: Mutex::new(None),
             quitting: Arc::new(AtomicBool::new(false)),
+            gate,
             owner_updates: AtomicBool::new(false),
             #[cfg(unix)]
             registration_child: Mutex::new(None),
@@ -534,6 +560,13 @@ impl LocalDaemon {
     pub fn connect_or_start(&self, cancel: &CancelToken) -> Result<LocalStream, DialError> {
         if let Some(s) = self.try_connect(cancel)? {
             return Ok(s);
+        }
+        // Nothing is prepared or started while the session ends; the error is the one a
+        // start refused by quitting gives (the supervisor tries again if it goes on).
+        if self.gate.load(Ordering::SeqCst) {
+            return Err(self.fail_start(
+                self.see_log(format!("cannot start {}: {QUITTING}", self.bin.display())),
+            ));
         }
         // An older xshell window still runs (its GUI-bound Daemon not started yet, or between
         // two of them): starting ours now would take the machine from under it (A10).
@@ -960,8 +993,8 @@ impl LocalDaemon {
     /// ([`LocalDaemon::check_bin`]).
     pub fn ensure_spawned(&self) -> io::Result<u32> {
         let mut slot = self.child.lock().unwrap();
-        if self.quitting.load(Ordering::SeqCst) {
-            return Err(io::Error::other("xshell is quitting"));
+        if self.quitting.load(Ordering::SeqCst) || self.gate.load(Ordering::SeqCst) {
+            return Err(io::Error::other(QUITTING));
         }
         if let Some(s) = slot.as_mut() {
             if s.child.try_wait()?.is_none() {
@@ -1268,6 +1301,11 @@ impl LocalDaemon {
             (s.kind == Kind::GuiBound && matches!(s.child.try_wait(), Ok(None)))
                 .then(|| s.child.id())
         }))
+    }
+
+    /// The start gate this Daemon object obeys.
+    pub fn start_gate(&self) -> StartGate {
+        self.gate.clone()
     }
 
     /// Quitting: stop a GUI-bound child in order (SIGTERM; Windows: its stop event), which
@@ -2921,6 +2959,83 @@ while True:\n    conns.append(s.accept()[0])\n";
         if let Some(pid) = d.daemon.pid() {
             unsafe { libc::kill(pid as i32, libc::SIGKILL) };
         }
+    }
+
+    /// Lesani/xshell#160: while the shared start gate is closed nothing is prepared or
+    /// started, also by a Daemon object that replaced the first (a Retry); when it opens
+    /// again, the next dial starts the Daemon.
+    #[test]
+    fn start_gate_refuses_starts_across_replacements_until_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = fake_bin(dir.path(), "exec sleep 30");
+        let gate = StartGate::default();
+        let new = |gate: &StartGate| {
+            let home = dir.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            LocalDialer {
+                daemon: Arc::new(
+                    LocalDaemon::new_with_gate(
+                        LocalDaemonConfig {
+                            bin: bin.clone(),
+                            env: vec![],
+                            home,
+                            socket: dir.path().join("s.sock"),
+                            version: "1.5.0".into(),
+                            build: None,
+                        },
+                        gate.clone(),
+                    )
+                    .unwrap(),
+                ),
+            }
+        };
+        let first = new(&gate);
+        let prepared = Arc::new(AtomicBool::new(false));
+        let p = prepared.clone();
+        first.daemon.set_prepare(Arc::new(move || {
+            p.store(true, Ordering::SeqCst);
+            Ok(())
+        }));
+        gate.store(true, Ordering::SeqCst);
+        let r = first.dial(&CancelToken::new()).map(|_| ());
+        assert!(
+            matches!(&r, Err(e) if format!("{e:?}").contains("xshell is quitting")),
+            "{r:?}"
+        );
+        assert!(first.daemon.ensure_spawned().is_err());
+        assert!(!prepared.load(Ordering::SeqCst));
+        // The replacement a Retry installs obeys the same gate.
+        let second = new(&gate);
+        assert!(Arc::ptr_eq(&second.daemon.start_gate(), &gate));
+        assert!(second.daemon.ensure_spawned().is_err());
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            starts(dir.path()).is_empty(),
+            "started while the gate was closed"
+        );
+        gate.store(false, Ordering::SeqCst);
+        let r = first.dial(&cancel_after(500)).map(|_| ());
+        assert!(matches!(r, Err(DialError::Cancelled)), "{r:?}");
+        assert!(prepared.load(Ordering::SeqCst));
+        assert_eq!(wait_starts(dir.path(), 1).len(), 1);
+        first.daemon.terminate(Duration::from_secs(5));
+    }
+
+    /// Lesani/xshell#160: a start already past its checks (its build probed) when the gate
+    /// closes starts no process: the keeper checks the gate right before it starts one.
+    #[test]
+    fn keeper_rechecks_the_start_gate_right_before_it_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon_with(dir.path(), fake_bin(dir.path(), "exec sleep 30"));
+        d.start_gate().store(true, Ordering::SeqCst);
+        let r = d.spawn_gui_bound();
+        assert!(
+            matches!(&r, Err(e) if e.to_string() == QUITTING),
+            "{:?}",
+            r.as_ref().map(|c| c.id())
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(starts(dir.path()).is_empty());
     }
 
     /// A10: an old Desktop's live GUI-bound Daemon is never used as the always-on Daemon.
