@@ -278,8 +278,7 @@ pub fn session_meta_in(root: &Path, path: &Path) -> Option<CodexSessionMeta> {
     })
 }
 
-/// The newest user or agent message in the tail of a Codex rollout: the `message` of an
-/// `event_msg` of type `user_message` or `agent_message`.
+/// The newest user or agent message in the tail of a Codex rollout (see [`message`]).
 pub fn last_line_in(path: &Path) -> Option<LastLine> {
     last_line_in_window(path, crate::last_line::TAIL_WINDOW)
 }
@@ -290,25 +289,87 @@ pub(crate) fn last_line_in_window(path: &Path, window: u64) -> Option<LastLine> 
 
 /// [`last_line_in`] for a file already opened (and checked).
 pub(crate) fn last_line_from(f: &mut std::fs::File, window: u64) -> Option<LastLine> {
-    crate::last_line::newest_in_tail(f, window, |json| {
-        event_message(json).map(|(from, text)| (from, text.to_string()))
-    })
+    crate::last_line::newest_in_tail(f, window, |json| message(json).map(|m| (m.from, m.text)))
 }
 
-/// The speaker and text of a rollout line that is a user or agent message: an `event_msg`
-/// of type `user_message` or `agent_message` (the `response_item` messages repeat them).
-pub(crate) fn event_message(json: &serde_json::Value) -> Option<(Speaker, &str)> {
+/// A user or agent message of a Codex rollout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Message {
+    pub from: Speaker,
+    pub text: String,
+    /// The images a user message carries (none for the agent's).
+    pub images: usize,
+}
+
+/// The user or agent message a rollout line holds, in either format Codex writes:
+///
+/// - before 0.174: an `event_msg` of type `user_message` or `agent_message` with the text in
+///   `message` (a user message's images in `images` and `local_images`);
+/// - from 0.174: an `event_msg` of type `item_completed` whose `item` is a `UserMessage`
+///   (`content` entries `text`, `image`, `local_image`) or an `AgentMessage` (`content`
+///   entries `Text`).
+///
+/// Not de-duplicated across the two formats: no sampled rollout holds both for one message
+/// (decided in the #154 review). The `response_item`
+/// messages are not used: they repeat these, and role `user` there also carries the context
+/// Codex injects (instructions, environment), which the user never typed.
+pub(crate) fn message(json: &serde_json::Value) -> Option<Message> {
     if json.get("type").and_then(|v| v.as_str()) != Some("event_msg") {
         return None;
     }
     let payload = json.get("payload")?;
-    let from = match payload.get("type").and_then(|v| v.as_str()) {
-        Some("user_message") => Speaker::User,
-        Some("agent_message") => Speaker::Agent,
+    let count = |k: &str| {
+        payload
+            .get(k)
+            .and_then(|v| v.as_array())
+            .map_or(0, Vec::len)
+    };
+    match payload.get("type").and_then(|v| v.as_str())? {
+        "user_message" => Some(Message {
+            from: Speaker::User,
+            text: payload.get("message")?.as_str()?.to_string(),
+            images: count("images") + count("local_images"),
+        }),
+        "agent_message" => Some(Message {
+            from: Speaker::Agent,
+            text: payload.get("message")?.as_str()?.to_string(),
+            images: 0,
+        }),
+        "item_completed" => item_message(payload.get("item")?),
+        _ => None,
+    }
+}
+
+/// The message of a Codex 0.174 `item_completed` item: its text entries joined by blank
+/// lines.
+fn item_message(item: &serde_json::Value) -> Option<Message> {
+    let from = match item.get("type").and_then(|v| v.as_str())? {
+        "UserMessage" => Speaker::User,
+        "AgentMessage" => Speaker::Agent,
         _ => return None,
     };
-    let text = payload.get("message").and_then(|v| v.as_str())?;
-    Some((from, text))
+    let content = item.get("content")?.as_array()?;
+    let mut texts = Vec::new();
+    let mut images = 0;
+    for c in content {
+        match c.get("type").and_then(|v| v.as_str()) {
+            Some("text" | "Text") => {
+                if let Some(t) = c.get("text").and_then(|v| v.as_str()) {
+                    texts.push(t);
+                }
+            }
+            Some("image" | "local_image") if from == Speaker::User => images += 1,
+            _ => {}
+        }
+    }
+    if texts.is_empty() && images == 0 {
+        return None;
+    }
+    Some(Message {
+        from,
+        text: texts.join("\n\n"),
+        images,
+    })
 }
 
 // User-assigned session names (Codex's rename feature) don't live in the rollout files —
@@ -483,12 +544,13 @@ pub fn parse_codex_session(
                 }
             }
             Some("event_msg") => match payload.get("type").and_then(|v| v.as_str()) {
-                Some("user_message") => {
-                    message_count += 1;
-                    if first_user_message.is_empty() {
-                        if let Some(m) = payload.get("message").and_then(|v| v.as_str()) {
+                Some("user_message" | "item_completed") => {
+                    // A malformed `user_message` (no string `message`) no longer counts (#154).
+                    if let Some(m) = message(&json).filter(|m| m.from == Speaker::User) {
+                        message_count += 1;
+                        if first_user_message.is_empty() {
                             first_user_message =
-                                m.trim().replace('\n', " ").chars().take(120).collect();
+                                m.text.trim().replace('\n', " ").chars().take(120).collect();
                         }
                     }
                 }
@@ -991,6 +1053,53 @@ mod tests {
         assert_eq!(s.cost_usd, 0.0);
         assert!(s.is_authoritative_stats);
         assert_eq!(s.agent, "codex");
+    }
+
+    #[test]
+    fn parse_codex_session_reads_0174_items() {
+        // A real Codex 0.174.0 rollout excerpt (Lesani/xshell#154).
+        let f = Fixture::new();
+        let p = f.write(
+            "home/.codex/sessions/2026/12/07/rollout-a.jsonl",
+            include_str!("../tests/fixtures/codex/rollout-0.174.jsonl"),
+        );
+        let s = parse_codex_session(&p, &HashMap::new()).expect("session");
+        assert_eq!(s.id, "0199f154-0001-7000-8000-000000000001");
+        assert_eq!(s.claude_version, "0.174.0");
+        assert_eq!(s.title, "Reply with only the word ready.");
+        assert_eq!(s.message_count, 5);
+        assert_eq!(s.model, "gpt-6-luna");
+    }
+
+    #[test]
+    fn message_reads_both_formats() {
+        let v = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+        let m = |s: &str| message(&v(s)).map(|m| (m.from, m.text, m.images));
+        assert_eq!(
+            m(
+                r#"{"type":"event_msg","payload":{"type":"user_message","message":"hi","images":["x"]}}"#
+            ),
+            Some((Speaker::User, "hi".into(), 1))
+        );
+        assert_eq!(
+            m(
+                r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","content":[{"type":"Text","text":"yo"}],"phase":"commentary"}}}"#
+            ),
+            Some((Speaker::Agent, "yo".into(), 0))
+        );
+        // The response_item copies, injected context included, are never messages.
+        assert_eq!(
+            m(
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>"}]}}"#
+            ),
+            None
+        );
+        assert_eq!(
+            m(
+                r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"Reasoning","summary_text":[]}}}"#
+            ),
+            None
+        );
     }
 
     #[test]

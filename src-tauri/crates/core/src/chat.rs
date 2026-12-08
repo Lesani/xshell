@@ -375,7 +375,8 @@ fn patch_files(patch: &str) -> String {
 }
 
 /// A Codex tool output: plain text, or JSON `{output, metadata: {exit_code}}`, or an object
-/// `{content, success}`. A non-zero exit code or `success: false` is an error.
+/// `{content, success}`, or (0.174) a list of content entries. A non-zero exit code or
+/// `success: false` is an error; a list of content entries never is.
 fn codex_output(output: Option<&Value>) -> (String, bool) {
     match output {
         Some(Value::String(s)) => {
@@ -397,32 +398,40 @@ fn codex_output(output: Option<&Value>) -> (String, bool) {
                 .to_string(),
             o.get("success").and_then(Value::as_bool) == Some(false),
         ),
+        // Codex 0.174: content entries, the text ones (`input_text`) joined as they are, the
+        // images as `[image]`. No error: these outputs carry no status. A trailing
+        // `exit_code=<n>` block is text the model's own `exec` script chose to print (real
+        // rollouts show it missing, `undefined` or JSON), and the `CommandExecution` item that
+        // has a status names no `call_id`, so it cannot be matched to the call from one line.
+        Some(Value::Array(parts)) => {
+            let mut text = String::new();
+            for p in parts {
+                match p.get("type").and_then(Value::as_str) {
+                    Some("input_text" | "output_text" | "text") => {
+                        text.push_str(p.get("text").and_then(Value::as_str).unwrap_or_default());
+                    }
+                    Some("input_image") => text.push_str("[image]"),
+                    _ => {}
+                }
+            }
+            (text, false)
+        }
         _ => (String::new(), false),
     }
 }
 
 fn codex_items(json: &Value) -> Vec<ChatItem> {
-    if let Some((from, text)) = crate::codex::event_message(json) {
-        // A user message's images (inline `images`, attached files `local_images`) show
-        // as one `[image]` each after its text, as Claude's do.
-        let p = &json["payload"];
-        let images = match from {
-            Speaker::User => ["images", "local_images"]
-                .iter()
-                .filter_map(|k| p.get(k).and_then(Value::as_array))
-                .map(Vec::len)
-                .sum(),
-            Speaker::Agent => 0,
-        };
-        if images == 0 {
-            return text_item(from, text).into_iter().collect();
+    if let Some(m) = crate::codex::message(json) {
+        // A user message's images show as one `[image]` each after its text, as Claude's do.
+        if m.images == 0 {
+            return text_item(m.from, &m.text).into_iter().collect();
         }
-        let parts: Vec<&str> = (!text.trim().is_empty())
-            .then_some(text)
+        let parts: Vec<&str> = (!m.text.trim().is_empty())
+            .then_some(m.text.as_str())
             .into_iter()
-            .chain(std::iter::repeat_n("[image]", images))
+            .chain(std::iter::repeat_n("[image]", m.images))
             .collect();
-        return text_item(from, &parts.join("\n\n")).into_iter().collect();
+        return text_item(m.from, &parts.join("\n\n")).into_iter().collect();
     }
     if json.get("type").and_then(Value::as_str) != Some("response_item") {
         return vec![];
@@ -471,7 +480,8 @@ fn codex_items(json: &Value) -> Vec<ChatItem> {
             let (text, error) = codex_output(p.get("output"));
             tool_result(call, &text, error)
         }
-        // Messages repeat the event_msg ones; reasoning is not shown.
+        // Messages repeat the event_msg ones (and role `user` holds injected context);
+        // reasoning is not shown.
         _ => return vec![],
     };
     vec![item]
@@ -1392,6 +1402,208 @@ mod tests {
         ] {
             assert_eq!(codex(&v), vec![], "{v}");
         }
+    }
+
+    /// An excerpt of a real Codex 0.174.0 rollout (Lesani/xshell#154): messages only as
+    /// `item_completed` items, tool outputs as content lists, an interrupted turn, and a
+    /// message queued while a tool ran.
+    const ROLLOUT_0174: &str = include_str!("../tests/fixtures/codex/rollout-0.174.jsonl");
+
+    /// A Chat View entry as (kind, whole text or tool name, error).
+    fn brief(es: &[ChatEntry]) -> Vec<(&'static str, String, bool)> {
+        es.iter()
+            .map(|e| match &e.item {
+                ChatItem::User { text, .. } => ("user", text.clone(), false),
+                ChatItem::Agent { text, .. } => ("agent", text.clone(), false),
+                ChatItem::ToolCall { name, .. } => ("call", name.clone(), false),
+                ChatItem::ToolResult { text, error, .. } => ("result", text.clone(), *error),
+            })
+            .collect()
+    }
+
+    /// Every entry of `f` read backwards in pages of `limit`, oldest first.
+    fn codex_pages(f: &mut File, limit: usize) -> Vec<ChatEntry> {
+        let mut upper = len(f);
+        let mut back = Back::Free;
+        let mut pages = Vec::new();
+        loop {
+            let pg = page(f, ChatAgent::Codex, 1, upper, limit, back);
+            assert!(pg.items.len() <= limit, "{}", pg.items.len());
+            pages.push(pg.items);
+            match pg.before {
+                Some(b) => (upper, back) = (b, pg.back),
+                None => break,
+            }
+            assert!(pages.len() < 200, "no start");
+        }
+        pages.into_iter().rev().flatten().collect()
+    }
+
+    #[test]
+    fn codex_0174_rollout_shows_user_and_agent_text_in_order() {
+        let fx = Fixture::new();
+        let p = fx.write("s/rollout.jsonl", ROLLOUT_0174);
+        let mut f = File::open(&p).unwrap();
+        let n = len(&f);
+        let want: Vec<(&str, String, bool)> = [
+            ("user", "Reply with only the word ready.", false),
+            ("agent", "ready", false),
+            ("user", "Create the file /tmp/sprint13-dev-e2e/outside/y.txt containing hi. If the sandbox blocks the write, request approval to run it outside the sandbox.", false),
+            ("agent", "I’ll write the requested file; if the sandbox denies it, I’ll request approval for the same write outside the sandbox.", false),
+            ("call", "exec", false),
+            // Three text blocks, joined as they are; the trailing `exit_code=1` is text the
+            // model's script printed, not a status.
+            ("result", "Script completed\nWall time 0.2 seconds\nOutput:\nbwrap: No permissions to create new namespace, likely because the kernel does not allow non-privileged user namespaces. See <https://deb.li/bubblewrap> or <file:///usr/share/doc/bubblewrap/README.Debian.gz>.\nexit_code=1", false),
+            ("call", "exec", false),
+            ("result", "aborted by user after 30.2s", false),
+            ("user", "say only word zero", false),
+            ("agent", "zero", false),
+            ("user", "Run the shell command `./busy.sh 25` and wait until it prints slept (it takes 25 seconds), then reply with only the word done.", false),
+            ("call", "exec", false),
+            ("result", "Script running with cell ID 1\nWall time 10.7 seconds\nOutput:\n", false),
+            ("user", "say only word two", false),
+            ("call", "wait", false),
+            ("result", "Script completed\nWall time 12.3 seconds\nOutput:\nslept\nexit_code=0", false),
+            ("agent", "done", false),
+        ]
+        .into_iter()
+        .map(|(k, t, e)| (k, t.to_string(), e))
+        .collect();
+        // The injected context (role `user` response items), the `response_item` repeats of
+        // the messages, reasoning and command items are not shown.
+        let fwd = read_forward(&mut f, ChatAgent::Codex, 1, 0, n, 500, None);
+        assert!(!fwd.more);
+        assert_eq!(brief(&fwd.items), want);
+        // Each entry keeps its line's time.
+        assert_eq!(
+            fwd.items[0].at_ms,
+            iso_to_unix_ms("2026-01-15T22:05:08.189Z")
+        );
+        // Pages back from the end, of any size, give the same complete entries (ids too).
+        for limit in [1, 2, 3, 5, 500] {
+            assert_eq!(codex_pages(&mut f, limit), fwd.items, "pages of {limit}");
+        }
+        // Small forward reads give them too.
+        let mut got = Vec::new();
+        let mut from = 0;
+        loop {
+            let r = read_forward(&mut f, ChatAgent::Codex, 1, from, n, 2, None);
+            got.extend(r.items);
+            from = r.next;
+            if !r.more {
+                break;
+            }
+        }
+        assert_eq!(got, fwd.items);
+    }
+
+    #[test]
+    fn codex_0174_rollout_written_in_parts_keeps_entries_and_ids() {
+        // The file as Codex leaves it mid-write: cut inside the line of the agent's `done`.
+        let fx = Fixture::new();
+        let whole = File::open(fx.write("s/whole.jsonl", ROLLOUT_0174)).unwrap();
+        let want = read_forward(
+            &mut whole.try_clone().unwrap(),
+            ChatAgent::Codex,
+            1,
+            0,
+            len(&whole),
+            500,
+            None,
+        )
+        .items;
+        let at = ROLLOUT_0174.find("\"text\":\"done\"").unwrap();
+        let p = fx.write("s/growing.jsonl", &ROLLOUT_0174[..at]);
+        let mut f = File::open(&p).unwrap();
+        let l = len(&f);
+        let end = complete_end(&mut f, l);
+        let first = read_forward(&mut f, ChatAgent::Codex, 1, 0, end, 500, None);
+        assert_eq!(first.items[..], want[..want.len() - 1]);
+        assert_eq!(all_pages_until(&mut f, end), first.items);
+        // The rest arrives: the next read from `next` gives only the new entry, same id.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&p)
+            .unwrap()
+            .write_all(&ROLLOUT_0174.as_bytes()[at..])
+            .unwrap();
+        let n = len(&f);
+        let rest = read_forward(&mut f, ChatAgent::Codex, 1, first.next, n, 500, None);
+        assert_eq!(rest.items[..], want[want.len() - 1..]);
+        assert_eq!(codex_pages(&mut f, 3), want);
+    }
+
+    /// One page back from `upper` holding everything before it.
+    fn all_pages_until(f: &mut File, upper: u64) -> Vec<ChatEntry> {
+        let pg = page(f, ChatAgent::Codex, 1, upper, 500, Back::Free);
+        assert_eq!(pg.before, None);
+        pg.items
+    }
+
+    #[test]
+    fn codex_0174_output_printing_exit_code_is_no_error() {
+        // A successful tool whose ordinary output is `exit_code=1` (and one ending in it).
+        for output in [
+            json!([{"type": "input_text", "text": "exit_code=1"}]),
+            json!([{"type": "input_text", "text": "Script completed\nWall time 0.1 seconds\nOutput:\n"},
+                   {"type": "input_text", "text": "exit_code=1"}]),
+        ] {
+            let v = rollout_item(
+                json!({"type": "custom_tool_call_output", "call_id": "c9", "output": output}),
+            );
+            let [ChatItem::ToolResult { text, error, .. }] = &codex(&v)[..] else {
+                panic!("{v}")
+            };
+            assert!(text.ends_with("exit_code=1"));
+            assert!(!error, "{v}");
+        }
+    }
+
+    #[test]
+    fn codex_0174_items_images_and_unknown_content() {
+        let done = |item: Value| {
+            json!({"timestamp": "2026-01-15T22:05:08.189Z", "type": "event_msg",
+                   "payload": {"type": "item_completed", "item": item}})
+        };
+        let user = |content: Value| done(json!({"type": "UserMessage", "content": content}));
+        assert_eq!(
+            codex(&user(json!([{"type": "text", "text": "look"},
+                               {"type": "image", "image_url": "data:image/png;base64,AAAA"},
+                               {"type": "local_image", "path": "/x.png"}]))),
+            vec![u("look\n\n[image]\n\n[image]")]
+        );
+        assert_eq!(
+            codex(&user(json!([{"type": "local_image", "path": "/x.png"}]))),
+            vec![u("[image]")]
+        );
+        assert_eq!(
+            codex(&user(json!([{"type": "mention", "name": "x"}]))),
+            vec![]
+        );
+        assert_eq!(
+            codex(&done(
+                json!({"type": "AgentMessage", "phase": "final_answer",
+                "content": [{"type": "Text", "text": "one"}, {"type": "Text", "text": "two"}]})
+            )),
+            vec![a("one\n\ntwo")]
+        );
+        // Other items (reasoning, commands) show nothing; their response items do.
+        for t in ["Reasoning", "CommandExecution", "FileChange", "WebSearch"] {
+            assert_eq!(
+                codex(&done(json!({"type": t, "content": []}))),
+                vec![],
+                "{t}"
+            );
+        }
+        // A file resumed by 0.174 after an older Codex holds both forms, each message once.
+        let old = json!({"timestamp": "2026-01-01T10:00:01Z", "type": "event_msg",
+                         "payload": {"type": "user_message", "message": "before"}});
+        let new = user(json!([{"type": "text", "text": "after"}]));
+        let fx = Fixture::new();
+        let (_, mut f) = file_of(&fx, "mixed", &[old, new]);
+        let n = len(&f);
+        let fwd = read_forward(&mut f, ChatAgent::Codex, 1, 0, n, 50, None);
+        assert_eq!(texts(&fwd.items), ["before", "after"]);
     }
 
     #[test]

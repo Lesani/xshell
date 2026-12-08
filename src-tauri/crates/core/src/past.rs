@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use xshell_protocol::msg::{
-    PastSession, PastSessionsCursor, PastSessionsPage, PAST_SESSIONS_PAGE_DEFAULT,
+    PastSession, PastSessionsCursor, PastSessionsPage, Speaker, PAST_SESSIONS_PAGE_DEFAULT,
     PAST_SESSIONS_PAGE_MAX, PAST_SESSION_BRANCH_MAX_CHARS, PAST_SESSION_TITLE_MAX_CHARS,
 };
 
@@ -330,13 +330,12 @@ fn codex_summary(lines: &mut dyn Iterator<Item = serde_json::Value>) -> Summary 
                     s.git_branch = b.to_string();
                 }
             }
-            Some("event_msg")
-                if payload.get("type").and_then(|v| v.as_str()) == Some("user_message") =>
-            {
-                s.message_count = s.message_count.saturating_add(1);
-                if s.title.is_empty() {
-                    if let Some(m) = payload.get("message").and_then(|v| v.as_str()) {
-                        s.title = m.trim().chars().take(120).collect();
+            Some("event_msg") => {
+                // A malformed `user_message` (no string `message`) no longer counts (#154).
+                if let Some(m) = codex::message(&json).filter(|m| m.from == Speaker::User) {
+                    s.message_count = s.message_count.saturating_add(1);
+                    if s.title.is_empty() {
+                        s.title = m.text.trim().chars().take(120).collect();
                     }
                 }
             }
@@ -422,6 +421,25 @@ mod tests {
             assert!(pages.len() < 100, "no end");
         }
         pages
+    }
+
+    #[test]
+    fn codex_0174_past_session_title_and_count() {
+        // A real Codex 0.174.0 rollout excerpt (Lesani/xshell#154): prompts only as
+        // `UserMessage` items; the injected context (role `user` response items) is no prompt.
+        let fx = Fixture::new();
+        let sid = "0199f154-0001-7000-8000-000000000001";
+        fx.write(
+            format!("home/.codex/sessions/2026/01/15/rollout-2026-01-15T23-05-06-{sid}.jsonl"),
+            include_str!("../tests/fixtures/codex/rollout-0.174.jsonl"),
+        );
+        let page = project_sessions(&fx.ctx(), "/tmp/sprint13-dev-e2e/h1/proj", None, None);
+        assert_eq!(ids(&page), [("codex", sid)]);
+        let s = &page.sessions[0];
+        assert_eq!(
+            (s.title.as_str(), s.message_count),
+            ("Reply with only the word ready.", 5)
+        );
     }
 
     #[test]

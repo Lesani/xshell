@@ -358,6 +358,32 @@ mod tests {
     }
 
     #[test]
+    fn codex_0174_last_line_from_items() {
+        // A real Codex 0.174.0 rollout excerpt (Lesani/xshell#154): its newest message is the
+        // agent's `done`, after a queued user message and tool output.
+        let fx = Fixture::new();
+        let p = fx.write(
+            "home/.codex/sessions/2026/01/15/rollout-2026-01-15T23-05-06-s0174.jsonl",
+            include_str!("../tests/fixtures/codex/rollout-0.174.jsonl"),
+        );
+        assert_eq!(codex::last_line_in(&p), line(Speaker::Agent, "done"));
+        // Cut before the agent's answer: the queued user message, not the injected context
+        // or a tool output.
+        let body = include_str!("../tests/fixtures/codex/rollout-0.174.jsonl");
+        let cut: Vec<&str> = body
+            .lines()
+            .take_while(|l| {
+                !l.contains("\"type\":\"AgentMessage\",\"id\":\"msg_00000000000000000000000000000000000000000000000039")
+            })
+            .collect();
+        let q = fx.write("s/cut.jsonl", cut.join("\n") + "\n");
+        assert_eq!(
+            codex::last_line_in(&q),
+            line(Speaker::User, "say only word two")
+        );
+    }
+
+    #[test]
     fn codex_rollout_for_session_id() {
         let fx = Fixture::new();
         let ctx = fx.ctx();
