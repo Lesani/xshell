@@ -121,12 +121,16 @@ pub fn sweep_in_background() {
                 now: SystemTime::now(),
             }) {
                 if let Err(e) = std::fs::remove_dir_all(&dir) {
-                    eprintln!("xshell: cannot delete old extract {}: {e}", dir.display());
+                    crate::log!(
+                        "WARN",
+                        "xshell: cannot delete old extract {}: {e}",
+                        dir.display()
+                    );
                 }
             }
         });
     if let Err(e) = spawned {
-        eprintln!("xshell: cannot clean up old extracts: {e}");
+        crate::log!("WARN", "xshell: cannot clean up old extracts: {e}");
     }
 }
 

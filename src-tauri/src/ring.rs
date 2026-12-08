@@ -159,7 +159,10 @@ pub fn setup(app: &AppHandle) {
     let dir = match app.path().app_data_dir() {
         Ok(d) => d.join("ring"),
         Err(e) => {
-            eprintln!("xshell: mobile access is unavailable: no app data dir: {e}");
+            crate::log!(
+                "WARN",
+                "xshell: mobile access is unavailable: no app data dir: {e}"
+            );
             return;
         }
     };
@@ -170,7 +173,7 @@ pub fn setup(app: &AppHandle) {
     ring.start_reconciler();
     if let Some(hosts) = app.try_state::<crate::hosts::Hosts>() {
         if let Err(e) = ring.attach_manager(&hosts.manager) {
-            eprintln!("xshell: cannot attach Ring Host routing: {e}");
+            crate::log!("WARN", "xshell: cannot attach Ring Host routing: {e}");
         }
     }
     // Persist denial before a sidecar/endpoint can fail. This metadata grants no policy
@@ -178,7 +181,10 @@ pub fn setup(app: &AppHandle) {
     #[cfg(unix)]
     if let Some(home) = dirs::home_dir().and_then(|h| h.canonicalize().ok()) {
         if let Err(error) = ring.reserve_local_companion(&home) {
-            eprintln!("xshell: cannot reserve local Computer association: {error}");
+            crate::log!(
+                "WARN",
+                "xshell: cannot reserve local Computer association: {error}"
+            );
         }
     }
     // Register even before membership, and again whenever the registration is missing or
@@ -216,7 +222,10 @@ pub fn setup(app: &AppHandle) {
                     Ok(None) => {} // followers wait; only an elected successor may register
                     Err(error) => {
                         if last_error.as_ref() != Some(&error) {
-                            eprintln!("xshell: local Computer registration pending: {error}");
+                            crate::log!(
+                                "WARN",
+                                "xshell: local Computer registration pending: {error}"
+                            );
                         }
                         last_error = Some(error);
                     }
@@ -294,7 +303,7 @@ pub fn setup(app: &AppHandle) {
                         .is_some_and(|h| h.manager.host(id).is_some())
                 }));
         }
-        Err(e) => eprintln!("xshell: cannot find settings.json: {e}"),
+        Err(e) => crate::log!("WARN", "xshell: cannot find settings.json: {e}"),
     }
     // The pairing facade exists on Linux only; elsewhere it would only log a failure.
     #[cfg(target_os = "linux")]
@@ -302,7 +311,7 @@ pub fn setup(app: &AppHandle) {
         let r = xshell_pairing_access::local::endpoint()
             .and_then(|path| xshell_pairing_access::local::serve(worker.ring.clone(), path));
         if let Err(error) = &r {
-            eprintln!("xshell: pairing access: {error}");
+            crate::log!("WARN", "xshell: pairing access: {error}");
         }
         r.ok()
     };
@@ -324,7 +333,7 @@ pub fn setup(app: &AppHandle) {
         }
     }
     if let Err(e) = worker.start() {
-        eprintln!("xshell: cannot start the ring worker: {e}");
+        crate::log!("WARN", "xshell: cannot start the ring worker: {e}");
     }
 }
 

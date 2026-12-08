@@ -513,10 +513,12 @@ impl Sup {
             Err(e) => return Attempt::Failed(self.link_failure(&*conn, e)),
         };
         if let Some(n) = noise {
-            eprintln!(
-                "xshell: host {}: ignored output before the handshake: {}",
+            xshell_protocol::diag!(
+                // Its size only: a login script's output may hold anything, and this line
+                // is kept in the Desktop log.
+                "xshell: host {}: ignored {} bytes of output before the handshake",
                 self.sh.id,
-                n.trim()
+                n.trim().len()
             );
         }
         if self.cancel.is_cancelled() || !self.dialer.authorized() {
@@ -772,7 +774,7 @@ impl Sup {
                 }) {
                     Ok(a) => a,
                     Err(e) => {
-                        eprintln!(
+                        xshell_protocol::diag!(
                             "xshell: this machine's Daemon did not register this app: {}",
                             e.message
                         );
@@ -798,7 +800,7 @@ impl Sup {
             }),
         );
         if let Err(e) = sent {
-            eprintln!(
+            xshell_protocol::diag!(
                 "xshell: cannot register this app with this machine's Daemon: {}",
                 e.message
             );

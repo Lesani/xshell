@@ -112,10 +112,12 @@ impl DesktopRing {
                     .ok_or_else(|| "changed".to_string())
             }) {
                 Ok(true) => {
-                    eprintln!("xshell: a format-1 Ring was set aside; this computer is in no Ring")
+                    xshell_protocol::diag!(
+                        "xshell: a format-1 Ring was set aside; this computer is in no Ring"
+                    )
                 }
                 Ok(false) => {}
-                Err(e) => eprintln!("xshell: cannot set the format-1 Ring aside: {e}"),
+                Err(e) => xshell_protocol::diag!("xshell: cannot set the format-1 Ring aside: {e}"),
             }
             return;
         }
@@ -131,7 +133,7 @@ impl DesktopRing {
             self.tell_daemon_left(&stored, Some(&evidence));
             let fence = RemovalFence::of(&stored);
             if let Err(e) = fence.and_then(|f| self.set_aside_removed(&evidence, &f)) {
-                eprintln!("xshell: cannot set the removed membership aside: {e}");
+                xshell_protocol::diag!("xshell: cannot set the removed membership aside: {e}");
             }
         }
     }
@@ -205,7 +207,9 @@ impl DesktopRing {
                 _ => Err("membership changed".into()),
             })
         {
-            eprintln!("xshell: cannot set the membership aside after removing this computer: {e}");
+            xshell_protocol::diag!(
+                "xshell: cannot set the membership aside after removing this computer: {e}"
+            );
         }
         self.forget_membership();
         self.emit();
@@ -351,7 +355,9 @@ impl DesktopRing {
                                 ring.tell_daemon_left(&stored, Some(&evidence));
                             }
                             if let Err(e) = ring.set_aside_removed(&evidence, &fence) {
-                                eprintln!("xshell: removal detected but not set aside: {e}");
+                                xshell_protocol::diag!(
+                                    "xshell: removal detected but not set aside: {e}"
+                                );
                             }
                             break;
                         }
@@ -382,7 +388,7 @@ impl DesktopRing {
                                     // A finite-policy Ring of an earlier build keeps denying
                                     // service for expiry: stop waiting, show "removed".
                                     if let Err(e) = ring.set_aside_expired(&state.chain) {
-                                        eprintln!("xshell: expiry set-aside: {e}");
+                                        xshell_protocol::diag!("xshell: expiry set-aside: {e}");
                                     }
                                     break;
                                 }
@@ -398,7 +404,9 @@ impl DesktopRing {
                             break;
                         }
                         Err(e) => {
-                            eprintln!("xshell: removal check: {e}; retrying in {delay:?}");
+                            xshell_protocol::diag!(
+                                "xshell: removal check: {e}; retrying in {delay:?}"
+                            );
                             std::thread::sleep(delay);
                             delay = (delay * 2).min(REMOVAL_MAX);
                         }

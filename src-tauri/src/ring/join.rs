@@ -456,7 +456,7 @@ fn watch<R: tauri::Runtime>(
             std::thread::sleep(std::time::Duration::from_millis(150));
         });
     if let Err(error) = spawned {
-        eprintln!("xshell: cannot watch a Join: {error}");
+        crate::log!("WARN", "xshell: cannot watch a Join: {error}");
     }
 }
 

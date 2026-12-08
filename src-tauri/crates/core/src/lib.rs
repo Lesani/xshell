@@ -21,6 +21,7 @@ pub mod job;
 pub mod last_line;
 pub mod launch;
 pub mod local_ipc;
+pub mod log_file;
 pub mod memories;
 pub mod open_url;
 pub mod opencode;

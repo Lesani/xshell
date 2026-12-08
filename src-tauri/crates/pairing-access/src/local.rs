@@ -183,7 +183,7 @@ mod linux {
         // and IPC ancestry for the reservation checks). Then strictly inspect.
         let parent = dir.parent().ok_or(AccessError::PermissionRequired)?;
         xshell_hostlink::ring::store::prepare_shared_dir(parent).map_err(|error| {
-            eprintln!("xshell: pairing access: {error}");
+            xshell_protocol::diag!("xshell: pairing access: {error}");
             AccessError::PermissionRequired
         })?;
         xshell_hostlink::ring::store::ensure_private_dir(dir)

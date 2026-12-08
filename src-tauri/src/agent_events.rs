@@ -100,7 +100,7 @@ pub fn start(
         };
         hooks.write_claude_settings()?;
         if let Err(e) = hooks.prepare_pi_extension() {
-            eprintln!("xshell: Pi status integration unavailable: {e}");
+            crate::log!("WARN", "xshell: Pi status integration unavailable: {e}");
         }
         Ok::<_, io::Error>(hooks)
     })();

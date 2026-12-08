@@ -141,7 +141,7 @@ pub async fn ring_add_ssh_host(app: AppHandle, host: String) -> Result<ApprovedC
         refresh_approval(&app);
         result.map_err(|e| {
             // `e` never holds the words (the module docs of `ssh_host`).
-            eprintln!("xshell: Add to Ring on {host}: {e}");
+            crate::log!("WARN", "xshell: Add to Ring on {host}: {e}");
             e.to_string()
         })
     })
@@ -178,7 +178,7 @@ fn keep(app: &AppHandle, host: &str) -> Result<(), AddError> {
 pub async fn ring_ssh_host_keep_running(app: AppHandle, host: String) -> Result<(), String> {
     run(move || {
         keep(&app, &host).map_err(|e| {
-            eprintln!("xshell: keep the Daemon running on {host}: {e}");
+            crate::log!("WARN", "xshell: keep the Daemon running on {host}: {e}");
             e.to_string()
         })
     })

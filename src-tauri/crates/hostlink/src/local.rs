@@ -234,13 +234,13 @@ pub fn start_binary(home: &Path) -> Result<Option<PathBuf>, String> {
 #[cfg(unix)]
 pub fn wait_until_may_start(home: &Path) {
     if let Err(e) = crate::trial::settle(home) {
-        eprintln!("xshell: {e}");
+        xshell_protocol::diag!("xshell: {e}");
     }
     // Slice 4 amendment 12: a machine update stopped between its swap and its trial.
     if crate::desktop_install::reconcile_pre_trial(home)
         == crate::desktop_install::Reconciled::Restored
     {
-        eprintln!("xshell: an interrupted machine update was undone");
+        xshell_protocol::diag!("xshell: an interrupted machine update was undone");
     }
 }
 
@@ -990,7 +990,7 @@ impl LocalDaemon {
         let Some(failed) = self.spawned_selected.lock().unwrap().take() else {
             return false;
         };
-        eprintln!(
+        xshell_protocol::diag!(
             "xshell: the selected xshelld {} could not start ({why}); starting this app's own",
             failed.display()
         );
@@ -1000,7 +1000,7 @@ impl LocalDaemon {
         match self.ensure_spawned() {
             Ok(_) => true,
             Err(e) => {
-                eprintln!("xshell: cannot start {}: {e}", self.bin.display());
+                xshell_protocol::diag!("xshell: cannot start {}: {e}", self.bin.display());
                 false
             }
         }
@@ -1090,7 +1090,7 @@ impl LocalDaemon {
         let target = match xshell_core::server::windows_spawn_target(&self.home, &self.bin) {
             Ok(t) => t,
             Err(e) => {
-                eprintln!(
+                xshell_protocol::diag!(
                     "xshell: the selected xshelld cannot be used ({e}); starting this app's own"
                 );
                 self.bin.clone()
@@ -2432,7 +2432,7 @@ while True:\n    conns.append(s.accept()[0])\n";
         let sock = dir.path().join("s.sock");
         let ready = dir.path().join("ready");
         let Some(mut a) = socket_server(&sock, &ready) else {
-            eprintln!("skipped: no python3");
+            xshell_protocol::diag!("skipped: no python3");
             return;
         };
         std::fs::write(dir.path().join("daemon.pid"), format!("{}\n", a.id())).unwrap();

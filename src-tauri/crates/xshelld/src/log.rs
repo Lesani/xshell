@@ -4,9 +4,8 @@
 #[doc(hidden)]
 pub fn write(level: &str, msg: std::fmt::Arguments<'_>) {
     use std::io::Write;
-    let now = xshell_core::time::system_time_to_iso(std::time::SystemTime::now());
     // One write per line, so lines from concurrent writers never interleave.
-    let line = format!("{now} {level} {msg}\n");
+    let line = xshell_core::log_file::line(level, msg);
     let _ = std::io::stderr().lock().write_all(line.as_bytes());
 }
 
@@ -17,21 +16,11 @@ macro_rules! log {
     };
 }
 
-/// Rotated once it is this big: the old log becomes `xshelld.log.1`.
-const LOG_ROTATE_BYTES: u64 = 5 * 1024 * 1024;
-
 /// Open the Daemon log for appending (0600, its directory private), rotating it first when
-/// it has grown past 5 MiB. `serve`'s stdout and stderr go here.
+/// it has grown past 5 MiB: the old log becomes `xshelld.log.1`. `serve`'s stdout and
+/// stderr go here.
 pub fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    if let Some(dir) = path.parent() {
-        crate::paths::ensure_private_dir(dir)?;
-    }
-    if std::fs::metadata(path).is_ok_and(|m| m.len() > LOG_ROTATE_BYTES) {
-        let mut old = path.as_os_str().to_owned();
-        old.push(".1");
-        let _ = std::fs::rename(path, old);
-    }
-    crate::paths::private_file(std::fs::OpenOptions::new().create(true).append(true)).open(path)
+    xshell_core::log_file::open_log(path, xshell_core::log_file::ROTATE_BYTES)
 }
 
 /// Point this process's stdout and stderr at the Daemon log (see [`open_log`]).

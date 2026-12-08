@@ -387,7 +387,7 @@ impl DesktopRing {
                         Err(e) => return Err(e),
                     }
                     self.journal_update(operation, |j| j.phase = AdoptionPhase::Abandoned)?;
-                    eprintln!("xshell: Join/Create {operation} abandoned: {why}");
+                    xshell_protocol::diag!("xshell: Join/Create {operation} abandoned: {why}");
                     self.adoption_status()
                 };
             // Local accepted history can prove terminal disposition even if Relay auth is

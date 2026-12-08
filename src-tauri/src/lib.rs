@@ -7,6 +7,7 @@ mod hosts;
 mod links;
 mod local_migration;
 mod local_pty;
+mod log;
 mod open_copies;
 mod ring;
 mod transfer;
@@ -51,7 +52,8 @@ fn pair_cli_args(args: &[std::ffi::OsString]) -> Option<Vec<std::ffi::OsString>>
 /// Run `<the Local Host's Daemon> pair …` with this process's streams and return its exit
 /// code. The Daemon binary is the one the running Desktop uses; the command itself starts
 /// no window, takes no single-instance lock and never opens the Ring store: `xshelld pair`
-/// asks the open xshell app (or says to open it).
+/// asks the open xshell app (or says to open it). Its errors are command-line output, plain
+/// on stderr, not lines of the Desktop log (`log`).
 fn pair_main(daemon_args: Vec<std::ffi::OsString>) -> i32 {
     let bin = match hosts::local_daemon_bin_for_cli() {
         Ok(bin) => bin,
@@ -166,7 +168,7 @@ fn setup_agent_status(app: &tauri::App) {
         Ok(s) => {
             app.manage(AgentEventSocket(s));
         }
-        Err(e) => eprintln!("xshell: agents launch without status hooks: {e}"),
+        Err(e) => crate::log!("WARN", "xshell: agents launch without status hooks: {e}"),
     }
 }
 
@@ -1047,6 +1049,7 @@ mod touch_pinch_filter_tests {
 }
 
 pub fn run() {
+    log::init();
     install_tls_provider();
     xshell_core::files::cleanup_old_dropped_files(&ctx());
     let mut context = tauri::generate_context!();
@@ -1079,7 +1082,7 @@ pub fn run() {
             // The quit prompt's presence lives in a machine-local runtime dir (A6).
             #[cfg(unix)]
             let presence = hosts::presence::Presence::register(&hosts::presence::default_dir())
-                .map_err(|e| eprintln!("xshell: quit prompt presence unavailable: {e}"))
+                .map_err(|e| crate::log!("WARN", "xshell: quit prompt presence unavailable: {e}"))
                 .ok();
             // Windows: no election; closing confirms by Daemon ownership instead (W4).
             #[cfg(not(unix))]

@@ -863,7 +863,7 @@ impl Inner {
             self.cv.notify_all();
         }
         if let Err(e) = self.start_worker() {
-            eprintln!("xshell: cannot start the farewell worker: {e}");
+            crate::diag!("xshell: cannot start the farewell worker: {e}");
         }
     }
 
@@ -1013,7 +1013,7 @@ impl Connector {
         }
         if let Err(e) = self.inner.start_worker() {
             // Retried with the next set; the link itself is unaffected.
-            eprintln!("xshell: cannot start the farewell worker: {e}");
+            crate::diag!("xshell: cannot start the farewell worker: {e}");
         }
     }
 

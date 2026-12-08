@@ -1798,7 +1798,7 @@ impl DesktopRing {
                 self.adopt(s);
             }
             Ok(None) => {}
-            Err(e) => eprintln!("xshell: cannot save the Roster: {e}"),
+            Err(e) => xshell_protocol::diag!("xshell: cannot save the Roster: {e}"),
         }
     }
 
@@ -1833,7 +1833,7 @@ impl DesktopRing {
                 self.adopt(s);
             }
             Ok(None) => {}
-            Err(e) => eprintln!("xshell: cannot save the Ring state: {e}"),
+            Err(e) => xshell_protocol::diag!("xshell: cannot save the Ring state: {e}"),
         }
     }
 
@@ -1884,7 +1884,7 @@ impl DesktopRing {
             }
             Ok(None) => false,
             Err(e) => {
-                eprintln!("xshell: cannot save the Ring state: {e}");
+                xshell_protocol::diag!("xshell: cannot save the Ring state: {e}");
                 false
             }
         }
@@ -3312,7 +3312,7 @@ impl DesktopRing {
                 Ok(Ok(x)) => x,
                 Ok(Err(refusal)) => return Err(refusal),
                 Err(e) => {
-                    eprintln!("xshell: cannot add the paired device: {e}");
+                    xshell_protocol::diag!("xshell: cannot add the paired device: {e}");
                     return Err(PairRefusal::PublishFailed);
                 }
             };
@@ -3343,7 +3343,7 @@ impl DesktopRing {
         match connector.map(|c| c.publish_until(&head, deadline, Some(cancel))) {
             Some(Ok(())) => {}
             Some(Err(e)) => {
-                eprintln!("xshell: cannot publish the new roster: {e}");
+                xshell_protocol::diag!("xshell: cannot publish the new roster: {e}");
                 return Err(PairRefusal::PublishFailed);
             }
             None => return Err(PairRefusal::PublishFailed),

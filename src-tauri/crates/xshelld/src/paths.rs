@@ -5,8 +5,6 @@
 
 use std::fs;
 use std::io;
-#[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -272,66 +270,10 @@ pub fn write_mode(path: &Path, mode: Mode) -> io::Result<()> {
     r
 }
 
-/// `o` creating files readable by us only (0600; Windows: the directory's inherited ACL).
-pub fn private_file(o: &mut fs::OpenOptions) -> &mut fs::OpenOptions {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.mode(0o600)
-    }
-    #[cfg(not(unix))]
-    o
-}
-
-/// Create `dir` (and parents) as 0700. An existing dir must be owned by us; a mode broader
-/// than 0700 is tightened. Windows: created, and it must be a directory; the user profile's
-/// ACL is inherited.
-/// Create `dir` and every missing ancestor with mode 0700 whatever the umask (S4 P1-7);
-/// existing directories are left as they are.
 #[cfg(unix)]
-pub fn create_private_dirs(dir: &Path) -> io::Result<()> {
-    let missing: Vec<&Path> = dir.ancestors().take_while(|d| !d.exists()).collect();
-    for d in missing.into_iter().rev() {
-        match fs::DirBuilder::new().mode(0o700).create(d) {
-            Ok(()) => fs::set_permissions(d, fs::Permissions::from_mode(0o700))?,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
-pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    create_private_dirs(dir)?;
-    #[cfg(not(unix))]
-    fs::create_dir_all(dir)?;
-    let meta = fs::symlink_metadata(dir)?;
-    if !meta.is_dir() {
-        return Err(io::Error::other(format!(
-            "{} is not a directory",
-            dir.display()
-        )));
-    }
-    #[cfg(unix)]
-    {
-        let uid = unsafe { libc::getuid() };
-        if meta.uid() != uid {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "{} is owned by uid {}, not by us (uid {uid})",
-                    dir.display(),
-                    meta.uid()
-                ),
-            ));
-        }
-        if meta.mode() & 0o077 != 0 {
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-        }
-    }
-    Ok(())
-}
+pub use xshell_core::paths::create_private_dirs;
+/// Owner-only files and directories: shared with the Desktop's log (`xshell_core::paths`).
+pub use xshell_core::paths::{ensure_private_dir, private_file};
 
 #[cfg(target_os = "linux")]
 const SUN_PATH_MAX: usize = 108;
@@ -367,6 +309,8 @@ pub fn check_socket_path_len(p: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     #[cfg(unix)]
     #[test]

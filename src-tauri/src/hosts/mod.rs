@@ -127,7 +127,7 @@ fn setup_local(
     if std::env::var_os("XSHELL_DAEMON_BIN").is_none_or(|v| v.is_empty())
         && local::sidecar_ignored(exe_dir, embedded, &matches)
     {
-        eprintln!("{}", local::IGNORED_SIDECAR);
+        crate::log!("WARN", "{}", local::IGNORED_SIDECAR);
     }
     let mut mode = local::resolve_local(
         exe_dir,
@@ -157,19 +157,22 @@ fn setup_local(
     if let (local::LocalMode::Daemon { bin, source }, Some(home)) = (&mode, home.as_deref()) {
         if !matches!(source, local::DaemonSource::Missing(_)) {
             if let Err(e) = shim::write(home, bin) {
-                eprintln!("xshell: cannot write the xshelld command: {e}");
+                crate::log!("WARN", "xshell: cannot write the xshelld command: {e}");
             }
         }
     }
     match &mode {
         local::LocalMode::Daemon { bin, .. } => {
-            eprintln!("xshell: local terminals run in {}", bin.display())
+            crate::log!("INFO", "xshell: local terminals run in {}", bin.display())
         }
         local::LocalMode::InProcess { reason } => {
-            eprintln!("xshell: local terminals run in the app: {reason}")
+            crate::log!("INFO", "xshell: local terminals run in the app: {reason}")
         }
         local::LocalMode::Failed { reason } => {
-            eprintln!("xshell: the local Daemon cannot be set up: {reason}")
+            crate::log!(
+                "WARN",
+                "xshell: the local Daemon cannot be set up: {reason}"
+            )
         }
     }
     (mode, daemon)
@@ -215,7 +218,7 @@ fn configure(
                 // Installed now, not only when nothing listens: replacing a Daemon that runs
                 // (an older build's) installs and selects this file first.
                 if let Err(e) = install_embedded(&bin) {
-                    eprintln!("xshell: {e}");
+                    crate::log!("WARN", "xshell: {e}");
                 }
                 Arc::new(move || {
                     install_embedded(&bin)?;
@@ -242,7 +245,7 @@ fn configure(
             local::DaemonSource::Embedded => {
                 let bin = d.bin().to_path_buf();
                 if let Err(e) = install_embedded(&bin) {
-                    eprintln!("xshell: {e}");
+                    crate::log!("WARN", "xshell: {e}");
                 }
                 d.set_prepare(Arc::new(move || install_embedded(&bin).map(drop)));
             }
@@ -301,7 +304,7 @@ impl Hosts {
         let store: Option<Arc<dyn local::SettingStore>> = match app.store("settings.json") {
             Ok(s) => Some(Arc::new(local::CommitStore::new(TauriStore(s)))),
             Err(e) => {
-                eprintln!("xshell: cannot open settings.json: {e}");
+                crate::log!("WARN", "xshell: cannot open settings.json: {e}");
                 None
             }
         };
@@ -388,7 +391,10 @@ impl Hosts {
         if self.release_channel() == channel {
             return Ok(());
         }
-        eprintln!("xshell: a machine update chose the {channel} release channel");
+        crate::log!(
+            "INFO",
+            "xshell: a machine update chose the {channel} release channel"
+        );
         self.set_release_channel(channel.as_str())
     }
 
@@ -435,7 +441,7 @@ impl Hosts {
                         },
                     };
                     if let Some(e) = &info.error {
-                        eprintln!("xshell: Daemon service: {e}");
+                        crate::log!("WARN", "xshell: Daemon service: {e}");
                     }
                     svc.set(info);
                     emit_local_info(&app);
@@ -596,7 +602,8 @@ fn relaunch_if_rolled_back(
     };
     xshell_hostlink::local::wait_until_may_start(home);
     if install.file_changed() {
-        eprintln!(
+        crate::log!(
+            "INFO",
             "xshell: {} was restored by a rolled-back update; starting it",
             install.path.display()
         );
@@ -613,12 +620,13 @@ fn machine_restart(app: &AppHandle, channel: Option<xshell_hostlink::Channel>) {
     };
     if let Some(c) = channel {
         if let Err(e) = hosts.adopt_channel(c) {
-            eprintln!("xshell: cannot adopt the {c} release channel: {e}");
+            crate::log!("WARN", "xshell: cannot adopt the {c} release channel: {e}");
         }
     }
     match &hosts.desktop_install {
         Some(i) if i.file_changed() => {
-            eprintln!(
+            crate::log!(
+                "INFO",
                 "xshell: a machine update replaced {}; restarting",
                 i.path.display()
             );
@@ -627,11 +635,15 @@ fn machine_restart(app: &AppHandle, channel: Option<xshell_hostlink::Channel>) {
             }
             app.request_restart();
         }
-        Some(i) => eprintln!(
+        Some(i) => crate::log!(
+            "INFO",
             "xshell: ignored a restart request: {} is unchanged",
             i.path.display()
         ),
-        None => eprintln!("xshell: ignored a restart request: not running from an AppImage"),
+        None => crate::log!(
+            "INFO",
+            "xshell: ignored a restart request: not running from an AppImage"
+        ),
     }
 }
 
@@ -706,12 +718,12 @@ fn auto_replace_local(app: &AppHandle, s: &HostStatus) {
                         continue;
                     };
                     seen = Some(key);
-                    eprintln!(
+                    crate::log!("INFO", 
                         "xshell: moving this machine's terminals to this version's background program"
                     );
                     access.upgrade(Box::new(|r| {
                         if let Err(e) = r {
-                            eprintln!("xshell: the background program was not replaced: {e:?}");
+                            crate::log!("WARN", "xshell: the background program was not replaced: {e:?}");
                         }
                     }));
                 }
@@ -851,7 +863,10 @@ impl Observer for TauriObserver {
             .spawn(move || {
                 if let Some(h) = app.try_state::<Hosts>() {
                     if let Err(e) = h.adopt_channel(channel) {
-                        eprintln!("xshell: cannot adopt the {channel} release channel: {e}");
+                        crate::log!(
+                            "WARN",
+                            "xshell: cannot adopt the {channel} release channel: {e}"
+                        );
                     }
                 }
             });

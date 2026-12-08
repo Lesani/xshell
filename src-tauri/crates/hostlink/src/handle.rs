@@ -224,7 +224,7 @@ fn release_failure(name: &str, e: HostError) -> ReleaseFailure {
     use xshell_protocol::msg::{
         UPDATE_LATEST_BAD_BUILD, UPDATE_LATEST_NO_BUILD, UPDATE_LATEST_UNREACHABLE,
     };
-    eprintln!(
+    xshell_protocol::diag!(
         "xshell: host {name}: update from the release failed: {}",
         e.message
     );
@@ -904,7 +904,10 @@ impl Shared {
                     Duration::from_secs(30),
                     Box::new(|r| {
                         if let Err(e) = r {
-                            eprintln!("xshell: the Daemon refused an update result: {}", e.message);
+                            xshell_protocol::diag!(
+                                "xshell: the Daemon refused an update result: {}",
+                                e.message
+                            );
                         }
                     }),
                 );
@@ -1245,7 +1248,7 @@ impl LinkEvents for LinkObs {
                 && st.desktop_registered == Some(self.gen)
         };
         if !heard {
-            eprintln!(
+            xshell_protocol::diag!(
                 "xshell: host {}: ignored a restart request that did not come from this machine's own registered Daemon link",
                 sh.id
             );
@@ -1257,10 +1260,12 @@ impl LinkEvents for LinkObs {
 
     fn owner_update(&self, push: crate::link::OwnerPush) {
         let Some(sh) = self.sh.upgrade() else {
-            eprintln!("xshell: an owner update request arrived for a host that is gone");
+            xshell_protocol::diag!(
+                "xshell: an owner update request arrived for a host that is gone"
+            );
             return;
         };
-        eprintln!("xshell: host {}: owner update request received", sh.id);
+        xshell_protocol::diag!("xshell: host {}: owner update request received", sh.id);
         // Amendment 8 (slice 4) for owner updates: only this machine's own Daemon, on the
         // current Local Host link. The same message over the Ring or SSH is ignored. The
         // Daemon may push before the supervisor adopted this generation's link: held until
@@ -1281,7 +1286,7 @@ impl LinkEvents for LinkObs {
             }
         };
         let Some(link) = link else {
-            eprintln!(
+            xshell_protocol::diag!(
                 "xshell: host {}: ignored an update request that did not come from this machine's own Daemon",
                 sh.id
             );
@@ -3059,7 +3064,9 @@ impl HostHandle {
                 // signed release build for it and sends it over the link; the Host verifies
                 // it again. Never for "no build" or a build that failed its checks.
                 let result = if failure.fetch_here {
-                    eprintln!("xshell: host {name}: sending the release build from this Desktop");
+                    xshell_protocol::diag!(
+                        "xshell: host {name}: sending the release build from this Desktop"
+                    );
                     send_release_build(&sh, &link, op, gen, &name, &cancel, &o)
                 } else {
                     Err(failure.error)
@@ -3185,25 +3192,27 @@ fn send_release_build(
     };
     let between = || check_upgrade(sh, op, gen, cancel);
     let info = crate::stage::update_info(link).map_err(|e| {
-        eprintln!("xshell: host {name}: update-info: {}", e.message);
+        xshell_protocol::diag!("xshell: host {name}: update-info: {}", e.message);
         HostError::offline(ring_offline(name))
     })?;
     between()?;
     let failed = |e: &dyn std::fmt::Display| {
-        eprintln!("xshell: host {name}: cannot download the release here: {e}");
+        xshell_protocol::diag!("xshell: host {name}: cannot download the release here: {e}");
         HostError::offline(release_download_failed(name))
     };
     // The xshell app first (slice 4): a Host that cannot take it gets nothing.
     let desktop = match &ask.desktop {
         None => None,
         Some(_) if info.desktop_max_bytes.is_none() => {
-            eprintln!("xshell: host {name}: it cannot receive the xshell app build");
+            xshell_protocol::diag!("xshell: host {name}: it cannot receive the xshell app build");
             return Err(HostError::offline(desktop_no_room(name)));
         }
         Some(release) => {
             let download = match sh.mc.releases.fetch_desktop(release, cancel) {
                 Err(crate::release::ReleaseFetchError::NotFound(e)) => {
-                    eprintln!("xshell: host {name}: the xshell app build is missing: {e}");
+                    xshell_protocol::diag!(
+                        "xshell: host {name}: the xshell app build is missing: {e}"
+                    );
                     return Err(HostError::offline(RING_NO_BUILD));
                 }
                 r => r.map_err(|e| failed(&e))?,
@@ -3211,7 +3220,7 @@ fn send_release_build(
             between()?;
             let signed = crate::release::verify_desktop(&sh.mc.update_key, release, download)
                 .map_err(|e| {
-                    eprintln!(
+                    xshell_protocol::diag!(
                         "xshell: host {name}: the downloaded xshell app failed verification: {e}"
                     );
                     HostError::offline(desktop_bad(name))
@@ -3234,7 +3243,7 @@ fn send_release_build(
                         .filter(|s| crate::version::release_outdated(Some(s), &daemon));
                     match stable {
                         Some(s) => {
-                            eprintln!(
+                            xshell_protocol::diag!(
                                 "xshell: host {name}: {version} has no build for {}: {e}; sending {s}",
                                 info.target
                             );
@@ -3248,7 +3257,10 @@ fn send_release_build(
                     }
                 }
                 Err(crate::release::ReleaseFetchError::NotFound(e)) => {
-                    eprintln!("xshell: host {name}: no build for {}: {e}", info.target);
+                    xshell_protocol::diag!(
+                        "xshell: host {name}: no build for {}: {e}",
+                        info.target
+                    );
                     return Err(HostError::offline(RING_NO_BUILD));
                 }
                 r => r.map_err(|e| failed(&e))?,
@@ -3256,7 +3268,7 @@ fn send_release_build(
             between()?;
             let signed = crate::release::verify_download(&sh.mc.update_key, &version, download)
                 .map_err(|e| {
-                    eprintln!(
+                    xshell_protocol::diag!(
                         "xshell: host {name}: the downloaded release failed verification: {e}"
                     );
                     HostError::offline(release_bad(name))
@@ -3277,7 +3289,9 @@ fn send_release_build(
     }
     let staged = |e: crate::stage::StageError, bad: &str| match e {
         crate::stage::StageError::NoBuild { target, detail } => {
-            eprintln!("xshell: host {name}: cannot send the build for {target}: {detail}");
+            xshell_protocol::diag!(
+                "xshell: host {name}: cannot send the build for {target}: {detail}"
+            );
             HostError::offline(if bad == "desktop" {
                 desktop_no_room(name)
             } else {
@@ -3286,7 +3300,7 @@ fn send_release_build(
         }
         // The Host refused the build: it failed the Host's own checks.
         crate::stage::StageError::Failed(e) if e.code == HostErrorCode::Remote => {
-            eprintln!(
+            xshell_protocol::diag!(
                 "xshell: host {name}: the Host refused the {bad} build: {}",
                 e.message
             );
@@ -3306,7 +3320,7 @@ fn send_release_build(
                 crate::HostErrorCode::Offline | crate::HostErrorCode::Timeout
             ) =>
         {
-            eprintln!("xshell: host {name}: update transfer failed: {}", e.message);
+            xshell_protocol::diag!("xshell: host {name}: update transfer failed: {}", e.message);
             HostError::offline(ring_offline(name))
         }
         crate::stage::StageError::Failed(e) => e,
@@ -3391,7 +3405,7 @@ fn apply_desktop(
     let name = name.to_string();
     let w: Waiter = Box::new(move |r| {
         let r = r.map_err(|e| {
-            eprintln!(
+            xshell_protocol::diag!(
                 "xshell: host {name}: replacing the xshell app failed: {}",
                 e.message
             );
@@ -3625,7 +3639,7 @@ fn owner_upgrade(
         Ok(v) => v,
         Err(e) => {
             if let Some(mapped) = owner_failure(name, &e) {
-                eprintln!("xshell: host {name}: owner update refused: {}", e.message);
+                xshell_protocol::diag!("xshell: host {name}: owner update refused: {}", e.message);
                 return fail(mapped);
             }
             let failure = release_failure(name, e);
@@ -3633,7 +3647,9 @@ fn owner_upgrade(
                 return fail(failure.error);
             }
             // D13: this Desktop downloads the installer and sends it.
-            eprintln!("xshell: host {name}: sending the xshell installer from this Desktop");
+            xshell_protocol::diag!(
+                "xshell: host {name}: sending the xshell installer from this Desktop"
+            );
             match send_owner_installer(sh, link, op, gen, name, cancel) {
                 Ok((op_id, version)) => {
                     return owner_commit(sh, link, op, gen, name, op_id, version, once)
@@ -3693,17 +3709,17 @@ fn send_owner_installer(
     };
     let between = || check_upgrade(sh, op, gen, cancel);
     let info = crate::stage::update_info(link).map_err(|e| {
-        eprintln!("xshell: host {name}: update-info: {}", e.message);
+        xshell_protocol::diag!("xshell: host {name}: update-info: {}", e.message);
         HostError::offline(ring_offline(name))
     })?;
     between()?;
     let download = match sh.mc.releases.fetch_desktop(&release, cancel) {
         Err(crate::release::ReleaseFetchError::NotFound(e)) => {
-            eprintln!("xshell: host {name}: the xshell installer is missing: {e}");
+            xshell_protocol::diag!("xshell: host {name}: the xshell installer is missing: {e}");
             return Err(HostError::offline(RING_NO_BUILD));
         }
         Err(e) => {
-            eprintln!("xshell: host {name}: cannot download the installer here: {e}");
+            xshell_protocol::diag!("xshell: host {name}: cannot download the installer here: {e}");
             return Err(HostError::offline(release_download_failed(name)));
         }
         Ok(d) => d,
@@ -3712,7 +3728,9 @@ fn send_owner_installer(
     // Nothing that fails here is ever sent.
     let signed =
         crate::release::verify_installer(&sh.mc.update_key, &release, download).map_err(|e| {
-            eprintln!("xshell: host {name}: the downloaded installer failed verification: {e}");
+            xshell_protocol::diag!(
+                "xshell: host {name}: the downloaded installer failed verification: {e}"
+            );
             HostError::offline(desktop_bad(name))
         })?;
     {
@@ -3727,11 +3745,13 @@ fn send_owner_installer(
     let op_id = crate::stage::stage_installer_over_link(link, &info, &signed, channel, &between)
         .map_err(|e| match e {
             crate::stage::StageError::NoBuild { target, detail } => {
-                eprintln!("xshell: host {name}: cannot send the installer to {target}: {detail}");
+                xshell_protocol::diag!(
+                    "xshell: host {name}: cannot send the installer to {target}: {detail}"
+                );
                 HostError::offline(desktop_no_room(name))
             }
             crate::stage::StageError::Failed(e) => {
-                eprintln!(
+                xshell_protocol::diag!(
                     "xshell: host {name}: the installer was refused: {}",
                     e.message
                 );
@@ -3787,7 +3807,7 @@ fn owner_commit(
             r
         };
         let r = r.map_err(|e| {
-            eprintln!("xshell: host {name}: update commit refused: {}", e.message);
+            xshell_protocol::diag!("xshell: host {name}: update commit refused: {}", e.message);
             owner_failure(&name, &e).unwrap_or_else(|| {
                 if update_busy(&e) || e.message.contains("busy") {
                     HostError::new(HostErrorCode::Busy, ring_busy(&name))
@@ -3981,7 +4001,7 @@ fn request_upgrade(
         // the Relay especially). A link lost after the request was sent therefore counts as
         // accepted: what comes back (version and build) decides the outcome.
         if r.as_ref().err().is_some_and(link_lost) {
-            eprintln!("xshell: the link closed before the update request was answered; waiting for the Host");
+            xshell_protocol::diag!("xshell: the link closed before the update request was answered; waiting for the Host");
             r = Ok(Value::Null);
         }
         if let Some(sh) = weak.upgrade() {
@@ -3990,10 +4010,10 @@ fn request_upgrade(
             if let Err(e) = &r {
                 let name = sh.lock().cfg.name.clone();
                 if let Some(d) = desktop_failure(&name, e) {
-                    eprintln!("xshell: host {name}: update refused: {}", e.message);
+                    xshell_protocol::diag!("xshell: host {name}: update refused: {}", e.message);
                     r = Err(d);
                 } else if update_busy(e) {
-                    eprintln!("xshell: host {name}: update refused: {}", e.message);
+                    xshell_protocol::diag!("xshell: host {name}: update refused: {}", e.message);
                     r = Err(HostError::new(HostErrorCode::Busy, ring_busy(&name)));
                 }
             }

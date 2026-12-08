@@ -626,7 +626,7 @@ pub struct Loaded {
 /// A store step's error for callers: the step and the OS error, with no path (paths carry the
 /// account name). The full path is written to the local log (stderr).
 fn step_error(path: &Path, step: &str, e: &dyn std::fmt::Display) -> String {
-    eprintln!(
+    xshell_protocol::diag!(
         "xshell: Ring store: cannot {step} ({}): {e}",
         path.display()
     );
@@ -995,7 +995,7 @@ impl Store {
                         p.display()
                     )
                 })?;
-                eprintln!(
+                xshell_protocol::diag!(
                     "xshell: {} was unreadable ({why}); moved to {}",
                     p.display(),
                     aside.display()

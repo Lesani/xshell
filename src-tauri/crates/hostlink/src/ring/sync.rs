@@ -422,7 +422,7 @@ impl SyncWorker {
                 identity
             }
             Err(e) => {
-                eprintln!("xshell: ring.identity on {host} failed: {}", e.message);
+                xshell_protocol::diag!("xshell: ring.identity on {host} failed: {}", e.message);
                 None
             }
         }
@@ -538,7 +538,7 @@ impl SyncWorker {
                 });
             }
             Err(e) => {
-                eprintln!("xshell: ring.join on {host} failed: {}", e.message);
+                xshell_protocol::diag!("xshell: ring.join on {host} failed: {}", e.message);
                 self.note(host, "failed", Some(e.message), None);
             }
         }
@@ -632,7 +632,7 @@ impl SyncWorker {
             let v = match r {
                 Ok(v) => v,
                 Err(e) => {
-                    eprintln!("xshell: ring.identity on {host} failed: {}", e.message);
+                    xshell_protocol::diag!("xshell: ring.identity on {host} failed: {}", e.message);
                     self.note(&host, "failed", Some(e.message), None);
                     noted = true;
                     continue;
@@ -743,7 +743,7 @@ impl SyncWorker {
             Ok(Some(r)) => r,
             Ok(None) => return,
             Err(e) => {
-                eprintln!("xshell: cannot add Hosts to the ring: {e}");
+                xshell_protocol::diag!("xshell: cannot add Hosts to the ring: {e}");
                 for r in &ready {
                     self.note(&r.host.id, "failed", Some(e.clone()), None);
                 }

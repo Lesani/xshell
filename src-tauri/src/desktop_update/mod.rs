@@ -270,10 +270,13 @@ impl DesktopUpdate {
                 Ok(()) => {
                     let _ = std::fs::remove_file(&w.pending);
                 }
-                Err(e) => eprintln!("xshell: cannot adopt the {channel} release channel: {e}"),
+                Err(e) => crate::log!(
+                    "WARN",
+                    "xshell: cannot adopt the {channel} release channel: {e}"
+                ),
             },
             Some(windows::Reconciled::NotInstalled { target }) => {
-                eprintln!("xshell: the update to {target} did not install");
+                crate::log!("WARN", "xshell: the update to {target} did not install");
                 let _ = std::fs::remove_file(&w.pending);
                 self.report_at_start(UpdateError::new(
                     ErrorKind::Failed,
@@ -402,7 +405,7 @@ impl DesktopUpdate {
                 c.asked = false;
             });
         if let Err(e) = spawned {
-            eprintln!("xshell: cannot check for Desktop updates: {e}");
+            crate::log!("WARN", "xshell: cannot check for Desktop updates: {e}");
         }
     }
 
@@ -439,7 +442,7 @@ impl DesktopUpdate {
                     c.last_check_failed = false;
                 }
                 Err(e) => {
-                    eprintln!("xshell: Desktop update check failed: {e}");
+                    crate::log!("WARN", "xshell: Desktop update check failed: {e}");
                     c.last_check_failed = true;
                 }
             }
@@ -849,7 +852,7 @@ impl DesktopUpdate {
             // windows see the attempt as running exactly while that process lives.
             if let Ok(Some(id)) = &r {
                 if let Err(e) = windows::set_process(&w.pending, *id) {
-                    eprintln!("xshell: cannot record the installer process: {e}");
+                    crate::log!("WARN", "xshell: cannot record the installer process: {e}");
                 }
             }
             {
@@ -863,7 +866,11 @@ impl DesktopUpdate {
                 // The installer restarts xshell.
                 Ok(_) => (w.exit)(),
                 Err(e) => {
-                    eprintln!("xshell: the installer could not be started: {}", e.detail);
+                    crate::log!(
+                        "WARN",
+                        "xshell: the installer could not be started: {}",
+                        e.detail
+                    );
                     // The attempt is over: the next start reports it at once.
                     windows::mark_failed(&w.pending);
                     (w.relaunch)();
@@ -1001,7 +1008,8 @@ impl DesktopUpdate {
         };
         let r = self.owner_commit_inner(w, op, &ack);
         if let Err(e) = &r {
-            eprintln!(
+            crate::log!(
+                "WARN",
                 "xshell: the update another Desktop asked for failed: {}",
                 e.detail
             );
@@ -1235,7 +1243,10 @@ pub fn setup(app: &tauri::App) {
     let hosts = app.state::<crate::hosts::Hosts>();
     let store = hosts.store.clone();
     if let Err(e) = store::migrate(store.as_deref()) {
-        eprintln!("xshell: cannot migrate the dismissed update version: {e}");
+        crate::log!(
+            "WARN",
+            "xshell: cannot migrate the dismissed update version: {e}"
+        );
     }
     let current = app.package_info().version.clone();
     let get = crate::hosts::latest::get_base(&|k| std::env::var_os(k));
@@ -1315,7 +1326,11 @@ fn sweep_updater_temp_in_background(app_name: String, installer_may_run: bool) {
                 installer_may_run,
                 windows::UPDATER_TEMP_MIN_AGE,
             ) {
-                eprintln!("xshell: removed the old installer folder {}", p.display());
+                crate::log!(
+                    "INFO",
+                    "xshell: removed the old installer folder {}",
+                    p.display()
+                );
             }
         });
 }
@@ -1375,11 +1390,13 @@ mod tests {
             _: &Offer,
             progress: &mut dyn FnMut(u64, Option<u64>),
         ) -> Result<Vec<u8>, UpdateError> {
+            // The gate is taken before `started` is signalled: otherwise a second download
+            // the test starts on that signal could take it first and wait on it for ever.
+            // Taken into a local: the guard must not be held while waiting.
+            let gate = self.gate.lock().unwrap().take();
             if let Some(s) = self.started.lock().unwrap().take() {
                 let _ = s.send(());
             }
-            // Taken first: the guard must not be held while waiting.
-            let gate = self.gate.lock().unwrap().take();
             if let Some(g) = gate {
                 let _ = g.recv();
             }

@@ -21,9 +21,12 @@ pub fn open_external(url: &str) -> Result<(), String> {
         let mut cmd = std::process::Command::new("open");
         #[cfg(not(target_os = "macos"))]
         let mut cmd = std::process::Command::new("xdg-open");
-        cmd.arg(url)
-            .stdin(std::process::Stdio::null())
-            .spawn()
+        cmd.arg(url).stdin(std::process::Stdio::null());
+        // A helper may print the link it was given, and a link can carry a login code.
+        if crate::log::stderr_is_log() {
+            cmd.stderr(std::process::Stdio::null());
+        }
+        cmd.spawn()
             .map(drop)
             .map_err(|e| format!("Failed to open url: {e}"))
     }
@@ -58,7 +61,7 @@ static HOST_LINKS: Mutex<Option<Limiter>> = Mutex::new(None);
 /// attending that Terminal here. Checked again and rate-limited before it opens.
 pub fn open_from_host(host: &str, url: &str) {
     if let Err(e) = checked_url(url) {
-        eprintln!("xshell: a link from {host} was not opened: {e}");
+        crate::log!("WARN", "xshell: a link from {host} was not opened: {e}");
         return;
     }
     let admitted = HOST_LINKS
@@ -67,11 +70,14 @@ pub fn open_from_host(host: &str, url: &str) {
         .get_or_insert_with(Limiter::default)
         .admit(Instant::now());
     if !admitted {
-        eprintln!("xshell: a link from {host} was not opened: too many links at once");
+        crate::log!(
+            "WARN",
+            "xshell: a link from {host} was not opened: too many links at once"
+        );
         return;
     }
     if let Err(e) = open_external(url) {
-        eprintln!("xshell: a link from {host} was not opened: {e}");
+        crate::log!("WARN", "xshell: a link from {host} was not opened: {e}");
     }
 }
 

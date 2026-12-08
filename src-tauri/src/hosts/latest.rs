@@ -191,19 +191,19 @@ pub fn spawn(manager: Arc<Manager>, (base, https_only): (String, bool), wake: Ar
             let client = match client(https_only) {
                 Ok(c) => c,
                 Err(e) => {
-                    eprintln!("xshell: cannot ask for the latest release: {e}");
+                    crate::log!("WARN", "xshell: cannot ask for the latest release: {e}");
                     return;
                 }
             };
             loop {
                 if let Err(e) = tauri::async_runtime::block_on(refresh(&manager, &client, &base)) {
-                    eprintln!("xshell: latest release unknown: {e}");
+                    crate::log!("WARN", "xshell: latest release unknown: {e}");
                 }
                 wake.wait(EVERY);
             }
         });
     if let Err(e) = spawned {
-        eprintln!("xshell: cannot ask for the latest release: {e}");
+        crate::log!("WARN", "xshell: cannot ask for the latest release: {e}");
     }
 }
 
@@ -356,6 +356,25 @@ mod tests {
         let closed = format!("http://{}", l.local_addr().unwrap());
         drop(l);
         assert!(fetch(&closed).is_err());
+    }
+
+    /// A failed fetch names its URL, and the log line keeps no user info or query of it.
+    #[test]
+    fn logged_fetch_errors_keep_no_credentials() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = format!(
+            "http://user:pw-secret@{}/?sig=sig-secret",
+            l.local_addr().unwrap()
+        );
+        drop(l);
+        let e = fetch(&closed).unwrap_err();
+        assert!(e.contains("pw-secret") || e.contains("sig-secret"), "{e}");
+        let line = xshell_core::log_file::line(
+            "WARN",
+            format_args!("xshell: latest release unknown: {e}"),
+        );
+        assert!(!line.contains("secret"), "{line}");
+        assert!(line.contains("http://127.0.0.1:"), "{line}");
     }
 
     #[test]

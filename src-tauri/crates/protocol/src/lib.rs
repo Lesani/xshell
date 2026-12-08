@@ -6,6 +6,7 @@
 pub mod backoff;
 pub mod build;
 pub mod correlate;
+pub mod diag;
 pub mod frame;
 pub mod launch;
 pub mod link;
