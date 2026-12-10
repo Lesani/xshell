@@ -25,7 +25,6 @@ pub(crate) enum Caller {
     User { pid: Option<u32> },
 }
 
-#[allow(dead_code)] // used by the operations (step A4)
 impl Caller {
     pub fn terminal(&self) -> Option<&Arc<Terminal>> {
         match self {
@@ -192,7 +191,6 @@ fn parent_of(pid: u32) -> Option<u32> {
     stat_fields(pid)?.get(1)?.parse().ok()
 }
 
-#[allow(dead_code)] // used by the operations (step A4)
 /// A Terminal named by a caller: a full UUID, or a unique prefix of at least 8 hex digits
 /// among `candidates`.
 pub(crate) fn resolve<'a>(

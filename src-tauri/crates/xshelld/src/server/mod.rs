@@ -52,6 +52,8 @@ mod replies;
 mod rights;
 mod rights_caller;
 mod rights_ops;
+mod rights_read;
+mod rights_wait;
 /// What the `reply_ready` test hook says while a reply would wait (internal; never an answer).
 #[doc(hidden)]
 pub use terminal::NOT_YET as REPLY_NOT_YET;
@@ -993,6 +995,7 @@ impl Server {
         #[cfg(any(unix, windows))]
         let expiry_span = cfg.ring_expiry_span;
         let d = Arc::new(Daemon {
+            agent_ops: Default::default(),
             cfg,
             drops,
             reply_gate,

@@ -600,7 +600,47 @@ pub(crate) struct Typing {
     /// Where a file's paste ends: nothing more is typed until the agent shows that file
     /// attached.
     waits: Vec<usize>,
+    /// A message of the agent surface: checked right before its paste and its Enter.
+    guard: Option<ReplyGuard>,
 }
+
+/// Why a guarded reply was not typed: its sender lost the right to the Terminal.
+pub(crate) const REVOKED: &str = "the sender's right to this terminal was taken back";
+
+/// The check a message of the agent surface carries to the write (ADR-0023, B4): `allowed`
+/// is called right before its paste and before its Enter (false: nothing more is written,
+/// [`REVOKED`]); `typed` once its Enter was written.
+#[derive(Clone)]
+pub(crate) struct ReplyGuard {
+    allowed: Arc<dyn Fn() -> bool + Send + Sync>,
+    typed: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl ReplyGuard {
+    pub fn new(
+        allowed: impl Fn() -> bool + Send + Sync + 'static,
+        typed: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        ReplyGuard {
+            allowed: Arc::new(allowed),
+            typed: Arc::new(typed),
+        }
+    }
+}
+
+impl std::fmt::Debug for ReplyGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReplyGuard")
+    }
+}
+
+impl PartialEq for ReplyGuard {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.allowed, &other.allowed)
+    }
+}
+
+impl Eq for ReplyGuard {}
 
 impl Typing {
     /// Each of `paths` (as [`typed_path`] gives them) as a bracketed paste of its own
@@ -614,12 +654,19 @@ impl Typing {
         &self.bytes
     }
 
+    /// This reply, checked by `guard` before it is written.
+    pub fn guarded(mut self, guard: ReplyGuard) -> Self {
+        self.guard = Some(guard);
+        self
+    }
+
     pub fn reply(paths: &[String], text: Option<&str>) -> Self {
         let mut t = Typing {
             bytes: Vec::new(),
             frames: Vec::new(),
             text_spans: Vec::new(),
             waits: Vec::new(),
+            guard: None,
         };
         let paste = |t: &mut Typing, s: &str| {
             let start = t.bytes.len();
@@ -2662,6 +2709,7 @@ impl Terminal {
             return Err(SUBMIT_STUCK.into());
         }
         let id = self.id;
+        let guard = typing.guard.clone();
         let gated_mode = !matches!(d.cfg.input_mode, super::InputModeGate::Off);
         // The images in the composer right before the current file's paste (delivery, not
         // admission: input queued ahead of this reply may change the composer).
@@ -2711,6 +2759,10 @@ impl Terminal {
                     std::thread::sleep(wait);
                 }
             }
+            // The sender's right, right before this write (never before the paste's close).
+            if step != SubmitStep::Close && guard.as_ref().is_some_and(|g| !(g.allowed)()) {
+                return Err(REVOKED.into());
+            }
             if step != SubmitStep::Close && stop_after.is_some_and(|k| sent >= k) {
                 return Err(NOT_YET.into());
             }
@@ -2718,6 +2770,9 @@ impl Terminal {
                 .upgrade()
                 .ok_or_else(|| "terminal has exited".to_string())?
                 .write_if_ready(&dg, step, write, &base, gm.as_deref(), &at2);
+            if let (Ok(Ok(_)), SubmitStep::Enter, Some(g)) = (&r, step, &guard) {
+                (g.typed)();
+            }
             if let Ok(Ok(n)) = &r {
                 sent += n;
                 #[cfg(any(test, debug_assertions))]

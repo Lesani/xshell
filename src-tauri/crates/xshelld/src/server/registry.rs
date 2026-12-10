@@ -23,6 +23,8 @@ use xshell_protocol::terminal_meta::{
 
 pub(crate) struct Daemon {
     pub cfg: Config,
+    /// The agent surface (ADR-0023): its limits, sent messages and waits.
+    pub agent_ops: super::rights_ops::AgentOps,
     pub ctx: Arc<HostCtx>,
     pub reg: Mutex<Registry>,
     /// Set once by the first `exit`.
@@ -272,6 +274,8 @@ impl Daemon {
     /// Send every connection the current `terminals` list for its role. Both lists come from
     /// one snapshot, each is encoded once, and only for a role that is connected.
     pub fn broadcast_terminals(&self, reg: &Registry) {
+        // A wait of the agent surface looks again.
+        self.agent_ops.waits.notify();
         let (desk, mob) = reg.conns.values().fold((false, false), |(d, m), p| {
             (d || p.role == Role::Desktop, m || p.role == Role::Mobile)
         });

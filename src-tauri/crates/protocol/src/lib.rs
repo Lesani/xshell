@@ -71,6 +71,7 @@ pub const CAPABILITIES: &[&str] = &[
     cap::TERM_SUBMIT,
     #[cfg(unix)]
     cap::TERM_SUBMIT_FILES,
+    cap::AGENT_CONTROL,
 ];
 
 /// The names in [`CAPABILITIES`], so peers gate on a constant instead of a string literal.

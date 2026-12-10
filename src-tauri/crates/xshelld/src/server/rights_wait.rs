@@ -1,0 +1,312 @@
+//! `wait` of the agent surface: until an agent Terminal is finished, needs you or ended
+//! (B6). A wait about a sent message counts only a status stamped after that message's
+//! Enter was written (the stamp is kept with the message when it is typed); a message that
+//! is returned, or pasted without a confirmed Enter, ends the wait with that outcome. A wait
+//! with `run` whose target was relaunched since ends `relaunched`. The right is checked
+//! again on every wake-up: a Link taken back ends the wait with `no_right`.
+//!
+//! Wake-ups come from every `terminals` broadcast and every typed message, plus a 100 ms
+//! poll of the message's state.
+
+use super::registry::Daemon;
+use super::rights_caller::Caller;
+use super::terminal::Terminal;
+use std::collections::HashMap;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+use xshell_protocol::agent_control::{
+    AgentError, ErrorCode, TerminalArg, WaitOutcome, WaitResume, Waited, WAITS_MAX,
+    WAITS_PER_CALLER, WAIT_DEFAULT_S, WAIT_MAX_S,
+};
+use xshell_protocol::msg::{AgentStatus, ReplyState};
+
+const POLL: Duration = Duration::from_millis(100);
+
+fn err(code: ErrorCode, message: impl Into<String>) -> AgentError {
+    AgentError::new(code, message)
+}
+
+#[derive(Default)]
+struct Count {
+    all: usize,
+    per: HashMap<Uuid, usize>,
+    /// Bumped by every notification.
+    gen: u64,
+}
+
+/// The waits of the Daemon: how many run, and their wake-up.
+#[derive(Default)]
+pub(crate) struct Waits {
+    n: Mutex<Count>,
+    cv: Condvar,
+}
+
+impl Waits {
+    /// Something a wait may be waiting for changed.
+    pub fn notify(&self) {
+        self.n.lock().unwrap().gen += 1;
+        self.cv.notify_all();
+    }
+
+    fn enter(&self, who: Option<Uuid>) -> Result<Slot<'_>, AgentError> {
+        let mut n = self.n.lock().unwrap();
+        if n.all >= WAITS_MAX {
+            return Err(err(
+                ErrorCode::LimitReached,
+                format!("at most {WAITS_MAX} waits run at once"),
+            ));
+        }
+        if let Some(w) = who {
+            let mine = n.per.entry(w).or_default();
+            if *mine >= WAITS_PER_CALLER {
+                return Err(err(
+                    ErrorCode::LimitReached,
+                    format!("a Terminal waits at most {WAITS_PER_CALLER} times at once"),
+                ));
+            }
+            *mine += 1;
+        }
+        n.all += 1;
+        Ok(Slot { w: self, who })
+    }
+
+    /// Sleep until a notification after `gen`, or `until`.
+    fn sleep(&self, gen: u64, until: Instant) -> u64 {
+        let mut n = self.n.lock().unwrap();
+        while n.gen == gen {
+            let now = Instant::now();
+            if now >= until {
+                break;
+            }
+            n = self.cv.wait_timeout(n, until - now).unwrap().0;
+        }
+        n.gen
+    }
+
+    fn gen(&self) -> u64 {
+        self.n.lock().unwrap().gen
+    }
+}
+
+struct Slot<'a> {
+    w: &'a Waits,
+    who: Option<Uuid>,
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        let mut n = self.w.n.lock().unwrap();
+        n.all -= 1;
+        if let Some(w) = self.who {
+            if let Some(c) = n.per.get_mut(&w) {
+                *c -= 1;
+                if *c == 0 {
+                    n.per.remove(&w);
+                }
+            }
+        }
+    }
+}
+
+/// Wait on target `t` (resolved and authorized by the caller of this function).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn wait(
+    d: &Arc<Daemon>,
+    caller: &Caller,
+    t: &Arc<Terminal>,
+    arg: TerminalArg,
+    reply: Option<Uuid>,
+    after: Option<u64>,
+    run: Option<u64>,
+    timeout_s: Option<u64>,
+) -> Result<Waited, AgentError> {
+    let id = t.id;
+    if xshell_core::agent_status::hook_agent(&t.spec()).is_none() && !t.is_exited() {
+        return Err(err(
+            ErrorCode::NoStatus,
+            format!(
+                "{} reports no Agent Status; read it instead",
+                t.spec().agent.as_deref().unwrap_or("this agent")
+            ),
+        ));
+    }
+    let record = match reply {
+        Some(r) => Some(
+            d.agent_ops
+                .send_record(r)
+                .filter(|s| s.target == id)
+                .ok_or_else(|| {
+                    err(
+                        ErrorCode::UnknownReply,
+                        format!("no message {r} was sent to {id} through xshell"),
+                    )
+                })?,
+        ),
+        None => None,
+    };
+    // The run the wait is about: the resume's, else the message's, else the current one.
+    let run = run.or(record.as_ref().map(|r| r.run)).unwrap_or(t.run);
+    let _slot = d.agent_ops.waits.enter(caller.terminal().map(|c| c.id))?;
+    let timeout = Duration::from_secs(timeout_s.unwrap_or(WAIT_DEFAULT_S).min(WAIT_MAX_S));
+    let deadline = Instant::now() + timeout;
+    let mut floor = after;
+    let resume = |floor: Option<u64>| WaitResume {
+        target: arg.clone(),
+        reply,
+        after: floor,
+        run: Some(run),
+    };
+    loop {
+        let gen = d.agent_ops.waits.gen();
+        // The Terminal as listed now, and the caller's right to it now.
+        let cur = {
+            let reg = d.reg.lock().unwrap();
+            if reg.closed {
+                return Err(err(ErrorCode::ShuttingDown, "xshelld is exiting"));
+            }
+            reg.terminals.get(&id).cloned()
+        };
+        let Some(cur) = cur else {
+            return Ok(done(WaitOutcome::Ended, None, reply, resume(floor)));
+        };
+        // Closing: its Links ended with the close, but the wait is answered by the close.
+        if cur.close_intent() {
+            return Ok(done(WaitOutcome::Ended, Some(&cur), reply, resume(floor)));
+        }
+        if !still_may(caller, &cur) {
+            return Err(err(
+                ErrorCode::NoRight,
+                format!("the Link to {id} was taken back"),
+            ));
+        }
+        if cur.run != run {
+            return Ok(done(
+                WaitOutcome::Relaunched,
+                Some(&cur),
+                reply,
+                resume(floor),
+            ));
+        }
+        if let Some(r) = reply {
+            let state = d
+                .replies
+                .status(id, &[r])
+                .into_iter()
+                .next()
+                .map(|s| s.state)
+                .unwrap_or(ReplyState::Unknown);
+            let typed = d.agent_ops.send_record(r).and_then(|s| s.typed);
+            match (state, typed) {
+                (ReplyState::Returned { reason }, _) => {
+                    let mut w = done(WaitOutcome::Returned, Some(&cur), reply, resume(floor));
+                    w.reason = Some(reason);
+                    return Ok(w);
+                }
+                (ReplyState::Unconfirmed, _) => {
+                    return Ok(done(
+                        WaitOutcome::Unconfirmed,
+                        Some(&cur),
+                        reply,
+                        resume(floor),
+                    ))
+                }
+                (_, Some((typed_run, at))) => {
+                    if typed_run != run {
+                        return Ok(done(
+                            WaitOutcome::Relaunched,
+                            Some(&cur),
+                            reply,
+                            resume(floor),
+                        ));
+                    }
+                    floor = Some(floor.map_or(at, |f| f.max(at)));
+                }
+                (ReplyState::Unknown, None) => {
+                    return Err(err(
+                        ErrorCode::UnknownReply,
+                        format!("message {r} is no longer known to {id}"),
+                    ))
+                }
+                // Queued, typing, or sent and not yet recorded: on.
+                _ => {}
+            }
+        }
+        // A message's wait counts statuses only once its Enter is known written.
+        let ready = match reply {
+            None => true,
+            Some(r) => d
+                .agent_ops
+                .send_record(r)
+                .is_some_and(|s| s.typed.is_some()),
+        };
+        let info = cur.info();
+        if info.exit_code.is_some() {
+            return Ok(done(WaitOutcome::Ended, Some(&cur), reply, resume(floor)));
+        }
+        if ready {
+            if let (Some(st), Some(at)) = (info.agent_status, info.status_at_ms) {
+                let outcome = match st {
+                    AgentStatus::Finished => Some(WaitOutcome::Finished),
+                    AgentStatus::NeedsYou => Some(WaitOutcome::NeedsYou),
+                    AgentStatus::Ended => Some(WaitOutcome::Ended),
+                    AgentStatus::Working => None,
+                };
+                if let (Some(o), true) = (outcome, floor.is_none_or(|f| at > f)) {
+                    let mut w = done(o, Some(&cur), reply, resume(Some(at)));
+                    w.permission_prompt = info.permission_prompt.clone();
+                    return Ok(w);
+                }
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            let mut w = done(WaitOutcome::Timeout, Some(&cur), reply, resume(floor));
+            w.done = false;
+            return Ok(w);
+        }
+        let until = if reply.is_some() {
+            (now + POLL).min(deadline)
+        } else {
+            deadline.min(now + Duration::from_secs(1))
+        };
+        d.agent_ops.waits.sleep(gen, until);
+    }
+}
+
+/// Whether the caller still may use `t`.
+fn still_may(caller: &Caller, t: &Terminal) -> bool {
+    match caller {
+        Caller::User { .. } => true,
+        Caller::Terminal { t: me, .. } => {
+            t.rights()
+                .inbound_from(&xshell_protocol::agent_control::TerminalRef::local(me.id))
+                .is_some()
+                || me.rights().control
+        }
+    }
+}
+
+fn done(
+    outcome: WaitOutcome,
+    t: Option<&Terminal>,
+    reply: Option<Uuid>,
+    resume: WaitResume,
+) -> Waited {
+    let (agent_status, status_at_ms) = t
+        .map(|t| {
+            let i = t.info();
+            (i.agent_status, i.status_at_ms)
+        })
+        .unwrap_or((None, None));
+    Waited {
+        done: true,
+        outcome,
+        agent_status,
+        status_at_ms,
+        reply,
+        reason: None,
+        permission_prompt: None,
+        resume,
+    }
+}

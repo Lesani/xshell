@@ -1435,6 +1435,7 @@ impl Inner {
                             Some(None)
                         }
                         _ if e == SUBMIT_NEEDS_YOU => Some(Some(ReturnReason::NeedsYou)),
+                        _ if e == super::terminal::REVOKED => Some(Some(ReturnReason::Cancelled)),
                         _ if e == SUBMIT_STUCK || e == SUBMIT_NO_NONBLOCK => {
                             Some(Some(ReturnReason::Stuck))
                         }
@@ -1471,6 +1472,18 @@ impl Inner {
                             }
                         }
                         Some(None) => {}
+                        // The sender of this one lost its right (ADR-0023): only it ends.
+                        Some(Some(ReturnReason::Cancelled)) => {
+                            let q = st.terms.get_mut(&terminal).expect("present");
+                            let item = q.items.remove(n).expect("present");
+                            st.finish(
+                                terminal,
+                                item,
+                                returned(ReturnReason::Cancelled),
+                                now,
+                                &mut drop,
+                            );
+                        }
                         Some(Some(ReturnReason::NeedsYou)) => {
                             let q = st.terms.get_mut(&terminal).expect("present");
                             let item = q.items.remove(n).expect("present");

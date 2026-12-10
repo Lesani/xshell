@@ -408,7 +408,6 @@ pub(crate) fn change(
 
 /// A Terminal (holder `holder`) gives or removes a Link it may give (Control, or its own
 /// removal): like [`change`], with `by` naming it.
-#[allow(dead_code)] // the agent surface (step A4)
 pub(crate) fn link_add(
     d: &Daemon,
     reg: &Registry,
@@ -439,7 +438,6 @@ pub(crate) fn link_add(
 }
 
 /// Remove `holder`'s Link to `target`.
-#[allow(dead_code)] // the agent surface (step A4)
 pub(crate) fn link_remove(
     d: &Daemon,
     reg: &Registry,

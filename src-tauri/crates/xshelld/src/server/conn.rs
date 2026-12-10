@@ -936,17 +936,20 @@ impl Conn {
                 terminal,
                 skip_permissions,
                 startup_parameters,
-            } => relaunch::start(
-                &d,
-                &self.ob,
-                id,
-                terminal,
-                xshell_core::RelaunchChange {
-                    skip_permissions,
-                    startup_parameters,
-                },
-                self.role,
-            ),
+            } => {
+                let ob = self.ob.clone();
+                relaunch::start(
+                    &d,
+                    terminal,
+                    xshell_core::RelaunchChange {
+                        skip_permissions,
+                        startup_parameters,
+                    },
+                    self.role,
+                    None,
+                    Box::new(move |r| reply(&ob, id, r)),
+                )
+            }
             // Not typing: no burst of output pacing, no size claim, nothing touched.
             ClientMsg::TermAnswer {
                 terminal,
