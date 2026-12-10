@@ -8,6 +8,7 @@ import type { Tab } from "../types";
 import { AgentAccessController } from "../rights/controller";
 import { KEY_REMOTE, REMOTE, snapshot, tabOf, term, uuid } from "../rights/testKit";
 import { AgentAccessDialog } from "./AgentAccessDialog";
+import { focusables } from "./useModal";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
@@ -204,6 +205,62 @@ describe("AgentAccessDialog", () => {
     setRights(A, {});
     expect(q("[data-testid=access-pending]")).toBeNull();
     expect(q("[data-testid=access-link-row]")).toBeNull();
+  });
+
+  describe("keyboard: only the topmost modal handles Tab and Escape", () => {
+    // happy-dom does not move focus on Tab: do what a browser does when the key is not taken.
+    const press = (key: string, shiftKey = false) => act(() => {
+      const at = (document.activeElement ?? document.body) as HTMLElement;
+      const e = new KeyboardEvent("keydown", { key, shiftKey, bubbles: true, cancelable: true });
+      at.dispatchEvent(e);
+      if (key !== "Tab" || e.defaultPrevented) return;
+      const all = focusables(document.body).filter(el => !el.closest("[inert]"));
+      const i = all.indexOf(at);
+      all[(i + (shiftKey ? -1 : 1) + all.length) % all.length]?.focus();
+    });
+    const active = () => document.activeElement as HTMLElement;
+
+    it("a nested confirmation: Tab and Shift+Tab move through it and wrap; Escape closes only it; focus returns", () => {
+      const sw = q("[data-testid=access-control-switch]")!;
+      act(() => sw.focus());
+      click(sw);
+      const confirm = q("[data-testid=access-confirm-control]")!;
+      const list = focusables(confirm);
+      expect(active()).toBe(q("[data-testid=access-confirm-control-cancel]"));
+      press("Tab");
+      expect(active()).toBe(q("[data-testid=access-confirm-control-confirm]"));
+      press("Tab");
+      expect(active()).toBe(list[0]);
+      press("Tab", true);
+      expect(active()).toBe(list[list.length - 1]);
+      press("Tab", true);
+      expect(active()).toBe(q("[data-testid=access-confirm-control-cancel]"));
+      press("Escape");
+      expect(q("[data-testid=access-confirm-control]")).toBeNull();
+      expect(q("[data-testid=access-dialog]")).not.toBeNull();
+      expect(send).not.toHaveBeenCalled();
+      expect(active()).toBe(sw);
+    });
+
+    it("the picker: Tab and Shift+Tab stay in it; Escape closes only it; focus returns", () => {
+      const add = q("[data-testid=access-link-add]")!;
+      act(() => add.focus());
+      click(add);
+      const picker = q("[data-testid=access-picker]")!;
+      const list = focusables(picker);
+      expect(active()).toBe(q("[data-testid=access-picker-search]"));
+      press("Tab");
+      expect(active()).toBe(list[1]);
+      press("Tab", true);
+      press("Tab", true);
+      expect(active()).toBe(list[list.length - 1]);
+      press("Tab");
+      expect(active()).toBe(list[0]);
+      press("Escape");
+      expect(q("[data-testid=access-picker]")).toBeNull();
+      expect(q("[data-testid=access-dialog]")).not.toBeNull();
+      expect(active()).toBe(add);
+    });
   });
 
   it("closes with Escape, and when its Terminal leaves the list", () => {

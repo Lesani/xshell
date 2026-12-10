@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef } from "react";
 import { X } from "lucide-react";
 import { fmt } from "../hosts/strings";
-import { useModal } from "./useModal";
+import { isTopModal, useModal } from "./useModal";
 
 // A modal yes/no for Settings: Escape and a click outside cancel; focus starts on Cancel, stays
 // inside while open and returns where it was.
@@ -11,7 +11,7 @@ export function ConfirmDialog({ title, body, confirm, cancel, onConfirm, onCance
   const cancelRef = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onCancel(); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape" && isTopModal(panel.current)) onCancel(); };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onCancel]);
