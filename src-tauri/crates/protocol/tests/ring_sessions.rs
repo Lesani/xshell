@@ -263,9 +263,9 @@ fn daemon_to_desktop_refused_by_initiator() {
             Ok(_) => panic!("a daemon's pair opened a session to a Desktop"),
         }
     }
-    // A barrier: a Mobile's session to the Desktop passes the same route afterwards.
-    let m = side(&r, &ring, &ring.mobile, false);
-    let mut s = m.sessions.open(&ring.desktop.sign_key()).unwrap();
+    // A barrier: a Mobile's session to the Desktop passes the same route afterwards (the
+    // Mobile already connected: a second connection under its key would replace it).
+    let mut s = mobile.sessions.open(&ring.desktop.sign_key()).unwrap();
     echo_round(&mut s, b"barrier");
     assert_eq!(*hs1s.lock().unwrap(), 1, "only the barrier's first message");
     assert_eq!(desk.accepted.lock().unwrap().len(), 1);
@@ -1850,4 +1850,41 @@ fn sweep_kills_both_directions() {
     });
     assert!(g.pair.open(&hkey, &|| false).is_err());
     let _ = &hp.connector;
+}
+
+/// P5: this Daemon's own revocation (a head that no longer makes it an effective member)
+/// ends its sessions in both directions at once, while the Relay still routes it and the
+/// other Daemon stays a member; and nothing is installed for it afterwards.
+#[test]
+fn local_revocation_ends_both_directions_with_presence_unchanged() {
+    let r = relay();
+    let (mut ring, h) = two_daemons(&r);
+    let g = pair_side(&r, &ring, &ring.daemon);
+    let hp = pair_side(&r, &ring, &h);
+    let (gkey, hkey) = (ring.daemon.sign_key(), h.sign_key());
+    let mut out = g.pair.open(&hkey, &|| false).unwrap();
+    let mut inc = hp.pair.open(&gkey, &|| false).unwrap();
+    echo_round(&mut out, b"out");
+    echo_round(&mut inc, b"in");
+    let g_in = g.accepted.lock().unwrap()[0].1.try_clone();
+    // G learns it was removed; H is still listed, and the head is not published, so the
+    // Relay keeps both connected.
+    let next = ring.next(|d| {
+        d.remove(&gkey);
+    });
+    assert!(next.member(&hkey).is_some());
+    g.pair.sweep(&next);
+    assert!(out.wait_closed(WAIT), "G's own session to H lives on");
+    assert!(g_in.wait_closed(WAIT), "H's session to G lives on at G");
+    assert!(g.pair.inbound().peers().is_empty() && g.pair.outbound().peers().is_empty());
+    assert_eq!(
+        g.connector.state(),
+        LinkState::Connected { limited: false },
+        "presence unchanged"
+    );
+    // A new session from H is not installed at G.
+    let started = Instant::now();
+    let cancel = move || started.elapsed() > Duration::from_secs(2);
+    assert!(hp.pair.open(&gkey, &cancel).is_err());
+    assert!(g.pair.inbound().peers().is_empty());
 }

@@ -4323,8 +4323,8 @@ mod peer_tests {
                 agent: None,
             }),
             write: Some(PeerWrite {
-                grant: t(7),
-                replaces: None,
+                id: t(7),
+                expect: 0,
             }),
             op: AgentOp::LinkAdd {
                 holder: Some(TerminalArg {
@@ -4339,7 +4339,7 @@ mod peer_tests {
             &add,
             13,
             json!({"t": "peer.op", "id": 13, "caller": {"terminal": t(1), "run": 4},
-                "write": {"grant": t(7)}, "op": "link-add",
+                "write": {"id": t(7), "expect": 0}, "op": "link-add",
                 "args": {"holder": {"host": "hkey", "terminal": t(3).to_string()},
                     "target": {"terminal": t(2).to_string()}}}),
         );

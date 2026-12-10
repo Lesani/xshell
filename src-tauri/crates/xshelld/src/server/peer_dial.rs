@@ -621,7 +621,7 @@ fn dial(
             queue_bytes: 4 * 1024 * 1024,
             max_pending: PEER_INFLIGHT_MAX,
         },
-        Some(Box::new(move |why: &str| cut.abort(why))),
+        Box::new(move |why: &str| cut.abort(why)),
     );
     match r {
         Ok((link, hello)) => {

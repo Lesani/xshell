@@ -443,6 +443,7 @@ fn need(op: &AgentOp) -> Need {
         AgentOp::Grant { .. } | AgentOp::Decline { .. } | AgentOp::Control { .. } => Need::User,
         AgentOp::Projects
         | AgentOp::Open { .. }
+        | AgentOp::OpenOn { .. }
         | AgentOp::Close { .. }
         | AgentOp::Name { .. }
         | AgentOp::Relaunch { .. }
@@ -570,7 +571,7 @@ impl Ops<'_> {
             AgentOp::Terminals => self.terminals(),
             AgentOp::Projects => self.projects(),
             // Another Host (slice 5, Part B2): not reached yet.
-            AgentOp::Open { host: Some(_), .. } => Err(err(
+            AgentOp::OpenOn { .. } => Err(err(
                 ErrorCode::RemoteUnsupported,
                 "a Terminal cannot be opened on another Host yet",
             )),
@@ -581,7 +582,6 @@ impl Ops<'_> {
                 first_message,
                 shell,
                 skip_permissions,
-                host: None,
             } => self.open(
                 agent,
                 project,

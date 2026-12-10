@@ -440,7 +440,6 @@ fn enforcement_matrix() {
                 first_message: None,
                 shell: false,
                 skip_permissions: None,
-                host: None,
             }),
             [
                 "no_right",
@@ -459,7 +458,6 @@ fn enforcement_matrix() {
                 first_message: None,
                 shell: true,
                 skip_permissions: None,
-                host: None,
             }),
             [
                 "no_right",
@@ -478,7 +476,6 @@ fn enforcement_matrix() {
                 first_message: None,
                 shell: false,
                 skip_permissions: Some(true),
-                host: None,
             }),
             [
                 "no_right",
@@ -1114,7 +1111,6 @@ fn control_opens_agents_with_the_parameters_it_may_set() {
                 first_message: None,
                 shell: false,
                 skip_permissions: None,
-                host: None,
             },
         )
     };
@@ -1154,7 +1150,6 @@ fn control_opens_agents_with_the_parameters_it_may_set() {
                 first_message: None,
                 shell: true,
                 skip_permissions: None,
-                host: None,
             },
         )
         .unwrap();

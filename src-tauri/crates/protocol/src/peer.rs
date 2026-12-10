@@ -22,6 +22,9 @@ use uuid::Uuid;
 /// The largest `peer.*` frame G reads, in bytes of the frame (checked before it is
 /// allocated).
 pub const PEER_FRAME_MAX: usize = 256 * 1024;
+/// The largest first frame (the hello) either side of a Peer connection reads, in bytes of
+/// the frame: a hello is small, and nothing larger is buffered before the protocol is agreed.
+pub const PEER_HELLO_MAX: usize = 16 * 1024;
 /// Requests one Peer connection may have in flight on G; more are refused `limit_reached`.
 pub const PEER_INFLIGHT_MAX: usize = 32;
 /// Operations per minute G takes from one Peer Host (over all its sessions).
@@ -58,20 +61,55 @@ pub struct PeerCaller {
     pub agent: Option<String>,
 }
 
-/// The condition of a Link write across Hosts (E4): idempotent and conditional.
+/// The condition of a write across Hosts (E4, review P1): idempotent and conditional.
 ///
-/// - `link-add`: the new inbound Link gets the id `grant`. It applies when G holds no Link
-///   from that holder (`replaces` absent) or the one it holds has the id `replaces`. When G
-///   already holds it with the id `grant` (the earlier answer was lost) it is answered as
-///   applied, unchanged. Anything else: `conflict`.
-/// - `link-remove`: removes the Link only while its id is `grant` (a rollback never removes
-///   a newer grant); already gone: answered as done. `replaces` is ignored.
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+/// Every cross-Host record (one holder's inbound Link slot on a target) has a revision,
+/// 0 before its first write, that survives a removal (a tombstone). A write names the
+/// revision it expects (`expect`) and its own id (`id`, new per write, kept across its
+/// retries). It applies only while the slot is at `expect`, and advances it by one; a
+/// retry of the write that made the slot what it is (the answer was lost) is answered
+/// `unchanged`; anything else, a delayed retry of an older add, enable or remove
+/// included, is `conflict`. Answer prompts changes are writes like the others.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct PeerWrite {
-    pub grant: Uuid,
+    pub id: Uuid,
+    pub expect: u64,
+}
+
+/// A cross-Host record's revision and the write that made it (a tombstone keeps both).
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Revision {
+    pub rev: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub replaces: Option<Uuid>,
+    pub write: Option<Uuid>,
+}
+
+/// What a [`PeerWrite`] may do to a record at a [`Revision`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WriteCheck {
+    /// Apply it; the record's revision becomes this.
+    Apply(Revision),
+    /// It is what made the record what it is: answer as applied, change nothing.
+    Unchanged,
+    /// The record moved on: `conflict`, change nothing.
+    Conflict,
+}
+
+impl Revision {
+    pub fn check(&self, w: &PeerWrite) -> WriteCheck {
+        if self.rev > 0 && self.write == Some(w.id) {
+            WriteCheck::Unchanged
+        } else if self.rev != w.expect {
+            WriteCheck::Conflict
+        } else {
+            WriteCheck::Apply(Revision {
+                rev: self.rev + 1,
+                write: Some(w.id),
+            })
+        }
+    }
 }
 
 /// A Desktop's change of Control across Hosts on the Daemon it is connected to
@@ -88,9 +126,11 @@ pub enum ControlChange {
         holder: TerminalRef,
         generation: u64,
     },
-    /// Remove `holder`'s Control of `generation` and every older one, given at `atMs`
-    /// (the person's removal time). A newer generation stays. Applying it also drops every
-    /// Link this holder gave (grantor that Terminal) at or after `atMs`.
+    /// Remove `holder`'s Control of `generation` and every older one; `atMs` is the
+    /// person's removal time, kept for display only (no clock decides anything). A newer
+    /// generation stays. Whatever the outcome (`stale` included), it drops every Link the
+    /// holder gave under a generation at or below `generation` (review P2: each Link
+    /// records the generation that authorized it, see [`ControlRecord::apply`]).
     #[serde(rename_all = "camelCase")]
     Remove {
         holder: TerminalRef,
@@ -110,6 +150,80 @@ pub struct ControlHolder {
     pub by: Grantor,
     #[serde(default)]
     pub at_ms: u64,
+}
+
+/// A Host's durable record of one holder's Control across Hosts (E1, E2, review P2): the
+/// generation it holds now, if any, and the highest generation removed (a tombstone).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<u64>,
+    #[serde(default)]
+    pub removed: u64,
+}
+
+/// What applying a [`ControlChange`] does: its outcome, and the generation up to which the
+/// holder's Links given under Control must be dropped (`cleanup`), outcome regardless.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ControlStep {
+    pub outcome: ControlOutcome,
+    pub cleanup: Option<u64>,
+}
+
+impl ControlRecord {
+    /// Applies a `set` or `remove` (`list` changes nothing).
+    pub fn apply(&mut self, change: &ControlChange) -> ControlStep {
+        match *change {
+            ControlChange::Set { generation, .. } => {
+                let outcome = if self.active == Some(generation) {
+                    ControlOutcome::Unchanged
+                } else if generation <= self.removed || self.active.is_some_and(|a| a > generation)
+                {
+                    ControlOutcome::Stale
+                } else {
+                    self.active = Some(generation);
+                    ControlOutcome::Applied
+                };
+                ControlStep {
+                    outcome,
+                    cleanup: None,
+                }
+            }
+            ControlChange::Remove { generation, .. } => {
+                let raised = generation > self.removed;
+                self.removed = self.removed.max(generation);
+                let outcome = match self.active {
+                    Some(a) if a <= generation => {
+                        self.active = None;
+                        ControlOutcome::Applied
+                    }
+                    Some(_) => ControlOutcome::Stale,
+                    None if raised => ControlOutcome::Applied,
+                    None => ControlOutcome::Unchanged,
+                };
+                ControlStep {
+                    outcome,
+                    cleanup: Some(generation),
+                }
+            }
+            ControlChange::List => ControlStep {
+                outcome: ControlOutcome::Unchanged,
+                cleanup: None,
+            },
+        }
+    }
+}
+
+/// Whether `link` survives a removal of `holder`'s Control up to generation `upto`: only a
+/// Link that holder gave under a newer generation (or one a person gave) does.
+pub fn survives_cleanup(
+    link: &crate::agent_control::InboundLink,
+    holder: &TerminalRef,
+    upto: u64,
+) -> bool {
+    let by_holder = matches!(&link.by, Grantor::Terminal { terminal } if terminal == holder);
+    !(by_holder && link.control.is_some_and(|g| g <= upto))
 }
 
 /// How a `ring.control` `set` or `remove` went.
@@ -158,8 +272,9 @@ pub struct PeerLinkEntry {
     pub holder: Uuid,
     /// The target, on G.
     pub target: Uuid,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub grant: Option<Uuid>,
+    /// The slot's revision (review P1), which a write names as `expect`.
+    #[serde(default)]
+    pub rev: u64,
     #[serde(default)]
     pub answer_prompts: bool,
 }
@@ -211,25 +326,131 @@ mod tests {
 
     #[test]
     fn peer_write_wire_shape() {
-        for (w, v) in [
-            (
-                PeerWrite {
-                    grant: t(7),
-                    replaces: None,
-                },
-                json!({"grant": t(7)}),
-            ),
-            (
-                PeerWrite {
-                    grant: t(7),
-                    replaces: Some(t(6)),
-                },
-                json!({"grant": t(7), "replaces": t(6)}),
-            ),
-        ] {
-            assert_eq!(serde_json::to_value(&w).unwrap(), v);
-            assert_eq!(serde_json::from_value::<PeerWrite>(v).unwrap(), w);
+        let w = PeerWrite {
+            id: t(7),
+            expect: 2,
+        };
+        let v = json!({"id": t(7), "expect": 2});
+        assert_eq!(serde_json::to_value(w).unwrap(), v);
+        assert_eq!(serde_json::from_value::<PeerWrite>(v).unwrap(), w);
+        // Both are required.
+        assert!(serde_json::from_value::<PeerWrite>(json!({"id": t(7)})).is_err());
+    }
+
+    fn write(id: u128, expect: u64) -> PeerWrite {
+        PeerWrite { id: t(id), expect }
+    }
+
+    /// Review P1: a slot's revision survives a removal, so a delayed retry of an old add
+    /// (or of an Answer prompts enable) is `conflict`, never a resurrection; a retry of the
+    /// write that made the slot what it is answers `unchanged`.
+    #[test]
+    fn revisions_survive_removal_and_refuse_delayed_writes() {
+        let mut slot = Revision::default();
+        // add (id 1, expect 0) → rev 1.
+        let add = write(1, 0);
+        let WriteCheck::Apply(r) = slot.check(&add) else {
+            panic!()
+        };
+        slot = r;
+        assert_eq!(slot.rev, 1);
+        // Its answer was lost: the retry changes nothing.
+        assert_eq!(slot.check(&add), WriteCheck::Unchanged);
+        // enable Answer prompts (id 2) → rev 2; disable (id 3) → rev 3.
+        let enable = write(2, 1);
+        let WriteCheck::Apply(r) = slot.check(&enable) else {
+            panic!()
+        };
+        slot = r;
+        let WriteCheck::Apply(r) = slot.check(&write(3, 2)) else {
+            panic!()
+        };
+        slot = r;
+        // A delayed retry of the enable cannot undo the newer disable.
+        assert_eq!(slot.check(&enable), WriteCheck::Conflict);
+        // remove (id 4) → rev 4, a tombstone.
+        let remove = write(4, 3);
+        let WriteCheck::Apply(r) = slot.check(&remove) else {
+            panic!()
+        };
+        slot = r;
+        assert_eq!(slot.check(&remove), WriteCheck::Unchanged);
+        // A delayed retry of the original add finds the tombstone, not an empty slot.
+        assert_eq!(slot.check(&add), WriteCheck::Conflict);
+        // A new add names the tombstone's revision.
+        assert!(matches!(
+            slot.check(&write(5, 4)),
+            WriteCheck::Apply(Revision { rev: 5, .. })
+        ));
+    }
+
+    fn set(g: u64) -> ControlChange {
+        ControlChange::Set {
+            holder: remote(1),
+            generation: g,
         }
+    }
+
+    fn remove(g: u64) -> ControlChange {
+        ControlChange::Remove {
+            holder: remote(1),
+            generation: g,
+            at_ms: 0,
+        }
+    }
+
+    fn given(by: u128, control: Option<u64>) -> crate::agent_control::InboundLink {
+        crate::agent_control::InboundLink {
+            holder: TerminalRef::local(t(9)),
+            answer_prompts: false,
+            by: Grantor::Terminal {
+                terminal: remote(by),
+            },
+            // A clock far behind (or ahead of) the person's: it decides nothing.
+            at_ms: 0,
+            rev: 0,
+            write: None,
+            control,
+        }
+    }
+
+    /// Review P2: Links record the generation that authorized them; removing generation N
+    /// drops those of generations <= N whatever the clocks, and does so even when a newer
+    /// generation is already active (the removal answers `stale` and still cleans up).
+    #[test]
+    fn a_control_removal_drops_links_by_generation() {
+        let mut rec = ControlRecord::default();
+        assert_eq!(rec.apply(&set(5)).outcome, ControlOutcome::Applied);
+        assert_eq!(rec.apply(&set(5)).outcome, ControlOutcome::Unchanged);
+        // A newer generation arrives before the removal of 5.
+        assert_eq!(rec.apply(&set(6)).outcome, ControlOutcome::Applied);
+        let step = rec.apply(&remove(5));
+        assert_eq!(step.outcome, ControlOutcome::Stale);
+        assert_eq!(step.cleanup, Some(5));
+        assert_eq!(rec.active, Some(6));
+        let holder = remote(1);
+        let links = [
+            given(1, Some(4)),
+            given(1, Some(5)),
+            given(1, Some(6)),
+            given(1, None),
+            given(2, Some(5)),
+        ];
+        let kept: Vec<Option<u64>> = links
+            .iter()
+            .filter(|l| survives_cleanup(l, &holder, 5))
+            .map(|l| l.control)
+            .collect();
+        // Generations 4 and 5 of this holder go; 6, a person's Link and another holder's
+        // stay.
+        assert_eq!(kept, vec![Some(6), None, Some(5)]);
+        // Removing 6: applied; a late set of 5 or 6 is stale for good.
+        assert_eq!(rec.apply(&remove(6)).outcome, ControlOutcome::Applied);
+        assert_eq!(rec.active, None);
+        assert_eq!(rec.apply(&set(6)).outcome, ControlOutcome::Stale);
+        assert_eq!(rec.apply(&set(5)).outcome, ControlOutcome::Stale);
+        assert_eq!(rec.apply(&remove(6)).outcome, ControlOutcome::Unchanged);
+        assert_eq!(rec.apply(&set(7)).outcome, ControlOutcome::Applied);
     }
 
     #[test]
@@ -314,20 +535,20 @@ mod tests {
                 PeerLinkEntry {
                     holder: t(1),
                     target: t(2),
-                    grant: Some(t(9)),
+                    rev: 3,
                     answer_prompts: true,
                 },
                 PeerLinkEntry {
                     holder: t(1),
                     target: t(3),
-                    grant: None,
+                    rev: 0,
                     answer_prompts: false,
                 },
             ],
         };
         let v = json!({"links": [
-            {"holder": t(1), "target": t(2), "grant": t(9), "answerPrompts": true},
-            {"holder": t(1), "target": t(3), "answerPrompts": false},
+            {"holder": t(1), "target": t(2), "rev": 3, "answerPrompts": true},
+            {"holder": t(1), "target": t(3), "rev": 0, "answerPrompts": false},
         ]});
         assert_eq!(serde_json::to_value(&l).unwrap(), v);
         assert_eq!(serde_json::from_value::<PeerLinkList>(v).unwrap(), l);
