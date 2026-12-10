@@ -1488,6 +1488,20 @@ impl Conn {
                 drop(reg);
                 reply(&self.ob, id, r);
             }
+            // Daemons meet as Peers (slice 5, Part B): not served yet. `peer.*` only ever on a
+            // Peer connection.
+            ClientMsg::PeerOp { .. }
+            | ClientMsg::PeerForget { .. }
+            | ClientMsg::PeerLinks { .. }
+            | ClientMsg::RingControl { .. } => reply(
+                &self.ob,
+                id,
+                Err(xshell_protocol::agent_control::AgentError::new(
+                    xshell_protocol::agent_control::ErrorCode::Unsupported,
+                    "Peers are not served by this xshelld yet",
+                )
+                .wire()),
+            ),
             ClientMsg::DaemonUpgrade => {
                 // Before the lock: whether the Ring is connected (a trial build must be
                 // again, C2).

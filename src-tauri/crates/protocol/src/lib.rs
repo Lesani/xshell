@@ -15,6 +15,7 @@ pub mod msg;
 pub mod negotiate;
 #[cfg(feature = "ring")]
 pub mod pairing_access;
+pub mod peer;
 #[cfg(feature = "ring")]
 pub mod ring;
 pub mod startup_params;
@@ -72,6 +73,7 @@ pub const CAPABILITIES: &[&str] = &[
     #[cfg(unix)]
     cap::TERM_SUBMIT_FILES,
     cap::AGENT_CONTROL,
+    cap::AGENT_PEER,
 ];
 
 /// The names in [`CAPABILITIES`], so peers gate on a constant instead of a string literal.
@@ -233,6 +235,11 @@ pub mod cap {
     /// Listed in the hello of an agent-surface client (`xshelld ctl`, `xshelld mcp`), never
     /// in a Daemon's: the connection carries `agent.op` only, and is sent nothing else.
     pub const AGENT_SURFACE: &str = "agent.surface";
+    /// Daemons meet as Peers (ADR-0023, slice 5): in the hello of every Daemon that serves a
+    /// Peer connection (`peer.op`, `peer.forget`, `peer.links`) and takes `ring.control`,
+    /// and in the hello of the Peer client a Daemon sends over a session it opened to
+    /// another Daemon. A Daemon whose hello lacks it needs an update (`host_needs_update`).
+    pub const AGENT_PEER: &str = "agent.peer";
     /// The file-transfer `call` methods: `file_stat`, `file_read`, `make_dir` and
     /// `upload_begin`/`upload_chunk`/`upload_commit`/`upload_abort` (Desktop only).
     pub const FILE_TRANSFER: &str = "file.transfer";

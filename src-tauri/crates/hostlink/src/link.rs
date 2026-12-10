@@ -190,6 +190,10 @@ fn what(msg: &ClientMsg) -> &'static str {
         ClientMsg::TermSubmitCancel { .. } => "term.submit-cancel",
         ClientMsg::AgentOp { .. } => "agent.op",
         ClientMsg::TermRights { .. } => "term.rights",
+        ClientMsg::PeerOp { .. } => "peer.op",
+        ClientMsg::PeerForget { .. } => "peer.forget",
+        ClientMsg::PeerLinks { .. } => "peer.links",
+        ClientMsg::RingControl { .. } => "ring.control",
     }
 }
 

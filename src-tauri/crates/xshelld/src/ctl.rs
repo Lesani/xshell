@@ -260,6 +260,7 @@ mod tests {
                 first_message: Some("hi".into()),
                 shell: true,
                 skip_permissions: Some(true),
+                host: None,
             }
         );
         assert_eq!(

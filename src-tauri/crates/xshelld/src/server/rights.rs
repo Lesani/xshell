@@ -266,6 +266,7 @@ impl<'a> Draft<'a> {
                 answer_prompts,
                 by: by.clone(),
                 at_ms,
+                grant: None,
             }),
         }
         Ok(())
@@ -425,6 +426,16 @@ pub(crate) fn change(
                 grant_request(&mut draft, reg, holder, &req.right, picked.as_ref(), by)?;
             }
             draft.of(holder).requests.retain(|r| r.id != request);
+        }
+        // Rights across Hosts (slice 5, Part B2): not served yet.
+        RightsChange::InboundAdd { .. }
+        | RightsChange::InboundSetAnswer { .. }
+        | RightsChange::InboundRemove { .. }
+        | RightsChange::GrantGiven { .. } => {
+            return Err(err(
+                ErrorCode::Unsupported,
+                "rights across Hosts are not served by this xshelld yet",
+            ));
         }
     }
     apply(d, reg, draft.edits())?;

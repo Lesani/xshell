@@ -281,6 +281,7 @@ Never opens a shell or skips permissions.",
                 first_message: opt_str(a, "firstMessage")?,
                 shell: false,
                 skip_permissions: None,
+                host: None,
             })
         },
         example: r#"{"agent":"claude","project":"/work/app","params":["--model","opus"],"firstMessage":"hi"}"#,

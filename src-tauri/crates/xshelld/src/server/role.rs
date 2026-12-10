@@ -275,6 +275,12 @@ pub(crate) fn check(role: Role, ctx: &HostCtx, msg: &ClientMsg) -> Result<(), St
         // computer Desktop (a Mobile's confirmed change is a later slice).
         ClientMsg::AgentOp { .. } => Err(forbidden("agent.op")),
         ClientMsg::TermRights { .. } => Err(forbidden("term.rights")),
+        // Daemons meet as Peers (slice 5): only a Peer connection carries `peer.*`, and
+        // Control across Hosts is a person's at a computer Desktop.
+        ClientMsg::PeerOp { .. } => Err(forbidden("peer.op")),
+        ClientMsg::PeerForget { .. } => Err(forbidden("peer.forget")),
+        ClientMsg::PeerLinks { .. } => Err(forbidden("peer.links")),
+        ClientMsg::RingControl { .. } => Err(forbidden("ring.control")),
     }
 }
 
