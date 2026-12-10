@@ -342,6 +342,35 @@ describe("TabBar stationary leading-icon attention", () => {
   });
 });
 
+describe("TabBar Agent access marks", () => {
+  const request = { id: "00000000-0000-4000-8000-0000000000aa", right: { kind: "control" as const }, atMs: 1 };
+  it("shows Control and Links icons with tooltip lines; nothing without rights", () => {
+    render();
+    expect(tabEl().querySelector("[data-testid=access-mark-control], [data-testid=access-mark-links]")).toBeNull();
+    store.snap.live.local![0].rights = { control: true, links: [{ target: { terminal: "shell-uuid" }, answerPrompts: false, by: { kind: "desktop" }, atMs: 1 }] };
+    render();
+    expect(tabEl().querySelector("[data-testid=access-mark-control]")?.getAttribute("aria-label")).toBe("Holds Control");
+    expect(tabEl().querySelector("[data-testid=access-mark-links]")?.getAttribute("aria-label")).toBe("Links: 1");
+    expect(tabEl().getAttribute("aria-label")).toContain("Holds Control\nLinks: 1");
+    expect(tabEl().querySelector(".tab-item-title")?.textContent).toBe("Shared agent");
+  });
+  it("a pending request rings the Tab asks-access with its tooltip, also without Agent Status; needs you wins", () => {
+    store.snap.live.local![0].rights = { requests: [request] };
+    render();
+    expect(tabEl().querySelector(".tab-attention-asks-access")).not.toBeNull();
+    expect(tabEl().getAttribute("aria-label")).toContain("Access requests: 1");
+    expect(tabEl().getAttribute("aria-label")).not.toContain("Needs you");
+    store.snap.status.local.daemonCapabilities = ["agent.status"];
+    store.snap.live.local![0].agentStatus = "needs-you";
+    render();
+    expect(tabEl().querySelector(".tab-attention-asks-access")).toBeNull();
+    expect(tabEl().querySelector(".tab-attention-needs-you")).not.toBeNull();
+    store.snap.live.local![0].agentStatus = "working";
+    render();
+    expect(tabEl().querySelector(".tab-attention-asks-access")).not.toBeNull();
+  });
+});
+
 describe("Project ordering pointer gaps", () => {
   const rect = { left: 300, top: 0, width: 100, height: 30, right: 400, bottom: 30, x: 300, y: 0, toJSON() {} };
   function fixture() {

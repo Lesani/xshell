@@ -2017,6 +2017,15 @@ input, textarea, [contenteditable="true"], .xterm, .xterm *, .selectable { user-
 .tab-attention-working::after { border: 2px solid #ef921c; border-top-color: #ffe073; border-right-color: #ffba38; animation: none; transition: none; transform: rotate(var(--tab-attention-angle, 0deg)); }
 .tab-attention-unread::after { border: 2px solid var(--success); }
 .tab-attention-needs-you::after { border: 2px solid #e5a50a; }
+/* Agent access requests (ADR-0023): its own colour, dashed so it never reads as a Permission Prompt. */
+.tab-attention-asks-access::after { border: 2px dashed #5b8def; }
+.tab-item-title-row { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.access-marks { display: inline-flex; align-items: center; gap: 3px; flex-shrink: 0; color: var(--text-tertiary); }
+.access-mark { display: inline-flex; align-items: center; }
+.access-mark-control { color: var(--accent-coral); }
+.project-terminal-row .access-marks { gap: 6px; }
+.project-terminal-state-asks { color: #5b8def; }
+.ds-access-badge { position: absolute; bottom: 1px; left: calc(50% - 21px); width: 8px; height: 8px; border-radius: 50%; border: 2px solid var(--bg-surface); background: #5b8def; z-index: 2; pointer-events: none; }
 @media (prefers-reduced-motion: reduce) {
   .tab-attention-working::after { transform: none; }
 }

@@ -18,6 +18,8 @@ import { lookupProjectValue, keyOf, lookupKey, sessionKeyOf, sessionFolderId, ty
 import { HostBadge } from "./HostBadge";
 import { registry } from "../hosts/registry";
 import { fmt } from "../hosts/strings";
+import { fmt as accessFmt } from "../rights/strings";
+import { AccessIcons } from "./AccessMarks";
 
 interface HomeViewProps {
   projects: ProjectInfo[];
@@ -58,6 +60,8 @@ function terminalStateLabel(row: ProjectTerminal, host: string): string {
   if (row.state === "unconfirmed") return fmt("home.terminals.unconfirmed");
   if (row.state === "closing") return fmt("home.terminals.closing");
   if (row.state === "ended") return fmt("home.terminals.ended");
+  // Agent access requests take the needs-you slot; needs you itself wins.
+  if (row.agentStatus !== "needs-you" && row.access?.asks) return accessFmt("access.state.asks");
   return row.agentStatus ? agentStatusLabel(row.agentStatus) : "";
 }
 
@@ -801,7 +805,10 @@ export function HomeView({ projectTerminals = [], onFocusTerminal, projects, act
                   {row.kind === "shell" ? <TerminalIcon size={16} /> : <AgentIcon agent={row.agent} size={16} />}
                   <span className="project-terminal-text"><span className="project-terminal-title">{row.title}</span>
                     <span className="project-terminal-detail">{[row.kind === "shell" ? "Shell" : AGENTS[row.agent].label, host, row.detail, row.groupName].filter(Boolean).join(" · ")}</span></span>
-                  {state && <span className="project-terminal-state">{state}</span>}
+                  {row.access && <AccessIcons marks={row.access} size={13} />}
+                  {state && (state === accessFmt("access.state.asks")
+                    ? <span className="project-terminal-state project-terminal-state-asks" data-testid="project-terminal-asks">{state}</span>
+                    : <span className="project-terminal-state">{state}</span>)}
                 </button>;
               })}
               {terminalRows.length === 0 && <div className="project-terminals-empty">{fmt(query ? "home.terminals.noMatches" : "home.terminals.empty", { search })}</div>}

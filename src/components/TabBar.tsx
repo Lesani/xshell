@@ -9,6 +9,8 @@ import { useState, useEffect, useRef, useLayoutEffect, useCallback, useSyncExter
 import { loadProjectSessions } from "../hosts/projectSessions";
 import { lookupProjectValue, keyOf, keyOfTab, lookupKey, sessionKeyOf, type ProjectKey } from "../hosts/projectKey";
 import { X, Minus, Square, X as XIcon, Plus, ChevronDown, ChevronLeft, ChevronRight, Terminal as TerminalIcon, Command, Settings, Bot } from "lucide-react";
+import { accessMarks } from "../rights/model";
+import { AccessIcons, accessLines } from "./AccessMarks";
 import { ShellIcon } from "./ShellIcon";
 import { AGENT_IDS, AGENTS, AgentIcon, type AgentId } from "../agents";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -409,9 +411,10 @@ export function TabBar({ onSaveInProcessTitle, onDialogOpenChange, completionSee
             });
             const info = liveHost ? hostsSnap.live[resolveHostAlias(hostsSnap, liveHost)]?.find(i => i.terminal === tab.terminal) : undefined;
             const observed = liveHost ? info?.completionAttention?.completionId : localAgentStatus.completionOf(tab.id);
-            const ring = attentionRing(agentStatus, info, completionSeen[attentionKey(tab)], observed, viewingIds.has(tab.id), isClosing);
+            const marks = accessMarks(info?.rights);
+            const ring = attentionRing(agentStatus, info, completionSeen[attentionKey(tab)], observed, viewingIds.has(tab.id), isClosing, marks.asks);
             const statusHost = tab.host ? hostNameOf(tab.host) : liveHost ? fmt("picker.group.local") : "";
-            const tooltipText = agentStatus ? `${permsTooltip}\n${agentStatusTooltip(agentStatus, statusHost)}` : permsTooltip;
+            const tooltipText = [agentStatus ? `${permsTooltip}\n${agentStatusTooltip(agentStatus, statusHost)}` : permsTooltip, ...accessLines(marks)].join("\n");
             return (
               <div key={tab.id} role="button" tabIndex={0} aria-label={tooltipText} aria-haspopup={tab.type === "terminal" ? "menu" : undefined}
                 onContextMenu={e => {
@@ -436,7 +439,7 @@ export function TabBar({ onSaveInProcessTitle, onDialogOpenChange, completionSee
                       : <div className="tab-dot" />}
                 </span>
                 <div className="tab-item-text">
-                  <span className="tab-item-title truncate">{displayTitle}</span>
+                  <span className="tab-item-title-row"><span className="tab-item-title truncate">{displayTitle}</span><AccessIcons marks={marks} /></span>
                   {displaySubtitle && <span className="tab-item-project">{displaySubtitle}</span>}
                 </div>
                 <div className="tab-item-close" onClick={(e) => { e.stopPropagation(); onCloseTab(tab.id); }}>
