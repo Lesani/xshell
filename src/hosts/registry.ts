@@ -163,7 +163,9 @@ export class HostRegistry {
     }
     this.pendingStatus.clear(); this.pendingLive.clear();
   }
-  private async refreshStatus() {
+  // Fetches every Host's status and `terminals` list again (`hosts_status`); a newer event of
+  // either kind that arrived meanwhile wins.
+  async refreshStatus() {
     const before = { status: { ...this.statusSeq }, live: { ...this.liveSeq }, available: this.availableSequence };
     try { this.applySnapshot(await invoke<HostSnapshot[]>("hosts_status"), before); } catch (_) {}
   }

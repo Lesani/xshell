@@ -2,8 +2,11 @@
 // time, and a confirmation before anything that gives more (Control, Answer prompts, a grant).
 //
 // The `terminals` list is the only authority for what a Terminal holds (D7): a reply never
-// shows. A change stays pending until a list newer than its reply arrives (or the list already
-// shows it at the reply), or an error returns. The dialog and its confirmation close when their
+// shows. A change stays pending until the list already shows it at the reply, or a list newer
+// than the reply arrives, or an error returns. When no newer list comes within LIST_WAIT_MS
+// (another Desktop may have undone the change before our reply, and its lists came first), the
+// registry's list is fetched once more and the change settles on that, whatever it shows: never
+// pending for ever, never settled by a list from before the reply. The dialog and its confirmation close when their
 // Terminal closes or leaves the list, and every submit checks again first (D6).
 
 import type { Tab } from "../types";
@@ -46,6 +49,11 @@ export interface AccessDialogState extends AccessDialogTarget {
 }
 
 export interface AccessState { dialog: AccessDialogState | null }
+
+// How long a replied change waits for a newer list before fetching one, and how long that fetch
+// may take before the change settles anyway.
+export const LIST_WAIT_MS = 1500;
+export const LIST_REFRESH_MS = 5000;
 
 const configOf = (snap: RegistrySnapshot, host: string) => JSON.stringify([snap.configs.find(c => c.id === host) ?? null, snap.available?.find(h => h.id === host || h.aliases.includes(host))?.daemonKey ?? null]);
 
@@ -118,6 +126,8 @@ export class AgentAccessController {
     private tabs: () => Tab[],
     private snapshot: () => RegistrySnapshot,
     private send: SendRights = invoke,
+    // Fetches the `terminals` lists again (the registry's `hosts_status` snapshot).
+    private refresh: () => Promise<void> = async () => {},
   ) {}
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
   getSnapshot = () => this.state;
@@ -229,6 +239,18 @@ export class AgentAccessController {
     if (!ok) { this.patch({ pending: null, error }); return; }
     const snap = this.snapshot();
     const settled = reflects(infoOf(snap, now.wire, terminal), change, snap, now.wire);
-    this.patch({ pending: settled ? null : { ...pending, replied: true, listAtReply: snap.live[now.wire] } });
+    if (settled) { this.patch({ pending: null }); return; }
+    const waiting: AccessPending = { ...pending, replied: true, listAtReply: snap.live[now.wire] };
+    this.patch({ pending: waiting });
+    setTimeout(() => { void this.settleWithFreshList(waiting); }, LIST_WAIT_MS);
+  }
+
+  // No newer list came for a replied change: fetch the lists once (bounded) and settle.
+  private async settleWithFreshList(waiting: AccessPending) {
+    if (this.state.dialog?.pending !== waiting) return; // settled, failed or dismissed meanwhile
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const bound = new Promise<void>(resolve => { timer = setTimeout(resolve, LIST_REFRESH_MS); });
+    try { await Promise.race([this.refresh().catch(() => {}), bound]); } finally { clearTimeout(timer); }
+    if (this.state.dialog?.pending === waiting) this.patch({ pending: null });
   }
 }

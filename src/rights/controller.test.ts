@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { RegistrySnapshot } from "../hosts/registry";
 import type { RightsChange, TerminalRights } from "../hosts/types";
 import type { Tab } from "../types";
-import { accessError, AgentAccessController } from "./controller";
+import { accessError, AgentAccessController, LIST_REFRESH_MS, LIST_WAIT_MS } from "./controller";
 import { linkCandidates, accessTerminalOf } from "./model";
 import { KEY_REMOTE, REMOTE, snapshot, tabOf, term, uuid } from "./testKit";
 
@@ -179,6 +179,54 @@ describe("one change at a time; the list is the only authority (D7)", () => {
     expect(ctl.getSnapshot().dialog?.pending).not.toBeNull();
     setRights(A, {});
     expect(ctl.getSnapshot().dialog).toMatchObject({ pending: null, error: null });
+  });
+  it("concurrent revoke with both lists before the reply: one bounded refresh, then settled on it", async () => {
+    vi.useFakeTimers();
+    try {
+      const refresh = vi.fn(async () => {});
+      ctl = new AgentAccessController(() => tabs, () => snap, send, refresh);
+      ctl.open(tabs[0]);
+      ctl.change({ op: "link-add", target: { terminal: B } });
+      setRights(A, { links: [link(B)] }); // the grant's list
+      setRights(A, {}); // another Desktop removed it again, also before our reply
+      await reply({ links: [link(B)] });
+      expect(ctl.getSnapshot().dialog?.pending).toMatchObject({ replied: true });
+      expect(refresh).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(LIST_WAIT_MS);
+      expect(refresh).toHaveBeenCalledTimes(1);
+      expect(ctl.getSnapshot().dialog).toMatchObject({ pending: null, error: null });
+      expect(ctl.getSnapshot().dialog?.confirm).toBeNull();
+    } finally { vi.useRealTimers(); }
+  });
+  it("a refresh that never answers still ends pending, after its bound", async () => {
+    vi.useFakeTimers();
+    try {
+      const refresh = vi.fn(() => new Promise<void>(() => {}));
+      ctl = new AgentAccessController(() => tabs, () => snap, send, refresh);
+      ctl.open(tabs[0]);
+      ctl.change({ op: "link-add", target: { terminal: B } });
+      await reply({ links: [link(B)] });
+      await vi.advanceTimersByTimeAsync(LIST_WAIT_MS);
+      expect(ctl.getSnapshot().dialog?.pending).not.toBeNull();
+      await vi.advanceTimersByTimeAsync(LIST_REFRESH_MS);
+      expect(ctl.getSnapshot().dialog?.pending).toBeNull();
+    } finally { vi.useRealTimers(); }
+  });
+  it("a list from before the reply never settles it; a newer list does, with no refresh", async () => {
+    vi.useFakeTimers();
+    try {
+      const refresh = vi.fn(async () => {});
+      ctl = new AgentAccessController(() => tabs, () => snap, send, refresh);
+      ctl.open(tabs[0]);
+      ctl.change({ op: "link-add", target: { terminal: B } });
+      setRights(A, { links: [link(C)] }); // unrelated, before the reply
+      await reply({ links: [link(B)] });
+      expect(ctl.getSnapshot().dialog?.pending).not.toBeNull();
+      setRights(A, { links: [link(B)] });
+      expect(ctl.getSnapshot().dialog?.pending).toBeNull();
+      await vi.advanceTimersByTimeAsync(LIST_WAIT_MS + LIST_REFRESH_MS);
+      expect(refresh).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
   });
   it("a reply after the dialog closed changes nothing", async () => {
     ctl.change({ op: "decline", request: R });
