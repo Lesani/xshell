@@ -312,13 +312,16 @@ impl<'a> Draft<'a> {
     }
 }
 
-/// What a granted request does, before it is removed from the requester's record.
+/// What a granted request does, before it is removed from the requester's record. For a
+/// Link, `answer_prompts` is what the person chose; what the request asked is ignored (D3).
+/// Onto a Link that exists already it only raises Answer prompts, never lowers them.
 fn grant_request(
     draft: &mut Draft<'_>,
     reg: &Registry,
     holder: &Arc<Terminal>,
     right: &RequestedRight,
     picked: Option<&TerminalRef>,
+    answer_prompts: bool,
     by: &Grantor,
 ) -> Result<(), AgentError> {
     match right {
@@ -326,11 +329,7 @@ fn grant_request(
             draft.of(holder).control = true;
             Ok(())
         }
-        RequestedRight::Link {
-            target,
-            answer_prompts,
-            ..
-        } => {
+        RequestedRight::Link { target, .. } => {
             // The target the person picked, else the one the request named (G2).
             let target = picked.or(target.as_ref()).ok_or_else(|| {
                 err(
@@ -345,7 +344,11 @@ fn grant_request(
                     "a Terminal cannot hold a Link to itself",
                 ));
             }
-            draft.link(holder, &target, *answer_prompts, by, true)
+            let had = draft
+                .of(holder)
+                .link_to(&TerminalRef::local(target.id))
+                .is_some_and(|l| l.answer_prompts);
+            draft.link(holder, &target, answer_prompts || had, by, true)
         }
     }
 }
@@ -404,11 +407,14 @@ pub(crate) fn change(
             draft.of(holder).control = on;
         }
         RightsChange::Grant { request, .. } | RightsChange::Decline { request } => {
-            let picked = match &c {
-                RightsChange::Grant { target, .. } => target.clone(),
-                _ => None,
+            let (granted, picked, answer_prompts) = match &c {
+                RightsChange::Grant {
+                    target,
+                    answer_prompts,
+                    ..
+                } => (true, target.clone(), *answer_prompts),
+                _ => (false, None, false),
             };
-            let granted = picked.is_some() || matches!(c, RightsChange::Grant { .. });
             let Some(req) = holder
                 .rights()
                 .requests
@@ -422,7 +428,15 @@ pub(crate) fn change(
                 ));
             };
             if granted {
-                grant_request(&mut draft, reg, holder, &req.right, picked.as_ref(), by)?;
+                grant_request(
+                    &mut draft,
+                    reg,
+                    holder,
+                    &req.right,
+                    picked.as_ref(),
+                    answer_prompts,
+                    by,
+                )?;
             }
             draft.of(holder).requests.retain(|r| r.id != request);
         }

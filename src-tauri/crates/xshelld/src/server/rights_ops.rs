@@ -554,12 +554,20 @@ impl Ops<'_> {
                 terminal,
                 request,
                 target,
+                answer_prompts,
             } => {
                 let target = match target {
                     Some(a) => Some(TerminalRef::local(self.resolve(&a)?.id)),
                     None => None,
                 };
-                self.person_change(&terminal, RightsChange::Grant { request, target })
+                self.person_change(
+                    &terminal,
+                    RightsChange::Grant {
+                        request,
+                        target,
+                        answer_prompts,
+                    },
+                )
             }
             AgentOp::Decline { terminal, request } => {
                 self.person_change(&terminal, RightsChange::Decline { request })

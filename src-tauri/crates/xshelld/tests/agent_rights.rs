@@ -221,6 +221,7 @@ fn only_agent_terminals_hold_rights() {
                 RightsChange::Grant {
                     request: Uuid::new_v4(),
                     target: None,
+                    answer_prompts: false,
                 }
             )
             .unwrap_err()

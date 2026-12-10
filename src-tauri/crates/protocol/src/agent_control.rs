@@ -246,12 +246,16 @@ pub enum AgentOp {
     },
     /// Grant request `request` of `terminal` (the user only): its [`TerminalRights`]. For a
     /// Link, `target` is the Terminal the person picked (needed when the request names none;
-    /// it replaces the one the request named).
+    /// it replaces the one the request named), and `answer_prompts` the person's choice
+    /// (default off), which replaces what the request asked (D3).
+    #[serde(rename_all = "camelCase")]
     Grant {
         terminal: TerminalArg,
         request: Uuid,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<TerminalArg>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        answer_prompts: bool,
     },
     /// Decline it (the user only): its [`TerminalRights`].
     Decline {
@@ -390,11 +394,17 @@ pub enum RightsChange {
     Control {
         on: bool,
     },
+    #[serde(rename_all = "camelCase")]
     Grant {
         request: Uuid,
         /// For a requested Link: the target the person picked (see [`AgentOp::Grant`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<TerminalRef>,
+        /// For a requested Link: whether it may answer Permission Prompts, as the person
+        /// chose (default off). It replaces what the request asked; onto a Link that exists
+        /// already it only ever raises Answer prompts, never lowers them (D3).
+        #[serde(default)]
+        answer_prompts: bool,
     },
     Decline {
         request: Uuid,
@@ -795,17 +805,37 @@ mod tests {
             terminal: arg("a"),
             request: t(9),
             target: Some(arg("b")),
+            answer_prompts: false,
         };
         let j = r#"{"op":"grant","args":{"terminal":{"terminal":"a"},"request":"00000000-0000-0000-0000-000000000009","target":{"terminal":"b"}}}"#;
+        assert_eq!(serde_json::to_string(&grant).unwrap(), j);
+        assert_eq!(serde_json::from_str::<AgentOp>(j).unwrap(), grant);
+        let grant = AgentOp::Grant {
+            terminal: arg("a"),
+            request: t(9),
+            target: Some(arg("b")),
+            answer_prompts: true,
+        };
+        let j = r#"{"op":"grant","args":{"terminal":{"terminal":"a"},"request":"00000000-0000-0000-0000-000000000009","target":{"terminal":"b"},"answerPrompts":true}}"#;
         assert_eq!(serde_json::to_string(&grant).unwrap(), j);
         assert_eq!(serde_json::from_str::<AgentOp>(j).unwrap(), grant);
         let change = RightsChange::Grant {
             request: t(1),
             target: Some(TerminalRef::local(t(2))),
+            answer_prompts: false,
         };
         assert_eq!(
             serde_json::to_value(&change).unwrap(),
-            json!({"op": "grant", "request": t(1), "target": {"terminal": t(2)}})
+            json!({"op": "grant", "request": t(1), "target": {"terminal": t(2)},
+                   "answerPrompts": false})
+        );
+        // Absent: off (D3), never what the request asked.
+        assert_eq!(
+            serde_json::from_value::<RightsChange>(
+                json!({"op": "grant", "request": t(1), "target": {"terminal": t(2)}})
+            )
+            .unwrap(),
+            change
         );
     }
 
@@ -846,6 +876,7 @@ mod tests {
                     terminal: arg("a"),
                     request: t(9),
                     target: None,
+                    answer_prompts: false,
                 },
                 r#"{"op":"grant","args":{"terminal":{"terminal":"a"},"request":"00000000-0000-0000-0000-000000000009"}}"#,
             ),
@@ -1039,8 +1070,9 @@ mod tests {
                 RightsChange::Grant {
                     request: t(1),
                     target: None,
+                    answer_prompts: true,
                 },
-                json!({"op": "grant", "request": t(1)}),
+                json!({"op": "grant", "request": t(1), "answerPrompts": true}),
             ),
             (
                 RightsChange::Decline { request: t(1) },
