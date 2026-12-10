@@ -1938,7 +1938,10 @@ mod tests {
             format!("{head}36{body}{tail}{user}")
         };
         let session = |homes: &[(&str, &str)], v: serde_json::Value| {
-            let mut vars = vec![(TERMINAL_ID_ENV, ids.as_str()), (EVENT_SOCKET_ENV, "/s.sock")];
+            let mut vars = vec![
+                (TERMINAL_ID_ENV, ids.as_str()),
+                (EVENT_SOCKET_ENV, "/s.sock"),
+            ];
             vars.extend_from_slice(homes);
             plan_event(
                 &parse_event_args(&args(&["-", "finished", &v.to_string()])).unwrap(),
@@ -1976,7 +1979,10 @@ mod tests {
         for (homes, with_rollouts) in [
             (vec![], false),
             (vec![("HOME", h.as_str())], false),
-            (vec![("HOME", h.as_str()), ("CODEX_HOME", o.as_str())], false),
+            (
+                vec![("HOME", h.as_str()), ("CODEX_HOME", o.as_str())],
+                false,
+            ),
             (vec![("USERPROFILE", h.as_str())], true),
             (vec![("HOME", h.as_str())], true),
         ] {
@@ -1999,7 +2005,10 @@ mod tests {
                 Ok(Some(Some("resumed-1".into())))
             );
             assert_eq!(
-                session(&homes, turn("no-rollout-yet", serde_json::json!(["x"]), "x")),
+                session(
+                    &homes,
+                    turn("no-rollout-yet", serde_json::json!(["x"]), "x")
+                ),
                 Ok(Some(Some("no-rollout-yet".into())))
             );
         }
@@ -2007,11 +2016,23 @@ mod tests {
         // prompt with another answer, or with a second message, is a turn end.
         let title = "{\"title\":\"Fix it\"}";
         for v in [
-            turn("a", serde_json::json!(["Reply with {\"title\":\"Fix it\"}"]), title),
+            turn(
+                "a",
+                serde_json::json!(["Reply with {\"title\":\"Fix it\"}"]),
+                title,
+            ),
             turn("a", serde_json::json!([title_prompt("x")]), "Fix it"),
-            turn("a", serde_json::json!([title_prompt("x")]), "{\"title\":\"x\",\"more\":1}"),
+            turn(
+                "a",
+                serde_json::json!([title_prompt("x")]),
+                "{\"title\":\"x\",\"more\":1}",
+            ),
             turn("a", serde_json::json!([title_prompt("x"), "y"]), title),
-            turn("a", serde_json::json!(["Generate a concise, single-line task title"]), title),
+            turn(
+                "a",
+                serde_json::json!(["Generate a concise, single-line task title"]),
+                title,
+            ),
             turn("a", serde_json::json!([]), title),
         ] {
             assert_eq!(session(&[], v.clone()), Ok(Some(Some("a".into()))), "{v}");

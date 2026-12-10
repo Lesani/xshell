@@ -357,12 +357,14 @@ fn composer_text_is_the_input_alone() {
         }
         // Without the grid's width a phone's narrow screen is never read, nor a wrapped Codex
         // status row (a long thread title wraps at 100 columns too: `codex-0.175.0-midturn-*-
-        // 100x30`); else the same, and never another reading.
+        // 100x30`), nor a screen that needs the caret; else the same, never another reading.
         let narrow = fx.cols < 80;
         let rows_only =
             composer_text_at(fx.agent, &m.rows(), &m.rows_plain(), m.caret_past_blank());
-        let wrapped = fx.agent == HookAgent::Codex && fx.name.contains("-midturn-");
-        if !narrow && !(wrapped && rows_only.is_none()) {
+        // A mid-turn screen may need the grid too: Codex's wrapped title, Claude Code's
+        // subagent panel (read only with the caret known on the input row).
+        let needs_grid = fx.name.contains("-midturn-");
+        if !narrow && !(needs_grid && rows_only.is_none()) {
             assert_eq!(rows_only, got, "{}", fx.name);
         }
         assert!(rows_only.is_none() || rows_only == got, "{}", fx.name);

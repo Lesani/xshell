@@ -264,7 +264,9 @@ the negative sessions `N` and `M` (Claude Code with `DISABLE_AUTOUPDATER=1`, Cod
 `check_for_update_on_startup=false`): a menu or picker opened while the rows #169 reads
 show (the slash menu, the `@` file picker, the model picker; Claude Code with its
 background shell footer or its subagent panel, Codex with a Tab-queued message), at all
-three sizes. Each `<agent>-<version>-midturn-<what>-<size>` is its recording's first bytes
+three sizes, and session `F` (Claude Code): ↓ moves the keyboard onto the subagent panel,
+↑ gives it back, then ctrl+r opens the history search. Each
+`<agent>-<version>-midturn-<what>-<size>` is its recording's first bytes
 up to one cut; each recording's read log is
 `midturn/<agent>-<version>-midturn-<session>-<size>.chunks.jsonl` (`{t, b64}` per read,
 `{t, in}`, `{t, cut, offset}`), named in the sidecar with the fixture's `offset`.
@@ -297,23 +299,30 @@ recogniser now reads, each in its recorded shape only:
   `You've used 42% of your weekly limit · resets Jan 11, 9am (UTC) · /usage-credits to
   keep using …`, shown for about 8 s mid-turn), read by its fixed parts with the percentage
   and the reset time the only variable parts, cut no earlier than `resets`, only with
-  Claude Code's own footer below and a blank or unindented row above (a menu above it is
-  never hidden by it); after ctrl+b the right-aligned `command moved to the background`
-  above the box and the footer parts `1 shell`, `1 monitor` (also `1 shell, 1 monitor`),
+  Claude Code's own footer below and above it a blank row or Claude Code's spinner row
+  (`✢ Nucleating… (7s · ↓ 416 tokens · thought for 1s)`; a menu above it is never hidden by
+  it), alone on its row, cut only at the row's edge; after ctrl+b the right-aligned
+  `command moved to the background`, alone, above the box and the footer parts `1 shell`, `1 monitor` (also `1 shell, 1 monitor`),
   `↓ to manage` (`-bg`, `-bg-footer`, `-bg-monitor`, `-bg-counts`); a subagent: the footer
   part `↓ to manage` and its panel below the footer, read only as recorded (one blank row,
   `● main`, then `◯ <agent>  <task>  <time> · ↓ <n> tokens` rows: `-subagent`,
-  `-subagent-after`), then `/tasks to see subagents` (`-tasks-footer`); the footer cut
-  right after a separator (`esc to interrupt ·…`, `-footer-cut-50x40`) or right after a
-  whole part (`esc to interrupt…`, `-bg-monitor-60x40`).
+  `-subagent-after`, `-subagent-unfocus`), and only while the caret shows on the input row:
+  with the keyboard on the panel (`-subagent-focus`, `-subagent-focus-agent`: `❯ ● main`,
+  the footer `↑/↓ to select`) Claude Code hides it; then `/tasks to see subagents`
+  (`-tasks-footer`). The footer is read cut only at the grid's edge and only after the
+  permission mode and whole parts: right after a separator (`esc to interrupt ·…`,
+  `-footer-cut-50x40`), right after a whole part (`esc to interrupt…`, `-bg-monitor-60x40`)
+  or inside one (`· ↓ to ma…`); a cut part alone (`↓ to ma…`, `/tasks…`) may be a picker's.
 - Codex 0.175.0: its status row reads the effort `default` (`GPT-6-Luna default ·
   /tmp/slice2/proj · …`), which the recogniser did not list: no Codex 0.175 screen read as
   the composer, idle or busy. At 50 columns the hint row also cuts the warning to
-  `⚠ 1 · f2` (`-hint-cut-50x40`), read only at the row's end after a gap.
+  `⚠ 1 · f2` (`-hint-cut-50x40`), read only as recorded: the last row under the framed
+  composer, after Codex's own hints, reaching the grid's edge.
 
 Refused on purpose: at 50 columns `⏵⏵ bypass permissions on · 1 monitor · esc to…`
 (`-bg-ambiguous-cut-50x40`, `composer: false`): `esc to` may start a dialog's
-`esc to cancel`, so a reply waits until the row changes.
+`esc to cancel`, so a reply waits until the row changes. The history search (ctrl+r) over
+the subagent panel (`-history-search`) is never the composer.
 
 Codex 0.175's `notify` and the Agent Status: Codex runs a side thread a few seconds into a
 turn to make the task title, and its `notify` reports that thread's end as

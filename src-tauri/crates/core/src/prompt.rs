@@ -138,6 +138,7 @@ impl ScreenModel {
     fn grid<'a>(&self, ends: &'a [usize]) -> Grid<'a> {
         Grid {
             caret: self.caret_past_blank(),
+            cursor: self.caret(),
             cols: usize::from(self.parser.screen().size().1),
             ends,
         }
@@ -840,15 +841,12 @@ fn menu_region_clear(agent: HookAgent, r: &[&str], top: usize, footer: bool) -> 
     match claude_box_row(text) {
         Some(BoxRow::Short) => lead * 2 >= width,
         // A menu or picker drawn above a long row would be hidden by it: the row above
-        // must be blank or start at the screen's edge (the spinner, the transcript), never
-        // indented like a menu's or picker's rows (2.1.341, Lesani/xshell#169).
+        // must be one it was recorded under, blank or Claude Code's spinner row
+        // ([`is_claude_spinner_row`]; 2.1.341, Lesani/xshell#169).
         Some(BoxRow::Footed) => {
             footer
                 && top >= 2
-                && r[top - 2]
-                    .chars()
-                    .next()
-                    .is_none_or(|c| c != ' ' && c != '\u{a0}')
+                && (r[top - 2].trim().is_empty() || is_claude_spinner_row(r[top - 2]))
         }
         None => false,
     }
@@ -869,8 +867,17 @@ enum BoxRow {
 /// (2.1.339 at 60 columns: `Your login expires in… · ✔ Update installed · /restart …`,
 /// `claude-2.1.339-update-notice-*`). Items hold ` · ` themselves, so every split is tried.
 fn claude_box_row(text: &str) -> Option<BoxRow> {
+    // 2.1.341's own rows stand alone, as recorded: the weekly-limit notice (whole or cut at
+    // the row's end) and `command moved to the background`.
+    let usage = claude_usage_notice(text) == Some(true)
+        || text.strip_suffix('…').is_some_and(claude_usage_cut);
+    if usage || text == CLAUDE_BACKGROUNDED {
+        return Some(BoxRow::Footed);
+    }
     let parts: Vec<&str> = text.split(" · ").collect();
-    // items(i): the fewest items parts[i..] split into, and whether all are footed-free.
+    // items(i): the fewest items parts[i..] split into, and whether all are footed-free. A
+    // cut item ends the row, except the login notice's cut before the update notice
+    // (2.1.339, recorded).
     fn items(parts: &[&str], i: usize) -> Option<(usize, bool)> {
         if i == parts.len() {
             return Some((0, true));
@@ -881,6 +888,15 @@ fn claude_box_row(text: &str) -> Option<BoxRow> {
             let Some(short) = claude_box_item(&item) else {
                 continue;
             };
+            if item.ends_with('…')
+                && j < parts.len()
+                && !(item.starts_with(CLAUDE_LOGIN_EXPIRES.0.trim_end())
+                    && parts[j..]
+                        .join(" · ")
+                        .starts_with(CLAUDE_UPDATE_INSTALLED_HEAD))
+            {
+                continue;
+            }
             if let Some((n, s)) = items(parts, j) {
                 let cand = (n + 1, s && short);
                 if best.is_none_or(|b| cand.0 < b.0) {
@@ -902,16 +918,75 @@ fn claude_box_item(item: &str) -> Option<bool> {
     if is_claude_box_hint(item) {
         return Some(true);
     }
-    if CLAUDE_BOX_HINTS_FOOTED.contains(&item)
-        || is_claude_notice(item)
-        || claude_usage_notice(item) == Some(true)
-    {
+    if CLAUDE_BOX_HINTS_FOOTED.contains(&item) || is_claude_notice(item) {
         return Some(false);
     }
     let cut = item.strip_suffix('…')?;
-    let usage_cut = claude_usage_notice(cut.trim_end()) == Some(false)
-        && cut.contains(CLAUDE_USAGE_NOTICE.1.trim_end());
-    (cut.trim().chars().count() >= 8 && (claude_notice_cut(cut) || usage_cut)).then_some(false)
+    (cut.trim().chars().count() >= 8 && claude_notice_cut(cut)).then_some(false)
+}
+
+/// 2.1.341's right-aligned row after ctrl+b moved a running command to the background
+/// (`claude-2.1.341-midturn-bg-*`): alone on its row ([`claude_box_row`]).
+const CLAUDE_BACKGROUNDED: &str = "command moved to the background";
+
+/// The update notice's first part, which follows the login notice's cut (2.1.339).
+const CLAUDE_UPDATE_INSTALLED_HEAD: &str = "✔ Update installed";
+
+/// `cut` (a row without its final `…`) is the weekly-limit notice cut at the row's end:
+/// a proper start of it ([`claude_usage_notice`]) that keeps at least `… · resets`, the
+/// shortest recorded.
+fn claude_usage_cut(cut: &str) -> bool {
+    claude_usage_notice(cut.trim_end()) == Some(false)
+        && cut.contains(CLAUDE_USAGE_NOTICE.1.trim_end())
+}
+
+/// Claude Code's spinner row while it works, the row a notice above its box was recorded
+/// under (2.1.341: `✢ Nucleating… (7s · ↓ 416 tokens)`, `* Grooving… (43s · ↓ 676 tokens ·
+/// thinking)`): a one-character glyph, one word ending in `…`, then optionally its run time
+/// (`7s`, `2m 5s`, `1h 3m`), tokens (`↓ <n> tokens`), `thinking` or `thought for <time>` in
+/// brackets.
+fn is_claude_spinner_row(row: &str) -> bool {
+    let mut chars = row.chars();
+    let glyph = chars.next();
+    if !glyph.is_some_and(|c| !c.is_alphanumeric() && !c.is_whitespace())
+        || chars.next() != Some(' ')
+    {
+        return false;
+    }
+    let rest = chars.as_str();
+    let Some((word, tail)) = rest.split_once('…') else {
+        return false;
+    };
+    if word.is_empty() || !word.chars().all(|c| c.is_alphabetic() || c == '-') {
+        return false;
+    }
+    if tail.is_empty() {
+        return true;
+    }
+    let Some(inner) = tail.strip_prefix(" (").and_then(|t| t.strip_suffix(')')) else {
+        return false;
+    };
+    let digits = |d: &str, max: usize| {
+        !d.is_empty() && d.len() <= max && d.bytes().all(|b| b.is_ascii_digit())
+    };
+    let time = |p: &str| {
+        let unit = |w: &str, u: char| w.strip_suffix(u).is_some_and(|d| digits(d, 3));
+        match p.split_once(' ') {
+            None => unit(p, 's'),
+            Some((a, b)) => (unit(a, 'm') && unit(b, 's')) || (unit(a, 'h') && unit(b, 'm')),
+        }
+    };
+    let tokens = |p: &str| {
+        p.strip_prefix("↓ ")
+            .and_then(|n| n.strip_suffix(" tokens"))
+            .is_some_and(|n| {
+                let n = n.strip_suffix('k').unwrap_or(n);
+                !n.is_empty() && n.len() <= 8 && n.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            })
+    };
+    inner.split(" · ").all(|p| {
+        time(p) || tokens(p) || p == "thinking" || p.strip_prefix("thought for ").is_some_and(time)
+    })
 }
 
 /// The fixed parts of Claude Code's weekly-limit notice right above its input box, shown for
@@ -1011,9 +1086,6 @@ fn claude_usage_notice(text: &str) -> Option<bool> {
 const CLAUDE_BOX_HINTS_FOOTED: &[&str] = &[
     "esc again to clear",
     "no image over SSH · copy the file over, paste its path",
-    // 2.1.341, right-aligned, after ctrl+b moved a running command to the background
-    // (`claude-2.1.341-midturn-bg-*`).
-    "command moved to the background",
 ];
 
 /// Claude Code's native auto-updater's notice once it installed a newer version in the
@@ -1178,20 +1250,28 @@ fn is_claude_footer_cut(row: &str, end: usize, cols: usize) -> bool {
     if cols == 0 || end > cols || end + 2 < cols {
         return false;
     }
+    // Every recorded cut keeps whole parts before it, the permission mode first
+    // (`⏵⏵ bypass permissions on`, `⏸ manual mode on`): a cut part alone (`↓…`, `/…`) may be
+    // a picker's hint (Sol's review of #169).
+    let head_ok = |h: &str| {
+        is_composer_footer(HookAgent::Claude, h)
+            && footer_segments(h)
+                .first()
+                .is_some_and(|s| claude_footer_mode(s))
+    };
     // Cut right after a separator (2.1.341: `⏵⏵ bypass permissions on · esc to interrupt ·…`,
     // `claude-2.1.341-midturn-footer-cut-50x40`): what is before it is a whole footer.
     if let Some(head) = cut.strip_suffix(" ·") {
-        return is_composer_footer(HookAgent::Claude, head);
+        return head_ok(head);
     }
-    let (head, last) = match cut.rsplit_once(" · ") {
-        Some((h, l)) => (Some(h), l),
-        None => (None, cut),
+    let Some((head, last)) = cut.rsplit_once(" · ") else {
+        return false;
     };
     let last = clean(last).to_lowercase();
     // Cut right after a whole part (2.1.341: `… · 1 monitor · esc to interrupt…`).
     if CLAUDE_FOOTER_WHOLE.contains(&last.as_str()) && !CLAUDE_DIALOG_HINTS.contains(&last.as_str())
     {
-        return head.is_none_or(|h| is_composer_footer(HookAgent::Claude, h));
+        return head_ok(head);
     }
     let starts = |list: &[&str]| {
         list.iter()
@@ -1201,7 +1281,7 @@ fn is_claude_footer_cut(row: &str, end: usize, cols: usize) -> bool {
     !last.is_empty()
         && starts(CLAUDE_FOOTER_WHOLE) == 1
         && starts(CLAUDE_DIALOG_HINTS) == 0
-        && head.is_none_or(|h| is_composer_footer(HookAgent::Claude, h))
+        && head_ok(head)
 }
 
 /// Hints Claude Code's dialogs and pickers show (and the generic ones of TUIs), which a cut
@@ -1241,6 +1321,13 @@ const CLAUDE_DIALOG_HINTS: &[&str] = &[
     "y to confirm",
     "n to cancel",
     "? for help",
+    // 2.1.341's subagent panel with focus (`claude-2.1.341-midturn-subagent-focus-*`), and
+    // the arrows alone.
+    "↑/↓ to select",
+    "enter to view",
+    "x to stop",
+    "↓ to navigate",
+    "↓ to select",
 ];
 
 /// One part of Claude Code's footer under its input (2.1.296, 2.1.337): the shortcuts
@@ -1396,6 +1483,14 @@ fn codex_warning_cut(row: &str) -> Option<&str> {
     (ok && !rest.trim().is_empty()).then_some(rest)
 }
 
+/// [`codex_warning_cut`] where it was recorded: the hint row under Codex's framed composer,
+/// its last row, cut at the grid's real edge (its content ends at most two cells before
+/// `cols`; width unknown is never a cut), the rest made of Codex's own parts.
+fn codex_warning_cut_at(row: &str, end: Option<&usize>, cols: usize) -> bool {
+    let at_edge = end.is_some_and(|e| cols > 0 && *e <= cols && e + 2 >= cols);
+    at_edge && codex_warning_cut(row).is_some_and(|rest| is_composer_footer(HookAgent::Codex, rest))
+}
+
 /// How many rows Codex's status row takes from `r[at]` (`None`: it does not start there).
 /// One, or up to [`CODEX_STATUS_ROWS_MAX`] when Codex wrapped its thread title at a word on
 /// a phone's narrow screen, as recorded (`codex-0.174.0-composer-working-60x40`:
@@ -1444,9 +1539,10 @@ fn codex_status_rows(r: &[&str], at: usize, g: Grid) -> Option<usize> {
         }
         n += 1;
     }
-    let hint = r
-        .get(at + n)
-        .is_some_and(|row| is_composer_footer(HookAgent::Codex, row));
+    let hint = r.get(at + n).is_some_and(|row| {
+        is_composer_footer(HookAgent::Codex, row)
+            || (at + n + 1 == r.len() && codex_warning_cut_at(row, g.ends.get(at + n), g.cols))
+    });
     (n > 1 && hint).then_some(n)
 }
 
@@ -1552,10 +1648,6 @@ fn is_status_line(row: &str) -> bool {
 /// below the input (a dialog's hints, a question, a list, a command's output, a custom
 /// status line) means the screen is not just the composer.
 fn is_composer_footer(agent: HookAgent, row: &str) -> bool {
-    let row = match agent {
-        HookAgent::Codex => codex_warning_cut(row).unwrap_or(row),
-        _ => row,
-    };
     let segs = footer_segments(row);
     !segs.is_empty()
         && segs.iter().all(|s| match agent {
@@ -1614,6 +1706,8 @@ pub fn composer_at(agent: HookAgent, rows: &[String], caret: Option<usize>) -> b
 #[derive(Debug, Clone, Copy, Default)]
 struct Grid<'a> {
     caret: Option<usize>,
+    /// The visible caret (row, column), unknown or hidden `None`.
+    cursor: Option<(usize, usize)>,
     cols: usize,
     ends: &'a [usize],
 }
@@ -1842,7 +1936,8 @@ fn claude_span(r: &[&str], g: Grid) -> Option<Span> {
     let caret = g.caret;
     let agent = HookAgent::Claude;
     // Its subagent panel below the footer is read past; the footer must then be its own.
-    let r = &r[..r.len() - claude_agent_panel(r, g)];
+    let panel = claude_agent_panel(r, g);
+    let r = &r[..r.len() - panel];
     // The bottom edge, past the footer: Claude Code's own row lowest (its hints and mode),
     // and above it only more of them or the user's status line (2.1.337 draws it between
     // the input box and its own row).
@@ -1915,6 +2010,12 @@ fn claude_span(r: &[&str], g: Grid) -> Option<Span> {
         return None;
     }
     if claude_mention_pending(&input, span.head, caret) {
+        return None;
+    }
+    // With the subagent panel below, the composer has the keyboard only while the caret
+    // shows on its input row: with focus on the panel Claude Code hides it
+    // (`claude-2.1.341-midturn-subagent-focus-*`). Unknown is never the composer.
+    if panel > 0 && g.cursor.is_none_or(|(row, _)| row != span.head) {
         return None;
     }
     Some(span)
@@ -2050,14 +2151,15 @@ fn codex_framed_span(r: &[&str], head: usize, g: Grid) -> Option<Span> {
         return None;
     }
     let status = codex_status_rows(r, bottom + 1, g)?;
-    let footer: Vec<&&str> = r[bottom + 1 + status..]
-        .iter()
-        .filter(|row| !row.is_empty())
+    let footer: Vec<usize> = (bottom + 1 + status..r.len())
+        .filter(|i| !r[*i].is_empty())
         .collect();
+    let last = footer.last().copied();
     let verified = footer.len() < COMPOSER_FOOTER_MAX
-        && footer
-            .iter()
-            .all(|row| is_composer_footer(HookAgent::Codex, row));
+        && footer.iter().all(|i| {
+            is_composer_footer(HookAgent::Codex, r[*i])
+                || (Some(*i) == last && codex_warning_cut_at(r[*i], g.ends.get(*i), g.cols))
+        });
     if !verified
         || !r[head + 1..bottom]
             .iter()
@@ -2932,6 +3034,38 @@ $ ";
         assert_eq!(screen("look at @文", "\x1b[4;14H").caret_past_blank(), None);
     }
 
+    /// Codex 0.175's narrow warning tail (`⚠ 1 · f2`, `codex-0.175.0-midturn-hint-cut-50x40`)
+    /// counts only where recorded (Sol's review of #169): the last row under the framed
+    /// composer, reaching the grid's edge. Never in the unframed composer's footer, short of
+    /// the edge, above another footer row, or after anything but Codex's own hints.
+    #[test]
+    fn codex_warning_tail_only_where_recorded() {
+        let on = |cols: u16, text: &str| composer_on(HookAgent::Codex, &drawn(cols, text));
+        let r = rule(50);
+        let st = "  gpt-5.5 default · /tmp/p · Run busy.sh";
+        let tail = "  ← for agents · esc to interrupt        ⚠ 1 · f2";
+        assert_eq!(tail.chars().count(), 49);
+        assert!(on(50, &format!("\n{r}\n› \n{r}\n{st}\n{tail}")));
+        for s in [
+            // The tail alone.
+            format!("\n{r}\n› \n{r}\n{st}\n{}⚠ 2 · f2", " ".repeat(42)),
+            // Unframed.
+            format!("\n› \n\n{tail}"),
+            format!("\n› \n\n{st}\n{tail}"),
+            // Short of the edge.
+            format!("\n{r}\n› \n{r}\n{st}\n  ← for agents · esc to interrupt  ⚠ 1 · f2"),
+            // Not the last row.
+            format!("\n{r}\n› \n{r}\n{st}\n{tail}\n  ← for agents"),
+            // After something that is not Codex's.
+            format!("\n{r}\n› \n{r}\n{st}\n  Press enter to confirm           ⚠ 1 · f2"),
+        ] {
+            assert!(!on(50, &s), "{s}");
+        }
+        // At 100 columns the same tail stops short of the edge.
+        let r = rule(100);
+        assert!(!on(100, &format!("\n{r}\n› \n{r}\n{st}\n{tail}")));
+    }
+
     /// Codex 0.174 (recorded fixtures `codex-0.174.0-*`): the input between two rules, a
     /// blank row above them, its status row below (`<model> <effort> · <directory>`) and
     /// its hints (hidden while a draft is typed), a warnings part, numbered lines in a
@@ -3071,7 +3205,14 @@ $ ";
     /// picker open.
     #[test]
     fn claude_midturn_rows_are_read_whole_only() {
-        let on = |cols: u16, text: &str| composer_on(HookAgent::Claude, &drawn(cols, text));
+        // The caret where Claude Code keeps it: on the input row, after the mark.
+        let caret = |cols: u16, text: &str, cursor: &str| {
+            let mut m = drawn(cols, text);
+            let row = text.lines().position(|l| l.starts_with('❯')).unwrap_or(0);
+            m.feed(cursor.replace("ROW", &(row + 1).to_string()).as_bytes());
+            composer_on(HookAgent::Claude, &m)
+        };
+        let on = |cols: u16, text: &str| caret(cols, text, "\x1b[ROW;3H");
         let (r60, r50, r100) = (rule(60), rule(50), rule(100));
         let foot = "  ⏵⏵ bypass permissions on · esc to interrupt";
         let spin = "✢ Nucleating… (7s · ↓ 416 tokens)";
@@ -3123,6 +3264,56 @@ $ ";
         for (cols, s) in &no {
             assert!(!on(*cols, s), "{s}");
         }
+        // Sol's review of #169: a row that reaches the grid's edge (two cells short of it,
+        // as Claude Code draws them).
+        let edge = |cols: usize, text: &str| {
+            format!(
+                "{}{text}",
+                " ".repeat((cols - 2).saturating_sub(text.chars().count()))
+            )
+        };
+        let no = [
+            // Finding 2: a cut part with no permission mode before it: a picker's clipped
+            // hints under a still-drawn composer frame.
+            (60, format!("\n{r60}\n❯\n{r60}\n{}", edge(60, "↓ to manage agents and see their st…"))),
+            (60, format!("\n{r60}\n❯\n{r60}\n{}", edge(60, "↓ to ma…"))),
+            (60, format!("\n{r60}\n❯\n{r60}\n{}", edge(60, "/tasks to see s…"))),
+            (60, format!("  Pick an agent\n  ❯ general-purpose\n{r60}\n❯\n{r60}\n  esc to interrupt · ↓ to ma…")),
+            (60, format!("\n{r60}\n❯\n{r60}\n  1 shell, 1 monitor · esc to interrupt · ↓ to m…")),
+            (60, format!("\n{r60}\n❯\n{r60}\n  ↑/↓ to select · enter to view · x to stop · ↓ to…")),
+            // Finding 3: a flush-left overlay row (not the spinner) above the notice.
+            (60, format!("Select model\n{n60}\n{r60}\n❯\n{r60}\n{foot}")),
+            (60, format!("1. Sonnet  Best for everyday tasks\n{n60}\n{r60}\n❯\n{r60}\n{foot}")),
+            (60, format!("✢ Nucleating (7s)\n{n60}\n{r60}\n❯\n{r60}\n{foot}")),
+            (60, format!("✢ Nucleating… (7s · ↓ 416 tokens · pick one)\n{n60}\n{r60}\n❯\n{r60}\n{foot}")),
+            // Finding 3: a cut short of the edge, text after a cut, a combination not recorded.
+            (60, format!("{spin}\n{n50}\n{r60}\n❯\n{r60}\n{foot}")),
+            (60, format!("{spin}\n{}\n{r60}\n❯\n{r60}\n{foot}", edge(60, "You've used 42% of your weekly limit · resets… · x"))),
+            (60, format!("{spin}\n{}\n{r60}\n❯\n{r60}\n{foot}", edge(60, "You've used 42% of your weekly limit · resets… x"))),
+            (60, format!("{spin}\n{}\n{r60}\n❯\n{r60}\n{foot}", edge(60, "Your login expires in… · command moved to the background"))),
+            (60, format!("{spin}\n{}\n{r60}\n❯\n{r60}\n{foot}", edge(60, "command moved to the background · ✔ Update installed"))),
+            (100, format!("{spin}\n{}\n{r100}\n❯\n{r100}\n{foot}", edge(100, "You've used 42% of your weekly limit · resets Jan 11, 9am (UTC) · command moved to the background"))),
+        ];
+        for (cols, s) in &no {
+            assert!(!on(*cols, s), "{s}");
+        }
+        assert!(is_claude_spinner_row(
+            "· Sublimating… (5s · ↓ 288 tokens · thought for 1s)"
+        ));
+        assert!(is_claude_spinner_row("✽ Grooving…"));
+        assert!(!is_claude_spinner_row("  ✽ Grooving…"));
+        // The panel with the keyboard on it: Claude Code hides the caret (recorded,
+        // `-subagent-focus-*`), or the caret elsewhere.
+        let s = format!(
+            "\n{r60}\n❯\n{r60}\n  ⏵⏵ bypass permissions on (shift+tab to cycle) · ↓ to ma…{panel}"
+        );
+        assert!(on(60, &s));
+        assert!(!caret(60, &s, "\x1b[ROW;3H\x1b[?25l"), "{s}");
+        assert!(!caret(60, &s, "\x1b[7;3H"), "{s}");
+        assert!(
+            !composer(HookAgent::Claude, &rows(&s)),
+            "rows alone: no caret known"
+        );
         assert_eq!(claude_usage_notice("You've used 42% of your weekly limit · resets Jan 11, 9am (UTC) · /usage-credits to keep using Claude Code"), Some(true));
         assert_eq!(
             claude_usage_notice("You've used 42% of your weekly limit · resets Jan 11, 9"),
