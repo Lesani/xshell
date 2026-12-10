@@ -243,6 +243,23 @@ describe("one change at a time; the list is the only authority (D7)", () => {
     void ctl.confirm();
     expect(lastCall()).toEqual(["host_term_rights", { host: "local", terminal: A, change: { op: "grant", request: R, target: { terminal: B }, answerPrompts: true } }]);
   });
+  it("a timed-out change: the error stays on an unrelated or older list, and clears when a newer list shows the change", async () => {
+    ctl.change({ op: "link-add", target: { terminal: B } });
+    await refuse({ code: "timeout", message: "" });
+    expect(ctl.getSnapshot().dialog?.error).toBe("Couldn’t confirm the change. Check Agent access before trying again.");
+    ctl.invalidate(); // the same list again
+    expect(ctl.getSnapshot().dialog?.error).not.toBeNull();
+    setRights(A, { links: [link(C)] }); // newer, without the change
+    expect(ctl.getSnapshot().dialog?.error).not.toBeNull();
+    setRights(A, { links: [link(C), link(B)] }); // newer, with it
+    expect(ctl.getSnapshot().dialog).toMatchObject({ error: null, unconfirmed: null, pending: null });
+  });
+  it("a refused change keeps its error whatever the list shows", async () => {
+    ctl.change({ op: "link-add", target: { terminal: B } });
+    await refuse({ code: "limit_reached", message: "" });
+    setRights(A, { links: [link(B)] });
+    expect(ctl.getSnapshot().dialog?.error).not.toBeNull();
+  });
   it("a reply after the dialog closed changes nothing", async () => {
     ctl.change({ op: "decline", request: R });
     ctl.dismiss();

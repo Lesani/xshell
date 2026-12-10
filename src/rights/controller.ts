@@ -42,10 +42,15 @@ export interface AccessPending {
   listAtReply: TerminalInfo[] | null | undefined;
 }
 
+// A change whose outcome is unknown (timeout, indeterminate): its error stays until a list
+// newer than the error shows the change, which then clears it.
+export interface AccessUnconfirmed { terminal: string; change: RightsChange; listAtError: TerminalInfo[] | null | undefined }
+
 export interface AccessDialogState extends AccessDialogTarget {
   confirm: AccessConfirm | null;
   pending: AccessPending | null;
   error: string | null;
+  unconfirmed?: AccessUnconfirmed | null;
 }
 
 export interface AccessState { dialog: AccessDialogState | null }
@@ -89,6 +94,10 @@ const CODE_KEYS: Record<string, AccessStringKey> = {
   timeout: "access.err.notConfirmed",
   indeterminate: "access.err.notConfirmed",
 };
+
+// Codes whose change may or may not have happened.
+const UNCONFIRMED = new Set(["timeout", "indeterminate"]);
+const errorCode = (e: unknown): string => typeof e === "object" && e && typeof (e as { code?: unknown }).code === "string" ? (e as { code: string }).code : "";
 
 // The message for a refused or unconfirmed change; null when the refusal is the wanted end
 // (a Link to remove that is already gone).
@@ -159,7 +168,12 @@ export class AgentAccessController {
     const d = this.state.dialog;
     if (!d) return;
     if (!this.currentTab()) { this.dismiss(); return; }
-    const p = d.pending;
+    const u = d.unconfirmed;
+    if (u) {
+      const snap = this.snapshot();
+      if (snap.live[d.wire] !== u.listAtError && reflects(infoOf(snap, d.wire, u.terminal), u.change, snap, d.wire)) this.patch({ error: null, unconfirmed: null });
+    }
+    const p = this.state.dialog?.pending;
     if (p?.replied) {
       const snap = this.snapshot();
       if (snap.live[d.wire] !== p.listAtReply || reflects(infoOf(snap, d.wire, p.terminal), p.change, snap, d.wire)) this.patch({ pending: null });
@@ -236,12 +250,15 @@ export class AgentAccessController {
     const unavailable = accessUnavailable(tab, this.snapshot());
     if (unavailable) { this.patch({ confirm: null, error: unavailable }); return; }
     const pending: AccessPending = { terminal, change, replied: false, listAtReply: undefined };
-    this.patch({ confirm: null, error: null, pending });
-    let error: string | null = null, ok = false;
-    try { await changeRights(d.host, terminal, change, this.send); ok = true; } catch (e) { error = accessError(e, change); }
+    this.patch({ confirm: null, error: null, unconfirmed: null, pending });
+    let error: string | null = null, ok = false, unknown = false;
+    try { await changeRights(d.host, terminal, change, this.send); ok = true; } catch (e) { error = accessError(e, change); unknown = UNCONFIRMED.has(errorCode(e)); }
     const now = this.state.dialog;
     if (!now || now.pending !== pending) return; // dismissed or replaced meanwhile
-    if (!ok) { this.patch({ pending: null, error }); return; }
+    if (!ok) {
+      this.patch({ pending: null, error, unconfirmed: unknown ? { terminal, change, listAtError: this.snapshot().live[now.wire] } : null });
+      return;
+    }
     const snap = this.snapshot();
     const settled = reflects(infoOf(snap, now.wire, terminal), change, snap, now.wire);
     if (settled) { this.patch({ pending: null }); return; }
