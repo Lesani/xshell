@@ -151,7 +151,12 @@ fn exchange(
             return Err(unreachable("no answer in time"));
         }
         match read_frame(s, MAX_FRAME_LEN).map_err(unreachable)? {
-            None => return Err(unreachable("the connection closed before the answer")),
+            None => {
+                return Err(unreachable(
+                    "the Daemon closed the connection before it answered (it is shutting down, \
+                     or an idle surface connection was closed); try the operation again",
+                ))
+            }
             Some(Frame::Json(j)) => match decode_server(&j) {
                 Ok(ServerMsg::Res(r)) if r.id == 1 => {
                     return r

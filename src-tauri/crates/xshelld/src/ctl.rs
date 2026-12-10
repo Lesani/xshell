@@ -187,7 +187,8 @@ mod tests {
             )),
             AgentOp::Request {
                 right: RequestedRight::Link {
-                    target: TerminalRef::local(id),
+                    target: Some(TerminalRef::local(id)),
+                    target_hint: None,
                     answer_prompts: true
                 },
                 reason: Some("because I need it".into())
@@ -204,7 +205,8 @@ mod tests {
             parsed(&format!("grant {a} {req}")),
             AgentOp::Grant {
                 terminal: t(a),
-                request: id
+                request: id,
+                target: None
             }
         );
         assert_eq!(
@@ -226,6 +228,25 @@ mod tests {
             AgentOp::Control {
                 terminal: t(a),
                 on: false
+            }
+        );
+        assert_eq!(
+            parsed("request link --target-hint 'the api Terminal'"),
+            AgentOp::Request {
+                right: RequestedRight::Link {
+                    target: None,
+                    target_hint: Some("the api Terminal".into()),
+                    answer_prompts: false
+                },
+                reason: None
+            }
+        );
+        assert_eq!(
+            parsed(&format!("grant {a} {req} --target b2000000")),
+            AgentOp::Grant {
+                terminal: t(a),
+                request: id,
+                target: Some(t("b2000000"))
             }
         );
         assert_eq!(parsed("terminals"), AgentOp::Terminals);
@@ -502,6 +523,45 @@ mod tests {
         );
         let (code, ..) = run("whoami", &[], Err(CallError::Unreachable("x".into())));
         assert_eq!(code, EXIT_UNREACHABLE);
+    }
+
+    #[test]
+    fn refusal_codes_of_the_review_fixes_map_to_exit_1() {
+        for code in [
+            ErrorCode::UnknownTerminal,
+            ErrorCode::CallerUnverified,
+            ErrorCode::CallerStaleRun,
+        ] {
+            let e = AgentError::new(code, "why");
+            let (exit, out, _, _) = run("--json whoami", &[], Err(CallError::Refused(e)));
+            assert_eq!(exit, EXIT_REFUSED);
+            let v: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["error"]["code"], code.as_str());
+        }
+    }
+
+    #[test]
+    fn unconfirmed_text_is_said_to_wait_unsent() {
+        let sent = json!({"reply": "6f1c4b9e-0000-4000-8000-000000000001", "state": "unconfirmed", "leftInInput": true, "run": 1});
+        let (code, out, _, _) = run("send a41d0000 hi", &[], Ok(sent.clone()));
+        assert_eq!(code, 0);
+        assert!(
+            out.contains("unconfirmed") && out.contains("waiting unsent in the target's input box"),
+            "{out}"
+        );
+        assert!(out.contains("do not send keys"), "{out}");
+        let (_, out, _, _) = run("--json send a41d0000 hi", &[], Ok(sent));
+        assert_eq!(
+            serde_json::from_str::<Value>(&out).unwrap()["result"]["leftInInput"],
+            true
+        );
+        let waited = json!({"done": true, "outcome": "unconfirmed", "leftInInput": true, "resume": {"target": {"terminal": "a"}}});
+        let (code, out, _, _) = run("wait a41d0000", &[], Ok(waited));
+        assert_eq!(code, 0);
+        assert!(
+            out.contains("waiting unsent in the target's input box"),
+            "{out}"
+        );
     }
 
     #[test]

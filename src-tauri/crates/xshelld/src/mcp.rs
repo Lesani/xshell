@@ -59,6 +59,12 @@ fn tool_ok(tool: &str, result: Value) -> Value {
         json!({"items": result})
     };
     let mut content = vec![json!({"type": "text", "text": result.to_string()})];
+    if result["leftInInput"].as_bool() == Some(true) {
+        content.push(json!({
+            "type": "text",
+            "text": "The text is waiting unsent in the target's input box. Tell the user; do not send keys to clear it.",
+        }));
+    }
     if tool == "xshell_read" {
         content.push(json!({
             "type": "text",
@@ -436,6 +442,82 @@ mod tests {
             assert!(d(n).contains("xshell_request"), "{n}");
         }
         assert!(INSTRUCTIONS.contains("xshell_request"));
+    }
+
+    #[test]
+    fn unconfirmed_results_carry_the_notice_and_descriptions_say_it() {
+        let (lines, _) = serve(
+            &call(1, "xshell_send", json!({"target": "a41d0000", "text": "x"})),
+            |_| {
+                Ok(
+                    json!({"reply": "6f1c4b9e-0000-4000-8000-000000000001", "state": "unconfirmed", "leftInInput": true, "run": 1}),
+                )
+            },
+        );
+        let r = &by_id(&lines, 1)["result"];
+        assert_eq!(r["structuredContent"]["leftInInput"], true);
+        let notes = r["content"].as_array().unwrap();
+        assert!(
+            notes[1]["text"]
+                .as_str()
+                .unwrap()
+                .contains("do not send keys"),
+            "{r}"
+        );
+        for n in ["xshell_send", "xshell_wait"] {
+            let d = tools::find(n).unwrap().description;
+            assert!(
+                d.contains("unconfirmed")
+                    && d.contains("input box")
+                    && d.contains("do not send keys"),
+                "{n}"
+            );
+        }
+        let d = tools::find("xshell_request").unwrap().description;
+        assert!(d.contains("cannot list other Terminals") && d.contains("in words"));
+    }
+
+    #[test]
+    fn request_needs_a_target_or_a_hint() {
+        let (lines, seen) = serve(
+            &[
+                call(1, "xshell_request", json!({"right": "link"})),
+                call(
+                    2,
+                    "xshell_request",
+                    json!({"right": "link", "targetHint": "x".repeat(201)}),
+                ),
+                call(
+                    3,
+                    "xshell_request",
+                    json!({"right": "link", "targetHint": "the api Terminal"}),
+                ),
+            ]
+            .concat(),
+            |_| Ok(json!({"request": "r", "pending": true})),
+        );
+        assert_eq!(
+            by_id(&lines, 1)["result"]["structuredContent"]["code"],
+            "bad_request"
+        );
+        assert_eq!(
+            by_id(&lines, 2)["result"]["structuredContent"]["code"],
+            "bad_request"
+        );
+        assert_eq!(by_id(&lines, 3)["result"]["isError"], false);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_closed_connection_is_unreachable_with_a_clear_message() {
+        let (lines, _) = serve(&call(1, "xshell_whoami", json!({})), |_| {
+            Err(CallError::Unreachable(
+                "the Daemon closed the connection".into(),
+            ))
+        });
+        let r = &by_id(&lines, 1)["result"];
+        assert_eq!(r["isError"], true);
+        assert_eq!(r["structuredContent"]["code"], "unreachable");
     }
 
     #[test]

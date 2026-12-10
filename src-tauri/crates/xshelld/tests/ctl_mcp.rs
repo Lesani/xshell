@@ -316,7 +316,7 @@ fn ctl_send_wait_read_between_two_fake_agents() {
         "'{x}' ctl send {b8} nope --json > s0.out; echo $? > s0.code"
     ));
     assert_eq!(a.wait_file("s0.code", T).trim(), "1");
-    assert_eq!(json_file(&a, "s0.out")["error"]["code"], "no_right");
+    assert_eq!(json_file(&a, "s0.out")["error"]["code"], "unknown_terminal");
 
     // The user gives A a Link to B.
     let (code, v) = w.ctl(&["link", "add", "--holder", &a.id8(), "--target", &b8]);
@@ -389,7 +389,7 @@ fn ctl_send_wait_read_between_two_fake_agents() {
         "'{x}' ctl send {b8} again --json > s2.out; echo $? > s2.code"
     ));
     assert_eq!(a.wait_file("s2.code", T).trim(), "1");
-    assert_eq!(json_file(&a, "s2.out")["error"]["code"], "no_right");
+    assert_eq!(json_file(&a, "s2.out")["error"]["code"], "unknown_terminal");
 }
 
 struct Mcp {
@@ -485,12 +485,13 @@ fn mcp_child_process_full_session() {
     assert_eq!(who["structuredContent"]["kind"], "terminal", "{who}");
     assert_eq!(who["structuredContent"]["terminal"], a.id.to_string());
 
-    // No Link: the Daemon's refusal is a tool result, naming the code.
+    // No Link: a Terminal the caller may not see is unknown to it (and says so as a tool
+    // result with the code).
     let r = m.call("xshell_send", json!({"target": b.id8(), "text": "hi"}));
     assert_eq!(r["isError"], true, "{r}");
-    assert_eq!(r["structuredContent"]["code"], "no_right");
+    assert_eq!(r["structuredContent"]["code"], "unknown_terminal");
     let r = m.call("xshell_read", json!({"target": c.id8()}));
-    assert_eq!(r["structuredContent"]["code"], "no_right");
+    assert_eq!(r["structuredContent"]["code"], "unknown_terminal");
 
     let (code, v) = w.ctl(&["link", "add", "--holder", &a.id8(), "--target", &b.id8()]);
     assert_eq!(code, 0, "{v}");

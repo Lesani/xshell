@@ -223,7 +223,17 @@ fn send(v: &Value) -> String {
         let _ = write!(o, " ({r})");
     }
     o.push('\n');
+    o.push_str(&left_in_input(v));
     o
+}
+
+/// The notice for a message pasted into the target but never submitted.
+fn left_in_input(v: &Value) -> String {
+    if v["leftInInput"].as_bool() == Some(true) {
+        "the text is waiting unsent in the target's input box; tell the user, and do not send keys to clear it\n".into()
+    } else {
+        String::new()
+    }
 }
 
 fn wait(v: &Value) -> String {
@@ -236,6 +246,7 @@ fn wait(v: &Value) -> String {
         let _ = write!(o, " ({r})");
     }
     o.push('\n');
+    o.push_str(&left_in_input(v));
     if let Some(p) = v.get("permissionPrompt") {
         let _ = writeln!(
             o,

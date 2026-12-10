@@ -22,9 +22,10 @@ which one you are, and what you may do depends on the rights that Terminal holds
 operations:
   whoami                               who the Daemon takes you for
   rights [--of T]                      Links and Control of a Terminal (yours by default)
-  request link --target T [--answer-prompts] [--reason TEXT]
+  request link (--target FULL_ID | --target-hint TEXT) [--answer-prompts] [--reason TEXT]
   request control [--reason TEXT]      ask a person for a right
-  grant T REQUEST | decline T REQUEST  answer a request (the user only)
+  grant T REQUEST [--target T2] | decline T REQUEST   answer a request (the user only;
+                                       --target picks the Terminal the Link goes to)
   control T on|off                     give or take Control (the user only)
   terminals                            the Terminals you may see
   projects                             the Projects of this computer
@@ -227,20 +228,48 @@ pub fn parse(args: &[OsString], stdin: &mut dyn Read) -> Result<Parsed, String> 
         "request" => {
             let reason = a.value("--reason")?;
             let right = match a.pos("link or control")?.as_str() {
-                "link" => RequestedRight::Link {
-                    target: TerminalRef::local(uuid(&a.required("--target")?, "--target")?),
-                    answer_prompts: a.flag("--answer-prompts")?,
-                },
+                "link" => {
+                    let target = a
+                        .value("--target")?
+                        .map(|t| uuid(&t, "--target").map(TerminalRef::local))
+                        .transpose()?;
+                    let target_hint = a.value("--target-hint")?;
+                    if target.is_none() && target_hint.is_none() {
+                        return Err(
+                            "request link needs --target <full id> or --target-hint TEXT".into(),
+                        );
+                    }
+                    if target_hint
+                        .as_ref()
+                        .is_some_and(|h| h.chars().count() > 200)
+                    {
+                        return Err("--target-hint is at most 200 characters".into());
+                    }
+                    RequestedRight::Link {
+                        target,
+                        target_hint,
+                        answer_prompts: a.flag("--answer-prompts")?,
+                    }
+                }
                 "control" => RequestedRight::Control,
                 other => return Err(format!("request link or control, not {other}")),
             };
             AgentOp::Request { right, reason }
         }
         "grant" | "decline" => {
+            let target = if name == "grant" {
+                a.value("--target")?.map(term)
+            } else {
+                None
+            };
             let terminal = term(a.pos("the Terminal")?);
             let request = uuid(&a.pos("the request id")?, "request")?;
             if name == "grant" {
-                AgentOp::Grant { terminal, request }
+                AgentOp::Grant {
+                    terminal,
+                    request,
+                    target,
+                }
             } else {
                 AgentOp::Decline { terminal, request }
             }

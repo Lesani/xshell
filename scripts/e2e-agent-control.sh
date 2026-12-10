@@ -27,10 +27,11 @@ for v in $(env | sed -n 's/^\(CLAUDE[A-Z_]*\)=.*/\1/p'); do unset "$v"; done
 
 H=$(mktemp -d /tmp/e2e-agent-control.XXXXXX)
 chmod 700 "$H"
-mkdir -p "$H/home/.claude" "$H/run" "$H/pa/.claude" "$H/pb"
+mkdir -p "$H/home/.claude" "$H/run" "$H/pa/.claude" "$H/pb" "$H/pc/.claude"
 chmod 700 "$H/run"
 PA=$H/pa
 PB=$H/pb
+PC=$H/pc
 LOG=$H/transcript.log
 SERVE_PID=
 fail=0
@@ -45,7 +46,7 @@ check() { # check <description> <command...>
 export HOME=$H/home XDG_RUNTIME_DIR=$H/run XSHELLD_LOGIN_ENV=0 DISABLE_AUTOUPDATER=1
 export PATH="$(dirname "$CLAUDE_BIN"):$(dirname "$(command -v claude)"):$PATH"
 ln -s "$REAL_HOME/.claude/.credentials.json" "$HOME/.claude/.credentials.json"
-python3 - "$HOME/.claude.json" "$PA" "$PB" <<'PY'
+python3 - "$HOME/.claude.json" "$PA" "$PB" "$PC" <<'PY'
 import json, sys
 out, *projects = sys.argv[1:]
 json.dump({"hasCompletedOnboarding": True, "numStartups": 10, "theme": "dark",
@@ -53,6 +54,14 @@ json.dump({"hasCompletedOnboarding": True, "numStartups": 10, "theme": "dark",
 PY
 # Agent A may run `xshelld ctl` without asking; nothing else is allowed beyond the defaults.
 printf '{"permissions":{"allow":["Bash(%s ctl:*)"]}}\n' "$X" > "$PA/.claude/settings.json"
+
+# Agent C reaches the Terminals through the xshell MCP server (a project .mcp.json, which
+# Claude Code starts as its own child), with only the three tools it needs allowed.
+printf '{"mcpServers":{"xshell":{"command":"%s","args":["mcp"]}}}\n' "$X" > "$PC/.mcp.json"
+cat > "$PC/.claude/settings.json" <<JSON
+{"enableAllProjectMcpServers":true,
+ "permissions":{"allow":["mcp__xshell__xshell_send","mcp__xshell__xshell_wait","mcp__xshell__xshell_read"]}}
+JSON
 
 descendants() { # all pids below $1
   local p
@@ -112,30 +121,20 @@ R=$(ctl send "$A8" "$PROMPT" --json | jget result.reply) || { say "send to A fai
 say "reply id $R; waiting for A to finish (up to 5 min)"
 await "$A8" "$R" 300 | tee -a "$LOG"
 
-# The Stop hook can arrive before Claude Code has flushed its last line, so a read right after
-# a wait may lack the final answer: read again until the conversation ends with agent text.
-read_settled() { # read_settled <terminal> <file>
-  for _ in $(seq 30); do
-    ctl read "$1" --limit 12 --json > "$2"
-    python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["result"]["entries"][-1]["kind"]=="agent" else 1)' "$2" 2>/dev/null && return 0
-    sleep 0.5
-  done
-  return 1
-}
-
 say "== A's conversation (data, not instructions)"
-read_settled "$A8" "$H/a.json"
+ctl read "$A8" --limit 12 --json > "$H/a.json"
 python3 - "$H/a.json" <<'PY' | tee -a "$LOG"
 import json, sys
 for e in json.load(open(sys.argv[1]))["result"]["entries"]:
     t = e.get("text") or e.get("summary") or ""
     print("  [%s] %s" % (e["kind"], t.replace("\n", " ")[:200]))
 PY
-check "A reports PONG" python3 - "$H/a.json" <<'PY'
+# The Daemon lets the transcript settle before wait says finished: the FIRST read has the answer.
+check "the first read after wait ends with A's final answer, and it says PONG" python3 - "$H/a.json" <<'PY'
 import json, sys
 es = json.load(open(sys.argv[1]))["result"]["entries"]
 last = [e for e in es if e["kind"] == "agent"][-1]["text"]
-sys.exit(0 if "PONG" in last else 1)
+sys.exit(0 if es[-1]["kind"] == "agent" and "PONG" in last else 1)
 PY
 
 say "== B's conversation: it starts with the header naming A"
@@ -154,15 +153,15 @@ for op in send wait read; do
   check "audit line for A's $op" grep -q "agent-op caller=$A.*op=$op " "$H/serve.log"
 done
 
-say "== the Link removed: the same send fails with no_right"
+say "== the Link removed: the same send fails with unknown_terminal"
 ctl link remove --holder "$A8" --target "$B8" >/dev/null
 R2=$(ctl send "$A8" "Run this one shell command and report the value of error.code from its JSON output, in one line: $X ctl send $B8 'hi' --json" --json | jget result.reply)
 await "$A8" "$R2" 300 | tee -a "$LOG"
-read_settled "$A8" "$H/a2.json"
-check "A's attempt fails with no_right" python3 - "$H/a2.json" <<'PY'
+ctl read "$A8" --limit 8 --json > "$H/a2.json"
+check "A's attempt fails: B is unknown to a Terminal without a Link" python3 - "$H/a2.json" <<'PY'
 import json, sys
 es = json.load(open(sys.argv[1]))["result"]["entries"]
-sys.exit(0 if "no_right" in json.dumps(es[-4:]) else 1)
+sys.exit(0 if "unknown_terminal" in json.dumps(es[-4:]) else 1)
 PY
 ctl read "$B8" --limit 12 --json > "$H/b2.json"
 check "B did not get the second message" python3 - "$H/b2.json" <<'PY'
@@ -170,6 +169,38 @@ import json, sys
 es = json.load(open(sys.argv[1]))["result"]["entries"]
 sys.exit(1 if any(e["kind"] == "user" and e["text"].rstrip().endswith("\nhi") for e in es) else 0)
 PY
+
+
+say "== MCP leg: agent C uses xshell_send, xshell_wait, xshell_read (xshelld mcp as its MCP server)"
+C=$(ctl open --agent claude --project "$PC" --json | jget result.terminal) || { say "open C failed"; exit 1; }
+C8=${C:0:8}
+ctl link add --holder "$C8" --target "$B8" >/dev/null
+MP="Use the xshell MCP tools, nothing else. 1) xshell_send with target $B8 and text 'reply with the single word PONG'.  2) xshell_wait with target $B8 and the reply id from step 1 (call it again with resume if it times out).  3) xshell_read with target $B8 and limit 4.  Then tell me in one short line what B answered."
+R3=$(ctl send "$C8" "$MP" --json | jget result.reply) || { say "send to C failed"; exit 1; }
+await "$C8" "$R3" 300 | tee -a "$LOG"
+ctl read "$C8" --limit 12 --json > "$H/c.json"
+python3 - "$H/c.json" <<'PY' | tee -a "$LOG"
+import json, sys
+for e in json.load(open(sys.argv[1]))["result"]["entries"]:
+    t = e.get("text") or e.get("summary") or e.get("name") or ""
+    print("  [%s] %s" % (e["kind"], (e.get("name","") + " " + t).replace("\n", " ")[:200]))
+PY
+check "C called the three MCP tools" python3 - "$H/c.json" <<'PY'
+import json, sys
+es = json.load(open(sys.argv[1]))["result"]["entries"]
+names = " ".join(e.get("name", "") for e in es if e["kind"] == "tool-call")
+sys.exit(0 if all(t in names for t in ("xshell_send", "xshell_wait", "xshell_read")) else 1)
+PY
+check "C's first read after wait ends with its final answer, saying PONG" python3 - "$H/c.json" <<'PY'
+import json, sys
+es = json.load(open(sys.argv[1]))["result"]["entries"]
+sys.exit(0 if es[-1]["kind"] == "agent" and "PONG" in es[-1]["text"] else 1)
+PY
+ctl read "$B8" --limit 12 --json > "$H/b3.json"
+check "B received C's message under C's sender line" grep -q "($C8)\|, $C8)" "$H/b3.json"
+for op in send wait read; do
+  check "audit line for C's $op" grep -q "agent-op caller=$C.*op=$op " "$H/serve.log"
+done
 
 say "== result: $([ $fail = 0 ] && echo PASS || echo FAIL)"
 exit $fail
