@@ -1,10 +1,14 @@
 import { useEffect, useRef } from "react";
 import { fmt } from "../hosts/strings";
+import { fmt as accessFmt } from "../rights/strings";
 
-// Deliberately local to Terminal Tab naming, not a general menu framework.
-export function TabNameMenu({ anchor, x, y, unavailable, hasCustomTitle, busy, onRename, onAutomatic, onClose }: {
-  anchor: HTMLElement; x: number; y: number; unavailable: string | null; hasCustomTitle: boolean; busy: boolean;
-  onRename: () => void; onAutomatic: () => void; onClose: () => void;
+// The Terminal Tab menu: naming, and Agent access (ADR-0023). Not a general menu framework. The
+// Project page's Terminal rows open it without the naming items.
+export function TabNameMenu({ anchor, x, y, unavailable = null, hasCustomTitle = false, busy = false, naming = true, onRename, onAutomatic, access, onClose }: {
+  anchor: HTMLElement; x: number; y: number; unavailable?: string | null; hasCustomTitle?: boolean; busy?: boolean;
+  naming?: boolean; onRename?: () => void; onAutomatic?: () => void;
+  access?: { unavailable: string | null; onOpen: () => void };
+  onClose: () => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -16,7 +20,7 @@ export function TabNameMenu({ anchor, x, y, unavailable, hasCustomTitle, busy, o
     return () => { document.removeEventListener("pointerdown", outside, true); if (anchor.isConnected) anchor.focus(); };
   }, [anchor, onClose]);
   return <div ref={ref} className="tab-name-menu" role="menu" aria-label={fmt("tab.rename.menuA11y")} tabIndex={-1}
-    style={{ left: Math.max(4, Math.min(x, window.innerWidth - 288)), top: Math.max(4, Math.min(y, window.innerHeight - 170)) }}
+    style={{ left: Math.max(4, Math.min(x, window.innerWidth - 288)), top: Math.max(4, Math.min(y, window.innerHeight - 220)) }}
     onKeyDown={e => {
       e.stopPropagation();
       if (e.key === "Escape" || e.key === "Tab") { e.preventDefault(); onClose(); }
@@ -28,8 +32,14 @@ export function TabNameMenu({ anchor, x, y, unavailable, hasCustomTitle, busy, o
         items[next]?.focus();
       }
     }}>
-    <button role="menuitem" disabled={busy || !!unavailable} onClick={onRename}>{fmt("tab.rename.action")}</button>
-    <button role="menuitem" disabled={busy || !!unavailable || !hasCustomTitle} onClick={onAutomatic}>{fmt("tab.rename.automatic")}</button>
-    {unavailable && <p role="status">{unavailable}</p>}
+    {naming && <>
+      <button role="menuitem" disabled={busy || !!unavailable} onClick={onRename}>{fmt("tab.rename.action")}</button>
+      <button role="menuitem" disabled={busy || !!unavailable || !hasCustomTitle} onClick={onAutomatic}>{fmt("tab.rename.automatic")}</button>
+      {unavailable && <p role="status">{unavailable}</p>}
+    </>}
+    {access && <>
+      <button role="menuitem" data-testid="access-menu-item" disabled={!!access.unavailable} onClick={access.onOpen}>{accessFmt("access.menu.item")}</button>
+      {access.unavailable && <p role="status" data-testid="access-menu-unavailable">{access.unavailable}</p>}
+    </>}
   </div>;
 }

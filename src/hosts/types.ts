@@ -140,7 +140,68 @@ export interface TerminalInfo {
   completionAttention?: CompletionAttention | null;
   // The newest text message of the agent's session (capability `agent.last-line`).
   lastLine?: LastLine | null;
+  // The Terminal's Links, Control and pending requests (capability `agent.control`, ADR-0023).
+  // Absent when it holds nothing.
+  rights?: TerminalRights | null;
 }
+
+// ── Agent access (ADR-0023; Rust `xshell_protocol::agent_control`) ──
+
+// A Terminal as a Daemon names it in rights: `host` (a Ring device sign key) is absent when the
+// Terminal is on that Daemon's own Host. Always relative to the Daemon that sent or receives it.
+export interface TerminalRef {
+  host?: string;
+  terminal: string;
+}
+
+// Who gave a right.
+export type Grantor = { kind: "desktop" } | { kind: "mobile" } | { kind: "user" } | { kind: "terminal"; terminal: TerminalRef };
+
+// A Link this Terminal holds (shown on the holder; the target's record authorizes).
+export interface RightsLink {
+  target: TerminalRef;
+  answerPrompts: boolean;
+  by: Grantor;
+  atMs: number;
+}
+
+// A Link to this Terminal: who may use it.
+export interface InboundLink {
+  holder: TerminalRef;
+  answerPrompts: boolean;
+  by: Grantor;
+  atMs: number;
+}
+
+export type RequestedRight =
+  | { kind: "link"; target?: TerminalRef; targetHint?: string; answerPrompts?: boolean }
+  | { kind: "control" };
+
+// A pending request of this Terminal, waiting for a person to grant or decline it.
+export interface RightRequest {
+  id: string;
+  right: RequestedRight;
+  reason?: string;
+  atMs: number;
+}
+
+export interface TerminalRights {
+  links?: RightsLink[];
+  inbound?: InboundLink[];
+  control?: boolean;
+  requests?: RightRequest[];
+}
+
+// A Desktop's change of a Terminal's rights (`host_term_rights`, sent as `term.rights`). Link
+// changes go to the holder. `grant.answerPrompts` is the person's choice and replaces what the
+// request asked.
+export type RightsChange =
+  | { op: "link-add"; target: TerminalRef; answerPrompts?: boolean }
+  | { op: "link-set-answer"; target: TerminalRef; answerPrompts: boolean }
+  | { op: "link-remove"; target: TerminalRef }
+  | { op: "control"; on: boolean }
+  | { op: "grant"; request: string; target?: TerminalRef; answerPrompts?: boolean }
+  | { op: "decline"; request: string };
 
 // Who wrote a Terminal's last line (Rust `Speaker`) and the line itself, whitespace collapsed.
 export interface LastLine {

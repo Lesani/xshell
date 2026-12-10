@@ -56,6 +56,10 @@ import type { RingArrival } from "./components/RingMembers";
 import { daemonHost, type LocalHostInfo } from "./hosts/localHost";
 import { isRemoteDataHost, listsForReconcile, restorableTabs, restoreGroups } from "./hosts/appTabs";
 import { remoteHosts, statusLabel, useHostsSnapshot } from "./hosts/useHosts";
+import { accessUnavailable, asksByProject } from "./rights/model";
+import { AgentAccessController } from "./rights/controller";
+import { fmt as accessFmt } from "./rights/strings";
+import { AgentAccessDialog } from "./components/AgentAccessDialog";
 import type { HostConfig, HostId, TerminalInfo } from "./hosts/types";
 import { AppNotice } from "./components/AppNotice";
 import { NO_MIGRATION, groupsToPersist, migrateLocalTabsOnce, migrationNotice, renderedGroups, type MigrationOutcome } from "./hosts/localMigration";
@@ -1310,6 +1314,24 @@ export default function App() {
       activeCountByProject.set(key, (activeCountByProject.get(key) || 0) + 1);
     }
   }
+  const asksByProjectMap = useMemo(() => asksByProject(tabs, hostsSnap), [tabs, hostsSnap]);
+  // Agent access (ADR-0023): one dialog for the Tab menu and the Project-page rows. It closes
+  // when its Terminal closes or leaves the list.
+  const accessTabsRef = useRef<Tab[]>(tabs);
+  accessTabsRef.current = tabs.filter(t => !closingTabIds.has(t.id));
+  const [agentAccess] = useState(() => new AgentAccessController(() => accessTabsRef.current, registry.getSnapshot));
+  const agentAccessState = useSyncExternalStore(agentAccess.subscribe, agentAccess.getSnapshot);
+  useEffect(() => { agentAccess.invalidate(); }, [agentAccess, tabs, hostsSnap, closingTabIds]);
+  const agentAccessTab = agentAccessState.dialog ? agentAccess.currentTab() : undefined;
+  const openAgentAccess = useCallback((tab: Tab) => { agentAccess.open(tab); }, [agentAccess]);
+  const openAgentAccessById = useCallback((tabId: string) => {
+    const tab = accessTabsRef.current.find(t => t.id === tabId);
+    if (tab) agentAccess.open(tab);
+  }, [agentAccess]);
+  const accessUnavailableOf = (tabId: string) => {
+    const tab = accessTabsRef.current.find(t => t.id === tabId);
+    return tab ? accessUnavailable(tab, hostsSnap) : accessFmt("access.menu.unavailable.gone");
+  };
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const showSettings = activeTabId === "settings";
   // The setup screen is a pseudo tab like Settings: leaving it unmounts it (cancelling shown words).
@@ -1416,7 +1438,7 @@ export default function App() {
   // Viewing consumes only this Desktop's exact observation, never a Host message.
   const visibleIds = visibleTerminalIds(tabs, groups, activeTabId);
   const viewingIds = new Set<string>();
-  if (rightPanelsLoaded && desktopForeground && !hostUpdateConfirmation && !tabDialogOpen && !showProjectPicker && !agentPickerProject && !editingProjectKey) {
+  if (rightPanelsLoaded && desktopForeground && !hostUpdateConfirmation && !tabDialogOpen && !agentAccessState.dialog && !showProjectPicker && !agentPickerProject && !editingProjectKey) {
     for (const tab of tabs) {
       if (!visibleIds.has(tab.id) || closingTabIds.has(tab.id)) continue;
       const host = daemonHost(tab);
@@ -1948,9 +1970,9 @@ export default function App() {
           <span>Loading...</span>
         </div>
       )}
-      <TabBar onSaveInProcessTitle={saveInProcessTitle} onDialogOpenChange={setTabDialogOpen} completionSeen={completionSeen} viewingIds={viewingIds} groupTabsByProject={groupTabsByProject} tabs={tabs} entries={entries} onRenameGroup={(id, name) => setGroups(prev => prev.map(g => g.id === id ? { ...g, name } : g))} closingTabIds={closingTabIds} activeTabId={activeTabId} selectedProject={selectedProject} hoveredProjectKey={hoveredProjectKey} linkedProjectKey={activeTabProjectKey} activeTabProject={contextProject} openSessionIds={new Set(tabs.map(sessionKeyOfTab).filter(Boolean) as string[])} projectIcons={projectIcons} pinnedProjects={userProjects} sidebarCollapsed={sidebarCollapsed} defaultShell={defaultShell} installedAgents={installedAgentsFor(contextProject?.host)} updateAvailable={desktopUpdateAvailable} onExpandSidebar={() => setSidebarCollapsed(false)} onSelectTab={handleSelectTab} onCloseTab={handleCloseTab} onReorderTabs={handleReorderTabs} onNewChat={handleNewChat} onNewChatInActive={handleNewChatInActive} onNewShellInContext={handleNewShellInContext} onOpenSession={handleOpenSession} onNewShell={handleNewShell} onGoHome={handleGoHome} onOpenSettings={() => setActiveTabId("settings")} onToggleSidebar={() => setSidebarCollapsed(c => !c)} />
+      <TabBar onAgentAccess={openAgentAccess} modalOpen={!!agentAccessState.dialog} onSaveInProcessTitle={saveInProcessTitle} onDialogOpenChange={setTabDialogOpen} completionSeen={completionSeen} viewingIds={viewingIds} groupTabsByProject={groupTabsByProject} tabs={tabs} entries={entries} onRenameGroup={(id, name) => setGroups(prev => prev.map(g => g.id === id ? { ...g, name } : g))} closingTabIds={closingTabIds} activeTabId={activeTabId} selectedProject={selectedProject} hoveredProjectKey={hoveredProjectKey} linkedProjectKey={activeTabProjectKey} activeTabProject={contextProject} openSessionIds={new Set(tabs.map(sessionKeyOfTab).filter(Boolean) as string[])} projectIcons={projectIcons} pinnedProjects={userProjects} sidebarCollapsed={sidebarCollapsed} defaultShell={defaultShell} installedAgents={installedAgentsFor(contextProject?.host)} updateAvailable={desktopUpdateAvailable} onExpandSidebar={() => setSidebarCollapsed(false)} onSelectTab={handleSelectTab} onCloseTab={handleCloseTab} onReorderTabs={handleReorderTabs} onNewChat={handleNewChat} onNewChatInActive={handleNewChatInActive} onNewShellInContext={handleNewShellInContext} onOpenSession={handleOpenSession} onNewShell={handleNewShell} onGoHome={handleGoHome} onOpenSettings={() => setActiveTabId("settings")} onToggleSidebar={() => setSidebarCollapsed(c => !c)} />
       <div className="app-body">
-      <Sidebar projects={userProjects} projectIcons={projectIcons} selectedProject={selectedProject} activeCountByProject={activeCountByProject} sidebarLayout={sidebarLayout} onLayoutChange={persistSidebarLayout} onSelectProject={handleSelectProject} onGoHome={handleGoHome} onRemoveProject={handleRemoveProject} onEditProject={(k) => setEditingProjectKey(k)} onHoverProject={setHoveredProjectKey} onOpenSettings={() => setActiveTabId("settings")} onAddProject={() => setShowProjectPicker(true)} onCollapse={() => setSidebarCollapsed(true)} activeTabId={activeTabId} linkedProjectKey={activeTabProjectKey} showRateLimit={showRateLimitInSidebar} showRateLimitCodex={showRateLimitInSidebarCodex} updateAvailable={desktopUpdateAvailable} />
+      <Sidebar projects={userProjects} projectIcons={projectIcons} selectedProject={selectedProject} activeCountByProject={activeCountByProject} asksByProject={asksByProjectMap} sidebarLayout={sidebarLayout} onLayoutChange={persistSidebarLayout} onSelectProject={handleSelectProject} onGoHome={handleGoHome} onRemoveProject={handleRemoveProject} onEditProject={(k) => setEditingProjectKey(k)} onHoverProject={setHoveredProjectKey} onOpenSettings={() => setActiveTabId("settings")} onAddProject={() => setShowProjectPicker(true)} onCollapse={() => setSidebarCollapsed(true)} activeTabId={activeTabId} linkedProjectKey={activeTabProjectKey} showRateLimit={showRateLimitInSidebar} showRateLimitCodex={showRateLimitInSidebarCodex} updateAvailable={desktopUpdateAvailable} />
       <div className="main-content">
         <HostUpdateConfirmation />
         {/* One fixed bottom-right column over the content (Update Notices and Terminal notices): never changes the work area's size. */}
@@ -1965,7 +1987,7 @@ export default function App() {
         </div>
         {/* Home view — hidden when a terminal tab is active */}
         <div style={{ display: showHome ? "flex" : "none", flex: 1, overflow: "hidden" }}>
-          <HomeView projectTerminals={selectedProjectTerminals} onFocusTerminal={handleSelectTab} contextTreeEnabled={contextTreeEnabled} showSessionRowMetrics={showSessionRowMetrics} showSessionRowMetricsCodex={showSessionRowMetricsCodex} showSessionRowMetricsOpencode={showSessionRowMetricsOpencode} showProjectStatsChart={showProjectStatsChart} projects={userProjects} allProjects={allProjects} activeCountByProject={activeCountByProject} selectedProject={selectedProject} projectIcons={projectIcons} recentSessions={recentSessions} projectSessions={projectSessions} projectSessionsStale={projectSessionsStale || (!!selectedProject?.host && !registry.isUsable(selectedProject.host))} openSessionIds={new Set(tabs.map(sessionKeyOfTab).filter(Boolean) as string[])} sessionGroupName={(() => {
+          <HomeView projectTerminals={selectedProjectTerminals} onFocusTerminal={handleSelectTab} accessUnavailableOf={accessUnavailableOf} onAgentAccess={openAgentAccessById} contextTreeEnabled={contextTreeEnabled} showSessionRowMetrics={showSessionRowMetrics} showSessionRowMetricsCodex={showSessionRowMetricsCodex} showSessionRowMetricsOpencode={showSessionRowMetricsOpencode} showProjectStatsChart={showProjectStatsChart} projects={userProjects} allProjects={allProjects} activeCountByProject={activeCountByProject} selectedProject={selectedProject} projectIcons={projectIcons} recentSessions={recentSessions} projectSessions={projectSessions} projectSessionsStale={projectSessionsStale || (!!selectedProject?.host && !registry.isUsable(selectedProject.host))} openSessionIds={new Set(tabs.map(sessionKeyOfTab).filter(Boolean) as string[])} sessionGroupName={(() => {
             const map: Record<string, string> = {};
             for (const t of tabs) {
               const sk = sessionKeyOfTab(t);
@@ -2069,6 +2091,7 @@ export default function App() {
         return <ProjectEditorDialog project={proj} settings={settings} onSave={(s) => handleSaveProjectSettings(editingProjectKey, s)} onClose={() => setEditingProjectKey(null)} />;
       })()}
       {showRemovedNotice && <RingRemovedNotice onJoin={() => openRingSetup("join")} onDismiss={() => setRemovedDismissedAt(removedAt)} />}
+      {agentAccessState.dialog && agentAccessTab && <AgentAccessDialog dialog={agentAccessState.dialog} tab={agentAccessTab} tabs={accessTabsRef.current} snap={hostsSnap} controller={agentAccess} />}
       <AppNotice notice={notice} onDismiss={dismissNotice} />
       <QuitPrompt />
       <LocalFailedView info={local.info} retry={local.retry} />

@@ -9,6 +9,8 @@ import { useState, useEffect, useRef, useLayoutEffect, useCallback, useSyncExter
 import { loadProjectSessions } from "../hosts/projectSessions";
 import { lookupProjectValue, keyOf, keyOfTab, lookupKey, sessionKeyOf, type ProjectKey } from "../hosts/projectKey";
 import { X, Minus, Square, X as XIcon, Plus, ChevronDown, ChevronLeft, ChevronRight, Terminal as TerminalIcon, Command, Settings, Bot } from "lucide-react";
+import { accessMarks, accessUnavailable } from "../rights/model";
+import { AccessIcons, accessLines } from "./AccessMarks";
 import { ShellIcon } from "./ShellIcon";
 import { AGENT_IDS, AGENTS, AgentIcon, type AgentId } from "../agents";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -49,6 +51,10 @@ export type { TabBarEntry } from "../tabs/projectOrder";
 
 interface TabBarProps {
   onDialogOpenChange?: (open: boolean) => void;
+  // Opens "Agent access" for a Terminal Tab (the dialog lives in App).
+  onAgentAccess?: (tab: Tab) => void;
+  // A modal of App (Agent access) is open: the Quick Actions shortcut does nothing meanwhile.
+  modalOpen?: boolean;
   completionSeen?: CompletionSeen;
   viewingIds?: ReadonlySet<string>;
   onSaveInProcessTitle?: SaveInProcessTitle;
@@ -226,7 +232,7 @@ function TabTooltip({ text, rect }: { text: string; rect: DOMRect }) {
   return <div className="tab-tooltip" ref={ref} style={style}>{text}</div>;
 }
 
-export function TabBar({ onSaveInProcessTitle, onDialogOpenChange, completionSeen = {}, viewingIds = new Set(), tabs, entries, groupTabsByProject = true, closingTabIds, activeTabId, selectedProject, hoveredProjectKey, linkedProjectKey, activeTabProject, openSessionIds, projectIcons, pinnedProjects, sidebarCollapsed, defaultShell, installedAgents, updateAvailable, onExpandSidebar, onSelectTab, onCloseTab, onReorderTabs, onNewChat, onNewChatInActive, onNewShellInContext, onOpenSession, onNewShell, onRenameGroup, onGoHome, onOpenSettings, onToggleSidebar }: TabBarProps) {
+export function TabBar({ onAgentAccess, modalOpen = false, onSaveInProcessTitle, onDialogOpenChange, completionSeen = {}, viewingIds = new Set(), tabs, entries, groupTabsByProject = true, closingTabIds, activeTabId, selectedProject, hoveredProjectKey, linkedProjectKey, activeTabProject, openSessionIds, projectIcons, pinnedProjects, sidebarCollapsed, defaultShell, installedAgents, updateAvailable, onExpandSidebar, onSelectTab, onCloseTab, onReorderTabs, onNewChat, onNewChatInActive, onNewShellInContext, onOpenSession, onNewShell, onRenameGroup, onGoHome, onOpenSettings, onToggleSidebar }: TabBarProps) {
   const appWindow = getCurrentWindow();
   const attentionRoot = useWorkingRingClock();
   const tabsRef = useRef(tabs);
@@ -276,12 +282,12 @@ export function TabBar({ onSaveInProcessTitle, onDialogOpenChange, completionSee
       if (e.key.toLowerCase() !== "k") return;
       e.preventDefault();
       e.stopPropagation();
-      if (nameState.dialog || nameMenu) return;
+      if (nameState.dialog || nameMenu || modalOpen) return;
       setSearchOpen(v => !v);
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [isMac, nameState.dialog, nameMenu]);
+  }, [isMac, nameState.dialog, nameMenu, modalOpen]);
   const [renamingGroupId, setRenamingGroupId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const commitRename = () => {
@@ -409,9 +415,10 @@ export function TabBar({ onSaveInProcessTitle, onDialogOpenChange, completionSee
             });
             const info = liveHost ? hostsSnap.live[resolveHostAlias(hostsSnap, liveHost)]?.find(i => i.terminal === tab.terminal) : undefined;
             const observed = liveHost ? info?.completionAttention?.completionId : localAgentStatus.completionOf(tab.id);
-            const ring = attentionRing(agentStatus, info, completionSeen[attentionKey(tab)], observed, viewingIds.has(tab.id), isClosing);
+            const marks = accessMarks(info?.rights);
+            const ring = attentionRing(agentStatus, info, completionSeen[attentionKey(tab)], observed, viewingIds.has(tab.id), isClosing, marks.asks);
             const statusHost = tab.host ? hostNameOf(tab.host) : liveHost ? fmt("picker.group.local") : "";
-            const tooltipText = agentStatus ? `${permsTooltip}\n${agentStatusTooltip(agentStatus, statusHost)}` : permsTooltip;
+            const tooltipText = [agentStatus ? `${permsTooltip}\n${agentStatusTooltip(agentStatus, statusHost)}` : permsTooltip, ...accessLines(marks)].join("\n");
             return (
               <div key={tab.id} role="button" tabIndex={0} aria-label={tooltipText} aria-haspopup={tab.type === "terminal" ? "menu" : undefined}
                 onContextMenu={e => {
@@ -436,7 +443,7 @@ export function TabBar({ onSaveInProcessTitle, onDialogOpenChange, completionSee
                       : <div className="tab-dot" />}
                 </span>
                 <div className="tab-item-text">
-                  <span className="tab-item-title truncate">{displayTitle}</span>
+                  <span className="tab-item-title-row"><span className="tab-item-title truncate">{displayTitle}</span><AccessIcons marks={marks} /></span>
                   {displaySubtitle && <span className="tab-item-project">{displaySubtitle}</span>}
                 </div>
                 <div className="tab-item-close" onClick={(e) => { e.stopPropagation(); onCloseTab(tab.id); }}>
@@ -498,7 +505,8 @@ export function TabBar({ onSaveInProcessTitle, onDialogOpenChange, completionSee
 
       {nameMenu && menuTab && <TabNameMenu anchor={nameMenu.anchor} x={nameMenu.x} y={nameMenu.y}
         unavailable={customTitleUnavailable(menuTab, hostsSnap)} hasCustomTitle={!!menuTab.customTitle} busy={nameState.pending}
-        onRename={() => openNameDialog(menuTab, false)} onAutomatic={() => openNameDialog(menuTab, true)} onClose={closeNameMenu} />}
+        onRename={() => openNameDialog(menuTab, false)} onAutomatic={() => openNameDialog(menuTab, true)} onClose={closeNameMenu}
+        access={onAgentAccess && { unavailable: accessUnavailable(menuTab, hostsSnap), onOpen: () => { closeNameMenu(); onAgentAccess(menuTab); } }} />}
       {nameState.dialog && dialogTab && nameTrigger.current && <RenameTabDialog inProcess={nameState.dialog.target.kind === "in-process"} returnFocus={nameTrigger.current}
         seed={nameState.dialog.seed} operation={nameState.dialog.operation} error={nameState.dialog.error}
         unavailable={customTitleUnavailable(dialogTab, hostsSnap)} hasCustomTitle={!!dialogTab.customTitle || nameState.dialog.retryClear}

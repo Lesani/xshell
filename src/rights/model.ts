@@ -1,0 +1,227 @@
+// Agent access (ADR-0023), the pure part: what a Terminal holds, why the dialog is unavailable,
+// which Terminals can be a Link target, and how a pending request reads. Everything here is read
+// from the registry's `terminals` lists, the only authority for rights (no reply overlay).
+
+import type { Tab } from "../types";
+import { AGENTS, type AgentId } from "../agents";
+import { daemonHost, LOCAL_HOST } from "../hosts/localHost";
+import { isUsableStatus, resolveHostAlias, type RegistrySnapshot } from "../hosts/registry";
+import { keyOfTab, lookupKey } from "../hosts/projectKey";
+import { fmt as hostsFmt } from "../hosts/strings";
+import { AGENT_CONTROL_CAPABILITY } from "../hosts/rights";
+import type { Grantor, HostId, RightRequest, TerminalInfo, TerminalRef, TerminalRights } from "../hosts/types";
+import { fmt } from "./strings";
+
+export interface AccessMarks { control: boolean; links: number; asks: number }
+export const NO_MARKS: AccessMarks = { control: false, links: 0, asks: 0 };
+
+// The Terminal a Tab shows, on its Daemon: `host` as the Tab names it (the id every `host_*`
+// command takes), `wire` resolved through Host aliases (the key of the registry's lists).
+export interface AccessTerminal { host: HostId; wire: HostId; terminal: string }
+
+export function accessTerminalOf(tab: Tab, snap: RegistrySnapshot): AccessTerminal | null {
+  const host = daemonHost(tab);
+  return tab.type === "terminal" && host && tab.terminal ? { host, wire: resolveHostAlias(snap, host), terminal: tab.terminal } : null;
+}
+
+export function infoOf(snap: RegistrySnapshot, wire: HostId, terminal: string): TerminalInfo | undefined {
+  return snap.live[wire]?.find(t => t.terminal === terminal);
+}
+
+export function rightsOf(tab: Tab, snap: RegistrySnapshot): TerminalRights | null {
+  const at = accessTerminalOf(tab, snap);
+  return (at && infoOf(snap, at.wire, at.terminal)?.rights) || null;
+}
+
+export function accessMarks(rights: TerminalRights | null | undefined): AccessMarks {
+  if (!rights) return NO_MARKS;
+  return { control: !!rights.control, links: rights.links?.length ?? 0, asks: rights.requests?.length ?? 0 };
+}
+
+export const hasAgentControl = (snap: RegistrySnapshot, wire: HostId): boolean =>
+  !!snap.status[wire]?.daemonCapabilities?.includes(AGENT_CONTROL_CAPABILITY);
+
+export type AccessUnavailable = "inProcess" | "shell" | "offline" | "unsupported" | "gone";
+
+export function accessUnavailableReason(tab: Tab, snap: RegistrySnapshot): AccessUnavailable | null {
+  if (tab.type !== "terminal") return "gone";
+  const at = accessTerminalOf(tab, snap);
+  if (!at) return "inProcess";
+  if (tab.shellMode === "raw") return "shell";
+  if (!isUsableStatus(snap.status[at.wire])) return "offline";
+  if (!hasAgentControl(snap, at.wire)) return "unsupported";
+  const info = infoOf(snap, at.wire, at.terminal);
+  if (!info) return "gone";
+  if (info.spec.shellMode === "raw") return "shell";
+  return null;
+}
+
+export function accessUnavailable(tab: Tab, snap: RegistrySnapshot): string | null {
+  const reason = accessUnavailableReason(tab, snap);
+  return reason ? fmt(`access.menu.unavailable.${reason}`) : null;
+}
+
+// ── Hosts and names ──
+
+const isLocalWire = (wire: HostId) => wire === LOCAL_HOST;
+
+export function hostLabel(snap: RegistrySnapshot, wire: HostId): string {
+  if (isLocalWire(wire)) return hostsFmt("picker.group.local");
+  return snap.available.find(h => h.id === wire || h.aliases.includes(wire))?.name || snap.configs.find(c => c.id === wire)?.name || wire;
+}
+
+// The Ring sign key a Daemon uses for a Host in a TerminalRef.
+export const hostKeyOf = (snap: RegistrySnapshot, wire: HostId): string | null =>
+  snap.available.find(h => h.id === wire || h.aliases.includes(wire))?.daemonKey ?? null;
+
+// The wire Host a ref names, relative to the Daemon on `base` (absent host: that Host). Null when
+// no known Host has that sign key.
+export function wireOfRef(snap: RegistrySnapshot, base: HostId, ref: TerminalRef): HostId | null {
+  if (!ref.host) return base;
+  if (hostKeyOf(snap, base) === ref.host) return base;
+  return snap.available.find(h => h.daemonKey === ref.host)?.id ?? null;
+}
+
+const tabFor = (tabs: readonly Tab[], snap: RegistrySnapshot, wire: HostId, terminal: string) =>
+  tabs.find(t => t.terminal === terminal && t.type === "terminal" && daemonHost(t) && resolveHostAlias(snap, daemonHost(t)!) === wire);
+
+const basename = (path: string | undefined) => (path ?? "").replace(/[\\/]+$/, "").split(/[\\/]/).pop() ?? "";
+const metaString = (info: TerminalInfo | undefined, key: string): string => {
+  const v = info?.meta?.[key];
+  return typeof v === "string" ? v : "";
+};
+const agentOf = (info: TerminalInfo | undefined, tab: Tab | undefined): AgentId => {
+  const a = (tab?.agent ?? info?.spec.agent ?? "claude") as AgentId;
+  return a in AGENTS ? a : "claude";
+};
+
+// A Terminal's name as its Tab shows it (custom name first), else from its record.
+export function terminalName(tabs: readonly Tab[], snap: RegistrySnapshot, wire: HostId, terminal: string): string | null {
+  const tab = tabFor(tabs, snap, wire, terminal);
+  if (tab) return tab.customTitle || tab.title;
+  const info = infoOf(snap, wire, terminal);
+  if (!info) return null;
+  return metaString(info, "customTitle") || metaString(info, "title") || AGENTS[agentOf(info, undefined)].label;
+}
+
+// A ref's name; a Terminal not in any list falls back to its id prefix, an unknown Host is said.
+export function nameOfRef(ref: TerminalRef, base: HostId, tabs: readonly Tab[], snap: RegistrySnapshot): string {
+  const prefix = ref.terminal.slice(0, 8);
+  const wire = wireOfRef(snap, base, ref);
+  if (!wire) return fmt("access.picker.unknownHost", { id: prefix });
+  return terminalName(tabs, snap, wire, ref.terminal) ?? prefix;
+}
+
+export function grantorLabel(by: Grantor, base: HostId, tabs: readonly Tab[], snap: RegistrySnapshot): string {
+  if (by.kind === "terminal") return fmt("access.link.by.terminal", { name: nameOfRef(by.terminal, base, tabs, snap) });
+  if (by.kind === "desktop" || by.kind === "mobile" || by.kind === "user") return fmt(`access.link.by.${by.kind}`);
+  return "";
+}
+
+// Whether a ref (relative to the Daemon on `base`) names this Terminal.
+export function refIs(snap: RegistrySnapshot, base: HostId, ref: TerminalRef, wire: HostId, terminal: string): boolean {
+  return ref.terminal === terminal && wireOfRef(snap, base, ref) === wire;
+}
+
+// ── Link targets ──
+
+export type CandidateDisabled = "otherHost" | "linked" | "offline" | "unsupported";
+
+export interface LinkCandidate {
+  // As sent to the holder's Daemon: `host` omitted on the holder's own Host (D5); another Host's
+  // sign key otherwise (used for grouping only in this slice: those rows are disabled).
+  ref: TerminalRef;
+  wire: HostId;
+  hostName: string;
+  terminal: string;
+  name: string;
+  agent: AgentId;
+  project: string;
+  disabled?: CandidateDisabled;
+}
+
+export interface CandidateGroup { wire: HostId; hostName: string; candidates: LinkCandidate[] }
+
+const ended = (info: TerminalInfo) => info.exitCode !== null || info.agentStatus === "ended";
+
+// Every agent Terminal of every listed Host, grouped by Host with this computer first. Shells,
+// ended Terminals and the holder itself are left out; the rest is listed, disabled with a reason
+// where a Link cannot be added.
+export function linkCandidates(holder: AccessTerminal, tabs: readonly Tab[], snap: RegistrySnapshot): CandidateGroup[] {
+  const rights = infoOf(snap, holder.wire, holder.terminal)?.rights;
+  const wires = new Set<HostId>();
+  for (const id of Object.keys(snap.live)) wires.add(resolveHostAlias(snap, id));
+  for (const h of snap.available) wires.add(h.id);
+  const groups: CandidateGroup[] = [];
+  for (const wire of wires) {
+    const list = snap.live[wire];
+    if (!list) continue;
+    const usable = isUsableStatus(snap.status[wire]);
+    const sameHost = wire === holder.wire;
+    const hostKey = hostKeyOf(snap, wire);
+    const hostName = hostLabel(snap, wire);
+    const candidates: LinkCandidate[] = [];
+    for (const info of list) {
+      if (info.spec.shellMode === "raw" || ended(info) || (sameHost && info.terminal === holder.terminal)) continue;
+      const ref: TerminalRef = sameHost || !hostKey ? { terminal: info.terminal } : { host: hostKey, terminal: info.terminal };
+      const tab = tabFor(tabs, snap, wire, info.terminal);
+      const linked = !!rights?.links?.some(l => refIs(snap, holder.wire, l.target, wire, info.terminal));
+      const disabled: CandidateDisabled | undefined = !usable ? "offline"
+        : !hasAgentControl(snap, wire) ? "unsupported"
+        : !sameHost ? "otherHost"
+        : linked ? "linked" : undefined;
+      candidates.push({
+        ref, wire, hostName, terminal: info.terminal,
+        name: terminalName(tabs, snap, wire, info.terminal) ?? info.terminal.slice(0, 8),
+        agent: agentOf(info, tab),
+        project: tab?.projectName || metaString(info, "projectName") || basename(info.spec.cwd),
+        ...(disabled ? { disabled } : {}),
+      });
+    }
+    if (candidates.length) groups.push({ wire, hostName, candidates });
+  }
+  return groups.sort((a, b) => (isLocalWire(a.wire) ? -1 : isLocalWire(b.wire) ? 1 : a.hostName.localeCompare(b.hostName)));
+}
+
+export function filterCandidates(groups: CandidateGroup[], query: string): CandidateGroup[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return groups;
+  return groups.map(g => ({ ...g, candidates: g.candidates.filter(c => [c.name, c.project, AGENTS[c.agent].label, g.hostName].some(v => v.toLowerCase().includes(q))) }))
+    .filter(g => g.candidates.length);
+}
+
+// ── Requests ──
+
+export type RequestView =
+  | { kind: "control" }
+  // The request names a target: found and available, or (`unavailable`) found but disabled,
+  // or `missing` (not in any list). Only a found, available target is granted without a pick.
+  | { kind: "link-named"; candidate: LinkCandidate | null; missing: boolean; unavailable?: CandidateDisabled; asksAnswer: boolean }
+  // Only words: the person must pick the target.
+  | { kind: "link-hint"; hint: string; asksAnswer: boolean };
+
+export function requestView(req: RightRequest, holder: AccessTerminal, groups: CandidateGroup[], snap: RegistrySnapshot): RequestView {
+  const right = req.right;
+  if (right.kind !== "link") return { kind: "control" };
+  const asksAnswer = !!right.answerPrompts;
+  if (right.target) {
+    const target = right.target;
+    const found = groups.flatMap(g => g.candidates).find(c => refIs(snap, holder.wire, target, c.wire, c.terminal)) ?? null;
+    if (!found) return { kind: "link-named", candidate: null, missing: true, asksAnswer };
+    return { kind: "link-named", candidate: found, missing: false, ...(found.disabled ? { unavailable: found.disabled } : {}), asksAnswer };
+  }
+  return { kind: "link-hint", hint: right.targetHint ?? "", asksAnswer };
+}
+
+// ── Sidebar ──
+
+// Pending requests per Project (keyed like `activeCountByProject`).
+export function asksByProject(tabs: readonly Tab[], snap: RegistrySnapshot): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const tab of tabs) {
+    const key = keyOfTab(tab);
+    const asks = key ? accessMarks(rightsOf(tab, snap)).asks : 0;
+    if (key && asks) out.set(lookupKey(key), (out.get(lookupKey(key)) ?? 0) + asks);
+  }
+  return out;
+}

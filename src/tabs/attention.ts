@@ -51,11 +51,16 @@ export function visibleTerminalIds(tabs: readonly Tab[], groups: readonly Group[
   const tab = tabs.find(t => t.id === active && t.type === "terminal" && !t.groupId);
   return new Set(tab ? [tab.id] : []);
 }
-export type AttentionRing = "working" | "unread" | "needs-you" | null;
-export function attentionRing(status: TabAgentStatus | null, info: TerminalInfo | undefined, seen: string | undefined, observed: string | undefined, viewing: boolean, closing: boolean): AttentionRing {
-  if (!status || status.stale || closing || info?.exitCode != null) return null;
+export type AttentionRing = "working" | "unread" | "needs-you" | "asks-access" | null;
+// `asks`: the Terminal's pending Agent access requests (ADR-0023). They rank with needs you
+// (needs you wins) and show without Agent Status too, for agents without hooks.
+export function attentionRing(status: TabAgentStatus | null, info: TerminalInfo | undefined, seen: string | undefined, observed: string | undefined, viewing: boolean, closing: boolean, asks = 0): AttentionRing {
+  if (closing || info?.exitCode != null) return null;
+  const live = !!status && !status.stale;
+  if (live && status.status === "needs-you") return "needs-you";
+  if (asks > 0) return "asks-access";
+  if (!status || !live) return null;
   if (status.status === "working") return "working";
-  if (status.status === "needs-you") return "needs-you";
   if (status.status !== "finished" || !observed || viewing || seen === observed || info?.completionAttention?.inputHandled) return null;
   return "unread";
 }
