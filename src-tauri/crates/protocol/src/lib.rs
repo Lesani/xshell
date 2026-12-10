@@ -222,6 +222,10 @@ pub mod cap {
     /// only (files with replies are not measured on Windows).
     #[cfg(unix)]
     pub const TERM_SUBMIT_FILES: &str = "term.submit-files";
+    /// Not offered: the SSH bridge (`xshelld connect`) adds it to the hello it relays, so
+    /// the Daemon knows the connection comes through the bridge whatever the bridge's file
+    /// is called (ADR-0023, review F6). Such a connection is never the agent surface.
+    pub const LINK_BRIDGED: &str = "link.bridged";
     /// The agent surface (ADR-0023): `agent.op` from `xshelld ctl` and `xshelld mcp` on the
     /// local socket, rights per Terminal (`TerminalInfo.rights`) and a Desktop's
     /// `term.rights`.

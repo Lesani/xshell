@@ -399,6 +399,7 @@ fn spawn_terminal(
         launch_prefix: None,
         // The in-process PTY is a test override only (F9): no Startup Parameters.
         startup_parameters: None,
+        exec_from_path: None,
     };
     let sink = Arc::new(ChannelSink {
         data: on_data,
@@ -1735,6 +1736,7 @@ mod tests {
             skip_permissions: None,
             launch_prefix: None,
             startup_parameters: None,
+            exec_from_path: None,
         };
         let mut ran = false;
         let r = local_pty_command(&none, || {

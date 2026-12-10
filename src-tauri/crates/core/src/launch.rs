@@ -547,8 +547,17 @@ fn plan_command_inner(
         && mode != "raw"
         && prefix.is_empty()
         && effective_shell.is_none_or(str::is_empty);
+    // An agent another agent opened (ADR-0023, review F4): the executable found on PATH,
+    // fully qualified, whatever else the launch carries; on Windows never `cmd.exe /C`.
+    let from_path = spec.exec_from_path == Some(true)
+        && mode != "raw"
+        && prefix.is_empty()
+        && effective_shell.is_none_or(str::is_empty);
     let direct_exec = match direct {
-        Some(resolve) if first.is_some() || native_pi || has_params => Some(resolve(agent_bin)?),
+        Some(resolve) if first.is_some() || native_pi || has_params || from_path => {
+            Some(resolve(agent_bin)?)
+        }
+        None if from_path => Some(direct_exec::resolve_on_path_env(agent_bin)?),
         _ => None,
     };
     // CMD parses command text (CALL expands it again), not just Windows argv. Decline
@@ -612,8 +621,9 @@ fn plan_command_inner(
         argv.extend(args.iter().map(String::as_str));
         // The Daemon's launcher goes in front of this command line; it checks the whole line
         // again before it starts anything.
-        if direct_exec::command_line_units(&argv) + direct_exec::LAUNCHER_RESERVE
-            > direct_exec::COMMAND_LINE_BUDGET
+        if direct.is_some()
+            && direct_exec::command_line_units(&argv) + direct_exec::LAUNCHER_RESERVE
+                > direct_exec::COMMAND_LINE_BUDGET
         {
             return Err(direct_exec::TOO_LONG.into());
         }
@@ -1207,6 +1217,7 @@ mod tests {
                 skip_permissions: Some(true),
                 launch_prefix: None,
                 startup_parameters: None,
+                exec_from_path: None,
             }
         );
         // Optional fields may be missing.
@@ -2566,6 +2577,48 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
         })
         .unwrap();
         assert_eq!(p.program, "/node.exe");
+    }
+
+    /// Review F4: an agent another agent opened runs the resolved executable, also with no
+    /// arguments at all (where a Windows launch otherwise goes through `cmd.exe /C claude`
+    /// and finds a Project's `claude.cmd` first).
+    #[test]
+    fn an_agent_opened_by_an_agent_runs_the_resolved_executable_even_without_arguments() {
+        let fx = Fixture::new();
+        let s = LaunchSpec {
+            agent: Some("claude".into()),
+            exec_from_path: Some(true),
+            ..spec("/work")
+        };
+        let resolved = |bin: &str| {
+            assert_eq!(bin, "claude");
+            Ok(DirectExec {
+                program: "/opt/agents/claude".into(),
+                lead_args: vec![],
+            })
+        };
+        let p = direct_plan(&fx.ctx(), &s, None, None, &resolved).unwrap();
+        assert_eq!(p.program, "/opt/agents/claude");
+        assert!(!p.args.iter().any(|a| a == "/C"), "{:?}", p.args);
+        // Unresolvable: refused, never run by bare name.
+        let none = |_: &str| Err("not installed".to_string());
+        assert!(direct_plan(&fx.ctx(), &s, None, None, &none).is_err());
+        // Without the flag a zero-argument launch keeps the OS default.
+        let plain = LaunchSpec {
+            exec_from_path: None,
+            ..s.clone()
+        };
+        let p = direct_plan(&fx.ctx(), &plain, None, None, &|_| unreachable!()).unwrap();
+        assert_ne!(p.program, "/opt/agents/claude");
+        // Off this OS's Windows resolver, the PATH resolver is used and gives a qualified path.
+        let p = plan_command_inner(&fx.ctx(), &s, None, None, &|_, _| false, None);
+        if let Ok(p) = p {
+            assert!(
+                std::path::Path::new(&p.program).is_absolute(),
+                "{}",
+                p.program
+            );
+        }
     }
 
     #[test]
