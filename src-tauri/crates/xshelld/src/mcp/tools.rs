@@ -179,7 +179,8 @@ project) or the user, and this computer's name.",
         name: "xshell_rights",
         description: "Show the Links and Control a Terminal holds (default: yours). A Link lets \
 its holder send to, read and wait for one other Terminal; Control covers every Terminal on this \
-computer. Only a person grants rights; you can ask with xshell_request.",
+computer. Only a person grants rights; you can ask with xshell_request. `requests` are \
+yours still waiting; `answered` says how recent ones ended (given, declined or expired).",
         schema: || schema(json!({"of": prop("string", T)}), &[]),
         to_op: |a| {
             Ok(AgentOp::Rights {

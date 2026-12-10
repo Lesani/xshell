@@ -744,7 +744,10 @@ impl Ops<'_> {
             Caller::Terminal { t, .. } => t,
             Caller::User { .. } => unreachable!("a Terminal caller stays one"),
         };
-        let mine = me.rights();
+        // Its expired requests end first: they neither count against the limit nor answer
+        // for a new one.
+        let mut mine = me.rights();
+        mine.prune(now_ms());
         let right = match right {
             RequestedRight::Control => {
                 if mine.control {

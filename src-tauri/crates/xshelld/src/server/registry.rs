@@ -919,6 +919,10 @@ impl Daemon {
                 std::time::SystemTime::now(),
             );
             xshell_core::transfer::sweep_idle(Instant::now());
+            {
+                let reg = self.reg.lock().unwrap();
+                super::rights::sweep_requests(&self, &reg);
+            }
             g = self.exit.lock().unwrap();
         }
     }

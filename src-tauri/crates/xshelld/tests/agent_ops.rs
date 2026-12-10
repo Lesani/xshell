@@ -1870,6 +1870,67 @@ fn a_link_request_by_hint_is_granted_with_the_picked_target() {
 /// D3: a grant never gives Answer prompts the person did not choose. What the request asked
 /// is ignored; onto an existing Link only an explicit `answerPrompts: true` raises it, and a
 /// grant without it never lowers it.
+/// An agent reads how its requests ended: `answered` in its own rights says given or
+/// declined; asking again after a decline is a new request under the same limits.
+#[test]
+fn an_agent_reads_whether_its_request_was_given_or_declined() {
+    let mut e = env();
+    let a = e.open("claude");
+    let ask = |e: &Env| -> Result<Uuid, String> {
+        e.op(
+            Some(&a),
+            AgentOp::Request {
+                right: RequestedRight::Control,
+                reason: None,
+            },
+        )
+        .map(|r| r["request"].as_str().unwrap().parse().unwrap())
+    };
+    let mine = |e: &Env| e.op(Some(&a), AgentOp::Rights { of: None }).unwrap();
+    let r1 = ask(&e).unwrap();
+    assert_eq!(mine(&e)["requests"][0]["id"], json!(r1));
+    assert!(mine(&e).get("answered").is_none());
+    e.rights(&a, RightsChange::Decline { request: r1 });
+    let v = mine(&e);
+    assert!(v.get("requests").is_none());
+    assert_eq!(v["answered"][0]["id"], json!(r1));
+    assert_eq!(v["answered"][0]["state"], json!("declined"));
+    assert_eq!(v["answered"][0]["right"], json!({"kind": "control"}));
+    // Asked again at once: a new request, not the declined one.
+    let r2 = ask(&e).unwrap();
+    assert_ne!(r2, r1);
+    e.rights(
+        &a,
+        RightsChange::Grant {
+            request: r2,
+            target: None,
+            answer_prompts: false,
+        },
+    );
+    let v = mine(&e);
+    assert_eq!(v["control"], json!(true));
+    let states: Vec<_> = v["answered"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| (x["id"].clone(), x["state"].clone()))
+        .collect();
+    assert_eq!(
+        states,
+        vec![(json!(r1), json!("declined")), (json!(r2), json!("given"))]
+    );
+    // The Desktop sees the same record.
+    assert_eq!(e.info(&a).rights.unwrap().answered.len(), 2);
+    // Re-asking after declines still counts against the hourly allowance.
+    e.rights(&a, RightsChange::Control { on: false });
+    for _ in 0..(xshell_protocol::agent_control::REQUESTS_PER_HOUR - 2) {
+        let r = ask(&e).unwrap();
+        e.rights(&a, RightsChange::Decline { request: r });
+    }
+    let err = ask(&e).unwrap_err();
+    assert_eq!(code(&err), "rate_limited", "{err}");
+}
+
 #[test]
 fn a_grant_gives_answer_prompts_only_when_the_person_chooses_them() {
     let mut e = env();

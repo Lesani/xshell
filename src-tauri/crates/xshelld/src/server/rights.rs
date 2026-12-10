@@ -19,8 +19,8 @@ use std::sync::Arc;
 use uuid::Uuid;
 use xshell_core::launch::LaunchSpec;
 use xshell_protocol::agent_control::{
-    AgentError, ErrorCode, Grantor, InboundLink, Link, RequestedRight, RightsChange, TerminalRef,
-    TerminalRights, LINKS_MAX,
+    AgentError, ErrorCode, Grantor, InboundLink, Link, RequestState, RequestedRight, RightsChange,
+    TerminalRef, TerminalRights, LINKS_MAX,
 };
 
 /// Per-entry overhead of rights in the `terminals` list on top of their JSON.
@@ -438,7 +438,13 @@ pub(crate) fn change(
                     by,
                 )?;
             }
-            draft.of(holder).requests.retain(|r| r.id != request);
+            // Kept, ended, so the agent can read how its request went.
+            let state = if granted {
+                RequestState::Given
+            } else {
+                RequestState::Declined
+            };
+            draft.of(holder).end_request(request, state, now_ms());
         }
     }
     apply(d, reg, draft.edits())?;
@@ -523,6 +529,27 @@ pub(crate) fn on_closed(reg: &Registry, id: Uuid) -> Undo {
     stage(edits)
 }
 
+/// Ends the requests nobody answered within `REQUEST_TTL_MS` (`expired`) and drops answered
+/// ones past their bound, in every record, saved like any rights change. Called hourly (a
+/// restore does the same in [`sweep_restored`]); a record changes only when something is due.
+pub(crate) fn sweep_requests(d: &Daemon, reg: &Registry) {
+    let now = now_ms();
+    let edits: Vec<_> = reg
+        .terminals
+        .values()
+        .filter_map(|t| {
+            let mut r = t.rights();
+            r.prune(now).then(|| (t.clone(), r))
+        })
+        .collect();
+    if edits.is_empty() {
+        return;
+    }
+    if let Err(e) = apply(d, reg, edits) {
+        crate::log!("WARN", "could not end expired requests: {}", e.message);
+    }
+}
+
 /// After a restore: both records of every local Link must be there. A Link whose other end
 /// was not restored (or is no agent Terminal) is dropped on both sides, and a shell keeps no
 /// rights. The target's record decides Answer prompts. Registry locked; `true` when
@@ -574,12 +601,17 @@ pub(crate) fn sweep_restored(reg: &Registry) -> bool {
                 )
             });
         }
-        if n != *r {
+        let links_dropped = n != *r;
+        // Requests that expired while the Daemon was down end now; the history keeps its bound.
+        let pruned = n.prune(now_ms());
+        if links_dropped {
             crate::log!(
                 "WARN",
                 "terminal {}: rights whose other end was not restored are dropped",
                 t.id
             );
+        }
+        if links_dropped || pruned {
             t.set_rights(n);
             changed = true;
         }

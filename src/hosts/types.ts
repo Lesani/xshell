@@ -185,11 +185,21 @@ export interface RightRequest {
   atMs: number;
 }
 
+// A request of this Terminal that has ended, kept for the agent to read (at most 8, for 24 h).
+export interface AnsweredRequest {
+  id: string;
+  right: RequestedRight;
+  state: "given" | "declined" | "expired";
+  atMs: number;
+  answeredAtMs: number;
+}
+
 export interface TerminalRights {
   links?: RightsLink[];
   inbound?: InboundLink[];
   control?: boolean;
   requests?: RightRequest[];
+  answered?: AnsweredRequest[];
 }
 
 // A Desktop's change of a Terminal's rights (`host_term_rights`, sent as `term.rights`). Link

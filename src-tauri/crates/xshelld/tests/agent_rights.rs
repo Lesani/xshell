@@ -414,6 +414,78 @@ fn a_restore_drops_links_missing_an_end() {
     assert_eq!(e.state_rights(a)["links"].as_array().unwrap().len(), 1);
 }
 
+/// A restore keeps the record's request history within its bound, and a request that waited
+/// past its time while the Daemon was down comes back ended (`expired`).
+#[test]
+fn a_restore_ends_overdue_requests_and_bounds_the_history() {
+    use xshell_protocol::agent_control::{
+        AnsweredRequest, RequestState, RequestedRight, RightRequest, ANSWERED_TTL_MS,
+        REQUEST_TTL_MS,
+    };
+    let h = TestHome::new();
+    let cwd = h.project("app");
+    Fake::in_dir(&cwd);
+    let a = Uuid::new_v4();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let (overdue, waiting, old, fresh) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    );
+    let pending = |id, at_ms| RightRequest {
+        id,
+        right: RequestedRight::Control,
+        reason: None,
+        at_ms,
+    };
+    let answered = |id, answered_at_ms| AnsweredRequest {
+        id,
+        right: RequestedRight::Control,
+        state: RequestState::Declined,
+        at_ms: 1,
+        answered_at_ms,
+    };
+    save_atomic(
+        &h.paths().state,
+        &[persisted(
+            a,
+            claude_spec(&cwd, None),
+            TerminalRights {
+                requests: vec![
+                    pending(overdue, now - REQUEST_TTL_MS - 1000),
+                    pending(waiting, now - 1000),
+                ],
+                answered: vec![
+                    answered(old, now - ANSWERED_TTL_MS - 1000),
+                    answered(fresh, now - 2000),
+                ],
+                ..Default::default()
+            },
+        )],
+    )
+    .unwrap();
+    let mut e = env_in(h);
+    let r = e.listed(a, |r| r.requests.len() == 1);
+    assert_eq!(r.requests[0].id, waiting);
+    let ended: Vec<_> = r.answered.iter().map(|x| (x.id, x.state)).collect();
+    assert_eq!(
+        ended,
+        vec![
+            (fresh, RequestState::Declined),
+            (overdue, RequestState::Expired)
+        ]
+    );
+    // Saved so.
+    let saved = e.state_rights(a);
+    assert_eq!(saved["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(saved["answered"].as_array().unwrap().len(), 2);
+    assert_eq!(saved["answered"][1]["state"], json!("expired"));
+}
+
 // ── The agent surface: its connection and its caller (B1, B2) ─────────────
 
 use xshell_protocol::agent_control::{AgentOp, CallerClaim};
