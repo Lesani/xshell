@@ -1,0 +1,58 @@
+# Agents act through the Daemon, with rights per Terminal
+
+xshell shows a person every agent session on every machine. The agents themselves could not use it: an agent had no supported way to see other Terminals, to start one, to hand work to another session or to add a machine to the Ring, and fell back to clicking the user's Desktop or editing its files (#71, #72). We give agents the same product the user has, as an interface, and we make what each agent may do a visible setting of its Terminal.
+
+## The interface is the Daemon's, offered twice
+
+Every operation is a request to the Daemon of the Host the agent runs on, over the local socket the agent's hooks already use. The same binary offers it in two forms: `xshelld ctl <operation> --json`, which every agent can run as a command, and `xshelld mcp`, a stdio MCP server with the same operations as tools, which xshell adds to the launch of each agent that accepts an MCP server. Neither holds logic: the Daemon decides and answers.
+
+The caller is a Terminal, named by the `XSHELL_TERMINAL_ID` its process was started with. A caller without one (a person at a shell outside xshell, a script) is the user on that Host and may do what a Desktop on the local socket may do. The local socket is private to the user account, so rights per Terminal are a guard against an agent that errs or was misled, not a boundary against a process that sets out to defeat it; across Hosts they are enforced by the other machine.
+
+## Rights belong to the Terminal and default to none
+
+A Terminal's rights are part of its record in its Daemon, as its custom name is: they survive restore and Relaunch, and every Desktop and Mobile shows the same ones.
+
+- **Link**: from one Terminal to one other agent Terminal, on any Host of the Ring. It lets the holder send that Terminal a message, read its conversation and Agent Status, and wait for it. A Link is one-way and names its target; there is no "all Terminals" Link.
+- **Answer prompts**: an addition to one Link, off unless set. It lets the holder answer the target's Permission Prompts.
+- **Control**: the holder acts as the user does at a Desktop: it sees every Host, Project and Terminal of the Ring; opens, names, Relaunches and closes Terminals; messages and reads any agent Terminal; gives and removes Links, for itself and for others; and administers the Ring (below). Control does not include answering prompts, and a Control Terminal cannot give Control.
+
+With no rights a Terminal can ask who it is, list its own rights and **request** a right. A request shows on the Terminal as needs you, with what is asked and by whom, and a person grants or declines it.
+
+Rights are given by a person at a computer Desktop, by a person at a Mobile after a fresh biometric confirmation, or (Links only) by a Control Terminal. Answer prompts and Control are given only by a person.
+
+## Messages are typed at once; answers are fetched
+
+A message from one Terminal to another is typed into the target as a person's message would be, with a first line that names the sender (its Tab name and Host). It is typed as soon as the target shows its input box, in the middle of a turn too: every agent harness keeps its own queue and hands the message to the model at its next step, and xshell does not add a queue of turns on top (#169 removes the wait for the end of the turn for the Chat View as well). A message is never typed into a Permission Prompt or a menu; it waits behind them or comes back, as a Chat View reply does.
+
+Nothing is delivered back. The sender waits for the target (until its Agent Status is finished or needs you, or a time limit) and reads its answer from the target's session. The target needs no tool, no right and no knowledge of the sender, so this works with every agent, and two linked agents cannot drive each other in a loop without each choosing to at every step.
+
+## Daemons meet as Peers
+
+To reach a Terminal on another Host, the caller's Daemon opens a session to that Host's Daemon through the Relay. The Relay already routes between any two members of a Ring and is not changed. The receiving Daemon gives this session the connection role **Peer**: it may only carry requests made on behalf of a named Terminal of the calling Host, and the receiving Daemon checks each one against rights it holds itself:
+
+- A Link is recorded on both Hosts. The target's Daemon accepts it from a person (a Desktop, or a Mobile after biometrics) or from a Peer acting for a Terminal it knows to hold Control.
+- A Daemon learns that a Terminal on another Host holds Control only from a person, never from a Peer. So a Host that is taken over cannot give its own Terminals reach into the others; it can use only what the user gave them.
+
+A Peer can never open a shell Terminal's content, read files or run git on the other Host through this role; opening a Terminal there (Control) uses the same launch rules a Desktop's request does.
+
+## Ring administration goes through a Desktop
+
+Only a computer Desktop may sign the Roster, and that does not change. Ring operations (inspect the Ring and its Hosts, approve a Device Code, remove a device, update machines) are carried out by a running Desktop of the calling Host, asked over its protected local endpoint; with no Desktop running there, the operation says so. They need Control. Approving a Device Code that the user gave the agent needs no further step. Removing a device asks a person once, on any Desktop or Mobile, before it happens.
+
+Operations on one Desktop's own view (its Sidebar Layout, which Tab is in front) are asked of that Desktop the same way and need Control.
+
+## Considered options
+
+- **An HTTP or network API on the Desktop.** It would work only while a Desktop is open and would leave headless Hosts, where agents mostly run, without it. The Daemon is on every Host and already knows the caller.
+- **Open inside the Ring** (every agent may reach every Terminal unless switched off). One misled agent would reach all of the user's machines.
+- **Rights only a person can change.** Safe, and it makes a personal assistant ask for every new session it should look after. Control is the user's explicit choice to trust one Terminal with that.
+- **Answering prompts as part of a Link.** One agent could then wave through another's dangerous command without the user having meant it.
+- **Delivering the answer into the sender's Terminal.** It reads like chat, interrupts the sender's own turn, and needs loop and rate limits that pull-and-wait does not.
+- **Routing through a Desktop instead of Peers.** Same objection as the first option: nothing would work with the lid closed.
+- **Signing each grant with a Desktop key.** It would let a third Host verify a grant without having been told; no operation needs that, and each Daemon being told by a person is simpler to reason about.
+
+## Consequences
+
+- A Host that holds a Control Terminal is trusted with the Ring's Terminals while that right stands. The Desktop shows which Terminals hold Control, on every Host, and removing it is one action.
+- On a Windows Host only Claude Code takes messages (as for Chat View replies); a message to another agent's Terminal there is refused with that reason.
+- No compatibility work for Daemons older than this (the starting point of ADR-0018 is not yet declared): an operation that needs an updated Host says so.
