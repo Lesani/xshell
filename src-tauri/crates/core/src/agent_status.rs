@@ -613,6 +613,33 @@ fn payload_turn_end(payload: &str) -> Option<Option<String>> {
     }
 }
 
+/// The most directory entries, and the longest time, one look for a Codex rollout takes in
+/// the hook client ([`codex_side_thread`]).
+const SIDE_THREAD_WALK_MAX: usize = 100_000;
+const SIDE_THREAD_WALK_TIME: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether Codex thread `sid` is one of Codex's own side threads, not the session: Codex
+/// 0.175 runs a thread to make the task title (`{"title":…}`) and its `notify` reports that
+/// thread's end as `agent-turn-complete`, a few seconds into the user's turn (Lesani/xshell
+/// #169). The session's rollout exists from the session's start (`~/.codex/sessions/…/
+/// rollout-…-<id>.jsonl`); a side thread has none. True only when the sessions directory
+/// exists and a complete walk of it finds no rollout of `sid`; anything it cannot tell (no
+/// home, no directory, a walk that gave up) is not a side thread.
+fn codex_side_thread(home: Option<PathBuf>, sid: &str) -> bool {
+    let ctx = crate::ctx::HostCtx {
+        home,
+        temp_dir: std::env::temp_dir(),
+    };
+    if !crate::codex::sessions_root(&ctx).is_some_and(|r| r.is_dir()) {
+        return false;
+    }
+    let deadline = std::time::Instant::now() + SIDE_THREAD_WALK_TIME;
+    matches!(
+        crate::codex::rollout_for_until(&ctx, sid, SIDE_THREAD_WALK_MAX, Some(deadline)),
+        Ok(None)
+    )
+}
+
 /// The session a turn-end payload names: its `thread-id`, when that is a valid session id
 /// of at most [`SESSION_ID_MAX`] characters. Anything else is dropped here, so the Daemon
 /// never sees an id that could look like an option or a path.
@@ -728,6 +755,10 @@ fn plan_event(
 ) -> Result<Option<PlannedEvent>, String> {
     let session = match a.payload.as_deref().map(payload_turn_end) {
         Some(None) => return Ok(None),
+        // The end of one of Codex's side threads (the task title), not of the user's turn.
+        Some(Some(Some(s))) if codex_side_thread(env("HOME").map(PathBuf::from), &s) => {
+            return Ok(None)
+        }
         Some(Some(s)) => s,
         // An invalid `--session` is dropped: the status is still sent.
         None => a
@@ -1872,6 +1903,54 @@ mod tests {
         assert_eq!(session(r#"{"type":"other","thread-id":"abc"}"#), Ok(None));
         // Text that is not JSON: a status with no session.
         assert_eq!(session("thread-id abc"), Ok(Some(None)));
+    }
+
+    /// Codex 0.175 reports the end of its task-title thread as `agent-turn-complete` a few
+    /// seconds into the user's turn (recorded 2026-12-10, Lesani/xshell#169): a thread with
+    /// no rollout while Codex keeps rollouts is a side thread, and nothing is sent. Whatever
+    /// cannot be told sends the status as before.
+    #[test]
+    fn plan_event_drops_the_end_of_a_codex_side_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path().to_string_lossy().into_owned();
+        let id = Uuid::new_v4();
+        let ids = format!("{id}.2");
+        let session = |home: Option<&str>, tid: &str| {
+            let mut vars = vec![
+                (TERMINAL_ID_ENV, ids.as_str()),
+                (EVENT_SOCKET_ENV, "/s.sock"),
+            ];
+            if let Some(h) = home {
+                vars.push(("HOME", h));
+            }
+            let payload = serde_json::json!({
+                "type": "agent-turn-complete",
+                "thread-id": tid,
+                "client": "codex-tui",
+                "last-assistant-message": "{\"title\":\"Run three sequential steps\"}",
+            })
+            .to_string();
+            plan_event(
+                &parse_event_args(&args(&["-", "finished", &payload])).unwrap(),
+                &envmap(&vars),
+                None,
+            )
+            .map(|p| p.map(|p| p.session))
+        };
+        let (main, side) = ("01a26174-d419-7b73", "01a26174-d70e-7993");
+        // No sessions directory (Codex never ran, or another home): cannot tell, sent.
+        assert_eq!(session(Some(&h), side), Ok(Some(Some(side.into()))));
+        assert_eq!(session(None, side), Ok(Some(Some(side.into()))));
+        let day = home.path().join(".codex/sessions/2026/12/10");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(
+            day.join(format!("rollout-2026-12-10T19-36-16-{main}.jsonl")),
+            "{}\n",
+        )
+        .unwrap();
+        // The session's own turn end is sent; the side thread's is not.
+        assert_eq!(session(Some(&h), main), Ok(Some(Some(main.into()))));
+        assert_eq!(session(Some(&h), side), Ok(None));
     }
 
     #[cfg(unix)]
