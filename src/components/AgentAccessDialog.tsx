@@ -1,4 +1,4 @@
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import type { Tab } from "../types";
@@ -33,8 +33,10 @@ function grantBody(answerPrompts: boolean, existing: { answerPrompts: boolean } 
   return answerPrompts && !existing.answerPrompts ? "access.grant.confirm.body.existingAnswer" : "access.grant.confirm.body.existing";
 }
 
-export function AgentAccessDialog({ dialog, tab, tabs, snap, controller }: {
+export function AgentAccessDialog({ dialog, tab, tabs, snap, controller, returnFocus }: {
   dialog: AccessDialogState; tab: Tab; tabs: Tab[]; snap: RegistrySnapshot; controller: AgentAccessController;
+  // Gets keyboard focus when the dialog closes (the terminal it was opened over), if still there.
+  returnFocus?: HTMLElement | null;
 }) {
   const id = useId();
   const panel = useRef<HTMLDivElement>(null);
@@ -42,6 +44,10 @@ export function AgentAccessDialog({ dialog, tab, tabs, snap, controller }: {
   // The person's own Answer prompts choice per Link request; off unless they turn it on (D3).
   const [answerChoice, setAnswerChoice] = useState<Record<string, boolean>>({});
   useModal(panel, true);
+  // After useModal's own return (a layout cleanup, so this passive one runs later and wins): the
+  // element that had focus before the dialog may be a menu item that is gone by now.
+  const returnTo = useRef(returnFocus);
+  useEffect(() => () => { const el = returnTo.current; if (el && el.isConnected) el.focus(); }, []);
 
   const holder: AccessTerminal = { host: dialog.host, wire: dialog.wire, terminal: dialog.terminal };
   const rights = infoOf(snap, dialog.wire, dialog.terminal)?.rights ?? {};

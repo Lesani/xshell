@@ -1323,10 +1323,23 @@ export default function App() {
   const agentAccessState = useSyncExternalStore(agentAccess.subscribe, agentAccess.getSnapshot);
   useEffect(() => { agentAccess.invalidate(); }, [agentAccess, tabs, hostsSnap, closingTabIds]);
   const agentAccessTab = agentAccessState.dialog ? agentAccess.currentTab() : undefined;
-  const openAgentAccess = useCallback((tab: Tab) => { agentAccess.open(tab); }, [agentAccess]);
+  // Where keyboard focus goes when the dialog closes: from the Tab menu, the active Tab's terminal
+  // (the menu item that had focus is gone by then); from a Project-page row, that row.
+  const accessReturnRef = useRef<HTMLElement | null>(null);
+  const activeTerminalInput = (): HTMLElement | null => {
+    const active = activeTabIdRef.current;
+    const group = groupsRef.current.find(g => g.id === active);
+    const id = group ? (activeLeafByGroupRef.current[active] || collectLeafIds(group.layout)[0]) : active;
+    return (id && terminalHostsRef.current.get(id)?.querySelector<HTMLElement>("textarea.xterm-helper-textarea")) || null;
+  };
+  const openAgentAccess = useCallback((tab: Tab) => {
+    if (agentAccess.open(tab)) accessReturnRef.current = activeTerminalInput();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [agentAccess]);
   const openAgentAccessById = useCallback((tabId: string) => {
     const tab = accessTabsRef.current.find(t => t.id === tabId);
-    if (tab) agentAccess.open(tab);
+    const from = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null;
+    if (tab && agentAccess.open(tab)) accessReturnRef.current = from;
   }, [agentAccess]);
   const accessUnavailableOf = (tabId: string) => {
     const tab = accessTabsRef.current.find(t => t.id === tabId);
@@ -2091,7 +2104,7 @@ export default function App() {
         return <ProjectEditorDialog project={proj} settings={settings} onSave={(s) => handleSaveProjectSettings(editingProjectKey, s)} onClose={() => setEditingProjectKey(null)} />;
       })()}
       {showRemovedNotice && <RingRemovedNotice onJoin={() => openRingSetup("join")} onDismiss={() => setRemovedDismissedAt(removedAt)} />}
-      {agentAccessState.dialog && agentAccessTab && <AgentAccessDialog dialog={agentAccessState.dialog} tab={agentAccessTab} tabs={accessTabsRef.current} snap={hostsSnap} controller={agentAccess} />}
+      {agentAccessState.dialog && agentAccessTab && <AgentAccessDialog dialog={agentAccessState.dialog} tab={agentAccessTab} tabs={accessTabsRef.current} snap={hostsSnap} controller={agentAccess} returnFocus={accessReturnRef.current} />}
       <AppNotice notice={notice} onDismiss={dismissNotice} />
       <QuitPrompt />
       <LocalFailedView info={local.info} retry={local.retry} />

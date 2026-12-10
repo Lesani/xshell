@@ -236,6 +236,27 @@ describe("AgentAccessDialog", () => {
     expect(q("[data-testid=access-link-row]")).toBeNull();
   });
 
+  it("gives focus back to the terminal it was opened over, also after a nested confirmation", () => {
+    act(() => root.unmount());
+    root = createRoot(container);
+    const terminal = document.createElement("textarea");
+    terminal.className = "xterm-helper-textarea";
+    document.body.append(terminal);
+    function WithReturn() {
+      const state = useSyncExternalStore(ctl.subscribe, ctl.getSnapshot);
+      const tab = state.dialog ? ctl.currentTab() : undefined;
+      return state.dialog && tab ? <AgentAccessDialog dialog={state.dialog} tab={tab} tabs={tabs} snap={snap} controller={ctl} returnFocus={terminal} /> : null;
+    }
+    act(() => root.render(<WithReturn />));
+    expect(q("[data-testid=access-dialog]")!.contains(document.activeElement)).toBe(true);
+    click(q("[data-testid=access-control-switch]"));
+    act(() => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); });
+    expect(q("[data-testid=access-confirm-control]")).toBeNull();
+    act(() => { q("[data-testid=access-dialog]")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+    expect(q("[data-testid=access-dialog]")).toBeNull();
+    expect(document.activeElement).toBe(terminal);
+  });
+
   describe("keyboard: only the topmost modal handles Tab and Escape", () => {
     // happy-dom does not move focus on Tab: do what a browser does when the key is not taken.
     const press = (key: string, shiftKey = false) => act(() => {
