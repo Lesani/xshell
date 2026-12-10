@@ -17,6 +17,17 @@
 //! environment it exits 2 and never calls the Daemon, so a CLI that strips the variables gets
 //! no xshell tools instead of tools acting as the user.
 //!
+//! Which launches get it: every launch of Claude Code or Codex that can hold rights, that is
+//! every agent Terminal (`is_agent`: anything but a raw shell, xshelld `server/rights.rs`),
+//! run directly or through a POSIX shell wrapper (bash, zsh, fish, sh). A wrapped agent holds
+//! rights like a direct one, and the server adds no authority: the Daemon knows its caller by
+//! the process tree (Linux) and by the Terminal's own `XSHELL_TERMINAL_*` variables, which
+//! every process of the Terminal already has (`caller_env`, every Terminal, shells included),
+//! and a wrapper's startup files are the user's own. Skipped: behind a launch prefix (a
+//! program of the user's we have not checked runs the agent) and on every Windows shell path
+//! (cmd, PowerShell) until the native Windows run proves the quoting; see
+//! [`crate::launch::SurfaceSkipped`].
+//!
 //! Other agents get nothing: Pi has no MCP; opencode, Cursor and Antigravity have no CLI on the
 //! build machine to verify a per-launch mechanism against (slice 4 report, issue #176).
 
