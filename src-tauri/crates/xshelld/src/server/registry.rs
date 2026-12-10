@@ -796,6 +796,7 @@ impl Daemon {
                 Ok(t) => {
                     // Prompt ids continue above the previous run's, whatever the clock says.
                     t.restore_prompt_floor(floor);
+                    t.set_rights(p.rights);
                     reg.terminals.insert(t.id, t);
                 }
                 Err(e) => {
@@ -812,6 +813,8 @@ impl Daemon {
             self.last_lines.request(t.id);
         }
         warn_restored_duplicates(&reg);
+        // A Link whose other end did not come back ends on both sides (saved below).
+        super::rights::sweep_restored(&reg);
         if had > 0 || self.cfg.paths.state.exists() {
             self.persist(&reg);
         }

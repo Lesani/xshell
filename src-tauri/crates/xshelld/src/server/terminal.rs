@@ -27,6 +27,7 @@ use xshell_core::prompt::{
 };
 use xshell_core::terminal::replay::ReplayBuffer;
 use xshell_core::terminal::state::{Leader, PersistedTerminal, ProcIdentity};
+use xshell_protocol::agent_control::TerminalRights;
 use xshell_protocol::msg::{
     encode_res, CompletionAttention, LastLine, ReturnReason, ServerMsg, TerminalInfo,
     PROMPT_ANSWERED, SUBMIT_NEEDS_YOU, SUBMIT_NOT_CHAT, SUBMIT_NO_NONBLOCK, SUBMIT_NO_VT_INPUT,
@@ -78,6 +79,9 @@ struct Record {
     /// A `term.close` was accepted: persisted (`closing`) before the close is acknowledged,
     /// so a restart in between ends the process instead of starting it again.
     close_intent: bool,
+    /// Its rights (ADR-0023). Changed only under the registry lock (`super::rights`), and
+    /// handed to a Relaunch's replacement under the lock that lists it.
+    rights: TerminalRights,
 }
 
 struct TermIo {
@@ -1150,6 +1154,9 @@ pub(crate) struct Terminal {
     input: Mutex<Option<SyncSender<Input>>>,
     /// The session leader; portable-pty runs it under `setsid`, so it is also the pgid.
     pid: Option<u32>,
+    /// The secret of this run in its environment (`XSHELL_TERMINAL_KEY`, ADR-0023): proves a
+    /// caller of the agent surface is this run. Memory only.
+    caller_key: String,
     start_time: Option<u64>,
     life: Mutex<Life>,
     life_cv: Condvar,
@@ -1424,6 +1431,34 @@ pub(crate) fn spawn(
     spawn_with(d, id, spec, meta, (cols, rows), created_at_ms, None, |_| {}).map_err(|e| e.message)
 }
 
+/// A new secret for a run: 256 random bits as hex.
+fn new_caller_key() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+/// The agent surface's names of this run in its environment: `XSHELL_TERMINAL_ID`,
+/// `XSHELL_TERMINAL_KEY`, the socket and (when known) the `xshelld` executable. A hook plan
+/// that set one already keeps its value.
+fn caller_env(env: &mut Vec<(String, String)>, d: &Daemon, id: Uuid, run: u64, key: &str) {
+    use xshell_core::agent_status::{
+        EVENT_EXE_ENV, EVENT_SOCKET_ENV, TERMINAL_ID_ENV, TERMINAL_KEY_ENV,
+    };
+    let mut add = |k: &str, v: String| {
+        if !env.iter().any(|(e, _)| e == k) {
+            env.push((k.to_string(), v));
+        }
+    };
+    add(TERMINAL_ID_ENV, format!("{id}.{run}"));
+    add(TERMINAL_KEY_ENV, key.to_string());
+    add(
+        EVENT_SOCKET_ENV,
+        d.cfg.paths.socket.to_string_lossy().into_owned(),
+    );
+    if let Some(exe) = &d.cfg.event_exe {
+        add(EVENT_EXE_ENV, exe.to_string_lossy().into_owned());
+    }
+}
+
 /// [`spawn`], calling `spawned` with the new process's identity as soon as it exists, before
 /// any of its threads start. `first` is a new chat's first message (`term.open` only): it
 /// goes to this launch's argv and nowhere else, so a restore or Relaunch never sends it again.
@@ -1450,6 +1485,10 @@ pub(crate) fn spawn_with(
         run,
     });
     let mut plan = xshell_core::plan_command_first(&d.ctx, &spec, hooks, first)?;
+    // Every Terminal, also a shell and an agent without hooks, can name itself to the agent
+    // surface (ADR-0023).
+    let caller_key = new_caller_key();
+    caller_env(&mut plan.env, d, id, run, &caller_key);
     // Links its programs open go to the Desktop attending it (#129).
     if let Some(script) = &d.browser {
         plan.env
@@ -1600,6 +1639,7 @@ pub(crate) fn spawn_with(
             pending: None,
             replacement: None,
             close_intent: false,
+            rights: TerminalRights::default(),
         }),
         io: Mutex::new(TermIo {
             master: Some(master),
@@ -1613,6 +1653,7 @@ pub(crate) fn spawn_with(
         }),
         input: Mutex::new(Some(tx)),
         pid,
+        caller_key,
         start_time,
         life: Mutex::new(Life::default()),
         life_cv: Condvar::new(),
@@ -3019,6 +3060,9 @@ impl Terminal {
             d.broadcast_about(reg, self.id, &self.spec(), f);
         }
         if closing {
+            // Its rights ended when the close was accepted; a Link given since is dropped
+            // with it (saved below).
+            drop(super::rights::on_closed(reg, self.id));
             reg.terminals.remove(&self.id);
             d.touch_idle(reg);
             d.replies.closed(self.id);
@@ -3191,6 +3235,9 @@ impl Terminal {
             .fetch_add(self.prompt_epoch.load(Ordering::SeqCst), Ordering::SeqCst);
         let line = self.last_line.lock().unwrap().clone();
         *next.last_line.lock().unwrap() = line;
+        // Its rights (ADR-0023): the same Terminal, the same Links, under the lock that lists
+        // the replacement.
+        next.set_rights(self.rights());
         // The replacement resumes the session the agent linked: a `term.update` naming
         // another one is still refused before the new run reports. A report still waiting
         // was the old run's and stays behind.
@@ -3827,7 +3874,41 @@ impl Terminal {
     /// This Terminal's share of the `terminals` list budget.
     pub fn entry_bytes(&self) -> usize {
         let r = self.record.lock().unwrap();
-        entry_bytes(&r.spec, &r.meta)
+        entry_bytes(&r.spec, &r.meta) + super::rights::rights_bytes(&r.rights)
+    }
+
+    /// [`Terminal::entry_bytes`] with `rights` in place of its own.
+    pub fn entry_bytes_with_rights(&self, rights: &TerminalRights) -> usize {
+        let r = self.record.lock().unwrap();
+        entry_bytes(&r.spec, &r.meta) + super::rights::rights_bytes(rights)
+    }
+
+    /// Whether `key` is this run's secret (compared in constant time).
+    pub fn caller_key_is(&self, key: &str) -> bool {
+        let (a, b) = (self.caller_key.as_bytes(), key.as_bytes());
+        a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    }
+
+    /// The session leader's pid, while its process runs.
+    pub fn leader_pid(&self) -> Option<u32> {
+        self.pid.filter(|_| !self.is_exited())
+    }
+
+    /// The Windows Job of this run's processes.
+    #[cfg(windows)]
+    pub fn job(&self) -> Option<&Arc<xshell_core::job::Job>> {
+        self.job.as_ref()
+    }
+
+    /// Its rights (ADR-0023).
+    pub fn rights(&self) -> TerminalRights {
+        self.record.lock().unwrap().rights.clone()
+    }
+
+    /// Replace its rights. Only `super::rights` (under the registry lock), a restore and a
+    /// Relaunch's replacement call it.
+    pub fn set_rights(&self, rights: TerminalRights) {
+        self.record.lock().unwrap().rights = rights;
     }
 
     pub fn info(&self) -> TerminalInfo {
@@ -3839,7 +3920,7 @@ impl Terminal {
             (status, at, c.completion_attention.clone())
         };
         TerminalInfo {
-            rights: None,
+            rights: (!r.rights.is_empty()).then(|| r.rights.clone()),
             completion_attention,
             terminal: self.id,
             spec: r.spec.clone(),
@@ -3913,6 +3994,7 @@ impl Terminal {
                 .or_else(|| self.kept_leader.clone()),
             prompt_id_floor: self.prompt.lock().unwrap().persist_floor(),
             closing: r.close_intent,
+            rights: r.rights.clone(),
         }
     }
 }
@@ -3948,6 +4030,7 @@ fn without_process(d: &Arc<Daemon>, p: PersistedTerminal) -> Arc<Terminal> {
             pending: None,
             replacement: None,
             close_intent: false,
+            rights: p.rights,
         }),
         io: Mutex::new(TermIo {
             master: None,
@@ -3961,6 +4044,7 @@ fn without_process(d: &Arc<Daemon>, p: PersistedTerminal) -> Arc<Terminal> {
         }),
         input: Mutex::new(None),
         pid: None,
+        caller_key: new_caller_key(),
         start_time: None,
         life: Mutex::new(Life {
             exited: Some(UNRESOLVED_EXIT),
@@ -4519,6 +4603,7 @@ mod status_tests {
             let t = unresolved(
                 &d,
                 PersistedTerminal {
+                    rights: Default::default(),
                     terminal: Uuid::new_v4(),
                     spec: spec.clone(),
                     meta: Map::new(),
@@ -4679,6 +4764,7 @@ mod status_tests {
         let t = unresolved(
             &d,
             PersistedTerminal {
+                rights: Default::default(),
                 terminal: Uuid::new_v4(),
                 spec: spec.clone(),
                 meta: Map::new(),
@@ -4773,6 +4859,7 @@ mod status_tests {
             let t = unresolved(
                 &d,
                 PersistedTerminal {
+                    rights: Default::default(),
                     terminal: Uuid::new_v4(),
                     spec: spec.clone(),
                     meta: Map::new(),
@@ -4918,6 +5005,7 @@ mod status_tests {
         let t = unresolved(
             &d,
             PersistedTerminal {
+                rights: Default::default(),
                 terminal: Uuid::new_v4(),
                 spec: LaunchSpec {
                     agent: Some("claude".into()),
@@ -4970,6 +5058,7 @@ mod status_tests {
             }],
         };
         let p = PersistedTerminal {
+            rights: Default::default(),
             terminal: Uuid::new_v4(),
             spec: LaunchSpec {
                 agent: Some("claude".into()),
@@ -5133,6 +5222,7 @@ mod status_tests {
         let dir = tempfile::tempdir().unwrap();
         let d = super::super::role::tests::daemon(dir.path());
         let persisted = || PersistedTerminal {
+            rights: Default::default(),
             terminal: Uuid::new_v4(),
             spec: LaunchSpec {
                 agent: Some("codex".into()),
@@ -5190,6 +5280,7 @@ mod status_tests {
         let d = super::super::role::tests::daemon(dir.path());
         let id = Uuid::new_v4();
         let persisted = || PersistedTerminal {
+            rights: Default::default(),
             terminal: id,
             spec: LaunchSpec {
                 agent: Some("claude".into()),
@@ -5281,6 +5372,7 @@ mod status_tests {
         let t = unresolved(
             &d,
             PersistedTerminal {
+                rights: Default::default(),
                 terminal: Uuid::new_v4(),
                 spec: LaunchSpec::default(),
                 meta: Map::new(),

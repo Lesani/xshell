@@ -49,6 +49,9 @@ mod registry;
 mod relaunch;
 mod relay_conn;
 mod replies;
+mod rights;
+mod rights_caller;
+mod rights_ops;
 /// What the `reply_ready` test hook says while a reply would wait (internal; never an answer).
 #[doc(hidden)]
 pub use terminal::NOT_YET as REPLY_NOT_YET;
@@ -1300,6 +1303,21 @@ impl ServerHandle {
                     conn::Ingress::InProcess,
                     Some(pid),
                 )
+            })?;
+        Ok(client)
+    }
+
+    /// Test hook: an in-process connection that arrives like the SSH bridge
+    /// (`xshelld connect`, a bridged `xshelld` peer).
+    #[doc(hidden)]
+    pub fn connect_bridged_for_test(&self) -> io::Result<transport::Stream> {
+        let (client, server) = transport::pair()?;
+        let id = self.d.next_conn.fetch_add(1, Ordering::SeqCst);
+        let d = self.d.clone();
+        std::thread::Builder::new()
+            .name(format!("conn-{id}-r"))
+            .spawn(move || {
+                conn::handle(d, server, id, Role::Desktop, None, conn::Ingress::Bridged)
             })?;
         Ok(client)
     }

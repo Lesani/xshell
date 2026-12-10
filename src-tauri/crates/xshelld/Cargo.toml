@@ -48,6 +48,8 @@ libc = { workspace = true }
 windows-sys = { version = "0.61", features = [
     # NtQueryInformationFile: the backpressure probe's view of the ConPTY input pipe.
     "Wdk_Storage_FileSystem",
+    # NtQueryInformationProcess: the command line of an `xshelld ctl`/`mcp` peer (ADR-0023).
+    "Wdk_System_Threading",
     # RtlGetVersion: the Windows build Chat View replies need.
     "Wdk_System_SystemServices",
     "Win32_Foundation",

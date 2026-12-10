@@ -512,6 +512,7 @@ mod tests {
         let t = super::super::terminal::unresolved(
             d,
             PersistedTerminal {
+                rights: Default::default(),
                 terminal: id,
                 spec: LaunchSpec {
                     agent: Some("pi".into()),

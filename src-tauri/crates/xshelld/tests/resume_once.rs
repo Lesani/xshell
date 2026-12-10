@@ -544,6 +544,7 @@ fn resume_after_failed_relaunch_starts_new() {
 
 fn persisted(t: Uuid, spec: LaunchSpec, created_at_ms: u64) -> PersistedTerminal {
     PersistedTerminal {
+        rights: Default::default(),
         terminal: t,
         spec,
         meta: serde_json::Map::new(),

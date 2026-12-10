@@ -1,5 +1,5 @@
 use crate::agent_status::{
-    hook_agent, HookAgent, EVENT_EXE_ENV, EVENT_SOCKET_ENV, TERMINAL_ID_ENV,
+    hook_agent, HookAgent, EVENT_EXE_ENV, EVENT_SOCKET_ENV, TERMINAL_ID_ENV, TERMINAL_KEY_ENV,
 };
 use crate::claude::encode_project_name;
 use crate::ctx::HostCtx;
@@ -52,6 +52,7 @@ pub fn clear_inherited_hooks(cmd: &mut CommandBuilder) {
         cmd.env_remove(k);
     }
     cmd.env_remove(TERMINAL_ID_ENV);
+    cmd.env_remove(TERMINAL_KEY_ENV);
     cmd.env_remove(EVENT_SOCKET_ENV);
     cmd.env_remove(EVENT_EXE_ENV);
     cmd.env_remove(crate::open_url::BROWSER_ID_ENV);

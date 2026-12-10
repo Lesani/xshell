@@ -1146,6 +1146,7 @@ pub(crate) mod tests {
         let t = terminal::unresolved(
             d,
             PersistedTerminal {
+                rights: Default::default(),
                 terminal: id,
                 spec,
                 meta: Map::new(),
