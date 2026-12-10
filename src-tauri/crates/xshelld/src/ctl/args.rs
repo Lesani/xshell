@@ -42,6 +42,15 @@ operations:
   answer T --prompt ID --option N      answer a Permission Prompt
   link add [--holder H] --target T [--answer-prompts]
   link remove [--holder H] --target T
+  ring status                          this computer's Ring, as its xshell app sees it
+  ring approve [--expect daemon|computer] -
+                                       approve a device: its eight-word Device Code is
+                                       read from standard input (single use, expires)
+  ring remove KEY [--reason TEXT]      ask a person to remove a device (they approve it
+                                       in the xshell app); prints a removal id
+  ring removal ID [--timeout S]        wait until that removal is done, declined or expired
+  ring update KEY... | ring update --all
+                                       update the Daemons of other computers in the Ring
 
 T is a Terminal's id or a unique prefix of at least 8 hex digits.
 --json prints one JSON object: {\"ok\":true,\"result\":...} or {\"ok\":false,\"error\":{...}}.
@@ -168,6 +177,104 @@ impl Args {
             Some(a) => Err(format!("unexpected argument: {a}")),
         }
     }
+}
+
+/// `ring ...`: the Ring of this computer, carried out by its xshell app (slice 6).
+fn ring(a: &mut Args, stdin: &mut dyn Read) -> Result<AgentOp, String> {
+    use xshell_protocol::ring_admin::{DeviceCodeWords, PairExpect};
+    let sub = a.pos("status, approve, remove, removal or update")?;
+    Ok(match sub.as_str() {
+        "status" => AgentOp::RingStatus,
+        "approve" => {
+            let expect = match a.value("--expect")?.as_deref() {
+                None => None,
+                Some("daemon") => Some(PairExpect::Daemon),
+                Some("computer") => Some(PairExpect::Computer),
+                Some(_) => return Err("--expect takes daemon or computer".into()),
+            };
+            // R6: the words come from standard input only, so they stay out of the
+            // command line (and the process list); the input is never quoted back.
+            match a
+                .pos("- (the Device Code is read from standard input)")?
+                .as_str()
+            {
+                "-" => {}
+                _ => {
+                    a.items
+                        .iter_mut()
+                        .for_each(xshell_protocol::ring_admin::wipe_string);
+                    a.items.clear();
+                    return Err(
+                        "give the Device Code on standard input: xshelld ctl ring approve -".into(),
+                    );
+                }
+            }
+            // Never quote what follows: it may be the words themselves.
+            if !a.items.is_empty() {
+                a.items
+                    .iter_mut()
+                    .for_each(xshell_protocol::ring_admin::wipe_string);
+                a.items.clear();
+                return Err(
+                    "ring approve takes only - (the Device Code is read from standard input)"
+                        .into(),
+                );
+            }
+            let mut buf = Vec::new();
+            stdin
+                .take(4097)
+                .read_to_end(&mut buf)
+                .map_err(|_| "standard input could not be read".to_string())?;
+            if buf.len() > 4096 {
+                xshell_protocol::ring_admin::wipe(&mut buf);
+                return Err("standard input: too long for a Device Code".into());
+            }
+            let words = match String::from_utf8(buf) {
+                Ok(s) => DeviceCodeWords::new(s),
+                Err(e) => {
+                    let mut b = e.into_bytes();
+                    xshell_protocol::ring_admin::wipe(&mut b);
+                    return Err("standard input: not UTF-8 text".into());
+                }
+            };
+            let code = DeviceCodeWords::new(
+                words
+                    .expose()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+            drop(words);
+            if code.is_empty() {
+                return Err("standard input: no Device Code".into());
+            }
+            AgentOp::RingApprove { code, expect }
+        }
+        "remove" => AgentOp::RingRemove {
+            reason: a.value("--reason")?,
+            member: a.pos("the member's key (see ring status)")?,
+        },
+        "removal" => AgentOp::RingRemoval {
+            timeout_s: a.number("--timeout")?,
+            removal: uuid(&a.pos("the removal id")?, "removal")?,
+        },
+        "update" => {
+            let all = a.flag("--all")?;
+            let mut members = Vec::new();
+            while !a.items.is_empty() {
+                members.push(a.pos("a member's key")?);
+            }
+            if all == !members.is_empty() {
+                return Err("ring update takes member keys or --all".into());
+            }
+            AgentOp::RingUpdate { members, all }
+        }
+        other => {
+            return Err(format!(
+                "ring status, approve, remove, removal or update, not {other}"
+            ))
+        }
+    })
 }
 
 fn term(s: String) -> TerminalArg {
@@ -380,6 +487,7 @@ pub fn parse(args: &[OsString], stdin: &mut dyn Read) -> Result<Parsed, String> 
                 other => return Err(format!("link add or link remove, not {other}")),
             }
         }
+        "ring" => ring(&mut a, stdin)?,
         other => return Err(format!("unknown operation: {other}")),
     };
     a.done()?;

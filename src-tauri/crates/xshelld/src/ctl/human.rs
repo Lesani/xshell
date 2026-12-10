@@ -300,6 +300,111 @@ pub fn render(op: &str, v: &Value) -> String {
             Some(n) => format!("named \"{n}\"\n"),
             None => "name cleared\n".into(),
         },
+        "ring-status" => ring_status(v),
+        "ring-approve" => {
+            let names: Vec<String> = v["names"]
+                .as_array()
+                .map(|a| a.iter().map(text).collect())
+                .unwrap_or_default();
+            format!(
+                "approved {} (Ring version {})\n",
+                if names.is_empty() {
+                    "the device".to_string()
+                } else {
+                    names.join(", ")
+                },
+                text(&v["version"])
+            )
+        }
+        "ring-remove" | "ring-removal" => removal(v),
+        "ring-update" => ring_update(v),
         _ => generic(v),
     }
+}
+
+fn ring_status(v: &Value) -> String {
+    let mut o = String::new();
+    if v["inRing"].as_bool() != Some(true) {
+        return "this computer is in no Ring\n".into();
+    }
+    let r = &v["ring"];
+    let _ = writeln!(
+        o,
+        "Ring {} version {}; Relay {} ({})",
+        s(r, "id").map(id8).unwrap_or("?"),
+        text(&r["version"]),
+        s(&r["relay"], "url").unwrap_or("?"),
+        s(&r["relay"], "connection").unwrap_or("?"),
+    );
+    for m in v["members"].as_array().into_iter().flatten() {
+        let _ = write!(
+            o,
+            "  {}  {}  {}  {}",
+            s(m, "key").unwrap_or("?"),
+            s(m, "name").unwrap_or("?"),
+            s(m, "kind").or(s(m, "role")).unwrap_or("?"),
+            s(m, "presence").unwrap_or("?"),
+        );
+        if m["thisComputer"].as_bool() == Some(true) {
+            let _ = write!(o, "  (this computer)");
+        }
+        if let Some(ver) = s(m, "version") {
+            let _ = write!(o, "  {ver}");
+        }
+        if let Some(u) = m.get("update").filter(|u| !u.is_null()) {
+            let _ = write!(o, "  update: {}", s(u, "state").unwrap_or("?"));
+            if let Some(r) = s(u, "reason") {
+                let _ = write!(o, " ({r})");
+            }
+        }
+        let _ = writeln!(o);
+    }
+    o
+}
+
+fn removal(v: &Value) -> String {
+    let id = s(v, "removal").unwrap_or("?");
+    let who = s(&v["member"], "name").unwrap_or("the device");
+    match s(v, "state") {
+        Some("pending") => format!(
+            "removal {id} of {who} waits for a person in the xshell app; \
+             follow it with: xshelld ctl ring removal {id}\n"
+        ),
+        Some("removing") => format!("removal {id} of {who} is being carried out\n"),
+        Some("removed") => format!("{who} removed (Ring version {})\n", text(&v["version"])),
+        Some("declined") => format!("the removal of {who} was declined\n"),
+        Some("expired") => format!("the removal of {who} expired\n"),
+        Some("timeout") => {
+            format!("removal {id} still waits; resume with: xshelld ctl ring removal {id}\n")
+        }
+        Some("failed") => format!(
+            "the removal of {who} failed: {}\n",
+            s(&v["error"], "message").unwrap_or("?")
+        ),
+        _ => generic(v),
+    }
+}
+
+fn ring_update(v: &Value) -> String {
+    let mut o = String::new();
+    for u in v["started"].as_array().into_iter().flatten() {
+        let _ = writeln!(
+            o,
+            "updating {} to {}",
+            s(u, "name").unwrap_or("?"),
+            s(u, "version").unwrap_or("?")
+        );
+    }
+    for u in v["skipped"].as_array().into_iter().flatten() {
+        let _ = writeln!(
+            o,
+            "skipped {}: {}",
+            s(u, "name").unwrap_or("?"),
+            s(u, "reason").unwrap_or("?")
+        );
+    }
+    if o.is_empty() {
+        o.push_str("nothing to update\n");
+    }
+    o
 }
