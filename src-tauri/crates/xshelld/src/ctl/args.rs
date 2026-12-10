@@ -302,7 +302,6 @@ pub fn parse(args: &[OsString], stdin: &mut dyn Read) -> Result<Parsed, String> 
                 first_message,
                 shell: a.flag("--shell")?,
                 skip_permissions: a.flag("--skip-permissions")?.then_some(true),
-                host: None,
             }
         }
         "close" => AgentOp::Close {

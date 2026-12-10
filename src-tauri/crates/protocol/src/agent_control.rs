@@ -281,9 +281,22 @@ pub enum AgentOp {
         shell: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         skip_permissions: Option<bool>,
-        /// The Host to open it on (its Ring sign key; slice 5). Absent: this Host.
+    },
+    /// Open an agent Terminal on another Host, `host` (its Ring sign key; slice 5):
+    /// [`Opened`]. Its own operation, never `open` with a Host: a Daemon that does not know
+    /// it refuses it, where it would read an `open` as one on this Host. Never a shell (a
+    /// Peer never sees shells).
+    #[serde(rename_all = "camelCase")]
+    OpenOn {
+        host: String,
+        agent: String,
+        project: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        params: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        host: Option<String>,
+        first_message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skip_permissions: Option<bool>,
     },
     /// Close a Terminal: [`Closed`].
     Close { terminal: TerminalArg },
@@ -362,6 +375,7 @@ impl AgentOp {
             AgentOp::Terminals => "terminals",
             AgentOp::Projects => "projects",
             AgentOp::Open { .. } => "open",
+            AgentOp::OpenOn { .. } => "open-on",
             AgentOp::Close { .. } => "close",
             AgentOp::Name { .. } => "name",
             AgentOp::Relaunch { .. } => "relaunch",
@@ -968,7 +982,6 @@ mod tests {
                     first_message: Some("hi".into()),
                     shell: false,
                     skip_permissions: None,
-                    host: None,
                 },
                 r#"{"op":"open","args":{"agent":"claude","project":"/p","params":["--model opus"],"firstMessage":"hi"}}"#,
             ),
@@ -980,7 +993,6 @@ mod tests {
                     first_message: None,
                     shell: true,
                     skip_permissions: Some(true),
-                    host: None,
                 },
                 r#"{"op":"open","args":{"agent":"shell","project":"/p","shell":true,"skipPermissions":true}}"#,
             ),
@@ -1206,31 +1218,52 @@ mod tests {
         assert_eq!(ErrorCode::parse("control_paused"), None);
     }
 
-    /// Slice 5: `open` on another Host.
+    /// Slice 5 (review P6): an open on another Host is its own operation, `open-on`. A
+    /// Daemon built before it (modelled by `Baseline`, the `open` it knows) refuses it,
+    /// where it would have read an `open` with a Host as one on itself.
     #[test]
-    fn open_names_a_host() {
-        let op = AgentOp::Open {
+    fn open_on_is_its_own_operation() {
+        #[allow(dead_code)]
+        #[derive(Deserialize, Debug)]
+        #[serde(tag = "op", content = "args", rename_all = "kebab-case")]
+        enum Baseline {
+            #[serde(rename_all = "camelCase")]
+            Open {
+                agent: String,
+                project: String,
+                #[serde(default)]
+                first_message: Option<String>,
+            },
+        }
+        let op = AgentOp::OpenOn {
+            host: "gkey".into(),
             agent: "claude".into(),
             project: "/p".into(),
             params: vec![],
-            first_message: None,
-            shell: false,
+            first_message: Some("hi".into()),
             skip_permissions: None,
-            host: Some("gkey".into()),
         };
-        let j = r#"{"op":"open","args":{"agent":"claude","project":"/p","host":"gkey"}}"#;
+        let j = r#"{"op":"open-on","args":{"host":"gkey","agent":"claude","project":"/p","firstMessage":"hi"}}"#;
         assert_eq!(serde_json::to_string(&op).unwrap(), j);
         assert_eq!(serde_json::from_str::<AgentOp>(j).unwrap(), op);
-        let AgentOp::Open { host, .. } = serde_json::from_str::<AgentOp>(
-            r#"{"op":"open","args":{"agent":"claude","project":"/p"}}"#,
+        assert_eq!(op.name(), "open-on");
+        assert!(serde_json::from_str::<Baseline>(j).is_err());
+        // `open` still means this Host; a Host in it is no field of it.
+        assert!(matches!(
+            serde_json::from_str::<AgentOp>(
+                r#"{"op":"open","args":{"agent":"claude","project":"/p"}}"#
+            )
+            .unwrap(),
+            AgentOp::Open { .. }
+        ));
+        // No shell on another Host: the flag is no field of it.
+        let o: AgentOp = serde_json::from_str(
+            r#"{"op":"open-on","args":{"host":"g","agent":"x","project":"/p","shell":true}}"#,
         )
-        .unwrap() else {
-            panic!()
-        };
-        assert_eq!(host, None);
+        .unwrap();
+        assert!(!serde_json::to_string(&o).unwrap().contains("shell"));
     }
 
-    /// Slice 5: the inbound changes on the target's Host and the E10 grant.
     #[test]
     fn inbound_and_grant_given_changes_wire_shape() {
         for (c, want) in [
