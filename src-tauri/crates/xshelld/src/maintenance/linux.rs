@@ -407,7 +407,14 @@ fn hook_executable(bytes: &[u8]) -> Result<PathBuf> {
     let expected: serde_json::Value =
         serde_json::from_str(&xshell_core::agent_status::claude_settings_json(&path))
             .map_err(err)?;
-    if value != expected {
+    // The shape Daemons wrote before `StopFailure` was added: a home whose Daemon has not
+    // started since the upgrade still holds it.
+    let mut previous = expected.clone();
+    previous["hooks"]
+        .as_object_mut()
+        .ok_or("unrecognized hook settings")?
+        .remove("StopFailure");
+    if value != expected && value != previous {
         return fail("custom or unrecognized hook settings");
     }
     Ok(path)

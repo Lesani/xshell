@@ -301,6 +301,42 @@ fn cross_home_hook_survives_and_custom_settings_block() {
         );
         assert!(f.root.join(&f.old).join("xshelld").exists());
     }
+    // The settings a Daemon wrote before `StopFailure` was added (a home whose Daemon has not
+    // started since the upgrade) are still recognised; the same with one custom hook added
+    // is not.
+    let exe = posix_quote_path(&hooks.exe);
+    let cmd = |s: &str| {
+        format!(r#"[{{"type":"command","command":"{exe} event - {s} --stdin","timeout":5}}]"#)
+    };
+    let previous = format!(
+        r#"{{"hooks":{{"UserPromptSubmit":[{{"hooks":{w}}}],"PostToolUse":[{{"matcher":"*","hooks":{w}}}],"Notification":[{{"matcher":"permission_prompt|elicitation_dialog|elicitation_url_dialog","hooks":{n}}}],"Stop":[{{"hooks":{f}}}],"SessionEnd":[{{"hooks":{e}}}],"SessionStart":[{{"matcher":"resume|clear|fork","hooks":[{{"type":"command","command":"{exe} event --link-only - --stdin","timeout":5}}]}}]}}}}"#,
+        w = cmd("working"),
+        n = cmd("needs-you"),
+        f = cmd("finished"),
+        e = cmd("ended"),
+    );
+    let custom = previous.replacen(
+        r#""Stop":"#,
+        r#""PreCompact":[{"hooks":[{"type":"command","command":"custom-wrapper"}]}],"Stop":"#,
+        1,
+    );
+    for (contents, ok) in [(previous.as_str(), true), (custom.as_str(), false)] {
+        install(&f.root, &f.old, "111111111111");
+        fs::write(&settings, contents).unwrap();
+        let out = f.cli(&[
+            "--reference-home",
+            b.to_str().unwrap(),
+            "--delete",
+            "--confirm-quiescent",
+        ]);
+        if ok {
+            success(&out);
+            assert!(!f.root.join(&f.old).exists());
+        } else {
+            assert_eq!(out.status.code(), Some(1));
+            assert!(f.root.join(&f.old).join("xshelld").exists());
+        }
+    }
     hooks.write_claude_settings().unwrap();
     fs::set_permissions(&settings, fs::Permissions::from_mode(0o000)).unwrap();
     assert_eq!(
@@ -549,4 +585,12 @@ fn maintenance_does_not_inherit_home_or_prepare_server_state() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+}
+
+/// The hook executable as the generated settings quote it, for JSON (no `"` or `\` in test
+/// paths).
+fn posix_quote_path(p: &std::path::Path) -> String {
+    let q = xshell_core::agent_status::posix_quote(&p.to_string_lossy());
+    assert!(!q.contains('"') && !q.contains('\\'), "{q}");
+    q
 }

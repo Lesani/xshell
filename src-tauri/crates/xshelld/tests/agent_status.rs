@@ -424,7 +424,8 @@ fn claude_hook_settings_match_the_verified_shape() {
     let hooks = v["hooks"].as_object().unwrap();
     let mut events: Vec<&str> = hooks.keys().map(String::as_str).collect();
     events.sort();
-    // Claude Code 2.1.295's hook events; `SessionStart` checked against 2.1.337.
+    // Claude Code 2.1.295's hook events; `SessionStart` and `StopFailure` checked against
+    // 2.1.337.
     assert_eq!(
         events,
         [
@@ -433,6 +434,7 @@ fn claude_hook_settings_match_the_verified_shape() {
             "SessionEnd",
             "SessionStart",
             "Stop",
+            "StopFailure",
             "UserPromptSubmit"
         ]
     );
@@ -447,6 +449,37 @@ fn claude_hook_settings_match_the_verified_shape() {
         fs::metadata(&path).unwrap().permissions().mode() & 0o777,
         0o600
     );
+}
+
+/// A turn that ends on an API error fires `StopFailure`, never `Stop`: recorded with Claude
+/// Code 2.1.337 and an invalid login (`Please run /login · API Error: 401 OAuth access token
+/// is invalid.`, the input box back with `Once fixed, resend your message`; the screen is
+/// the `claude-2.1.337-composer-after-auth-error` fixture). The turn is finished, and the
+/// next prompt works again.
+#[test]
+fn claude_turn_ending_on_an_api_error_is_finished() {
+    let mut e = env();
+    let t = e.open("claude", Some(SID));
+    e.claude_hook_in("UserPromptSubmit", SID);
+    e.wait(t, Some(Working));
+    // The hook input as 2.1.337 sent it (paths shortened).
+    let input = serde_json::json!({"session_id": SID, "cwd": e.cwd,
+        "transcript_path": "/ignored", "prompt_id": "16a32105-b350-43f2-ada4-0e11386643c3",
+        "effort": {"level": "medium"}, "hook_event_name": "StopFailure",
+        "error": "authentication_failed",
+        "last_assistant_message": "Please run /login · API Error: 401 OAuth access token is invalid."});
+    let v = e.claude_settings();
+    let cmd = v["hooks"]["StopFailure"][0]["hooks"][0]["command"]
+        .as_str()
+        .expect("a StopFailure hook")
+        .to_string();
+    e.run(&format!(
+        "printf '%s' {} | {cmd}",
+        posix_quote(&input.to_string())
+    ));
+    e.wait(t, Some(Finished));
+    e.claude_hook_in("UserPromptSubmit", SID);
+    e.wait(t, Some(Working));
 }
 
 #[test]

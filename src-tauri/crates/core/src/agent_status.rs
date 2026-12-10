@@ -66,7 +66,7 @@ pub fn hook_agent(spec: &LaunchSpec) -> Option<HookAgent> {
 /// and publish the status when a method returns `true` (changed).
 ///
 /// Hooks drive Claude Code completely (`UserPromptSubmit`/`PostToolUse` working,
-/// `Notification` needs you, `Stop` finished, `SessionEnd` ended). Codex has no hooks
+/// `Notification` needs you, `Stop` or `StopFailure` finished, `SessionEnd` ended). Codex has no hooks
 /// without writing `~/.codex`, so its `notify` reports finished, OSC 9 approval
 /// notifications in its output mean needs you, and input fills in working. Pi uses only
 /// lifecycle reports (initial idle is not a completion). Ended is final.
@@ -346,8 +346,10 @@ fn claude_hook_entry(exe: &Path, args: &[&str]) -> serde_json::Value {
 pub const CLAUDE_SESSION_START_MATCHER: &str = "resume|clear|fork";
 
 /// The Claude Code settings passed with `--settings`: only hooks. The hook events and their
-/// shape are verified against Claude Code 2.1.295; `SessionStart` against 2.1.337. Its
-/// command is [`link_only_command`].
+/// shape are verified against Claude Code 2.1.295; `SessionStart` and `StopFailure` against
+/// 2.1.337 (a turn ending on an API error fires `StopFailure`, not `Stop`). `StopFailure`
+/// needs Claude Code 2.1.78 or later; older versions reject the whole settings file. The
+/// `SessionStart` command is [`link_only_command`].
 pub fn claude_settings_json(exe: &Path) -> String {
     let cmd = |s: AgentStatus| {
         serde_json::json!([claude_hook_entry(
@@ -362,6 +364,9 @@ pub fn claude_settings_json(exe: &Path) -> String {
             "PostToolUse": [{ "matcher": "*", "hooks": cmd(AgentStatus::Working) }],
             "Notification": [{ "matcher": CLAUDE_NEEDS_YOU_MATCHER, "hooks": cmd(AgentStatus::NeedsYou) }],
             "Stop": [{ "hooks": cmd(AgentStatus::Finished) }],
+            // A turn that ends on an API error (a revoked or invalid login, a rate limit,
+            // an overload) fires `StopFailure` instead of `Stop`: the turn ended all the same.
+            "StopFailure": [{ "hooks": cmd(AgentStatus::Finished) }],
             "SessionEnd": [{ "hooks": cmd(AgentStatus::Ended) }],
             "SessionStart": [{ "matcher": CLAUDE_SESSION_START_MATCHER, "hooks": [claude_hook_entry(exe, &["event", "--link-only", "-", "--stdin"])] }],
         }
@@ -1604,6 +1609,7 @@ mod tests {
                 "Notification":[{"matcher":"permission_prompt|elicitation_dialog|elicitation_url_dialog",
                     "hooks":cmd("needs-you")}],
                 "Stop":[{"hooks":cmd("finished")}],
+                "StopFailure":[{"hooks":cmd("finished")}],
                 "SessionEnd":[{"hooks":cmd("ended")}],
                 "SessionStart":[{"matcher":"resume|clear|fork","hooks":[{"type":"command",
                     "command":"'/opt/xshell/xshelld' event --link-only - --stdin","timeout":5}]}],
@@ -1632,6 +1638,7 @@ mod tests {
                 "Notification":[{"matcher":"permission_prompt|elicitation_dialog|elicitation_url_dialog",
                     "hooks":cmd("needs-you")}],
                 "Stop":[{"hooks":cmd("finished")}],
+                "StopFailure":[{"hooks":cmd("finished")}],
                 "SessionEnd":[{"hooks":cmd("ended")}],
                 "SessionStart":[{"matcher":"resume|clear|fork","hooks":[{"type":"command",
                     "command":exe,"args":["event","--link-only","-","--stdin"],"timeout":5}]}],

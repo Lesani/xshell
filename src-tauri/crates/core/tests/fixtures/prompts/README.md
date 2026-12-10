@@ -225,6 +225,17 @@ option it picks. Record it here:
 If a digit only moves the focus, the extractor must send arrows from the focused option and
 then Enter instead (`FoundOption::keys`); nothing else changes.
 
+## A turn that ends on an API error
+
+`claude-2.1.337-composer-after-auth-error` (recorded 2026-12-10 with `record.py`, 100x30, a
+throwaway HOME whose OAuth access token is invalid): the prompt, then `⎿ Please run /login ·
+API Error: 401 OAuth access token is invalid.` under it and the input box back with the
+faint placeholder `Once fixed, resend your message`. Claude Code fired `StopFailure`
+(`error: authentication_failed`) and no `Stop`, so the Daemon registers `StopFailure` as
+finished. Claude Code draws its caret here as the inverse first letter of the placeholder;
+the recogniser reads that `O` as typed input (a reply is held, not typed: a known gap,
+pinned in `composer_text_is_the_input_alone`).
+
 ## Claude Code 2.1.339's notices above the input box
 
 `claude-2.1.339-update-notice-*` (recorded 2026-12-09 with `record.py`, 60x40 and 100x40)

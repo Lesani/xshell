@@ -1,0 +1,12 @@
+{
+  "agent": "claude",
+  "version": "2.1.337",
+  "cols": 100,
+  "rows": 30,
+  "synthetic": false,
+  "source": "recorded 2026-12-10: Claude Code 2.1.337 in a 100x30 PTY started as the Daemon starts it (TERM=xterm-256color, CLAUDE_CODE_NO_FLICKER=1, CLAUDE_CODE_FORCE_SYNC_OUTPUT=1, --model haiku, project and local settings only (--setting-sources project,local)), in a throwaway project under /scratch with a throwaway HOME whose OAuth access token is invalid (no refresh token); `Reply with the word ready` pasted and Enter; cut after the turn ended with `Please run /login · API Error: 401 OAuth access token is invalid.` and the input box came back with the faint placeholder `Once fixed, resend your message` (record.py, see README). Hooks: StopFailure (error authentication_failed) fired, Stop did not",
+  "expect": null,
+  "composer": true,
+  "images": 0,
+  "input": ""
+}
