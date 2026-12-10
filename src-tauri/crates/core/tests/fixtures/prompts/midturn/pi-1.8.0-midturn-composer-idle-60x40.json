@@ -1,0 +1,15 @@
+{
+  "agent": "pi",
+  "version": "1.8.0",
+  "cols": 60,
+  "rows": 40,
+  "synthetic": false,
+  "source": "recorded 2026-12-10 on Linux with record.py: pi 1.8.0 (TERM=xterm-256color, TZ=UTC, --no-session --thinking low, the user's default provider and extensions), in a throwaway project under /tmp; a turn that runs `./busy.sh 20`; mid-turn `steer one` pasted then Enter, `steer two` likewise; cut `end` (t=58.8 s, 124882 bytes) of pi-1.8.0-midturn-P-60x40.chunks.jsonl. Pi has no recogniser (Lesani/xshell#169 A7)",
+  "expect": null,
+  "composer": true,
+  "recognisedBefore169": false,
+  "images": 0,
+  "input": "",
+  "chunks": "pi-1.8.0-midturn-P-60x40.chunks.jsonl",
+  "offset": 124882
+}

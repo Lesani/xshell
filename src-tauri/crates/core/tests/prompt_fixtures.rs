@@ -355,13 +355,17 @@ fn composer_text_is_the_input_alone() {
             assert!(!composer_empty_on(fx.agent, &m), "{}", fx.name);
             continue;
         }
-        // Without the grid's width a phone's narrow screen is never read; else the same.
+        // Without the grid's width a phone's narrow screen is never read, nor a wrapped Codex
+        // status row (a long thread title wraps at 100 columns too: `codex-0.175.0-midturn-*-
+        // 100x30`); else the same, and never another reading.
         let narrow = fx.cols < 80;
         let rows_only =
             composer_text_at(fx.agent, &m.rows(), &m.rows_plain(), m.caret_past_blank());
-        if !narrow {
+        let wrapped = fx.agent == HookAgent::Codex && fx.name.contains("-midturn-");
+        if !narrow && !(wrapped && rows_only.is_none()) {
             assert_eq!(rows_only, got, "{}", fx.name);
         }
+        assert!(rows_only.is_none() || rows_only == got, "{}", fx.name);
         // Empty only with nothing typed and no chip: what a reply may be typed into.
         assert_eq!(
             composer_empty_on(fx.agent, &m),

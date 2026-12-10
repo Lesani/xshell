@@ -1,0 +1,15 @@
+{
+  "agent": "pi",
+  "version": "1.8.0",
+  "cols": 100,
+  "rows": 30,
+  "synthetic": false,
+  "source": "recorded 2026-12-10 on Linux with record.py: pi 1.8.0 (TERM=xterm-256color, TZ=UTC, --no-session --thinking low, the user's default provider and extensions), in a throwaway project under /tmp; a turn that runs `./busy.sh 20`; mid-turn `steer one` pasted then Enter, `steer two` likewise; cut `midturn-taken` (t=48.8 s, 171564 bytes) of pi-1.8.0-midturn-P-100x30.chunks.jsonl",
+  "expect": null,
+  "composer": true,
+  "recognisedBefore169": false,
+  "images": 0,
+  "input": "",
+  "chunks": "pi-1.8.0-midturn-P-100x30.chunks.jsonl",
+  "offset": 171564
+}

@@ -839,7 +839,17 @@ fn menu_region_clear(agent: HookAgent, r: &[&str], top: usize, footer: bool) -> 
     }
     match claude_box_row(text) {
         Some(BoxRow::Short) => lead * 2 >= width,
-        Some(BoxRow::Footed) => footer,
+        // A menu or picker drawn above a long row would be hidden by it: the row above
+        // must be blank or start at the screen's edge (the spinner, the transcript), never
+        // indented like a menu's or picker's rows (2.1.341, Lesani/xshell#169).
+        Some(BoxRow::Footed) => {
+            footer
+                && top >= 2
+                && r[top - 2]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| c != ' ' && c != '\u{a0}')
+        }
         None => false,
     }
 }
@@ -892,11 +902,106 @@ fn claude_box_item(item: &str) -> Option<bool> {
     if is_claude_box_hint(item) {
         return Some(true);
     }
-    if CLAUDE_BOX_HINTS_FOOTED.contains(&item) || is_claude_notice(item) {
+    if CLAUDE_BOX_HINTS_FOOTED.contains(&item)
+        || is_claude_notice(item)
+        || claude_usage_notice(item) == Some(true)
+    {
         return Some(false);
     }
     let cut = item.strip_suffix('…')?;
-    (cut.trim().chars().count() >= 8 && claude_notice_cut(cut)).then_some(false)
+    let usage_cut = claude_usage_notice(cut.trim_end()) == Some(false)
+        && cut.contains(CLAUDE_USAGE_NOTICE.1.trim_end());
+    (cut.trim().chars().count() >= 8 && (claude_notice_cut(cut) || usage_cut)).then_some(false)
+}
+
+/// The fixed parts of Claude Code's weekly-limit notice right above its input box, shown for
+/// about 8 s mid-turn (2.1.341, `claude-2.1.341-midturn-usage-notice-*`, recorded `You've
+/// used 42% of your weekly limit · resets Jan 11, 9am (UTC) · /usage-credits to keep using …`
+/// with synthetic figures; the binary's string `/usage-credits to keep using Claude Code`):
+/// the text before the percentage, the text between it and the reset time, and the tail
+/// after the reset time.
+const CLAUDE_USAGE_NOTICE: (&str, &str, &str) = (
+    "You've used ",
+    "% of your weekly limit · resets ",
+    " · /usage-credits to keep using Claude Code",
+);
+
+/// How far `text` matches Claude Code's weekly-limit notice ([`CLAUDE_USAGE_NOTICE`]), its
+/// only variable parts the percentage (1 to 3 digits) and the reset time (`Jan 11, 9am
+/// (UTC)`: a three-letter month, a day, an hour with optional minutes, `am` or `pm`, the
+/// time zone in brackets): `Some(true)` the whole notice, `Some(false)` a proper start of it
+/// (what is left when the row cuts it with `…`; [`claude_box_item`] also needs the cut to
+/// keep at least `… · resets`, the shortest recorded), `None` anything else.
+fn claude_usage_notice(text: &str) -> Option<bool> {
+    enum M<'a> {
+        Rest(&'a str),
+        End,
+    }
+    fn lit<'a>(s: &'a str, l: &str) -> Option<M<'a>> {
+        match s.strip_prefix(l) {
+            Some(r) => Some(M::Rest(r)),
+            None => l.starts_with(s).then_some(M::End),
+        }
+    }
+    fn class<'a>(s: &'a str, ok: fn(char) -> bool, min: usize, max: usize) -> Option<M<'a>> {
+        let n = s.chars().take_while(|c| ok(*c)).take(max + 1).count();
+        if n > max {
+            return None;
+        }
+        let rest = &s[s.char_indices().nth(n).map_or(s.len(), |(i, _)| i)..];
+        if rest.is_empty() {
+            return Some(M::End);
+        }
+        (n >= min).then_some(M::Rest(rest))
+    }
+    fn alt<'a>(s: &'a str, ls: &[&str]) -> Option<M<'a>> {
+        if let Some(r) = ls.iter().find_map(|l| s.strip_prefix(l)) {
+            return Some(M::Rest(r));
+        }
+        ls.iter().any(|l| l.starts_with(s)).then_some(M::End)
+    }
+    let (head, mid, tail) = CLAUDE_USAGE_NOTICE;
+    let digit = |c: char| c.is_ascii_digit();
+    // One part of the notice: what follows it, or `End` (the text ends inside it).
+    type Step<'s> = &'s dyn Fn(&str) -> Option<M>;
+    let steps: &[Step] = &[
+        &|s| lit(s, head),
+        &|s| class(s, digit, 1, 3),
+        &|s| lit(s, mid),
+        &|s| class(s, |c| c.is_ascii_alphabetic(), 3, 3),
+        &|s| lit(s, " "),
+        &|s| class(s, digit, 1, 2),
+        &|s| lit(s, ", "),
+        &|s| class(s, digit, 1, 2),
+        &|s| match s.strip_prefix(':') {
+            Some(r) => match class(r, digit, 2, 2)? {
+                M::Rest(r) => Some(M::Rest(r)),
+                M::End => Some(M::End),
+            },
+            None if s.is_empty() => Some(M::End),
+            None => Some(M::Rest(s)),
+        },
+        &|s| alt(s, &["am", "pm"]),
+        &|s| lit(s, " ("),
+        &|s| {
+            class(
+                s,
+                |c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '+' | '-'),
+                1,
+                40,
+            )
+        },
+        &|s| lit(s, ")"),
+        &|s| lit(s, tail),
+    ];
+    let mut rest = text;
+    for step in steps {
+        match step(rest)? {
+            M::Rest(r) => rest = r,
+            M::End => return Some(false),
+        }
+    }
+    rest.is_empty().then_some(true)
 }
 
 /// Claude Code 2.1.337's hints right above its input box that may be longer than half a
@@ -906,6 +1011,9 @@ fn claude_box_item(item: &str) -> Option<bool> {
 const CLAUDE_BOX_HINTS_FOOTED: &[&str] = &[
     "esc again to clear",
     "no image over SSH · copy the file over, paste its path",
+    // 2.1.341, right-aligned, after ctrl+b moved a running command to the background
+    // (`claude-2.1.341-midturn-bg-*`).
+    "command moved to the background",
 ];
 
 /// Claude Code's native auto-updater's notice once it installed a newer version in the
@@ -1070,11 +1178,21 @@ fn is_claude_footer_cut(row: &str, end: usize, cols: usize) -> bool {
     if cols == 0 || end > cols || end + 2 < cols {
         return false;
     }
+    // Cut right after a separator (2.1.341: `⏵⏵ bypass permissions on · esc to interrupt ·…`,
+    // `claude-2.1.341-midturn-footer-cut-50x40`): what is before it is a whole footer.
+    if let Some(head) = cut.strip_suffix(" ·") {
+        return is_composer_footer(HookAgent::Claude, head);
+    }
     let (head, last) = match cut.rsplit_once(" · ") {
         Some((h, l)) => (Some(h), l),
         None => (None, cut),
     };
     let last = clean(last).to_lowercase();
+    // Cut right after a whole part (2.1.341: `… · 1 monitor · esc to interrupt…`).
+    if CLAUDE_FOOTER_WHOLE.contains(&last.as_str()) && !CLAUDE_DIALOG_HINTS.contains(&last.as_str())
+    {
+        return head.is_none_or(|h| is_composer_footer(HookAgent::Claude, h));
+    }
     let starts = |list: &[&str]| {
         list.iter()
             .filter(|w| w.starts_with(&last) && **w != last)
@@ -1132,7 +1250,22 @@ fn is_claude_footer_segment(seg: &str) -> bool {
     if CLAUDE_FOOTER_WHOLE.contains(&seg) {
         return true;
     }
-    claude_footer_mode(seg)
+    claude_footer_mode(seg) || claude_footer_count(seg)
+}
+
+/// 2.1.341's count of background work in its footer (`1 shell`, `1 monitor`, both as
+/// `1 shell, 1 monitor`, recorded in `claude-2.1.341-midturn-bg-*`; the binary's `shells`,
+/// `monitors` for more): each a number of at most 3 digits, then the noun.
+fn claude_footer_count(seg: &str) -> bool {
+    seg.split(", ").all(|part| {
+        let Some((n, noun)) = part.split_once(' ') else {
+            return false;
+        };
+        !n.is_empty()
+            && n.len() <= 3
+            && n.bytes().all(|b| b.is_ascii_digit())
+            && ["shell", "shells", "monitor", "monitors"].contains(&noun)
+    })
 }
 
 /// Claude Code's footer parts that are whole strings (`is_claude_footer_segment`).
@@ -1146,6 +1279,10 @@ const CLAUDE_FOOTER_WHOLE: &[&str] = &[
     "esc to interrupt",
     "← for agents",
     "paste again to expand",
+    // 2.1.341 while background shells or subagents run (`claude-2.1.341-midturn-bg-*`,
+    // `-subagent-*`, `-tasks-footer-*`).
+    "↓ to manage",
+    "/tasks to see subagents",
 ];
 
 /// The rest of [`is_claude_footer_segment`]: the permission mode, the context left.
@@ -1247,6 +1384,18 @@ fn is_codex_footer_segment(seg: &str) -> bool {
     })
 }
 
+/// Codex 0.175's hint row on a phone's narrow screen, where it shortens `⚠ 1 warning · f2
+/// to view` to `⚠ 1 · f2` at the row's end (`codex-0.175.0-midturn-hint-cut-50x40`:
+/// `← for agents · esc to interrupt        ⚠ 1 · f2`): the row without that tail, when the
+/// tail follows a gap of at least two spaces after other text. The rest must still be made
+/// of Codex's own parts ([`is_composer_footer`]).
+fn codex_warning_cut(row: &str) -> Option<&str> {
+    let (head, n) = row.trim_end().strip_suffix(" · f2")?.rsplit_once("⚠ ")?;
+    let ok = !n.is_empty() && n.len() <= 4 && n.bytes().all(|b| b.is_ascii_digit());
+    let rest = head.strip_suffix("  ")?.trim_end();
+    (ok && !rest.trim().is_empty()).then_some(rest)
+}
+
 /// How many rows Codex's status row takes from `r[at]` (`None`: it does not start there).
 /// One, or up to [`CODEX_STATUS_ROWS_MAX`] when Codex wrapped its thread title at a word on
 /// a phone's narrow screen, as recorded (`codex-0.174.0-composer-working-60x40`:
@@ -1319,10 +1468,13 @@ const CODEX_STATUS_ROWS_MAX: usize = 3;
 
 /// Codex's status row under its framed composer (0.174), as recorded:
 /// `<model> <effort> · <directory>`, then optionally ` · <thread title>`. The model is one
-/// word with a digit (`GPT-6-Luna`), the effort one of Codex's reasoning efforts, the
-/// directory absolute or home-relative.
+/// word with a digit (`GPT-6-Luna`), the effort one of Codex's reasoning efforts (0.175
+/// shows `default` when none is configured: `codex-0.175.0-midturn-*`), the directory
+/// absolute or home-relative.
 fn is_codex_status_row(row: &str) -> bool {
-    const EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh"];
+    const EFFORTS: &[&str] = &[
+        "none", "minimal", "low", "medium", "high", "xhigh", "default",
+    ];
     let parts: Vec<&str> = row.trim().split(" · ").collect();
     let Some((model, effort)) = parts[0].split_once(' ') else {
         return false;
@@ -1400,6 +1552,10 @@ fn is_status_line(row: &str) -> bool {
 /// below the input (a dialog's hints, a question, a list, a command's output, a custom
 /// status line) means the screen is not just the composer.
 fn is_composer_footer(agent: HookAgent, row: &str) -> bool {
+    let row = match agent {
+        HookAgent::Codex => codex_warning_cut(row).unwrap_or(row),
+        _ => row,
+    };
     let segs = footer_segments(row);
     !segs.is_empty()
         && segs.iter().all(|s| match agent {
@@ -1685,6 +1841,8 @@ fn claude_composer(r: &[&str], g: Grid) -> Option<Vec<String>> {
 fn claude_span(r: &[&str], g: Grid) -> Option<Span> {
     let caret = g.caret;
     let agent = HookAgent::Claude;
+    // Its subagent panel below the footer is read past; the footer must then be its own.
+    let r = &r[..r.len() - claude_agent_panel(r, g)];
     // The bottom edge, past the footer: Claude Code's own row lowest (its hints and mode),
     // and above it only more of them or the user's status line (2.1.337 draws it between
     // the input box and its own row).
@@ -1760,6 +1918,76 @@ fn claude_span(r: &[&str], g: Grid) -> Option<Span> {
         return None;
     }
     Some(span)
+}
+
+/// How many rows Claude Code's subagent panel takes at the screen's end (0: none), in the
+/// shape 2.1.341 draws it while a subagent runs (`claude-2.1.341-midturn-subagent-*`): its
+/// own footer row, one blank row, `  ● main`, then one or more rows `  ◯ <agent>  <task>
+/// <time> · ↓ <n> tokens` ([`is_claude_agent_row`]). Anything else below the footer is not
+/// read past.
+fn claude_agent_panel(r: &[&str], g: Grid) -> usize {
+    let agents = r
+        .iter()
+        .rev()
+        .take_while(|row| is_claude_agent_row(row))
+        .count();
+    let main = r.len().saturating_sub(agents + 1);
+    if agents == 0 || main < 2 || r[main] != "  ● main" || !r[main - 1].is_empty() {
+        return 0;
+    }
+    let footer = r[main - 2];
+    let end = g.ends.get(main - 2).copied().unwrap_or(usize::MAX);
+    if is_composer_footer(HookAgent::Claude, footer) || is_claude_footer_cut(footer, end, g.cols) {
+        agents + 1
+    } else {
+        0
+    }
+}
+
+/// One subagent's row in Claude Code's panel ([`claude_agent_panel`]): `  ◯ general-purpose
+/// Run busy.sh and report   11s · ↓ 24.4k tokens` (the task cut with `…` when narrow): the
+/// agent's name, two spaces, its task, its run time (`11s`, `2m 5s`, `1h 3m`), and its
+/// tokens.
+fn is_claude_agent_row(row: &str) -> bool {
+    let Some(body) = row.strip_prefix("  ◯ ") else {
+        return false;
+    };
+    let Some((left, n)) = body
+        .strip_suffix(" tokens")
+        .and_then(|b| b.rsplit_once(" · ↓ "))
+    else {
+        return false;
+    };
+    let num = n.strip_suffix(['k', 'm']).unwrap_or(n);
+    let num_ok = !num.is_empty()
+        && num.len() <= 8
+        && num.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && num.bytes().next().is_some_and(|b| b.is_ascii_digit());
+    let unit = |w: &str, units: &[char]| {
+        w.strip_suffix(units)
+            .is_some_and(|d| !d.is_empty() && d.len() <= 3 && d.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let left = left.trim_end();
+    let Some((mut left, time)) = left.rsplit_once(' ') else {
+        return false;
+    };
+    if !unit(time, &['s', 'm']) {
+        return false;
+    }
+    if let Some((l, w)) = left.trim_end().rsplit_once(' ') {
+        if unit(w, &['m', 'h']) {
+            left = l;
+        }
+    }
+    let Some((name, task)) = left.split_once("  ") else {
+        return false;
+    };
+    num_ok
+        && !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
+        && !task.trim().is_empty()
 }
 
 fn codex_composer(r: &[&str], g: Grid) -> Option<Vec<String>> {
@@ -2389,17 +2617,18 @@ $ ";
             format!("\n{r}\n❯\u{a0}hello\n{r}\n{status}\n  ⏵⏵ auto mode on (shift+tab to cycle)"),
             format!("{effort}\n{r}\n❯\u{a0}hello\n{r}\n  ? for shortcuts"),
             format!("{nano}\n{r}\n❯\u{a0}a\n  b\n{r}\n  ? for shortcuts"),
-            // Recorded on Windows (#40): a paste's hint in a session over SSH, one Esc.
-            format!("{}no image over SSH · copy the file over, paste its path\n{r}\n❯\u{a0}hi\n{r}\n  ⏸ manual mode on", " ".repeat(4)),
-            format!("{}esc again to clear\n{r}\n❯\u{a0}hi\n{r}\n  ⏸ manual mode on", " ".repeat(40)),
+            // Recorded on Windows (#40): a paste's hint in a session over SSH, one Esc. A long
+            // hint or notice needs a row above it to tell (a blank one here).
+            format!("\n{}no image over SSH · copy the file over, paste its path\n{r}\n❯\u{a0}hi\n{r}\n  ⏸ manual mode on", " ".repeat(4)),
+            format!("\n{}esc again to clear\n{r}\n❯\u{a0}hi\n{r}\n  ⏸ manual mode on", " ".repeat(40)),
             // Claude Code 2.1.339's notices (`claude-2.1.339-update-notice-*`), alone, with
             // the effort hint or the login notice, cut at a narrow width; empty or a draft.
-            format!("{}✔ Update installed · /restart to apply\n{r}\n❯\u{a0}\n{r}\n  ⏸ manual mode on · ? for shortcuts", " ".repeat(22)),
-            format!("{}✔ Update installed · /restart to apply\n{r}\n❯\u{a0}Create file\n{r}\n  ⏸ manual mode on · ? for shortcuts", " ".repeat(22)),
-            format!(" ◐ medium · /effort · ✔ Update installed · /restart to apply\n{r}\n❯\u{a0}x\n{r}\n  ? for shortcuts"),
-            format!("  Your login expires in… · ✔ Update installed · /restart …\n{r}\n❯\u{a0}x\n{r}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)"),
-            format!("{}Your login expires in 3 days · run /login to renew\n{r}\n❯\u{a0}x\n{r}\n  ? for shortcuts", " ".repeat(9)),
-            format!("{}✔ Update installed · /re…\n{r}\n❯\u{a0}x\n{r}\n  ? for shortcuts", " ".repeat(35)),
+            format!("\n{}✔ Update installed · /restart to apply\n{r}\n❯\u{a0}\n{r}\n  ⏸ manual mode on · ? for shortcuts", " ".repeat(22)),
+            format!("\n{}✔ Update installed · /restart to apply\n{r}\n❯\u{a0}Create file\n{r}\n  ⏸ manual mode on · ? for shortcuts", " ".repeat(22)),
+            format!("\n ◐ medium · /effort · ✔ Update installed · /restart to apply\n{r}\n❯\u{a0}x\n{r}\n  ? for shortcuts"),
+            format!("\n  Your login expires in… · ✔ Update installed · /restart …\n{r}\n❯\u{a0}x\n{r}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)"),
+            format!("\n{}Your login expires in 3 days · run /login to renew\n{r}\n❯\u{a0}x\n{r}\n  ? for shortcuts", " ".repeat(9)),
+            format!("\n{}✔ Update installed · /re…\n{r}\n❯\u{a0}x\n{r}\n  ? for shortcuts", " ".repeat(35)),
             // No menu drawn: a path, a command with its arguments, a mention inside.
             format!("\n{r}\n❯\u{a0}/tmp/readme\n{r}\n  ? for shortcuts"),
             format!("\n{r}\n❯\u{a0}/re view diff\n{r}\n  ? for shortcuts"),
@@ -2459,6 +2688,8 @@ $ ";
             // Claude Code's footer is no evidence the menu region is clear.
             format!("{}no image over SSH · copy the file over, paste its path\n{r}\n❯\u{a0}x\n{r}", " ".repeat(4)),
             format!("{}esc again to clear\n{r}\n❯\u{a0}x\n{r}", " ".repeat(40)),
+            // A long hint or notice on the screen's top row: no row above it to tell.
+            format!("{}esc again to clear\n{r}\n❯\u{a0}hi\n{r}\n  ⏸ manual mode on", " ".repeat(40)),
             // The update notice: never without Claude Code's own footer, never left-aligned
             // or short of the edge, never another text or a cut that is not its start.
             format!("{}✔ Update installed · /restart to apply\n{r}\n❯\u{a0}x\n{r}", " ".repeat(22)),
@@ -2830,5 +3061,76 @@ $ ";
         assert_eq!(m.rows(), ["0123456789", "abc", ""]);
         m.resize(0, 0);
         assert_eq!(m.size(), (1, 1));
+    }
+
+    /// Claude Code 2.1.341's mid-turn rows (Lesani/xshell#169), read whole only: its
+    /// weekly-limit notice by its fixed parts (the percentage and reset time the only
+    /// variable parts, cut with `…` no earlier than `resets`), `command moved to the
+    /// background`, the footer's counts, `↓ to manage` and `/tasks to see subagents`, its
+    /// subagent panel below the footer. Never without its own footer, never with a menu or
+    /// picker open.
+    #[test]
+    fn claude_midturn_rows_are_read_whole_only() {
+        let on = |cols: u16, text: &str| composer_on(HookAgent::Claude, &drawn(cols, text));
+        let (r60, r50, r100) = (rule(60), rule(50), rule(100));
+        let foot = "  ⏵⏵ bypass permissions on · esc to interrupt";
+        let spin = "✢ Nucleating… (7s · ↓ 416 tokens)";
+        let n60 = "  You've used 42% of your weekly limit · resets Jan 11, 9…";
+        let n50 = "  You've used 42% of your weekly limit · resets…";
+        let n100 = "  You've used 42% of your weekly limit · resets Jan 11, 9am (UTC) · /usage-credits to keep using …";
+        let panel = "\n\n  ● main\n  ◯ general-purpose  Run busy.sh for… 10s · ↓ 24.4k tokens";
+        let ok = [
+            (60, format!("{spin}\n{n60}\n{r60}\n❯\n{r60}\n{foot}")),
+            (50, format!("{spin}\n{n50}\n{r50}\n❯\n{r50}\n{foot}")),
+            (100, format!("{spin}\n{n100}\n{r100}\n❯\n{r100}\n{foot}")),
+            (60, format!("\n  You've used 7% of your weekly limit · resets Feb 3, 10:30…\n{r60}\n❯\n{r60}\n{foot}")),
+            (60, format!("{spin}\n{}command moved to the background\n{r60}\n❯\n{r60}\n  ⏵⏵ bypass permissions on · 1 shell, 1 monitor · ↓ to ma…", " ".repeat(27))),
+            (50, format!("\n{r50}\n❯\n{r50}\n  ⏵⏵ bypass permissions on · esc to interrupt ·…")),
+            (60, format!("\n{r60}\n❯\n{r60}\n  ⏵⏵ bypass permissions on · 1 monitor · esc to interrupt…")),
+            (100, format!("\n{r100}\n❯\n{r100}\n  ⏵⏵ bypass permissions on (shift+tab to cycle) · /tasks to see subagents")),
+            (60, format!("\n{r60}\n❯\n{r60}\n  ⏵⏵ bypass permissions on (shift+tab to cycle) · ↓ to ma…{panel}")),
+            (60, format!("\n{r60}\n❯\n{r60}\n  ⏵⏵ bypass permissions on{panel}\n  ◯ Explore  Find files  2m 5s · ↓ 900 tokens")),
+        ];
+        for (cols, s) in &ok {
+            assert!(on(*cols, s), "{s}");
+        }
+        let no = [
+            // The notice without Claude Code's footer, or not its own text.
+            (60, format!("{spin}\n{n60}\n{r60}\n❯\n{r60}")),
+            (60, format!("{spin}\n  You've used lots of your weekly limit · resets Jan 11, …\n{r60}\n❯\n{r60}\n{foot}")),
+            (60, format!("{spin}\n  You've used 42% of your weekly limit · resets tomorrow…\n{r60}\n❯\n{r60}\n{foot}")),
+            (60, format!("{spin}\n                  You've used 42% of your weekly…\n{r60}\n❯\n{r60}\n{foot}")),
+            (60, format!("{spin}\n  You've used 42% of your daily limit · resets Jan 11, 9…\n{r60}\n❯\n{r60}\n{foot}")),
+            (100, format!("{spin}\n  You've used 42% of your weekly limit · resets Jan 11, 9am (UTC) · /usage-credits to keep using it\n{r100}\n❯\n{r100}\n{foot}")),
+            // A menu or picker open above the notice, or in its place.
+            (60, format!("  ❯ /access                 View the verification programs\n    /add-dir                Add a working directory\n{n60}\n{r60}\n❯\u{a0}/\n{r60}\n{foot}")),
+            (60, format!("    + README.md\n    + busy.sh\n{n60}\n{r60}\n❯\u{a0}@\n{r60}\n{foot}")),
+            (60, format!("    + README.md\n    + busy.sh\n{r60}\n❯\u{a0}@\n{r60}\n  ⏵⏵ bypass permissions on · 1 shell, 1 monitor")),
+            // Counts and parts that are not the recorded ones.
+            (60, format!("\n{r60}\n❯\n{r60}\n  ⏵⏵ bypass permissions on · 1 task")),
+            (60, format!("\n{r60}\n❯\n{r60}\n  ⏵⏵ bypass permissions on · many shells")),
+            (50, format!("\n{r50}\n❯\n{r50}\n  ⏵⏵ bypass permissions on · 1 monitor · esc to…")),
+            (60, format!("\n{r60}\n❯\n{r60}\n  ⏵⏵ bypass permissions on · esc to cancel…")),
+            (60, format!("\n{r60}\n❯\n{r60}\n  ⏵⏵ bypass permissions on · esc to interrupt ·…")),
+            // Anything else below the footer than the panel in its recorded shape.
+            (60, format!("\n{r60}\n❯\n{r60}\n{foot}\n\n  ● main")),
+            (60, format!("\n{r60}\n❯\n{r60}\n{foot}\n  ● main\n  ◯ general-purpose  Run  10s · ↓ 24.4k tokens")),
+            (60, format!("\n{r60}\n❯\n{r60}\n{foot}\n\n  ● main\n  ◯ general-purpose  Run  10s · ↓ 24.4k tokens\n  1. Yes")),
+            (60, format!("\n{r60}\n❯\n{r60}\n{foot}\n\n  ● main\n  ❯ 1. general-purpose  Run  10s · ↓ 24.4k tokens")),
+            (60, format!("\n{r60}\n❯\n{r60}\n  Esc to cancel\n\n  ● main\n  ◯ general-purpose  Run  10s · ↓ 24.4k tokens")),
+            (60, format!("\n{r60}\n❯\n{r60}\n{foot}\n\n  ● main\n  ◯ general-purpose  Run it now · ↓ 24.4k tokens")),
+        ];
+        for (cols, s) in &no {
+            assert!(!on(*cols, s), "{s}");
+        }
+        assert_eq!(claude_usage_notice("You've used 42% of your weekly limit · resets Jan 11, 9am (UTC) · /usage-credits to keep using Claude Code"), Some(true));
+        assert_eq!(
+            claude_usage_notice("You've used 42% of your weekly limit · resets Jan 11, 9"),
+            Some(false)
+        );
+        assert_eq!(
+            claude_usage_notice("You've used 4200% of your weekly limit"),
+            None
+        );
     }
 }

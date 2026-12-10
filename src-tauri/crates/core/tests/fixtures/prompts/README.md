@@ -245,3 +245,85 @@ joins the items of that row with ` · ` (the effort hint `◐ medium · /effort`
 notice `Your login expires in 1 day · run /login to renew`, the update notice) and cuts
 items with `…` when the row is narrow (`-effort-cut-60x40`, `-login-cut-60x40`). The
 recogniser accepts such a row only with Claude Code's own footer below the box.
+
+## Mid-turn screens (`*-midturn-*`, Lesani/xshell#169)
+
+Real recordings of a running turn (recorded 2026-12-10 on Linux with `record.py`, Claude
+Code 2.1.341, codex-cli 0.175.0, pi 1.8.0; 100x30, 60x40 and 50x40, Pi 100x30 and 60x40;
+`TZ=UTC`, so no local time zone shows; the account's usage figures, its reset dates and
+Pi's quota line were replaced with synthetic values of the same byte length, `42%` and
+`Jan 11, 9am`, so offsets and reads are unchanged). Claude Code and Codex fixtures are
+here with the others (`Fixture::all` reads them); Pi's, and every recording's read log,
+are in `midturn/`. Each turn makes a todo list and runs `./busy.sh 20` per step (a sleep
+loop that prints one dot a second); mid-turn `steer one` and then `steer two` are pasted
+(bracketed) and sent with Enter, Codex also gets `steer three` with Tab, then `/` is typed
+and erased, then (Claude Code) ctrl+b. Other sessions: a subagent (Claude Code), a
+streamed answer, a Permission Prompt mid-turn (Claude Code `--permission-mode default`;
+Codex `-s read-only -a on-request`, since 0.175 takes only `on-request` or `never`), and
+the negative sessions `N` and `M` (Claude Code with `DISABLE_AUTOUPDATER=1`, Codex with
+`check_for_update_on_startup=false`): a menu or picker opened while the rows #169 reads
+show (the slash menu, the `@` file picker, the model picker; Claude Code with its
+background shell footer or its subagent panel, Codex with a Tab-queued message), at all
+three sizes. Each `<agent>-<version>-midturn-<what>-<size>` is its recording's first bytes
+up to one cut; each recording's read log is
+`midturn/<agent>-<version>-midturn-<session>-<size>.chunks.jsonl` (`{t, b64}` per read,
+`{t, in}`, `{t, cut, offset}`), named in the sidecar with the fixture's `offset`.
+Sidecars carry the usual fields (`composer` says what the recogniser must read) plus
+`recognisedBefore169`: whether it read the composer before the #169 fixes. xshelld's
+`tests/submit.rs` types replies into them mid-turn (`mid_turn_real_screens_type_at_once`
+and the tests after it), the screens written in 16 KiB pieces as the Daemon reads them.
+
+What Enter does mid-turn, and how each agent draws its queue:
+
+- **Claude Code**: Enter queues. The message shows in the transcript as `❯ steer one` with
+  `⎿  Queued · ctrl+x ctrl+s to send now` under it, and the input box goes back to empty
+  with the faint placeholder `Press up to edit queued messages` (`-queued-early`, `-queued`,
+  `-queued-two`: both messages, one `Queued` line). Claude Code hands the queued messages to
+  the model when the running tool call ends (`-taken`: "Got both steer messages"). The
+  composer reads empty throughout, so the reply guard has its evidence.
+- **Codex**: Enter steers: the message goes into the running turn at once, the input box is
+  empty right after (`-queued-early`), and no queue rows show. While a draft is typed the
+  hint row says `tab to queue message`; Tab queues instead: `↳ steer three` and
+  `shift+← edit last queued message` above a blank row over the box (`-queued-tab`).
+- **Pi**: Enter steers too: `Steering: steer one` (one row per message) and
+  `↳ Alt+Up to edit all queued messages` above its box, whose top rule carries the spinner
+  (`── ⠏ Working ──…`); the messages go to the model at its next step. Pi has no recogniser
+  yet (`composer: true`, `recognisedBefore169: false` everywhere).
+
+What kept a composer from being read mid-turn (`recognisedBefore169: false`), and what the
+recogniser now reads, each in its recorded shape only:
+
+- Claude Code: its weekly-limit notice left-aligned right above the box (`-usage-notice`:
+  `You've used 42% of your weekly limit · resets Jan 11, 9am (UTC) · /usage-credits to
+  keep using …`, shown for about 8 s mid-turn), read by its fixed parts with the percentage
+  and the reset time the only variable parts, cut no earlier than `resets`, only with
+  Claude Code's own footer below and a blank or unindented row above (a menu above it is
+  never hidden by it); after ctrl+b the right-aligned `command moved to the background`
+  above the box and the footer parts `1 shell`, `1 monitor` (also `1 shell, 1 monitor`),
+  `↓ to manage` (`-bg`, `-bg-footer`, `-bg-monitor`, `-bg-counts`); a subagent: the footer
+  part `↓ to manage` and its panel below the footer, read only as recorded (one blank row,
+  `● main`, then `◯ <agent>  <task>  <time> · ↓ <n> tokens` rows: `-subagent`,
+  `-subagent-after`), then `/tasks to see subagents` (`-tasks-footer`); the footer cut
+  right after a separator (`esc to interrupt ·…`, `-footer-cut-50x40`) or right after a
+  whole part (`esc to interrupt…`, `-bg-monitor-60x40`).
+- Codex 0.175.0: its status row reads the effort `default` (`GPT-6-Luna default ·
+  /tmp/slice2/proj · …`), which the recogniser did not list: no Codex 0.175 screen read as
+  the composer, idle or busy. At 50 columns the hint row also cuts the warning to
+  `⚠ 1 · f2` (`-hint-cut-50x40`), read only at the row's end after a gap.
+
+Refused on purpose: at 50 columns `⏵⏵ bypass permissions on · 1 monitor · esc to…`
+(`-bg-ambiguous-cut-50x40`, `composer: false`): `esc to` may start a dialog's
+`esc to cancel`, so a reply waits until the row changes.
+
+Codex 0.175's `notify` and the Agent Status: Codex runs a side thread a few seconds into a
+turn to make the task title, and its `notify` reports that thread's end as
+`agent-turn-complete` (`"last-assistant-message": "{\"title\":…}"`, a `thread-id` that
+is not the session's). The Daemon used to read it as Finished while the turn still ran
+(`• Working … · 1 background terminal`), and the idle rule then returned queued replies
+`not-ready`. The hook client now drops a turn end whose thread has no rollout in
+`~/.codex/sessions` while that directory exists (the session's rollout exists from its
+start); whatever it cannot tell is reported as before.
+
+Still to record (slice 9): the same screens on Windows (ConPTY) for Claude Code, Codex, Pi,
+Cursor, opencode and Antigravity, and the mid-turn screens of Cursor, opencode and
+Antigravity on Linux.
