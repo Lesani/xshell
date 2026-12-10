@@ -1006,6 +1006,7 @@ pub(crate) mod tests {
             triggers: xshell_protocol::msg::PushTriggers {
                 needs_you: true,
                 finished: true,
+                asks_access: false,
             },
         };
         for m in [&reg, &ClientMsg::PushUnregister] {

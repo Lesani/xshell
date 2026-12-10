@@ -120,6 +120,7 @@ impl Phone {
                 triggers: PushTriggers {
                     needs_you,
                     finished,
+                    asks_access: false,
                 },
             },
         )
@@ -559,6 +560,7 @@ fn push_register_mobile_only_and_validated() {
         triggers: PushTriggers {
             needs_you: true,
             finished: true,
+            asks_access: false,
         },
     };
     let sk = p.phone.seal_key().to_b64();
@@ -579,6 +581,7 @@ fn push_register_mobile_only_and_validated() {
         triggers: PushTriggers {
             needs_you: true,
             finished: true,
+            asks_access: false,
         },
     };
     let d = p.s.daemon;

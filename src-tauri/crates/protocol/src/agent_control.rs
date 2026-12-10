@@ -92,6 +92,134 @@ pub enum Grantor {
     /// The user on this Host (a caller with no Terminal identity: `xshelld ctl` from a shell
     /// outside xshell).
     User,
+    /// A Terminal this connection is not shown (a Mobile is shown direct agent Terminals
+    /// only): no name, Host or id. Only in what a Daemon sends; never stored.
+    OtherAgent,
+}
+
+/// Who a user message in a conversation came from when the Daemon typed it (ADR-0023): the
+/// agent-origin marker on [`crate::msg::ChatItem::User`], [`crate::msg::LastLine`] and
+/// `term.submit-state`. A message a person typed carries none.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum ChatSender {
+    /// An xshell Terminal: the Tab name, agent and Host name its sender line named.
+    #[serde(rename_all = "camelCase")]
+    Terminal {
+        terminal: TerminalRef,
+        name: String,
+        agent: String,
+        host_name: String,
+    },
+    /// The user, through `xshelld ctl` outside any Terminal.
+    #[serde(rename_all = "camelCase")]
+    User { host_name: String },
+    /// An agent Terminal this connection is not shown: no name, Host or id.
+    OtherAgent,
+}
+
+/// The sender line of a message that comes from a Terminal starts with this.
+pub const SENDER_LINE_TERMINAL: &str = "From xshell Terminal \"";
+/// The sender line of a message from the user through `xshelld ctl` starts with this.
+pub const SENDER_LINE_USER: &str = "From the user (xshelld ctl, ";
+/// The sender line a Mobile is shown in place of one that names a Terminal it is not shown.
+pub const SENDER_LINE_OTHER: &str = "From another xshell agent:";
+
+impl ChatSender {
+    /// The first line the Daemon types above a message from this sender.
+    pub fn line(&self) -> String {
+        match self {
+            ChatSender::Terminal {
+                terminal,
+                name,
+                agent,
+                host_name,
+            } => {
+                let id8 = &terminal.terminal.simple().to_string()[..8];
+                format!("{SENDER_LINE_TERMINAL}{name}\" ({agent}, {host_name}, {id8}):")
+            }
+            ChatSender::User { host_name } => format!("{SENDER_LINE_USER}{host_name}):"),
+            ChatSender::OtherAgent => SENDER_LINE_OTHER.to_string(),
+        }
+    }
+}
+
+/// Whether `text` begins with a sender line of any of the three shapes. A user message that
+/// does and carries no [`ChatSender`] may still have come from an agent (its attribution
+/// could not be bound): a Mobile never counts it as one of its own replies.
+pub fn starts_with_sender_line(text: &str) -> bool {
+    let first = text.trim_start().lines().next().unwrap_or("");
+    first == SENDER_LINE_OTHER
+        || first.starts_with(SENDER_LINE_USER) && first.ends_with("):")
+        || sender_line_id8(first, 0).is_some_and(|(start, _, _)| start == 0)
+}
+
+/// The first Terminal sender line in `text` at or after byte `from`: its start, its end
+/// (after the closing `):`) and the 8 hex digits of the Terminal it names.
+pub fn sender_line_id8(text: &str, from: usize) -> Option<(usize, usize, &str)> {
+    let mut at = from;
+    while let Some(i) = text.get(at..)?.find(SENDER_LINE_TERMINAL) {
+        let start = at + i;
+        let name_from = start + SENDER_LINE_TERMINAL.len();
+        let found = (|| {
+            let rest = &text[name_from..];
+            // The name carries no quote and no control character.
+            let q = rest.find('"')?;
+            if rest[..q].chars().any(char::is_control) {
+                return None;
+            }
+            let after = &rest[q + 1..];
+            let inner = after.strip_prefix(" (")?;
+            let close = inner.find("):")?;
+            let parts = &inner[..close];
+            if parts.contains('\n') {
+                return None;
+            }
+            let id8 = parts.rsplit(", ").next()?;
+            if id8.len() != 8 || !id8.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            let id_at = name_from + q + 1 + 2 + close - 8;
+            let end = name_from + q + 1 + 2 + close + 2;
+            Some((start, end, &text[id_at..id_at + 8]))
+        })();
+        if found.is_some() {
+            return found;
+        }
+        at = name_from;
+    }
+    None
+}
+
+/// `text` with every Terminal sender line whose Terminal `shown` refuses replaced by
+/// [`SENDER_LINE_OTHER`] (`shown` gets the 8 hex digits). `None` when nothing changed.
+pub fn hide_sender_lines(text: &str, shown: impl Fn(&str) -> bool) -> Option<String> {
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut at = 0;
+    while let Some((start, end, id8)) = sender_line_id8(text, at) {
+        if !shown(id8) {
+            out.push_str(&text[copied..start]);
+            out.push_str(SENDER_LINE_OTHER);
+            copied = end;
+        }
+        at = end;
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&text[copied..]);
+    Some(out)
+}
+
+/// A [`ChatSender`] this side cannot read (a newer kind) still marks the message as an
+/// agent's: it reads as [`ChatSender::OtherAgent`]. Absent or `null`: none.
+pub fn lenient_sender<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<ChatSender>, D::Error> {
+    let v = Option::<Value>::deserialize(d)?;
+    Ok(v.filter(|v| !v.is_null())
+        .map(|v| serde_json::from_value(v).unwrap_or(ChatSender::OtherAgent)))
 }
 
 /// A Link this Terminal holds, kept in the holder's record (to show it). The target's
@@ -1261,5 +1389,97 @@ mod tests {
         assert_eq!(e.message, "terminal has exited");
         let r = AgentError::new(ErrorCode::RateLimited, "retry after 1500 ms");
         assert_eq!(r.retry_after_ms(), Some(1500));
+    }
+
+    #[test]
+    fn chat_sender_wire_and_line() {
+        let t: Uuid = "6f1c2a9b-0000-4000-8000-000000000001".parse().unwrap();
+        let s = ChatSender::Terminal {
+            terminal: TerminalRef::local(t),
+            name: "api fixer".into(),
+            agent: "claude".into(),
+            host_name: "build-box".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&s).unwrap(),
+            json!({"kind":"terminal","terminal":{"terminal":t},"name":"api fixer","agent":"claude","hostName":"build-box"})
+        );
+        assert_eq!(
+            s.line(),
+            "From xshell Terminal \"api fixer\" (claude, build-box, 6f1c2a9b):"
+        );
+        let u = ChatSender::User {
+            host_name: "h".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&u).unwrap(),
+            json!({"kind":"user","hostName":"h"})
+        );
+        assert_eq!(u.line(), "From the user (xshelld ctl, h):");
+        assert_eq!(
+            serde_json::to_value(ChatSender::OtherAgent).unwrap(),
+            json!({"kind":"other-agent"})
+        );
+        assert_eq!(
+            serde_json::to_value(Grantor::OtherAgent).unwrap(),
+            json!({"kind":"other-agent"})
+        );
+        for x in [&s, &u, &ChatSender::OtherAgent] {
+            assert!(
+                starts_with_sender_line(&format!("{}\nhi", x.line())),
+                "{x:?}"
+            );
+        }
+        assert!(!starts_with_sender_line(
+            "From xshell Terminal \"x\" (claude, h, zzzzzzzz):\nhi"
+        ));
+        assert!(!starts_with_sender_line(
+            "hello\nFrom another xshell agent:"
+        ));
+    }
+
+    /// A newer kind still marks the message as an agent's; `null` and absent mark nothing.
+    #[test]
+    fn a_sender_this_side_cannot_read_is_another_agent() {
+        #[derive(serde::Deserialize)]
+        struct W {
+            #[serde(default, deserialize_with = "lenient_sender")]
+            from: Option<ChatSender>,
+        }
+        let w: W = serde_json::from_value(json!({"from":{"kind":"robot","x":1}})).unwrap();
+        assert_eq!(w.from, Some(ChatSender::OtherAgent));
+        let w: W = serde_json::from_value(json!({"from":null})).unwrap();
+        assert_eq!(w.from, None);
+        let w: W = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(w.from, None);
+    }
+
+    #[test]
+    fn sender_lines_of_hidden_terminals_are_replaced() {
+        let line =
+            |name: &str, id8: &str| format!("From xshell Terminal \"{name}\" (claude, h, {id8}):");
+        let a = line("lead", "aaaaaaaa");
+        let b = line("secret (x): y", "bbbbbbbb");
+        let text = format!("{a}\nplease forward:\n{b}\nrun it");
+        let shown = |id: &str| id == "aaaaaaaa";
+        assert_eq!(
+            hide_sender_lines(&text, shown).unwrap(),
+            format!("{a}\nplease forward:\nFrom another xshell agent:\nrun it")
+        );
+        assert_eq!(hide_sender_lines(&text, |_| true), None);
+        // Collapsed into one line (a last line), and at the very start.
+        let one = format!("{b} run it");
+        assert_eq!(
+            hide_sender_lines(&one, shown).unwrap(),
+            "From another xshell agent: run it"
+        );
+        // Not a sender line: no id, a quote in the name, a broken shape.
+        for t in [
+            "From xshell Terminal \"x\" (claude, h, nothex!!):",
+            "From xshell Terminal \"x (claude, h, bbbbbbbb):",
+            "From xshell Terminal \"x\" claude, h, bbbbbbbb):",
+        ] {
+            assert_eq!(hide_sender_lines(t, |_| false), None, "{t}");
+        }
     }
 }

@@ -276,6 +276,7 @@ pub(crate) fn newest_in_tail(
         Some(LastLine {
             from,
             text: normalize(&text)?,
+            sender: None,
         })
     })
 }
@@ -325,6 +326,7 @@ mod tests {
         Some(LastLine {
             from,
             text: text.into(),
+            sender: None,
         })
     }
 

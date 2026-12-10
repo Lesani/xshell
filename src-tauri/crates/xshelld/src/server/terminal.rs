@@ -5628,6 +5628,7 @@ mod status_tests {
                 last_line: Some(LastLine {
                     from: Speaker::Agent,
                     text,
+                    sender: None,
                 }),
                 permission_prompt: Some(PermissionPrompt {
                     id: u64::MAX,

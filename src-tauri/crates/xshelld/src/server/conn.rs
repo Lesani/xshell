@@ -83,6 +83,10 @@ pub(super) fn offered(cfg: &super::Config, c: &str) -> bool {
         "term.submit-files" => !cfg.submit || !cfg.submit_files,
         // A Mobile rename is a custom-name update: never without the base capability.
         "term.custom-title.mobile" => !offered(cfg, xshell_protocol::cap::TERM_CUSTOM_TITLE),
+        // A Mobile's rights change is a rights change: never without the base capability.
+        xshell_protocol::cap::TERM_RIGHTS_MOBILE => {
+            !offered(cfg, xshell_protocol::cap::AGENT_CONTROL)
+        }
         _ => false,
     };
     !off && !cfg.hide_capabilities.iter().any(|h| h == c)

@@ -67,6 +67,9 @@ const OVERHEAD: usize = 32 + 48 + 16;
 pub enum PushStatus {
     NeedsYou,
     Finished,
+    /// A Terminal asks for a right (ADR-0023). Sent only to a registration whose app said it
+    /// reads it (`PushTriggers::asks_access`, capability `push.asks-access`).
+    AsksAccess,
 }
 
 /// The agent of the Terminal a push is about.

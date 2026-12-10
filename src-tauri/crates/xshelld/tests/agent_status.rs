@@ -858,6 +858,7 @@ fn line(from: Speaker, text: &str) -> Option<LastLine> {
     Some(LastLine {
         from,
         text: text.into(),
+        sender: None,
     })
 }
 

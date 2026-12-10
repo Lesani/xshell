@@ -1814,6 +1814,8 @@ impl Host for DaemonHost {
             terminal,
             reply,
             state: state.clone(),
+            from: None,
+            left_in_input: false,
         }) else {
             return;
         };

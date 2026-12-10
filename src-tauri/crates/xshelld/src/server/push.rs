@@ -1672,6 +1672,7 @@ mod tests {
             triggers: PushTriggers {
                 needs_you: true,
                 finished: true,
+                asks_access: false,
             },
             registered_at: 1,
             dormant: None,
@@ -1758,6 +1759,7 @@ mod tests {
         let tr = PushTriggers {
             needs_you: true,
             finished: true,
+            asks_access: false,
         };
         // No head adopted yet: refused, nothing stored.
         assert!(p.register(Some(&m), "xpb1.k.AAAA", &sk, tr).is_err());
@@ -1804,6 +1806,7 @@ mod tests {
         let t = PushTriggers {
             needs_you: true,
             finished: false,
+            asks_access: false,
         };
         assert!(wants(&t, AgentStatus::NeedsYou));
         assert!(!wants(&t, AgentStatus::Finished));

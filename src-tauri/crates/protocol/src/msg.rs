@@ -1013,11 +1013,20 @@ fn is_false(b: &bool) -> bool {
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum ChatItem {
-    /// What the user typed (a slash command as `/name args`; an image as `[image]`).
+    /// What the user typed (a slash command as `/name args`; an image as `[image]`). `from`:
+    /// the Daemon typed it for an agent or `xshelld ctl` (ADR-0023); `text` still begins with
+    /// the sender line it typed (for a Mobile, one naming a Terminal it is not shown reads
+    /// [`crate::agent_control::SENDER_LINE_OTHER`]). Absent for what a person typed.
     User {
         text: String,
         #[serde(default, skip_serializing_if = "is_false")]
         truncated: bool,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::lenient_sender"
+        )]
+        from: Option<crate::agent_control::ChatSender>,
     },
     /// The agent's reply text (Markdown as the agent wrote it).
     Agent {
@@ -1152,12 +1161,18 @@ impl PastSession {
     }
 }
 
-/// Which Agent Status changes wake a Mobile. Both are required.
+/// Which Agent Status changes wake a Mobile. `needsYou` and `finished` are required.
+/// `asksAccess` (capability `push.asks-access`): a Terminal asks for a right (ADR-0023).
+/// Taken only from a connection whose hello lists [`crate::cap::PUSH_ASKS_ACCESS`]; absent,
+/// and from any other connection, it is off, so an app that cannot read the status
+/// `asks-access` is never sent it.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct PushTriggers {
     pub needs_you: bool,
     pub finished: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub asks_access: bool,
 }
 
 /// The refusal of a conditional `ring.join` whose expected membership no longer holds.
@@ -1220,11 +1235,39 @@ pub enum Speaker {
 }
 
 /// The newest user or agent text message of an agent Terminal's session: one line,
-/// whitespace collapsed, at most [`LAST_LINE_MAX_CHARS`] characters.
+/// whitespace collapsed, at most [`LAST_LINE_MAX_CHARS`] characters. `sender`: a user
+/// message the Daemon typed (ADR-0023), as on [`ChatItem::User`].
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub struct LastLine {
     pub from: Speaker,
     pub text: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_last_line_sender"
+    )]
+    pub sender: Option<LastLineSender>,
+}
+
+/// Who typed a [`LastLine`]'s message, and how many characters of `text` its sender line
+/// takes with the space after it (`skip`; `0` when the text does not begin with it).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct LastLineSender {
+    #[serde(flatten)]
+    pub from: crate::agent_control::ChatSender,
+    pub skip: u32,
+}
+
+fn lenient_last_line_sender<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<LastLineSender>, D::Error> {
+    let v = Option::<Value>::deserialize(d)?;
+    Ok(v.filter(|v| !v.is_null()).map(|v| {
+        serde_json::from_value(v.clone()).unwrap_or(LastLineSender {
+            from: crate::agent_control::ChatSender::OtherAgent,
+            skip: v.get("skip").and_then(Value::as_u64).unwrap_or(0) as u32,
+        })
+    }))
 }
 
 /// The most characters (Unicode scalar values) a [`LastLine`]'s text carries.
@@ -1469,12 +1512,24 @@ pub enum ServerMsg {
     /// `{"t":"term.submit-state","terminal":…,"reply":…,"state":"sent"}`). Sent on every
     /// change after the `term.submit` was answered, only to Mobile connections that see the
     /// Terminal (whoever sent the reply); a Desktop asks with `term.submit-status`.
+    ///
+    /// For a message the Daemon typed for an agent (ADR-0023): `from` names its sender (as
+    /// [`ChatItem::User`]'s, projected for the Mobile), and `leftInInput` is `true` with
+    /// `unconfirmed`: its text waits in the agent's input box.
     #[serde(rename = "term.submit-state")]
     TermSubmitState {
         terminal: Uuid,
         reply: Uuid,
         #[serde(flatten)]
         state: ReplyState,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::lenient_sender"
+        )]
+        from: Option<crate::agent_control::ChatSender>,
+        #[serde(default, skip_serializing_if = "is_false", rename = "leftInInput")]
+        left_in_input: bool,
     },
 }
 
@@ -2323,6 +2378,7 @@ mod tests {
             triggers: PushTriggers {
                 needs_you: true,
                 finished: false,
+                asks_access: false,
             },
         };
         let b = body(encode_msg(&reg, Some(7)).unwrap());
@@ -2736,6 +2792,7 @@ mod tests {
             last_line: Some(LastLine {
                 from: Speaker::Agent,
                 text: "Refactor done.".into(),
+                sender: None,
             }),
             terminal: id,
             ..info_with(Some(AgentStatus::Finished))
@@ -2810,7 +2867,8 @@ mod tests {
             list[4].last_line,
             Some(LastLine {
                 from: Speaker::User,
-                text: "hi".into()
+                text: "hi".into(),
+                sender: None,
             })
         );
     }
@@ -2869,6 +2927,7 @@ mod tests {
                 item: ChatItem::User {
                     text: "fix it".into(),
                     truncated: false,
+                    from: None,
                 },
             },
             ChatEntry {
@@ -4021,6 +4080,8 @@ mod reply_queue_tests {
             state: ReplyState::Returned {
                 reason: ReturnReason::NeedsYou,
             },
+            from: None,
+            left_in_input: false,
         };
         let b = body(encode_msg(&m, None).unwrap());
         assert_eq!(
@@ -4043,7 +4104,9 @@ mod reply_queue_tests {
                 reply: t,
                 state: ReplyState::Returned {
                     reason: ReturnReason::Other
-                }
+                },
+                from: None,
+                left_in_input: false,
             }
         );
         let list: Vec<ReplyStatusEntry> = serde_json::from_value(json!([
@@ -4223,5 +4286,91 @@ mod agent_control_tests {
             TerminalRef::local(Uuid::from_u128(2))
         );
         assert!(TerminalRights::default().is_empty());
+    }
+
+    /// The agent-origin marker (ADR-0023, xshell-mobile#4): additive and optional on every
+    /// frame it is on; a frame without it reads as before.
+    #[test]
+    fn agent_origin_marker_wire() {
+        use crate::agent_control::ChatSender;
+        let t = Uuid::parse_str("00000000-0000-0000-0000-000000000007").unwrap();
+        let m = ServerMsg::TermSubmitState {
+            terminal: t,
+            reply: t,
+            state: ReplyState::Unconfirmed,
+            from: Some(ChatSender::OtherAgent),
+            left_in_input: true,
+        };
+        let b = serde_json::to_vec(&m).unwrap();
+        assert_eq!(
+            std::str::from_utf8(&b).unwrap(),
+            r#"{"t":"term.submit-state","terminal":"00000000-0000-0000-0000-000000000007","reply":"00000000-0000-0000-0000-000000000007","state":"unconfirmed","from":{"kind":"other-agent"},"leftInInput":true}"#
+        );
+        assert_eq!(decode_server(&b).unwrap(), m);
+        let plain = json!({"t":"term.submit-state","terminal":t,"reply":t,"state":"sent"});
+        let ServerMsg::TermSubmitState {
+            from,
+            left_in_input,
+            ..
+        } = decode_server(plain.to_string().as_bytes()).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!((from, left_in_input), (None, false));
+
+        let line = LastLine {
+            from: Speaker::User,
+            text: "From another xshell agent: run".into(),
+            sender: Some(LastLineSender {
+                from: ChatSender::OtherAgent,
+                skip: 27,
+            }),
+        };
+        let v = serde_json::to_value(&line).unwrap();
+        assert_eq!(
+            v,
+            json!({"from":"user","text":"From another xshell agent: run","sender":{"kind":"other-agent","skip":27}})
+        );
+        assert_eq!(serde_json::from_value::<LastLine>(v).unwrap(), line);
+        let newer: LastLine = serde_json::from_value(
+            json!({"from":"user","text":"x","sender":{"kind":"robot","skip":3}}),
+        )
+        .unwrap();
+        assert_eq!(
+            newer.sender,
+            Some(LastLineSender {
+                from: ChatSender::OtherAgent,
+                skip: 3
+            })
+        );
+
+        let e: ChatEntry = serde_json::from_value(json!({
+            "id":"1:5","kind":"user","text":"From the user (xshelld ctl, h):\nhi",
+            "from":{"kind":"user","hostName":"h"}
+        }))
+        .unwrap();
+        assert_eq!(
+            e.item,
+            ChatItem::User {
+                text: "From the user (xshelld ctl, h):\nhi".into(),
+                truncated: false,
+                from: Some(ChatSender::User {
+                    host_name: "h".into()
+                }),
+            }
+        );
+
+        let old: PushTriggers =
+            serde_json::from_value(json!({"needsYou":true,"finished":false})).unwrap();
+        assert!(!old.asks_access);
+        let all = PushTriggers {
+            needs_you: false,
+            finished: false,
+            asks_access: true,
+        };
+        assert_eq!(
+            serde_json::to_value(all).unwrap(),
+            json!({"needsYou":false,"finished":false,"asksAccess":true})
+        );
     }
 }
