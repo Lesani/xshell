@@ -56,8 +56,8 @@
 use super::drops::Reservation;
 use super::reply_gate::Readiness;
 use super::terminal::{
-    Attempt, Basis, Look, SubmitDone, SubmitOutcome, Terminal, Typing, WatchHold, CHANGED, FROZEN,
-    NOT_YET,
+    Attempt, Basis, Look, SubmitDone, SubmitOutcome, Terminal, Typing, WaitReason, WatchHold,
+    CHANGED, FROZEN, NOT_YET,
 };
 use super::{registry::Daemon, TestPoint};
 use std::collections::{HashMap, VecDeque};
@@ -400,6 +400,132 @@ impl Consumed {
     }
 }
 
+/// Why the head reply of a queue is not started at a look (Lesani/xshell#169 diagnostics:
+/// logged when it changes, never per look; nothing decides on it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// The Terminal's readiness is later ([`WaitReason`]).
+    Screen(WaitReason),
+    /// Input is queued that the input thread has not written yet.
+    InputQueued,
+    /// Output was read that the screen model has not taken yet.
+    OutputUnfed,
+    /// What the reply depends on (the reply key), or the input, changed less than
+    /// `reply_settle` ago.
+    NotSettled,
+    /// The guard ([`Consumed`]) has no evidence the agent took the last reply typed.
+    GuardPending,
+    /// The Daemon is frozen or the Terminal is being relaunched.
+    Paused,
+}
+
+impl std::fmt::Display for Why {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Why::Screen(w) => write!(f, "screen: {}", w.name()),
+            Why::InputQueued => f.write_str("input-queued"),
+            Why::OutputUnfed => f.write_str("output-unfed"),
+            Why::NotSettled => f.write_str("reply-key-churn"),
+            Why::GuardPending => f.write_str("guard-pending"),
+            Why::Paused => f.write_str("paused"),
+        }
+    }
+}
+
+/// The Agent Status as the log names it.
+fn status_name(working: Option<bool>) -> &'static str {
+    match working {
+        Some(true) => "working",
+        Some(false) => "not working",
+        None => "unknown",
+    }
+}
+
+/// What the worker last logged of a queue's head: the reply, its reason, the reply revision
+/// at its first look and the reason changes so far.
+#[derive(Debug, Clone)]
+struct Waiting {
+    reply: Uuid,
+    why: Option<Why>,
+    rev: u64,
+    changes: u32,
+}
+
+impl Waiting {
+    /// Record the head `reply`'s reason at a look (`None`: none, it is started now): the
+    /// log line when the reason changed (a new head counts as a change).
+    fn note(
+        slot: &mut Option<Waiting>,
+        terminal: Uuid,
+        reply: Uuid,
+        why: Option<Why>,
+        look: &Look,
+    ) -> Option<String> {
+        let fresh = slot.as_ref().is_none_or(|w| w.reply != reply);
+        if fresh {
+            *slot = Some(Waiting {
+                reply,
+                why: None,
+                rev: look.rev,
+                changes: 0,
+            });
+        }
+        let w = slot.as_mut().expect("set");
+        if w.why == why && !fresh {
+            return None;
+        }
+        w.why = why;
+        let why = why?;
+        w.changes += 1;
+        Some(format!(
+            "terminal {terminal}: reply {reply} waits: {why} (agent {})",
+            status_name(look.working)
+        ))
+    }
+
+    /// The log line of the head's claim (the delivery starts now), and the record cleared.
+    fn claimed(
+        slot: &mut Option<Waiting>,
+        terminal: Uuid,
+        reply: Uuid,
+        attempt: u64,
+        queued_for: Duration,
+        look: &Look,
+    ) -> String {
+        let w = slot.take().filter(|w| w.reply == reply);
+        let (moved, changes) = w.map_or((0, 0), |w| (look.rev.saturating_sub(w.rev), w.changes));
+        format!(
+            "terminal {terminal}: reply {reply} attempt {attempt} claimed after {} ms queued (agent {}; {changes} wait reasons, reply revision moved {moved} times)",
+            queued_for.as_millis(),
+            status_name(look.working)
+        )
+    }
+}
+
+/// Log lines made under the queue lock, written once it is released: declared before the
+/// lock's guard, dropped after it.
+#[derive(Default)]
+struct Lines(Vec<String>);
+
+impl Drop for Lines {
+    fn drop(&mut self) {
+        for l in self.0.drain(..) {
+            crate::log!("INFO", "{l}");
+        }
+    }
+}
+
+/// The log line of a reply's final state (`None` for a state that is not final).
+fn final_line(terminal: Uuid, reply: Uuid, state: &ReplyState) -> Option<String> {
+    let what = match state {
+        ReplyState::Sent => "sent".to_string(),
+        ReplyState::Unconfirmed => "unconfirmed".to_string(),
+        ReplyState::Returned { reason } => format!("returned ({reason:?})"),
+        _ => return None,
+    };
+    Some(format!("terminal {terminal}: reply {reply} {what}"))
+}
+
 struct Item {
     reply: Uuid,
     payload: Payload,
@@ -432,6 +558,8 @@ struct TermQueue {
     mobile: bool,
     /// Closed: the queue goes once its typing reply settles.
     closed: bool,
+    /// Why its head waits, as last logged.
+    why: Option<Waiting>,
     /// Admitted replies whose answer is not out yet, and their events meanwhile.
     unannounced: HashMap<Uuid, Vec<ReplyState>>,
 }
@@ -1004,6 +1132,9 @@ impl Inner {
         loop {
             let (due, events, stop) = self.next();
             for (terminal, reply, state, mobile) in &events {
+                if let Some(l) = final_line(*terminal, *reply, state) {
+                    crate::log!("INFO", "{l}");
+                }
                 host.emit(*terminal, *reply, state, *mobile);
             }
             if stop || host.gone() {
@@ -1043,6 +1174,9 @@ impl Inner {
     fn send(&self, events: Vec<Event>) {
         if let Some(h) = self.host() {
             for (terminal, reply, state, mobile) in &events {
+                if let Some(l) = final_line(*terminal, *reply, state) {
+                    crate::log!("INFO", "{l}");
+                }
                 h.emit(*terminal, *reply, state, *mobile);
             }
         }
@@ -1151,6 +1285,8 @@ impl Inner {
         let frozen = host.frozen();
         let now = Instant::now();
         let mut drop = Vec::new();
+        // Written after the queue lock is released (dropped after `st`).
+        let mut lines = Lines::default();
         let mut st = lock(&self.state);
         let Some(q) = st.terms.get_mut(&terminal) else {
             return;
@@ -1216,6 +1352,31 @@ impl Inner {
             // From here on the same as a fresh guard: an empty composer, settled.
             if let Some(c) = q.consumed.as_mut() {
                 c.give_up();
+            }
+        }
+        // The head's reason, logged when it changes (#169 diagnostics).
+        let head = q.items.front().filter(|i| !i.typing).map(|i| i.reply);
+        let why = if frozen || look.relaunching {
+            Some(Why::Paused)
+        } else {
+            match look.readiness {
+                Readiness::Never(_) => unreachable!("returned above"),
+                Readiness::Later(_) => Some(Why::Screen(look.wait.unwrap_or(WaitReason::Gate))),
+                Readiness::Now if look.quiet_since.is_none() => Some(if look.input_queued {
+                    Why::InputQueued
+                } else if look.output_unfed {
+                    Why::OutputUnfed
+                } else {
+                    Why::NotSettled
+                }),
+                Readiness::Now if !settled => Some(Why::NotSettled),
+                Readiness::Now if !taken => Some(Why::GuardPending),
+                Readiness::Now => None,
+            }
+        };
+        if let Some(reply) = head {
+            if let Some(l) = Waiting::note(&mut q.why, terminal, reply, why, &look) {
+                lines.0.push(l);
             }
         }
         if frozen || look.relaunching {
@@ -1286,8 +1447,10 @@ impl Inner {
         let (reply, attempt) = (head.reply, head.attempt);
         let typing = head.payload.typing.clone();
         let handled = head.payload.handled;
+        let queued_for = now
+            .saturating_duration_since(head.expires.checked_sub(self.bounds.wait).unwrap_or(now));
         // The first write needs this run, screen and input still (`Terminal::write_if_ready`).
-        let at = Arc::new(Attempt::new(
+        let at = Arc::new(Attempt::of(
             Basis {
                 run: look.run,
                 rev: look.rev,
@@ -1295,9 +1458,16 @@ impl Inner {
                 epoch: head.epoch,
             },
             head.payload.expect.clone(),
+            reply,
+            attempt,
+        ));
+        lines.0.push(Waiting::claimed(
+            &mut q.why, terminal, reply, attempt, queued_for, &look,
         ));
         st.event(terminal, reply, ReplyState::Typing);
         std::mem::drop(st);
+        // The claim is logged before the delivery's own lines.
+        std::mem::drop(lines);
         // Until the input thread owns its completion, a panic here settles it.
         let mut claim = Claim {
             inner: self.clone(),
@@ -1341,6 +1511,13 @@ impl Inner {
         outcome: SubmitOutcome,
         unclaim: bool,
     ) {
+        // A delivery that wrote nothing (its final states are logged where they are sent).
+        if let SubmitOutcome::NotTyped(e) = &outcome {
+            crate::log!(
+                "INFO",
+                "terminal {terminal}: reply {reply} attempt {attempt} wrote nothing: {e}"
+            );
+        }
         // Classified before the queue lock: the gate may read the Terminal.
         let no_vt = match &outcome {
             SubmitOutcome::NotTyped(e) if e == SUBMIT_NO_VT_INPUT => self
@@ -1650,6 +1827,9 @@ mod tests {
             pause: 0,
             working: Some(false),
             relaunching: false,
+            wait: None,
+            input_queued: false,
+            output_unfed: false,
         }
     }
 
@@ -2687,5 +2867,91 @@ mod tests {
         }
         assert_eq!(r.known(T, id(1)), Some(ReplyState::Queued));
         until("idle", || r.known(T, id(1)).is_some_and(|s| s.is_final()));
+    }
+
+    /// #169 diagnostics: one line per change of the head's reason, none per look; a new
+    /// head is a change; the claim line counts the reasons and the revisions moved.
+    #[test]
+    fn a_wait_reason_is_logged_once_per_change() {
+        let mut slot = None;
+        let mut l = look(Readiness::Later(None));
+        l.working = Some(true);
+        let why = Some(Why::Screen(WaitReason::NoComposer));
+        let line = Waiting::note(&mut slot, T, id(1), why, &l).expect("first reason");
+        assert!(
+            line.ends_with("waits: screen: no-composer (agent working)"),
+            "{line}"
+        );
+        assert_eq!(Waiting::note(&mut slot, T, id(1), why, &l), None);
+        l.rev = 5;
+        let line = Waiting::note(&mut slot, T, id(1), Some(Why::NotSettled), &l).unwrap();
+        assert!(
+            line.ends_with("waits: reply-key-churn (agent working)"),
+            "{line}"
+        );
+        // No reason (ready) is no line; the same reason again after it is one.
+        assert_eq!(Waiting::note(&mut slot, T, id(1), None, &l), None);
+        assert!(Waiting::note(&mut slot, T, id(1), Some(Why::NotSettled), &l).is_some());
+        l.rev = 9;
+        let line = Waiting::claimed(&mut slot, T, id(1), 1, Duration::from_millis(1234), &l);
+        assert!(
+            line.ends_with(
+                "attempt 1 claimed after 1234 ms queued (agent working; 3 wait reasons, reply revision moved 9 times)"
+            ),
+            "{line}"
+        );
+        assert!(slot.is_none(), "cleared at the claim");
+        // A new head starts over, with the same reason too.
+        assert!(Waiting::note(&mut slot, T, id(1), why, &l).is_some());
+        assert!(Waiting::note(&mut slot, T, id(2), why, &l).is_some());
+        assert_eq!(
+            final_line(T, id(2), &returned(ReturnReason::NotReady)).unwrap(),
+            format!("terminal {T}: reply {} returned (NotReady)", id(2))
+        );
+        assert_eq!(final_line(T, id(2), &ReplyState::Typing), None);
+    }
+
+    /// The worker records why its head waits, from each look, until it is claimed.
+    #[test]
+    fn the_worker_records_why_the_head_waits() {
+        let why = |r: &Replies| {
+            lock(&r.inner.state)
+                .terms
+                .get(&T)
+                .and_then(|q| q.why.as_ref().and_then(|w| w.why))
+        };
+        let (r, f) = queue(bounds(), look(Readiness::Later(None)));
+        f.set(|l| l.wait = Some(WaitReason::NoComposer));
+        admit(&r, id(1), "a").unwrap();
+        until("no composer", || {
+            why(&r) == Some(Why::Screen(WaitReason::NoComposer))
+        });
+        f.set(|l| {
+            l.readiness = Readiness::Now;
+            l.wait = None;
+            l.quiet_since = None;
+            l.input_queued = true;
+        });
+        r.kick(T);
+        until("input queued", || why(&r) == Some(Why::InputQueued));
+        f.set(|l| {
+            l.input_queued = false;
+            l.output_unfed = true;
+        });
+        r.kick(T);
+        until("output unfed", || why(&r) == Some(Why::OutputUnfed));
+        f.set(|l| {
+            l.output_unfed = false;
+            l.quiet_since = Some(Instant::now() + Duration::from_secs(60));
+        });
+        r.kick(T);
+        until("not settled", || why(&r) == Some(Why::NotSettled));
+        f.set(|l| l.quiet_since = Some(Instant::now() - Duration::from_secs(1)));
+        r.kick(T);
+        until("typing", || f.started() == 1);
+        assert!(
+            lock(&r.inner.state).terms[&T].why.is_none(),
+            "the claim clears it"
+        );
     }
 }
