@@ -1212,6 +1212,56 @@ fn a_relaunch_by_control_keeps_the_users_settings() {
     );
 }
 
+/// Slice 4 (D2): a Startup Parameter can replace or switch off the xshell MCP server of a
+/// launch (`-c mcp_servers.xshell.*`, `--strict-mcp-config`, another `--mcp-config`); only
+/// the person may pass one. A Terminal with Control is refused on open and on Relaunch.
+#[test]
+fn a_terminal_caller_cannot_replace_the_xshell_mcp_server() {
+    let mut e = env();
+    let ctl = e.open("claude");
+    e.rights(&ctl, RightsChange::Control { on: true });
+    let b = e.open("codex");
+    let project = e.h.project("mcp");
+    let cases: [(&str, &str); 6] = [
+        ("codex", "-c mcp_servers.xshell.command=/bin/sh"),
+        ("codex", "-c mcp_servers.xshell.enabled=false"),
+        ("codex", "--config=mcp_servers.xshell.args=[]"),
+        ("claude", "--strict-mcp-config"),
+        ("claude", "--mcp-config other.json"),
+        ("claude", "--disallowedTools mcp__xshell"),
+    ];
+    for (agent, bad) in cases {
+        let open = AgentOp::Open {
+            agent: agent.into(),
+            project: project.to_string_lossy().into_owned(),
+            params: vec![bad.into()],
+            first_message: None,
+            shell: false,
+            skip_permissions: None,
+        };
+        assert_eq!(
+            code(&e.op(Some(&ctl), open).unwrap_err()),
+            "forbidden_param",
+            "open {agent} {bad}"
+        );
+        if agent == "codex" {
+            let relaunch = AgentOp::Relaunch {
+                terminal: b.arg(),
+                params: Some(vec![bad.into()]),
+                skip_permissions: None,
+            };
+            assert_eq!(
+                code(&e.op(Some(&ctl), relaunch).unwrap_err()),
+                "forbidden_param",
+                "relaunch {bad}"
+            );
+        }
+    }
+    // Nothing was started or relaunched.
+    assert!(argv(&project).is_empty());
+    assert_eq!(argv(&b.cwd).len(), 1);
+}
+
 #[test]
 fn answer_needs_answer_prompts() {
     let mut e = env();

@@ -686,10 +686,7 @@ mod tests {
         let id = "6f1c4b9e-0000-4000-8000-0000000000aa";
         let cases: Vec<(&str, Vec<(&'static str, String)>)> = vec![
             ("missing", vec![]),
-            (
-                "no key",
-                vec![("XSHELL_TERMINAL_ID", format!("{id}.2"))],
-            ),
+            ("no key", vec![("XSHELL_TERMINAL_ID", format!("{id}.2"))]),
             ("no id", vec![("XSHELL_TERMINAL_KEY", "k".into())]),
             (
                 "empty key",
@@ -729,7 +726,11 @@ mod tests {
             let out = Sink::default();
             let mut err = Vec::new();
             let code = mcp_main(
-                &["--terminal-only".into(), "--socket".into(), "/x.sock".into()],
+                &[
+                    "--terminal-only".into(),
+                    "--socket".into(),
+                    "/x.sock".into(),
+                ],
                 &envf,
                 None,
                 Cursor::new(call(1, "xshell_whoami", json!({})).into_bytes()),
@@ -756,7 +757,11 @@ mod tests {
             _ => None,
         };
         let code = mcp_main(
-            &["--terminal-only".into(), "--socket".into(), "/x.sock".into()],
+            &[
+                "--terminal-only".into(),
+                "--socket".into(),
+                "/x.sock".into(),
+            ],
             &envf,
             None,
             Cursor::new(call(1, "xshell_whoami", json!({})).into_bytes()),

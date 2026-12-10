@@ -117,6 +117,77 @@ fn hello_advertises_term_first_message() {
     );
 }
 
+/// Slice 4: every Claude Code and Codex launch gets the xshell MCP server, `xshelld mcp
+/// --terminal-only` on this Daemon's socket: Claude one inline `--mcp-config=` word after
+/// the hook settings, Codex its `-c mcp_servers.xshell.*` words after the hook overrides, both
+/// before the first message. The Relaunch gets them again.
+#[test]
+fn spawned_claude_and_codex_plans_have_the_xshell_mcp_server() {
+    let mut e = env();
+    let socket = e.h.paths().socket.to_string_lossy().into_owned();
+    let server_args = json!(["mcp", "--terminal-only", "--socket", socket]);
+    let (spec, _) = new_claude(&e.cwd);
+    e.desk
+        .request(&first_msg(Uuid::new_v4(), spec, MSG))
+        .unwrap();
+    let raw = e.fake.raw_launches_after(0);
+    let settings = raw.iter().position(|a| a == "--settings").unwrap();
+    let word = &raw[settings + 2];
+    let config: serde_json::Value =
+        serde_json::from_str(word.strip_prefix("--mcp-config=").expect(word)).unwrap();
+    assert_eq!(
+        config,
+        json!({"mcpServers": {"xshell": {"type": "stdio", "command": bin(), "args": server_args}}})
+    );
+    assert_eq!(tail(&raw), ["--", MSG]);
+    assert_eq!(
+        raw.iter().filter(|a| a.contains("mcp")).count(),
+        1,
+        "{raw:?}"
+    );
+
+    let t = Uuid::new_v4();
+    e.desk.request(&open_msg(t, new_codex(&e.cwd))).unwrap();
+    let raw = e.fake.raw_launches_after(1);
+    let want = [
+        "-c".to_string(),
+        format!("mcp_servers.xshell.command={}", json!(bin())),
+        "-c".to_string(),
+        format!("mcp_servers.xshell.args={server_args}"),
+        "-c".to_string(),
+        r#"mcp_servers.xshell.env_vars=["XSHELL_TERMINAL_ID","XSHELL_TERMINAL_KEY"]"#.to_string(),
+    ];
+    assert!(raw.windows(want.len()).any(|w| w == want), "{raw:?}");
+    // After the eight hook words.
+    let notify = raw.iter().position(|a| a.starts_with("notify=")).unwrap();
+    let ours = raw
+        .iter()
+        .position(|a| a.starts_with("mcp_servers.xshell.command="))
+        .unwrap();
+    assert!(notify < ours, "{raw:?}");
+    // A resumed chat and its Relaunch get the server again.
+    let t = Uuid::new_v4();
+    e.desk
+        .request(&open_msg(t, claude_spec(&e.cwd, Some(SID))))
+        .unwrap();
+    e.desk
+        .request(&ClientMsg::TermRelaunch {
+            terminal: t,
+            skip_permissions: Some(true),
+            startup_parameters: None,
+        })
+        .unwrap();
+    for n in [2, 3] {
+        let raw = e.fake.raw_launches_after(n);
+        assert!(raw.iter().any(|a| a == "--resume"), "{raw:?}");
+        assert!(
+            raw.iter()
+                .any(|a| a.starts_with("--mcp-config=") && a.contains("--terminal-only")),
+            "{raw:?}"
+        );
+    }
+}
+
 #[test]
 fn mobile_new_claude_chat_with_first_message() {
     let mut e = env();
@@ -201,7 +272,9 @@ fn awkward_messages_stay_one_argument() {
             .request(&first_msg(Uuid::new_v4(), spec, msg))
             .unwrap();
         let raw = e.fake.raw_launches_after(n);
-        assert_eq!(raw.len(), 4 + 2, "{raw:?}");
+        // + the xshell MCP server's one word (slice 4).
+        assert_eq!(raw.len(), 4 + 1 + 2, "{raw:?}");
+        assert!(raw[4].starts_with("--mcp-config="), "{raw:?}");
         assert_eq!(
             raw,
             [
@@ -209,6 +282,7 @@ fn awkward_messages_stay_one_argument() {
                 sid.as_str(),
                 "--settings",
                 raw[3].as_str(),
+                raw[4].as_str(),
                 "--",
                 msg
             ],
