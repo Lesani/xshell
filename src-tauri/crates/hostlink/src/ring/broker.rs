@@ -146,6 +146,12 @@ impl BrokerOperation {
             Self::Call { method, .. } if method == "file_stat" || method == "upload_commit" => 300,
             Self::Call { method, .. } if method == "save_dropped_file" => 120,
             Self::Call { .. } => 60,
+            // Slice 6 (R8): a grant may be a removal, answered once the Desktop removed the
+            // device (the Daemon waits up to 45 s for that).
+            Self::Rights {
+                change: xshell_protocol::agent_control::RightsChange::Grant { .. },
+                ..
+            } => crate::handle::GRANT_TIMEOUT.as_secs() + 5,
             _ => 30,
         })
     }

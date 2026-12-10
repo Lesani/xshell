@@ -48,6 +48,105 @@ pub trait Observer: Send + Sync {
     /// `answer` sends the `desktop.update-result` on that link. Called on the link's reader
     /// thread, outside every Host lock; must not block (work goes to a thread of its own).
     fn owner_update(&self, _push: crate::link::OwnerPush, _answer: OwnerAnswer) {}
+    /// This machine's own Daemon (the Local Host link only) asks this Desktop to carry out
+    /// an agent's Ring operation (slice 6), with the nonce this link issued for it. The
+    /// implementation verifies `call.auth` against this computer's Daemon key in the
+    /// verified Roster before it acts (R1), and answers once. Called on the link's reader
+    /// thread, outside every Host lock; must not block. Without an implementation the
+    /// answer is `unavailable`.
+    fn ring_admin(&self, call: RingAdminCall) {
+        call.answer(xshell_protocol::ring_admin::RingAdminOutcome::Refused {
+            code: "unavailable".into(),
+            detail: None,
+        });
+    }
+}
+
+/// One agent's Ring operation from this machine's own Daemon (slice 6).
+pub struct RingAdminCall {
+    link: std::sync::Weak<crate::link::Link>,
+    pub op: uuid::Uuid,
+    pub request: xshell_protocol::ring_admin::RingAdminRequest,
+    pub auth: xshell_protocol::ring_admin::RingAdminAuth,
+}
+
+impl std::fmt::Debug for RingAdminCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RingAdminCall")
+            .field("op", &self.op)
+            .field("kind", &self.request.kind())
+            .finish_non_exhaustive()
+    }
+}
+
+impl RingAdminCall {
+    pub(crate) fn new(
+        link: std::sync::Weak<crate::link::Link>,
+        op: uuid::Uuid,
+        request: xshell_protocol::ring_admin::RingAdminRequest,
+        auth: xshell_protocol::ring_admin::RingAdminAuth,
+    ) -> Self {
+        RingAdminCall {
+            link,
+            op,
+            request,
+            auth,
+        }
+    }
+
+    pub(crate) fn send_result(
+        link: std::sync::Weak<crate::link::Link>,
+        op: uuid::Uuid,
+        outcome: xshell_protocol::ring_admin::RingAdminOutcome,
+    ) {
+        let Some(link) = link.upgrade() else { return };
+        let _ = link.request(
+            xshell_protocol::msg::ClientMsg::DesktopRingAdminResult { op, outcome },
+            Duration::from_secs(30),
+            Box::new(|r| {
+                if let Err(e) = r {
+                    xshell_protocol::diag!(
+                        "xshell: the Daemon refused a Ring operation result: {}",
+                        e.message
+                    );
+                }
+            }),
+        );
+    }
+
+    /// Answer the Daemon (consumes the call: once).
+    pub fn answer(self, outcome: xshell_protocol::ring_admin::RingAdminOutcome) {
+        Self::send_result(self.link.clone(), self.op, outcome);
+    }
+
+    /// R3: right before publishing a removal, ask the Daemon whether it still stands.
+    /// `Err` with the Daemon's `<code>: <message>`, or when the link is gone or silent.
+    pub fn check(&self) -> Result<(), String> {
+        let Some(link) = self.link.upgrade() else {
+            return Err("expired: the link to this computer's Daemon closed".into());
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        link.request(
+            xshell_protocol::msg::ClientMsg::DesktopRingAdminCheck { op: self.op },
+            Duration::from_secs(5),
+            Box::new(move |r| {
+                let _ = tx.send(r.map(|_| ()).map_err(|e| e.message));
+            }),
+        )
+        .map_err(|e| format!("expired: {}", e.message))?;
+        rx.recv_timeout(Duration::from_secs(6))
+            .unwrap_or_else(|_| Err("expired: the Daemon did not confirm the removal".into()))
+    }
+
+    /// A call for tests, answering into `link`.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        op: uuid::Uuid,
+        request: xshell_protocol::ring_admin::RingAdminRequest,
+        auth: xshell_protocol::ring_admin::RingAdminAuth,
+    ) -> Self {
+        Self::new(std::sync::Weak::new(), op, request, auth)
+    }
 }
 
 /// What the owning Desktop sends back for an owner update (slice 5).
