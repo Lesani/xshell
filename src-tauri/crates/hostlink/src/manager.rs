@@ -477,6 +477,11 @@ impl Manager {
         self.local.lock().unwrap().clone()
     }
 
+    /// The local Host's handle, when this Desktop has one.
+    pub(crate) fn local_handle(&self) -> Option<Arc<HostHandle>> {
+        self.local()
+    }
+
     pub fn host(&self, id: &str) -> Option<Arc<HostHandle>> {
         let resolved = self.aliases.lock().unwrap().get(id).cloned();
         let target = resolved
@@ -849,6 +854,13 @@ impl Manager {
             reachability: Reachability::Unknown,
         });
         host
+    }
+
+    /// Test hook: `h` as this Desktop's local Host handle.
+    #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn test_set_local_handle(&self, h: Arc<HostHandle>) {
+        *self.local.lock().unwrap() = Some(h);
     }
 
     pub fn available_hosts(&self) -> Vec<AvailableHost> {

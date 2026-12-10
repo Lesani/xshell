@@ -53,6 +53,7 @@ mod rights;
 mod rights_caller;
 mod rights_fence;
 mod rights_ops;
+mod rights_person;
 mod rights_read;
 mod rights_wait;
 /// What the `reply_ready` test hook says while a reply would wait (internal; never an answer).

@@ -620,8 +620,13 @@ impl Broker {
             }
         }
     }
+    #[cfg(test)]
     fn session(self: &Arc<Self>, out: Arc<Outbox>) -> Arc<Session> {
+        self.session_from(out, Origin::Own)
+    }
+    fn session_from(self: &Arc<Self>, out: Arc<Outbox>, origin: Origin) -> Arc<Session> {
         let session = Arc::new(Session {
+            origin,
             id: Uuid::new_v4(),
             broker: Arc::downgrade(self),
             out,
@@ -774,6 +779,26 @@ struct Session {
     stopped: AtomicBool,
     /// The client takes [`Event::Size`].
     sizes: AtomicBool,
+    /// Which process the client is (slice 6, R2).
+    origin: Origin,
+}
+
+/// Which process a broker client is (slice 6, R2): a change only a person may make is
+/// forwarded for another process only after the local Daemon said that process runs outside
+/// every Terminal (`desktop.origin`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Origin {
+    /// This window's own client (an in-process pair).
+    Own,
+    /// Another process on the broker's endpoint: its pid when the transport tells it.
+    Process(Option<u32>),
+}
+
+/// The person-only refusal a follower reads like the Daemon's (`person_only: …`).
+fn person_only_refusal(why: &str) -> HostError {
+    HostError::remote(format!(
+        "person_only: {why}; only a person at the xshell app can make this change"
+    ))
 }
 impl Session {
     fn emit(&self, event: &Event, output: bool) -> bool {
@@ -1224,19 +1249,50 @@ impl Session {
             }
             BrokerOperation::Rights { terminal, change } => {
                 let session = self.clone();
-                h.term_rights(
-                    terminal,
-                    change,
-                    Box::new(move |r| {
-                        session.finish(
-                            id,
-                            r.and_then(|rights| {
-                                serde_json::to_value(rights)
-                                    .map_err(|e| HostError::invalid(e.to_string()))
-                            }),
-                        )
-                    }),
-                );
+                let person_only = change.person_only();
+                let forward = move || {
+                    h.term_rights(
+                        terminal,
+                        change,
+                        Box::new(move |r| {
+                            session.finish(
+                                id,
+                                r.and_then(|rights| {
+                                    serde_json::to_value(rights)
+                                        .map_err(|e| HostError::invalid(e.to_string()))
+                                }),
+                            )
+                        }),
+                    )
+                };
+                match self.origin {
+                    // R2: ask the local Daemon where that process runs; forward only when it
+                    // runs outside every Terminal.
+                    Origin::Process(pid) if person_only => {
+                        let local = broker.manager.upgrade().and_then(|m| m.local_handle());
+                        let session = self.clone();
+                        let unchecked = "the window that asked could not be checked";
+                        match (pid, local) {
+                            (Some(pid), Some(local)) => local.desktop_origin(
+                                pid,
+                                Box::new(move |r| match r {
+                                    Ok(false) => forward(),
+                                    Ok(true) => session.finish(
+                                        id,
+                                        Err(person_only_refusal(
+                                            "the window that asked runs inside an xshell Terminal",
+                                        )),
+                                    ),
+                                    Err(_) => {
+                                        session.finish(id, Err(person_only_refusal(unchecked)))
+                                    }
+                                }),
+                            ),
+                            _ => self.finish(id, Err(person_only_refusal(unchecked))),
+                        }
+                    }
+                    _ => forward(),
+                }
             }
             BrokerOperation::Kick => match raw.kick_admitted() {
                 Ok(()) => {
@@ -2524,12 +2580,60 @@ mod native_transport {
             }
         }
     }
-    fn serve_stream(broker: &Arc<Broker>, mut stream: Stream) -> io::Result<Connection> {
+    /// The process at the other end of a broker stream (R2), when the platform tells it.
+    fn peer_process(stream: &Stream) -> Option<u32> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+            let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+            let r = unsafe {
+                libc::getsockopt(
+                    stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_PEERCRED,
+                    (&mut cred as *mut libc::ucred).cast(),
+                    &mut len,
+                )
+            };
+            (r == 0 && cred.pid > 0).then_some(cred.pid as u32)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd;
+            let mut pid: libc::pid_t = 0;
+            let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+            let r = unsafe {
+                libc::getsockopt(
+                    stream.as_raw_fd(),
+                    0,
+                    libc::LOCAL_PEERPID,
+                    (&mut pid as *mut libc::pid_t).cast(),
+                    &mut len,
+                )
+            };
+            (r == 0 && pid > 0).then_some(pid as u32)
+        }
+        #[cfg(windows)]
+        {
+            stream.client_process_id().ok()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        {
+            let _ = stream;
+            None
+        }
+    }
+    fn serve_stream(
+        broker: &Arc<Broker>,
+        mut stream: Stream,
+        origin: Origin,
+    ) -> io::Result<Connection> {
         let shutdown = stream.try_clone()?;
         let mut writer = stream.try_clone()?;
         writer.set_write_timeout(Some(Duration::from_secs(2)))?;
         let out = Outbox::new(broker.assembly.clone());
-        let session = broker.session(out.clone());
+        let session = broker.session_from(out.clone(), origin);
         let write_session = session.clone();
         let write_out = out.clone();
         let write_worker = std::thread::Builder::new()
@@ -2618,7 +2722,8 @@ mod native_transport {
                         });
                         if let Ok(stream) = listener.accept() {
                             if streams.len() < 32 {
-                                if let Ok(stream) = serve_stream(&owner, stream) {
+                                let origin = Origin::Process(peer_process(&stream));
+                                if let Ok(stream) = serve_stream(&owner, stream, origin) {
                                     streams.push(stream);
                                 }
                             }
@@ -2644,7 +2749,7 @@ mod native_transport {
         }
         pub fn local(&self, client: &Arc<BrokerClient>) -> io::Result<()> {
             let (server, stream) = native::pair()?;
-            let connection = serve_stream(&self.broker, server)?;
+            let connection = serve_stream(&self.broker, server, Origin::Own)?;
             client.connect_stream(stream)?;
             let mut local = self.local.lock().unwrap();
             local.retain(|c| !c.finished.load(Ordering::Acquire));
@@ -2783,7 +2888,7 @@ mod native_transport {
             let manager = manager();
             let broker = Broker::new("profile".into(), &manager);
             let (server, _idle) = native::pair().unwrap();
-            let connection = serve_stream(&broker, server).unwrap();
+            let connection = serve_stream(&broker, server, Origin::Own).unwrap();
             let done = connection.finished.clone();
             let start = Instant::now();
             drop(connection);
@@ -3815,6 +3920,163 @@ mod rights_tests {
         broker.stop();
         out.stop();
         writing.join().unwrap().unwrap();
+    }
+
+    /// Slice 6, R2: for another window (a process on the broker's endpoint) a change only a
+    /// person may make is forwarded only after the local Daemon said that process runs
+    /// outside every Terminal; inside, not checkable, or with no pid it is refused
+    /// `person_only` and nothing reaches the Daemon. Other changes go through unchecked.
+    #[test]
+    fn broker_asks_where_another_window_runs_before_a_person_only_change() {
+        let manager = Arc::new(Manager::new(test_config(Arc::new(NullObserver))));
+        let broker = Broker::new("rights".into(), &manager);
+        let out = Outbox::new(broker.assembly.clone());
+        let session = broker.session_from(out.clone(), Origin::Process(Some(4242)));
+        let (mut reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let queue = out.clone();
+        let writing = std::thread::spawn(move || queue.write_to(&mut writer));
+        session
+            .receive(ClientMessage::Hello {
+                version: VERSION,
+                profile_id: "rights".into(),
+                features: vec![],
+            })
+            .unwrap();
+        let _welcome: Event = broker_ipc::read(&mut reader, &broker.assembly).unwrap();
+        let _snapshot: Event = broker_ipc::read(&mut reader, &broker.assembly).unwrap();
+        let key = xshell_protocol::ring::DeviceKeys::generate()
+            .unwrap()
+            .sign_key();
+        let host = manager.test_publish_broker_target(test_host("h_abcdefgh", "rights"), key);
+        // The same handle serves as the local Host: one fake Daemon answers both.
+        manager.test_set_local_handle(host.clone());
+        let (t, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let (mut peer, _link, gen, _) = crate::handle::tests::connect_full(
+            &host.sh,
+            vec![crate::handle::tests::info(t)],
+            crate::link::LinkLimits::default(),
+            &["term", xshell_protocol::cap::AGENT_CONTROL],
+        );
+        assert!(host.sh.observe_identity(gen, key));
+        let expected = host.input_target();
+        let request = |id: u64, change: RightsChange| {
+            ClientMessage::Request(Box::new(BrokerRequest {
+                owner_epoch: broker.epoch,
+                request_id: id,
+                host: "h_abcdefgh".into(),
+                canonical: key,
+                expected,
+                operation: BrokerOperation::Rights {
+                    terminal: t,
+                    change,
+                },
+            }))
+        };
+        let next_reply = |reader: &mut std::os::unix::net::UnixStream| loop {
+            let e: Event = broker_ipc::read(reader, &broker.assembly).unwrap();
+            if matches!(e, Event::Reply { .. }) {
+                return e;
+            }
+        };
+        let refused = |reader: &mut std::os::unix::net::UnixStream, want: u64| {
+            let reply = next_reply(reader);
+            let Event::Reply {
+                request_id,
+                result: Err(e),
+            } = reply
+            else {
+                panic!("no refusal")
+            };
+            assert_eq!(request_id, want);
+            assert_eq!(crate::RightsError::from_host(e).code, "person_only");
+        };
+        // Inside a Terminal: refused, nothing forwarded.
+        session
+            .receive(request(1, RightsChange::Control { on: true }))
+            .unwrap();
+        let m = peer.read_json();
+        assert_eq!(
+            (m["t"].as_str(), m["pid"].as_u64()),
+            (Some("desktop.origin"), Some(4242))
+        );
+        peer.reply(m["id"].as_u64().unwrap(), Ok(json!({"inTerminal": true})));
+        refused(&mut reader, 1);
+        // Not checkable: refused.
+        let grant = RightsChange::Grant {
+            request: Uuid::new_v4(),
+            target: None,
+            answer_prompts: false,
+        };
+        session.receive(request(2, grant.clone())).unwrap();
+        let m = peer.read_json();
+        assert_eq!(m["t"], "desktop.origin");
+        peer.reply(
+            m["id"].as_u64().unwrap(),
+            Err("caller_unverified: that process could not be checked".into()),
+        );
+        refused(&mut reader, 2);
+        // Not person-only: forwarded at once (the next message is this term.rights, so none
+        // of the refused ones reached the Daemon).
+        let remove = RightsChange::LinkRemove {
+            target: TerminalRef::local(b),
+        };
+        session.receive(request(3, remove)).unwrap();
+        let m = peer.read_json();
+        assert_eq!(m["t"], "term.rights");
+        assert_eq!(m["change"]["op"], "link-remove");
+        peer.reply(m["id"].as_u64().unwrap(), Ok(json!({})));
+        let _ok = next_reply(&mut reader);
+        // Outside: asked, then forwarded.
+        let answer = RightsChange::LinkSetAnswer {
+            target: TerminalRef::local(b),
+            answer_prompts: true,
+        };
+        session.receive(request(4, answer)).unwrap();
+        let m = peer.read_json();
+        assert_eq!(m["t"], "desktop.origin");
+        peer.reply(m["id"].as_u64().unwrap(), Ok(json!({"inTerminal": false})));
+        let m = peer.read_json();
+        assert_eq!(m["t"], "term.rights");
+        assert_eq!(m["change"]["op"], "link-set-answer");
+        peer.reply(m["id"].as_u64().unwrap(), Ok(json!({})));
+        let reply = next_reply(&mut reader);
+        assert!(matches!(
+            reply,
+            Event::Reply {
+                request_id: 4,
+                result: Ok(_)
+            }
+        ));
+
+        // A window whose pid the transport did not tell: refused without asking.
+        let out2 = Outbox::new(broker.assembly.clone());
+        let blind = broker.session_from(out2.clone(), Origin::Process(None));
+        let (mut reader2, mut writer2) = std::os::unix::net::UnixStream::pair().unwrap();
+        reader2
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let queue2 = out2.clone();
+        let writing2 = std::thread::spawn(move || queue2.write_to(&mut writer2));
+        blind
+            .receive(ClientMessage::Hello {
+                version: VERSION,
+                profile_id: "rights".into(),
+                features: vec![],
+            })
+            .unwrap();
+        let _welcome: Event = broker_ipc::read(&mut reader2, &broker.assembly).unwrap();
+        let _snapshot: Event = broker_ipc::read(&mut reader2, &broker.assembly).unwrap();
+        blind.receive(request(5, grant)).unwrap();
+        refused(&mut reader2, 5);
+
+        broker.stop();
+        out.stop();
+        out2.stop();
+        writing.join().unwrap().unwrap();
+        writing2.join().unwrap().unwrap();
     }
 
     fn client_with_host(features: Vec<String>) -> (Arc<BrokerClient>, String) {

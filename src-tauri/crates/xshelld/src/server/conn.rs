@@ -128,6 +128,9 @@ struct Conn {
     carry: HashMap<Uuid, InputCarry>,
     /// The peer process of a local, unbridged connection (pid, uid), read at accept.
     cred: Option<super::desktop::Cred>,
+    /// The process at the other end of a local connection, direct or bridged (for an
+    /// in-process one, the pid its transport reported): who [`super::rights_person`] checks.
+    peer_pid: Option<u32>,
 }
 
 pub(crate) fn handle(
@@ -394,6 +397,11 @@ pub(crate) fn handle_from(
             super::peer::peer_cred(&sock)
         } else {
             None
+        },
+        peer_pid: match ingress {
+            Ingress::LocalOrSsh | Ingress::Bridged => super::peer::peer_pid(&sock),
+            Ingress::InProcess => pid,
+            Ingress::Relay => None,
         },
     };
     // A clean EOF lets queued replies drain; a protocol error drops them.
@@ -1483,16 +1491,35 @@ impl Conn {
                         .wire())
                     }
                     Err(e) => Err(e),
-                    Ok(t) => super::rights::change(
+                    // R2: a change only a person may make, from a connection a person can be at.
+                    Ok(t) => super::rights_person::check_change(
                         &d,
                         &reg,
-                        &xshell_protocol::agent_control::Grantor::Desktop,
-                        &t,
-                        change,
+                        self.ingress,
+                        self.peer_pid,
+                        &change,
                     )
-                    .map_err(String::from)
+                    .map_err(|e| e.wire())
+                    .and_then(|()| {
+                        super::rights::change(
+                            &d,
+                            &reg,
+                            &xshell_protocol::agent_control::Grantor::Desktop,
+                            &t,
+                            change,
+                        )
+                        .map_err(String::from)
+                    })
                     .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string())),
                 };
+                drop(reg);
+                reply(&self.ob, id, r);
+            }
+            ClientMsg::DesktopOrigin { pid } => {
+                let reg = d.reg.lock().unwrap();
+                let r = super::rights_person::origin(&d, &reg, self.ingress, self.peer_pid, pid)
+                    .map(|inside| json!({ "inTerminal": inside }))
+                    .map_err(|e| e.wire());
                 drop(reg);
                 reply(&self.ob, id, r);
             }

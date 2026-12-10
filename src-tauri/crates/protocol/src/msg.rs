@@ -478,6 +478,14 @@ pub enum ClientMsg {
         terminal: Uuid,
         change: crate::agent_control::RightsChange,
     },
+    /// Whether local process `pid` runs inside one of this Host's Terminals (slice 6, R2):
+    /// asked by the Desktop window that serves other windows (the Host broker) before it
+    /// forwards a change only a person may make for one of them. Answered
+    /// `{"inTerminal": bool}`, or `caller_unverified: …` when it cannot be told. Only on a
+    /// local Desktop connection that is itself outside every Terminal; capability
+    /// `agent.control`.
+    #[serde(rename = "desktop.origin")]
+    DesktopOrigin { pid: u32 },
 }
 
 /// Where a Chat View reply is ([`ClientMsg::TermSubmit`]), tagged `state`.
@@ -1281,6 +1289,7 @@ const CLIENT_TYPES: &[&str] = &[
     "term.submit-cancel",
     "agent.op",
     "term.rights",
+    "desktop.origin",
 ];
 
 /// The longest `firstMessage` a `term.open` may carry, in bytes of UTF-8.

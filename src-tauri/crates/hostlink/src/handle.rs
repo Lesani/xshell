@@ -2547,6 +2547,25 @@ impl HostHandle {
         }
     }
 
+    /// `desktop.origin` (slice 6, R2): whether local process `pid` runs inside one of this
+    /// Host's Terminals. Answers `Ok(true)`/`Ok(false)`; an error when it cannot be told or
+    /// the Daemon has no agent control. Asked of the local Host only, by the Host broker.
+    pub fn desktop_origin(&self, pid: u32, w: Box<dyn FnOnce(Result<bool, HostError>) + Send>) {
+        self.gated(
+            ClientMsg::DesktopOrigin { pid },
+            &[xshell_protocol::cap::AGENT_CONTROL],
+            crate::errors::RIGHTS_UNSUPPORTED,
+            None,
+            Box::new(move |r| {
+                w(r.and_then(|v| {
+                    v.get("inTerminal").and_then(Value::as_bool).ok_or_else(|| {
+                        HostError::remote("the Daemon's origin answer is unreadable")
+                    })
+                }))
+            }),
+        );
+    }
+
     /// A request sent only when the Daemon of the current link advertises every one of
     /// `capabilities`; refused with `refusal` without sending anything otherwise. With
     /// `link_gen`, only on that link generation (the connection the caller saw): after a

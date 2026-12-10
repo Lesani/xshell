@@ -496,6 +496,21 @@ pub enum RightsChange {
     },
 }
 
+impl RightsChange {
+    /// Whether only a person may make this change (ADR-0023; slice 6 amendment R2): Control
+    /// on, Answer prompts on, and every grant of a request. A Desktop connection whose
+    /// process runs inside a Terminal is refused these (`person_only`).
+    pub fn person_only(&self) -> bool {
+        match self {
+            RightsChange::Control { on } => *on,
+            RightsChange::LinkAdd { answer_prompts, .. }
+            | RightsChange::LinkSetAnswer { answer_prompts, .. } => *answer_prompts,
+            RightsChange::Grant { .. } => true,
+            RightsChange::LinkRemove { .. } | RightsChange::Decline { .. } => false,
+        }
+    }
+}
+
 // ── Results ───────────────────────────────────────────────────────────────
 
 /// Who a caller is: `kind` `terminal` or `user`.
@@ -1261,5 +1276,58 @@ mod tests {
         assert_eq!(e.message, "terminal has exited");
         let r = AgentError::new(ErrorCode::RateLimited, "retry after 1500 ms");
         assert_eq!(r.retry_after_ms(), Some(1500));
+    }
+
+    /// Slice 6, R2: the changes only a person may make.
+    #[test]
+    fn person_only_changes() {
+        let t = TerminalRef::local(Uuid::nil());
+        let r = Uuid::nil();
+        for (change, person) in [
+            (RightsChange::Control { on: true }, true),
+            (RightsChange::Control { on: false }, false),
+            (
+                RightsChange::LinkAdd {
+                    target: t.clone(),
+                    answer_prompts: true,
+                },
+                true,
+            ),
+            (
+                RightsChange::LinkAdd {
+                    target: t.clone(),
+                    answer_prompts: false,
+                },
+                false,
+            ),
+            (
+                RightsChange::LinkSetAnswer {
+                    target: t.clone(),
+                    answer_prompts: true,
+                },
+                true,
+            ),
+            (
+                RightsChange::LinkSetAnswer {
+                    target: t.clone(),
+                    answer_prompts: false,
+                },
+                false,
+            ),
+            (RightsChange::LinkRemove { target: t.clone() }, false),
+            (
+                RightsChange::Grant {
+                    request: r,
+                    target: None,
+                    answer_prompts: false,
+                },
+                true,
+            ),
+            (RightsChange::Decline { request: r }, false),
+        ] {
+            assert_eq!(change.person_only(), person, "{change:?}");
+        }
+        let m = crate::msg::decode_inbound(br#"{"t":"desktop.origin","id":3,"pid":42}"#).unwrap();
+        assert_eq!(m.msg, crate::msg::ClientMsg::DesktopOrigin { pid: 42 });
     }
 }
