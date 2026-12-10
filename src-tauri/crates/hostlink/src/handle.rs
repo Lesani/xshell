@@ -2527,7 +2527,7 @@ impl HostHandle {
                                 if broker_mutation {
                                     e.mutation_outcome()
                                 } else {
-                                    e
+                                    e.lost_after_send()
                                 }
                             })
                             .and_then(|v| {
@@ -6305,6 +6305,38 @@ pub(crate) mod tests {
             (e.code.as_str(), e.message.as_str()),
             ("already_held", "it already holds Control")
         );
+    }
+
+    #[test]
+    fn term_rights_connection_lost_after_send_is_indeterminate() {
+        use xshell_protocol::agent_control::RightsChange;
+        // Not sent (no link): offline, the change certainly did not happen.
+        let sh = shared();
+        let h = handle(&sh);
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.term_rights(
+            Uuid::new_v4(),
+            RightsChange::Control { on: true },
+            Box::new(move |r| tx.send(r).unwrap()),
+        );
+        let e = crate::RightsError::from_host(rx.recv_timeout(T5).unwrap().unwrap_err());
+        assert_eq!(e.code, "offline");
+        // Sent, then the peer read it and closed without answering: the Daemon may have
+        // applied it.
+        let sh = shared();
+        let t = Uuid::new_v4();
+        let mut peer = connect_capable(&sh, vec![info(t)], &["term", "agent.control"]);
+        let h = handle(&sh);
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.term_rights(
+            t,
+            RightsChange::Control { on: true },
+            Box::new(move |r| tx.send(r).unwrap()),
+        );
+        peer.expect("term.rights");
+        drop(peer);
+        let e = crate::RightsError::from_host(rx.recv_timeout(T5).unwrap().unwrap_err());
+        assert_eq!(e.code, "indeterminate", "{e:?}");
     }
 
     #[test]

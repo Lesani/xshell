@@ -66,6 +66,21 @@ impl HostError {
             _ => self,
         }
     }
+    /// A connection lost after the request was sent: the Daemon may have applied it, so the
+    /// outcome is unknown (`indeterminate`), unlike `offline` before anything was sent. A
+    /// timeout keeps its own code.
+    pub(crate) fn lost_after_send(self) -> Self {
+        match self.code {
+            HostErrorCode::Offline => Self::new(
+                HostErrorCode::Indeterminate,
+                format!(
+                    "the connection closed before the Daemon answered; outcome unknown: {}",
+                    self.message
+                ),
+            ),
+            _ => self,
+        }
+    }
     pub fn unknown_host(id: &str) -> Self {
         Self::new(HostErrorCode::UnknownHost, format!("unknown host {id}"))
     }
