@@ -136,7 +136,14 @@ pub struct Link {
     closed: AtomicBool,
     /// The text of an `error` message from the Daemon, the reason it will close.
     remote_error: Mutex<Option<String>>,
+    /// Interrupts the stream under the reader ([`Link::establish_bare`]): called once, on
+    /// the first shutdown, so a closed link's reader ends at once.
+    cut: Mutex<Option<Cut>>,
 }
+
+/// Cuts a link's stream so that its reader returns (for a Relay session:
+/// `SessionStream::abort`). Gets the reason.
+pub type Cut = Box<dyn FnOnce(&str) + Send>;
 
 impl fmt::Debug for Link {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -235,6 +242,56 @@ impl Link {
         hello_timeout: Duration,
         limits: LinkLimits,
     ) -> Result<(Arc<Link>, Hello, Option<String>), LinkError> {
+        let hello = Hello {
+            protocol: ours,
+            version: version.into(),
+            capabilities: CAPABILITIES.iter().map(|s| s.to_string()).collect(),
+            build,
+            desktop: None,
+        };
+        Self::establish_inner(io, hello, ev, hello_timeout, limits, false, None)
+    }
+
+    /// A link that waits for no `terminals` frame (a Peer connection to another Daemon,
+    /// ADR-0023): sends a hello with exactly `capabilities`, reads the other side's and
+    /// returns as soon as the protocol versions are negotiated. Nothing may come before the
+    /// hello (no shell noise). The caller checks the returned hello's capabilities.
+    ///
+    /// `cut`, if given, interrupts the stream: [`Link::close`] (and any other shutdown, the
+    /// stream's own end included) calls it once, so the reader returns, every pending request
+    /// fails at once and [`LinkEvents::closed`] follows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn establish_bare(
+        io: LinkIo,
+        ours: ProtocolRange,
+        version: &str,
+        capabilities: Vec<String>,
+        ev: Arc<dyn LinkEvents>,
+        hello_timeout: Duration,
+        limits: LinkLimits,
+        cut: Option<Cut>,
+    ) -> Result<(Arc<Link>, Hello), LinkError> {
+        let hello = Hello {
+            protocol: ours,
+            version: version.into(),
+            capabilities,
+            build: None,
+            desktop: None,
+        };
+        Self::establish_inner(io, hello, ev, hello_timeout, limits, true, cut)
+            .map(|(link, hello, _)| (link, hello))
+    }
+
+    fn establish_inner(
+        io: LinkIo,
+        hello: Hello,
+        ev: Arc<dyn LinkEvents>,
+        hello_timeout: Duration,
+        limits: LinkLimits,
+        bare: bool,
+        cut: Option<Cut>,
+    ) -> Result<(Arc<Link>, Hello, Option<String>), LinkError> {
+        let ours = hello.protocol;
         let link = Arc::new(Link {
             q: Mutex::new(Queue {
                 frames: VecDeque::new(),
@@ -251,14 +308,9 @@ impl Link {
             limits,
             closed: AtomicBool::new(false),
             remote_error: Mutex::new(None),
+            cut: Mutex::new(cut),
         });
-        let hello = ClientMsg::Hello(Hello {
-            protocol: ours,
-            version: version.into(),
-            capabilities: CAPABILITIES.iter().map(|s| s.to_string()).collect(),
-            build,
-            desktop: None,
-        });
+        let hello = ClientMsg::Hello(hello);
         let frame = encode_msg(&hello, None).map_err(|e| LinkError::Failed(e.to_string()))?;
         link.enqueue(frame)
             .map_err(|e| LinkError::Failed(e.message))?;
@@ -276,7 +328,7 @@ impl Link {
         let mut read = io.read;
         let spawned = std::thread::Builder::new()
             .name("link-reader".into())
-            .spawn(move || lr.reader_loop(&mut read, ours, ev, tx));
+            .spawn(move || lr.reader_loop(&mut read, ours, bare, ev, tx));
         if let Err(e) = spawned {
             link.close();
             return Err(LinkError::Failed(e.to_string()));
@@ -366,13 +418,18 @@ impl Link {
     }
 
     /// Stop writing and fail every pending request. The reader ends when the stream does
-    /// (the owner kills the process).
+    /// (the owner kills the process), or at once on a link with a cut
+    /// ([`Link::establish_bare`]).
     pub fn close(&self) {
         self.shutdown("connection closed");
     }
 
     fn shutdown(&self, why: &str) {
         self.closed.store(true, Ordering::SeqCst);
+        let cut = self.cut.lock().unwrap().take();
+        if let Some(cut) = cut {
+            cut(why);
+        }
         {
             let mut q = self.q.lock().unwrap();
             q.closed = true;
@@ -479,11 +536,12 @@ impl Link {
         self: Arc<Self>,
         r: &mut dyn Read,
         ours: ProtocolRange,
+        bare: bool,
         ev: Arc<dyn LinkEvents>,
         handshake: mpsc::Sender<Handshake>,
     ) {
         let mut handshake = Some(handshake);
-        let why = match self.read_all(r, ours, &*ev, &mut handshake) {
+        let why = match self.read_all(r, ours, bare, &*ev, &mut handshake) {
             Ok(()) => "connection lost".to_string(),
             Err(e) => e,
         };
@@ -508,6 +566,7 @@ impl Link {
         &self,
         r: &mut dyn Read,
         ours: ProtocolRange,
+        bare: bool,
         ev: &dyn LinkEvents,
         handshake: &mut Option<mpsc::Sender<Handshake>>,
     ) -> Result<(), String> {
@@ -535,6 +594,9 @@ impl Link {
             }
             scan.extend_from_slice(&buf[..n]);
         };
+        if bare && start > 0 {
+            return Err("protocol error: expected hello".into());
+        }
         let noise = (start > 0).then(|| String::from_utf8_lossy(&scan[..start]).into_owned());
         let mut dec = FrameDecoder::new();
         dec.feed(&scan[start..]);
@@ -564,6 +626,12 @@ impl Link {
                                 }));
                             }
                             return Err(message);
+                        }
+                        // A bare link waits for nothing after the hello.
+                        if bare {
+                            if let Some(tx) = handshake.take() {
+                                let _ = tx.send(Ok((h.clone(), None)));
+                            }
                         }
                         hello = Some(h);
                     }
@@ -1193,5 +1261,142 @@ mod tests {
         assert_eq!(e.code, HostErrorCode::Busy);
         assert!(r3.recv_timeout(Duration::from_millis(50)).is_err());
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    // ---- Bare links (a Peer connection to another Daemon, ADR-0023 slice 5) ----
+
+    fn bare(io: LinkIo, rec: &Arc<Rec>, cut: Option<Cut>) -> Result<(Arc<Link>, Hello), LinkError> {
+        Link::establish_bare(
+            io,
+            R11,
+            "1.5.0",
+            vec![xshell_protocol::cap::AGENT_PEER.to_string()],
+            rec.clone(),
+            T5,
+            LinkLimits::default(),
+            cut,
+        )
+    }
+
+    #[test]
+    fn bare_returns_at_the_hello_and_sends_only_its_capabilities() {
+        let (io, mut peer) = pair();
+        // A hello and nothing after it: no `terminals` ever comes.
+        peer.write(&hello_frame(1, 1, "1.6.0"));
+        let rec = Rec::new();
+        let (link, hello) = bare(io, &rec, None).unwrap();
+        assert_eq!(hello.version, "1.6.0");
+        let h = peer.read_json();
+        assert_eq!(h["t"], "hello");
+        assert_eq!(h["capabilities"], json!(["agent.peer"]));
+        assert!(h.get("build").is_none_or(Value::is_null), "{h}");
+        // Requests work as on any link.
+        let (w, r) = slot();
+        link.request(ClientMsg::PeerLinks { holders: vec![] }, T5, w)
+            .unwrap();
+        let req = peer.expect("peer.links");
+        peer.reply(req["id"].as_u64().unwrap(), Ok(json!({"links": []})));
+        assert_eq!(r.recv_timeout(T5).unwrap(), Ok(json!({"links": []})));
+        assert!(rec.evs.lock().unwrap().is_empty(), "no list was delivered");
+    }
+
+    #[test]
+    fn bare_refuses_anything_before_the_hello() {
+        let (io, mut peer) = pair();
+        peer.write(b"Welcome!\n");
+        peer.write(&hello_frame(1, 1, "1.6.0"));
+        let e = bare(io, &Rec::new(), None).unwrap_err();
+        assert!(e.to_string().contains("expected hello"), "{e}");
+    }
+
+    #[test]
+    fn bare_incompatible_and_timeout() {
+        let (io, mut peer) = pair();
+        peer.write(&hello_frame(2, 3, "9.0.0"));
+        assert!(matches!(
+            bare(io, &Rec::new(), None),
+            Err(LinkError::Incompatible { .. })
+        ));
+        let (io, _peer) = pair();
+        let cut = Arc::new(AtomicBool::new(false));
+        let c = cut.clone();
+        let e = Link::establish_bare(
+            io,
+            R11,
+            "1.5.0",
+            vec![],
+            Rec::new(),
+            Duration::from_millis(200),
+            LinkLimits::default(),
+            Some(Box::new(move |_| c.store(true, Ordering::SeqCst))),
+        );
+        assert!(matches!(e, Err(LinkError::Failed(_))));
+        assert!(
+            cut.load(Ordering::SeqCst),
+            "a failed handshake cuts the stream"
+        );
+    }
+
+    /// The other side's `error` after the hello: it becomes the failure of what was pending.
+    #[test]
+    fn bare_remote_error_fails_pending_requests() {
+        let (io, mut peer) = pair();
+        peer.write(&hello_frame(1, 1, "1.6.0"));
+        let rec = Rec::new();
+        let (link, _) = bare(io, &rec, None).unwrap();
+        let (w, r) = slot();
+        link.request(ClientMsg::PeerLinks { holders: vec![] }, T5, w)
+            .unwrap();
+        peer.expect("peer.links");
+        peer.write(&msg_frame(&ServerMsg::Error {
+            code: "needs_update".into(),
+            message: "needs_update: a Peer needs agent.peer".into(),
+        }));
+        drop(peer);
+        let e = r.recv_timeout(T5).unwrap().unwrap_err();
+        assert_eq!(e.code, HostErrorCode::Offline);
+        assert!(e.message.contains("a Peer needs agent.peer"), "{e:?}");
+    }
+
+    /// E9: closing a bare link cuts its stream, so the reader returns at once although the
+    /// other side keeps its end open, and everything pending fails.
+    #[cfg(unix)]
+    #[test]
+    fn bare_close_cuts_the_reader() {
+        use std::os::unix::net::UnixStream;
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        theirs.write_all(&hello_frame(1, 1, "1.6.0")).unwrap();
+        let cutter = ours.try_clone().unwrap();
+        let cuts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let c = cuts.clone();
+        let io = LinkIo {
+            read: Box::new(ours.try_clone().unwrap()),
+            write: Box::new(ours),
+        };
+        let rec = Rec::new();
+        let (link, _) = bare(
+            io,
+            &rec,
+            Some(Box::new(move |why| {
+                c.lock().unwrap().push(why.to_string());
+                let _ = cutter.shutdown(std::net::Shutdown::Both);
+            })),
+        )
+        .unwrap();
+        let (w, r) = slot();
+        link.request(ClientMsg::PeerLinks { holders: vec![] }, T5, w)
+            .unwrap();
+        let start = Instant::now();
+        link.close();
+        assert_eq!(
+            r.recv_timeout(T5).unwrap().unwrap_err().code,
+            HostErrorCode::Offline
+        );
+        // The reader ended although `theirs` is still open.
+        rec.wait_for(|e| e.iter().any(|e| matches!(e, Ev::Closed(_))));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(cuts.lock().unwrap().as_slice(), ["connection closed"]);
+        assert!(link.is_closed());
+        drop(theirs);
     }
 }
