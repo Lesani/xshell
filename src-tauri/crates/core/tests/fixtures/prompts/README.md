@@ -320,9 +320,10 @@ turn to make the task title, and its `notify` reports that thread's end as
 `agent-turn-complete` (`"last-assistant-message": "{\"title\":…}"`, a `thread-id` that
 is not the session's). The Daemon used to read it as Finished while the turn still ran
 (`• Working … · 1 background terminal`), and the idle rule then returned queued replies
-`not-ready`. The hook client now drops a turn end whose thread has no rollout in
-`~/.codex/sessions` while that directory exists (the session's rollout exists from its
-start); whatever it cannot tell is reported as before.
+`not-ready`. The hook client now drops a turn end only when its payload is that thread's:
+its one input message is Codex's title prompt (`Generate a concise, single-line task title
+of at most <n> characters …` then `User prompt:` and the user's prompt) and its answer is a
+JSON object holding only `title`. No file is read; anything else is a turn end.
 
 Still to record (slice 9): the same screens on Windows (ConPTY) for Claude Code, Codex, Pi,
 Cursor, opencode and Antigravity, and the mid-turn screens of Cursor, opencode and

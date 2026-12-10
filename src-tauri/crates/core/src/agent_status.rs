@@ -599,45 +599,68 @@ fn parse_terminal_id(s: &str) -> Result<(Uuid, u64), String> {
     Ok((id, run))
 }
 
-/// What Codex's `notify` payload says: `None` when it is not a turn end (nothing is sent),
-/// else the session it names. Codex sends only the turn-end type today; other types and
-/// other JSON are ignored, so a future one never reads as finished. Text that is not JSON
-/// is no payload: a turn end with no session.
+/// What Codex's `notify` payload says: `None` when it is not a turn end of the session
+/// (nothing is sent), else the session it names. Codex sends only the turn-end type today;
+/// other types and other JSON are ignored, so a future one never reads as finished. The end
+/// of Codex's own task-title thread ([`codex_title_thread`]) is not the session's. Text that
+/// is not JSON is no payload: a turn end with no session.
 fn payload_turn_end(payload: &str) -> Option<Option<String>> {
     match serde_json::from_str::<serde_json::Value>(payload) {
         Ok(v) if v.get("type").and_then(|t| t.as_str()) == Some("agent-turn-complete") => {
-            Some(payload_thread(&v))
+            (!codex_title_thread(&v)).then(|| payload_thread(&v))
         }
         Ok(_) => None,
         Err(_) => Some(None),
     }
 }
 
-/// The most directory entries, and the longest time, one look for a Codex rollout takes in
-/// the hook client ([`codex_side_thread`]).
-const SIDE_THREAD_WALK_MAX: usize = 100_000;
-const SIDE_THREAD_WALK_TIME: std::time::Duration = std::time::Duration::from_secs(1);
+/// The fixed parts of the prompt Codex 0.175 gives its task-title thread (the binary's
+/// strings: `Generate a concise, single-line task title of at most `, the length, then the
+/// rest up to `Do not answer the request.`, then `\n\nUser prompt:\n` and the user's
+/// prompt).
+const CODEX_TITLE_PROMPT: (&str, &str, &str) = (
+    "Generate a concise, single-line task title of at most ",
+    " characters and under five words where possible. Start with an imperative verb. \
+     Capitalize only the first word unless the user's language, proper nouns, acronyms, or \
+     code terms require otherwise. Preserve ticket references exactly. Write in the user's \
+     language. Do not use quotes, markdown, or trailing punctuation. Do not answer the \
+     request.",
+    "\n\nUser prompt:\n",
+);
 
-/// Whether Codex thread `sid` is one of Codex's own side threads, not the session: Codex
-/// 0.175 runs a thread to make the task title (`{"title":…}`) and its `notify` reports that
-/// thread's end as `agent-turn-complete`, a few seconds into the user's turn (Lesani/xshell
-/// #169). The session's rollout exists from the session's start (`~/.codex/sessions/…/
-/// rollout-…-<id>.jsonl`); a side thread has none. True only when the sessions directory
-/// exists and a complete walk of it finds no rollout of `sid`; anything it cannot tell (no
-/// home, no directory, a walk that gave up) is not a side thread.
-fn codex_side_thread(home: Option<PathBuf>, sid: &str) -> bool {
-    let ctx = crate::ctx::HostCtx {
-        home,
-        temp_dir: std::env::temp_dir(),
-    };
-    if !crate::codex::sessions_root(&ctx).is_some_and(|r| r.is_dir()) {
+/// Whether a turn-end payload is the end of Codex's task-title thread, not of the session's
+/// turn (Lesani/xshell#169): Codex 0.175 runs that thread a few seconds into a turn and its
+/// `notify` reports it as `agent-turn-complete`, with another `thread-id`. Identified by
+/// what it sends only, both together: its one input message is Codex's title prompt
+/// ([`CODEX_TITLE_PROMPT`], a length of digits in it), and its last message is a JSON
+/// object holding only a `title` string. No file is read, so where Codex keeps its
+/// sessions (`CODEX_HOME`), or whether a rollout is written yet, never decides; anything
+/// else is a turn end. The residual: a user's turn whose only message is that exact prompt
+/// and whose answer is such an object.
+fn codex_title_thread(v: &serde_json::Value) -> bool {
+    let Some([serde_json::Value::String(msg)]) = v
+        .get("input-messages")
+        .and_then(|m| m.as_array())
+        .map(Vec::as_slice)
+    else {
         return false;
-    }
-    let deadline = std::time::Instant::now() + SIDE_THREAD_WALK_TIME;
-    matches!(
-        crate::codex::rollout_for_until(&ctx, sid, SIDE_THREAD_WALK_MAX, Some(deadline)),
-        Ok(None)
-    )
+    };
+    let (head, body, user) = CODEX_TITLE_PROMPT;
+    let prompt = msg
+        .strip_prefix(head)
+        .and_then(|r| {
+            let n = r.bytes().take_while(u8::is_ascii_digit).count();
+            (1..=4).contains(&n).then(|| &r[n..])
+        })
+        .and_then(|r| r.strip_prefix(body))
+        .and_then(|r| r.strip_prefix(user));
+    let title = v
+        .get("last-assistant-message")
+        .and_then(|m| m.as_str())
+        .and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok())
+        .and_then(|j| j.as_object().cloned())
+        .is_some_and(|o| o.len() == 1 && o.get("title").is_some_and(|t| t.is_string()));
+    prompt.is_some() && title
 }
 
 /// The session a turn-end payload names: its `thread-id`, when that is a valid session id
@@ -755,10 +778,6 @@ fn plan_event(
 ) -> Result<Option<PlannedEvent>, String> {
     let session = match a.payload.as_deref().map(payload_turn_end) {
         Some(None) => return Ok(None),
-        // The end of one of Codex's side threads (the task title), not of the user's turn.
-        Some(Some(Some(s))) if codex_side_thread(env("HOME").map(PathBuf::from), &s) => {
-            return Ok(None)
-        }
         Some(Some(s)) => s,
         // An invalid `--session` is dropped: the status is still sent.
         None => a
@@ -1906,51 +1925,97 @@ mod tests {
     }
 
     /// Codex 0.175 reports the end of its task-title thread as `agent-turn-complete` a few
-    /// seconds into the user's turn (recorded 2026-12-10, Lesani/xshell#169): a thread with
-    /// no rollout while Codex keeps rollouts is a side thread, and nothing is sent. Whatever
-    /// cannot be told sends the status as before.
+    /// seconds into the user's turn (recorded 2026-12-10, Lesani/xshell#169). It is told by
+    /// its payload alone: the title prompt as its one message and a `{"title":…}` answer.
+    /// Nothing on disk decides: a `CODEX_HOME` elsewhere, a resumed session, a rollout not
+    /// written yet or one the side thread did write change nothing.
     #[test]
-    fn plan_event_drops_the_end_of_a_codex_side_thread() {
-        let home = tempfile::tempdir().unwrap();
-        let h = home.path().to_string_lossy().into_owned();
+    fn plan_event_drops_the_end_of_a_codex_title_thread() {
         let id = Uuid::new_v4();
         let ids = format!("{id}.2");
-        let session = |home: Option<&str>, tid: &str| {
-            let mut vars = vec![
-                (TERMINAL_ID_ENV, ids.as_str()),
-                (EVENT_SOCKET_ENV, "/s.sock"),
-            ];
-            if let Some(h) = home {
-                vars.push(("HOME", h));
-            }
-            let payload = serde_json::json!({
-                "type": "agent-turn-complete",
-                "thread-id": tid,
-                "client": "codex-tui",
-                "last-assistant-message": "{\"title\":\"Run three sequential steps\"}",
-            })
-            .to_string();
+        let title_prompt = |user: &str| {
+            let (head, body, tail) = CODEX_TITLE_PROMPT;
+            format!("{head}36{body}{tail}{user}")
+        };
+        let session = |homes: &[(&str, &str)], v: serde_json::Value| {
+            let mut vars = vec![(TERMINAL_ID_ENV, ids.as_str()), (EVENT_SOCKET_ENV, "/s.sock")];
+            vars.extend_from_slice(homes);
             plan_event(
-                &parse_event_args(&args(&["-", "finished", &payload])).unwrap(),
+                &parse_event_args(&args(&["-", "finished", &v.to_string()])).unwrap(),
                 &envmap(&vars),
                 None,
             )
             .map(|p| p.map(|p| p.session))
         };
-        let (main, side) = ("01a26174-d419-7b73", "01a26174-d70e-7993");
-        // No sessions directory (Codex never ran, or another home): cannot tell, sent.
-        assert_eq!(session(Some(&h), side), Ok(Some(Some(side.into()))));
-        assert_eq!(session(None, side), Ok(Some(Some(side.into()))));
+        let side = |tid: &str| {
+            serde_json::json!({
+                "type": "agent-turn-complete",
+                "thread-id": tid,
+                "client": "codex-tui",
+                "input-messages": [title_prompt("Run the shell command `./busy.sh 3`.")],
+                "last-assistant-message": "{\"title\":\"Run busy.sh 3\"}",
+            })
+        };
+        let turn = |tid: &str, msgs: serde_json::Value, last: &str| {
+            serde_json::json!({
+                "type": "agent-turn-complete",
+                "thread-id": tid,
+                "input-messages": msgs,
+                "last-assistant-message": last,
+            })
+        };
+        // Whatever the homes say, and whether a rollout of either thread exists.
+        let home = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let (h, o) = (
+            home.path().to_string_lossy().into_owned(),
+            other.path().to_string_lossy().into_owned(),
+        );
+        let (main, side_id) = ("01a261bd-a621-7b52", "01a261bd-a8a6-7992");
         let day = home.path().join(".codex/sessions/2026/12/10");
-        std::fs::create_dir_all(&day).unwrap();
-        std::fs::write(
-            day.join(format!("rollout-2026-12-10T19-36-16-{main}.jsonl")),
-            "{}\n",
-        )
-        .unwrap();
-        // The session's own turn end is sent; the side thread's is not.
-        assert_eq!(session(Some(&h), main), Ok(Some(Some(main.into()))));
-        assert_eq!(session(Some(&h), side), Ok(None));
+        for (homes, with_rollouts) in [
+            (vec![], false),
+            (vec![("HOME", h.as_str())], false),
+            (vec![("HOME", h.as_str()), ("CODEX_HOME", o.as_str())], false),
+            (vec![("USERPROFILE", h.as_str())], true),
+            (vec![("HOME", h.as_str())], true),
+        ] {
+            if with_rollouts {
+                std::fs::create_dir_all(&day).unwrap();
+                for t in [main, side_id] {
+                    std::fs::write(day.join(format!("rollout-x-{t}.jsonl")), "{}\n").unwrap();
+                }
+            }
+            assert_eq!(session(&homes, side(side_id)), Ok(None), "{homes:?}");
+            // The session's own turn end: first, resumed (more messages), no rollout yet.
+            let msgs = serde_json::json!(["Run the shell command `./busy.sh 3`."]);
+            assert_eq!(
+                session(&homes, turn(main, msgs, "ready")),
+                Ok(Some(Some(main.into())))
+            );
+            let msgs = serde_json::json!(["earlier", "Run it again"]);
+            assert_eq!(
+                session(&homes, turn("resumed-1", msgs, "done")),
+                Ok(Some(Some("resumed-1".into())))
+            );
+            assert_eq!(
+                session(&homes, turn("no-rollout-yet", serde_json::json!(["x"]), "x")),
+                Ok(Some(Some("no-rollout-yet".into())))
+            );
+        }
+        // Only both signals together: a title-like answer to a user's message, the title
+        // prompt with another answer, or with a second message, is a turn end.
+        let title = "{\"title\":\"Fix it\"}";
+        for v in [
+            turn("a", serde_json::json!(["Reply with {\"title\":\"Fix it\"}"]), title),
+            turn("a", serde_json::json!([title_prompt("x")]), "Fix it"),
+            turn("a", serde_json::json!([title_prompt("x")]), "{\"title\":\"x\",\"more\":1}"),
+            turn("a", serde_json::json!([title_prompt("x"), "y"]), title),
+            turn("a", serde_json::json!(["Generate a concise, single-line task title"]), title),
+            turn("a", serde_json::json!([]), title),
+        ] {
+            assert_eq!(session(&[], v.clone()), Ok(Some(Some("a".into()))), "{v}");
+        }
     }
 
     #[cfg(unix)]
