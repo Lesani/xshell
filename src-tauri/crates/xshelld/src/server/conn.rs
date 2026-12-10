@@ -1474,8 +1474,13 @@ impl Conn {
                 )
                 .wire()),
             ),
+            // A Mobile's: judged and projected on its own (`rights_mobile`).
+            ClientMsg::TermRights { terminal, change } if self.role == Role::Mobile => reply(
+                &self.ob,
+                id,
+                super::rights_mobile::term_rights(&d, terminal, change),
+            ),
             ClientMsg::TermRights { terminal, change } => {
-                // `role::check` refused it from a Mobile.
                 let reg = d.reg.lock().unwrap();
                 let r = match role::listed(&reg, self.role, &terminal).cloned() {
                     // A Terminal that is gone: the code the Desktop maps (slice 4).

@@ -271,6 +271,10 @@ impl Daemon {
     pub fn terminals_frame(&self, reg: &Registry, role: Role) -> Option<Arc<[u8]>> {
         let mut list = self.list(reg);
         list.retain(|i| role::sees(role, &i.spec));
+        if role == Role::Mobile {
+            let shown = super::rights_mobile::Shown::of(reg);
+            list.iter_mut().for_each(|i| shown.info(i));
+        }
         frame(&ServerMsg::Terminals { list })
     }
 
@@ -289,10 +293,15 @@ impl Daemon {
         // Only the entries a Mobile sees are copied, and only when a Mobile is connected.
         let mobile = mob
             .then(|| {
+                let shown = super::rights_mobile::Shown::of(reg);
                 let list = list
                     .iter()
                     .filter(|i| role::sees(Role::Mobile, &i.spec))
-                    .cloned()
+                    .map(|i| {
+                        let mut i = i.clone();
+                        shown.info(&mut i);
+                        i
+                    })
                     .collect();
                 frame(&ServerMsg::Terminals { list })
             })
