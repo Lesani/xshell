@@ -4,6 +4,7 @@ mod build_id;
 mod desktop_update;
 mod drag_out;
 mod exit;
+mod foreground;
 mod hosts;
 mod links;
 mod local_migration;
@@ -465,6 +466,7 @@ async fn relaunch_terminal(
 #[cfg(test)]
 const DESKTOP_ONLY_COMMANDS: &[&str] = &[
     "app_build",
+    "window_foreground",
     "desktop_update_state",
     "desktop_update_check",
     "desktop_update_install",
@@ -1153,6 +1155,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             app_build,
+            foreground::window_foreground,
             desktop_update::desktop_update_state,
             desktop_update::desktop_update_check,
             desktop_update::desktop_update_install,
@@ -1638,7 +1641,7 @@ mod tests {
     #[test]
     fn host_link_and_desktop_lists_registered() {
         let registered = registered_commands();
-        assert_eq!(registered.len(), 120);
+        assert_eq!(registered.len(), 121);
         for c in DESKTOP_ONLY_COMMANDS
             .iter()
             .chain(TERMINAL_COMMANDS)
