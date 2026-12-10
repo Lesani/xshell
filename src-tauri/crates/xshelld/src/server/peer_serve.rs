@@ -150,7 +150,8 @@ fn admit(d: &Arc<Daemon>, host: &SignKey, conn: &Arc<AtomicUsize>) -> Result<Slo
     })
 }
 
-/// One request a Peer may make.
+/// One request a Peer may make (moved once, into its worker).
+#[allow(clippy::large_enum_variant)]
 enum Req {
     Op {
         caller: Option<PeerCaller>,

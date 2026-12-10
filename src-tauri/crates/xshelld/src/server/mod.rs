@@ -486,8 +486,8 @@ pub enum TestPoint {
     SubmitAttach,
     /// A Peer connection's worker is about to serve a request (no lock held, may block).
     /// Returning `true` makes the worker, instead, wait for the session's end as a long
-    /// operation would (at most 30 s), then answer `failed: cancelled` if it ended: what a
-    /// test of the cut (E9) needs before the rights engine serves anything that long.
+    /// operation would (at most 30 s; then it answers `failed: cancelled`): what a test of
+    /// the cut (E9) needs before the rights engine serves anything that long.
     PeerWorker,
     /// A Terminal's PTY is open and its input thread will get a descriptor for replies'
     /// non-blocking writes (registry locked: do not block). Returning `true` leaves it
