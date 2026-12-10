@@ -1,0 +1,15 @@
+{
+  "agent": "claude",
+  "version": "2.1.341",
+  "cols": 60,
+  "rows": 40,
+  "synthetic": false,
+  "source": "recorded 2026-12-10 on Linux with record.py: Claude Code 2.1.341 started as the Daemon starts it (TERM=xterm-256color, CLAUDE_CODE_NO_FLICKER=1, CLAUDE_CODE_FORCE_SYNC_OUTPUT=1, TZ=UTC, --model haiku, --setting-sources project,local, --dangerously-skip-permissions), in a throwaway project under /tmp; a turn that starts one subagent running `./busy.sh 15`, then a turn that writes the numbers 1 to 300; cut `midturn-subagent` (t=33.1 s, 11199 bytes) of claude-2.1.341-midturn-S-60x40.chunks.jsonl. a subagent runs: the footer `… · ↓ to manage` and, below it, Claude Code's agent panel (`● main`, `◯ general-purpose  <task>  <time> · ↓ <tokens>`)",
+  "expect": null,
+  "composer": true,
+  "recognisedBefore169": false,
+  "images": 0,
+  "input": "",
+  "chunks": "claude-2.1.341-midturn-S-60x40.chunks.jsonl",
+  "offset": 11199
+}

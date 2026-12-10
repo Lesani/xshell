@@ -1,0 +1,15 @@
+{
+  "agent": "claude",
+  "version": "2.1.341",
+  "cols": 50,
+  "rows": 40,
+  "synthetic": false,
+  "source": "recorded 2026-12-10 on Linux with record.py: Claude Code 2.1.341 started as the Daemon starts it (TERM=xterm-256color, CLAUDE_CODE_NO_FLICKER=1, CLAUDE_CODE_FORCE_SYNC_OUTPUT=1, TZ=UTC, --model haiku, --setting-sources project,local, --dangerously-skip-permissions), in a throwaway project under /tmp; a turn that makes a three-step todo list and runs `./busy.sh 20` per step; mid-turn `steer one` pasted (bracketed) then Enter, `steer two` likewise, `/` typed and erased, then ctrl+b; cut `midturn-queued` (t=21.5 s, 22250 bytes) of claude-2.1.341-midturn-A-50x40.chunks.jsonl",
+  "expect": null,
+  "composer": true,
+  "recognisedBefore169": true,
+  "images": 0,
+  "input": "",
+  "chunks": "claude-2.1.341-midturn-A-50x40.chunks.jsonl",
+  "offset": 22250
+}

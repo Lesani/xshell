@@ -1,0 +1,25 @@
+{
+  "agent": "claude",
+  "version": "2.1.341",
+  "cols": 60,
+  "rows": 40,
+  "synthetic": false,
+  "source": "recorded 2026-12-10 on Linux with record.py: Claude Code 2.1.341 started as the Daemon starts it (TERM=xterm-256color, CLAUDE_CODE_NO_FLICKER=1, CLAUDE_CODE_FORCE_SYNC_OUTPUT=1, TZ=UTC, --model haiku, --setting-sources project,local, --permission-mode default), in a throwaway project under /tmp; a turn that makes a two-step todo list and runs `./busy.sh 3` (a Permission Prompt); cut `midturn-bash` (t=33.1 s, 7949 bytes) of claude-2.1.341-midturn-B-60x40.chunks.jsonl",
+  "expect": {
+    "textContains": [
+      "Do you want to proceed?"
+    ],
+    "options": [
+      "Yes",
+      "Yes, and don’t ask again for: ./busy.sh 3 *",
+      "Yes, and switch to auto mode · auto mode handles these prompts for you",
+      "No"
+    ]
+  },
+  "composer": false,
+  "recognisedBefore169": false,
+  "images": null,
+  "input": "",
+  "chunks": "claude-2.1.341-midturn-B-60x40.chunks.jsonl",
+  "offset": 7949
+}

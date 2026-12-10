@@ -474,6 +474,9 @@ pub enum TestPoint {
     /// The reader fed a Terminal's output to its screen model, with that Terminal's screen
     /// locked: a hook may block, but must not touch the Terminal.
     ScreenFed,
+    /// The reader read `len` bytes of a Terminal's output (at most `READ_BUF`, 16 KiB), before
+    /// it feeds them. No lock held; a hook must not block for long.
+    OutputRead { len: usize },
     /// A reply's write passed its early lifecycle check, before it takes the Terminal's
     /// locks and the reply write fences (nothing held: may block).
     SubmitLifeChecked,

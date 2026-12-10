@@ -1,0 +1,15 @@
+{
+  "agent": "codex",
+  "version": "0.175.0",
+  "cols": 100,
+  "rows": 30,
+  "synthetic": false,
+  "source": "recorded 2026-12-10 on Linux with record.py: codex-cli 0.175.0 started as the Daemon starts it (TERM=xterm-256color, the Daemon's tui.notification* flags, notify=[\"true\"], check_for_update_on_startup=false, -m gpt-6-luna, --dangerously-bypass-approvals-and-sandbox), in a throwaway project under /tmp; a turn that makes a three-step todo list and runs `./busy.sh 20` per step; `steer three` pasted then Tab 12 s in (queued); then mid-turn `/` typed (the slash menu) and erased, `@` typed (the file picker) and erased, `/model` typed then Enter (the model picker), then Esc; cut `neg-queued-at` (t=31.2 s, 62634 bytes) of codex-0.175.0-midturn-N-100x30.chunks.jsonl. the `@` file picker open with a Tab-queued message (`↳ steer three`) above the box and the effort `default`",
+  "expect": null,
+  "composer": false,
+  "recognisedBefore169": false,
+  "images": null,
+  "input": "",
+  "chunks": "codex-0.175.0-midturn-N-100x30.chunks.jsonl",
+  "offset": 62634
+}
