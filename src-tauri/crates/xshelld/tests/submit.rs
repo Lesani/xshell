@@ -811,22 +811,36 @@ impl Term {
     }
 }
 
-/// The reads since the last call reached the Daemon at most 16 KiB each, and as many as
-/// `raw` needs at least (not the recorder's 64 KiB).
-fn check_reads(reads: &Mutex<Vec<usize>>, raw: &Path) {
+/// The reads since the last call ([`Term::show_reads`]: `ESC c`, then `raw`) reached the
+/// Daemon at most 16 KiB each and all of `raw`. Whether one of them ended at a 16 KiB piece's
+/// end inside one of the agent's synchronized-output frames (`ESC [?2026h` not yet closed):
+/// the Daemon fed half a frame and read the screen in between.
+fn check_reads(reads: &Mutex<Vec<usize>>, raw: &Path) -> bool {
     let got = std::mem::take(&mut *reads.lock().unwrap());
-    let len = fs::metadata(raw).unwrap().len() as usize;
+    let bytes = fs::read(raw).unwrap();
+    let len = bytes.len();
     assert!(got.iter().all(|n| *n <= 16 * 1024), "{got:?}");
     assert!(
-        got.len() >= len.div_ceil(16 * 1024),
+        got.iter().sum::<usize>() >= len + 2,
         "{}: {got:?}",
         raw.display()
     );
-    assert!(
-        got.iter().sum::<usize>() >= len,
-        "{}: {got:?}",
-        raw.display()
-    );
+    // Where each read ended, in `raw`'s bytes.
+    let ends: Vec<usize> = got
+        .iter()
+        .scan(0, |at, n| {
+            *at += n;
+            Some(at.saturating_sub(2))
+        })
+        .collect();
+    let open = |at: usize| {
+        let pre = &bytes[..at];
+        let last = |pat: &[u8]| pre.windows(pat.len()).rposition(|w| w == pat);
+        last(b"\x1b[?2026h") > last(b"\x1b[?2026l")
+    };
+    (1..len.div_ceil(16 * 1024))
+        .map(|k| k * 16 * 1024)
+        .any(|at| ends.contains(&at) && open(at))
 }
 
 /// One reply typed mid-turn into the recorded screens: pasted into the composer, Enter once
@@ -852,6 +866,8 @@ fn reply_mid_turn(e: &Env, m: &mut Client, t: &Term, size: &str, text: &str, wan
 /// agent works, at a phone's sizes too: typed (paste, then Enter once the composer shows
 /// it), and sent while still Working, with production settling on and the screens reaching
 /// the Daemon in 16 KiB reads.
+/// A reply is sent on each of them, its first write checked against that screen; and on
+/// each agent and size at least one screen reached the Daemon split inside a frame.
 #[test]
 fn mid_turn_real_screens_type_at_once() {
     let (mut e, reads) = env_reads(|_| {});
@@ -860,16 +876,16 @@ fn mid_turn_real_screens_type_at_once() {
         for (size, cols, rows) in [("100x30", 100, 30), ("60x40", 60, 40), ("50x40", 50, 40)] {
             let t = e.open_sized(agent, cols, rows);
             e.status(&t, AgentStatus::Working);
+            let mut want = Vec::new();
+            let mut split = 0;
             for raw in midturn_empty(agent, size) {
                 reads.lock().unwrap().clear();
                 t.show_reads(&raw);
                 e.wait_ready(&t, Ok(()));
-                check_reads(&reads, &raw);
+                split += usize::from(check_reads(&reads, &raw));
+                reply_mid_turn(&e, &mut m, &t, size, "steer one", &mut want);
             }
-            t.show_reads(&midturn(agent, "todos", size));
-            e.wait_ready(&t, Ok(()));
-            let mut want = Vec::new();
-            reply_mid_turn(&e, &mut m, &t, size, "steer one", &mut want);
+            assert!(split > 0, "{agent} {size}: no read ended inside a frame");
             t.expect_input(&want);
         }
     }
@@ -911,11 +927,12 @@ fn second_reply_mid_turn_follows_once_the_agent_queued_the_first() {
 }
 
 /// While the first reply still shows in the composer after its Enter, the second waits:
-/// nothing typed, still queued, not returned by the idle rule while the agent works. Once
-/// the composer reads empty, it goes.
+/// nothing typed, still queued, not returned by the idle rule while the agent works (the
+/// wait crosses a short idle bound twice). Once the composer reads empty, it goes.
 #[test]
 fn second_reply_waits_while_the_first_is_still_in_the_composer() {
-    let (mut e, _reads) = env_reads(|_| {});
+    let idle = ms(700);
+    let (mut e, _reads) = env_reads(|c| c.reply_idle = idle);
     let mut m = e.mobile();
     for agent in ["claude", "codex"] {
         let t = e.open_sized(agent, 60, 40);
@@ -931,9 +948,10 @@ fn second_reply_waits_while_the_first_is_still_in_the_composer() {
         t.show_reads(&pasted);
         let mut want = typed("steer one");
         t.wait_input(&want);
-        // The agent keeps showing it: drawn again, and again.
-        for _ in 0..3 {
-            std::thread::sleep(ms(500));
+        // The agent keeps showing it: drawn again, and again, past twice the idle bound.
+        let waited = Instant::now();
+        while waited.elapsed() < idle * 2 + ms(300) {
+            std::thread::sleep(ms(400));
             t.show_reads(&pasted);
         }
         assert_eq!(status_of(&mut m, t.id, p2.reply), ReplyState::Queued);
@@ -1042,6 +1060,82 @@ fn a_permission_prompt_mid_turn_returns_the_reply() {
             );
             t.expect_input(b"");
         }
+    }
+}
+
+/// A Permission Prompt that shows after a reply was queued mid-turn but before its first
+/// write: returned (`needs-you`), not a byte written, not tried again.
+#[test]
+fn a_permission_prompt_before_the_first_write_returns_the_reply() {
+    let mut e = env_with(|c| {
+        c.submit_settle = true;
+        c.prompt_settle = ms(50);
+        c.prompt_grace = Duration::from_secs(1);
+    });
+    let mut m = e.mobile();
+    for agent in ["claude", "codex"] {
+        let t = e.open_sized(agent, 60, 40);
+        e.status(&t, AgentStatus::Working);
+        t.show_reads(&midturn(agent, "todos", "60x40"));
+        e.wait_ready(&t, Ok(()));
+        e.hold.at(Some(TestPoint::SubmitPaste));
+        let p = send_submit(&mut m, &t, "steer one");
+        assert_eq!(admission(&mut m, &p), Ok(ReplyState::Queued));
+        e.hold.wait_held();
+        t.show_reads(&midturn(agent, "bash", "60x40"));
+        e.wait_ready(&t, Err(SUBMIT_NEEDS_YOU));
+        e.hold.at(None);
+        assert_eq!(
+            final_state(&mut m, t.id, p.reply),
+            ReplyState::Returned {
+                reason: ReturnReason::NeedsYou
+            },
+            "{agent}"
+        );
+        std::thread::sleep(ms(600));
+        t.expect_input(b"");
+        assert_eq!(
+            status_of(&mut m, t.id, p.reply),
+            ReplyState::Returned {
+                reason: ReturnReason::NeedsYou
+            }
+        );
+    }
+}
+
+/// A Permission Prompt that shows after a mid-turn reply's paste, before its Enter: Enter
+/// is never typed into the prompt, the reply ends `unconfirmed` (its text may sit in the
+/// composer), and it is not tried again.
+#[test]
+fn a_permission_prompt_after_the_paste_leaves_the_reply_unconfirmed() {
+    let mut e = env_with(|c| {
+        c.submit_settle = true;
+        c.prompt_settle = ms(50);
+        c.prompt_grace = Duration::from_secs(1);
+    });
+    let mut m = e.mobile();
+    for agent in ["claude", "codex"] {
+        let t = e.open_sized(agent, 60, 40);
+        e.status(&t, AgentStatus::Working);
+        t.show_reads(&midturn(agent, "todos", "60x40"));
+        e.wait_ready(&t, Ok(()));
+        e.hold.at(Some(TestPoint::SubmitEnter));
+        let p = send_submit(&mut m, &t, "steer one");
+        assert_eq!(admission(&mut m, &p), Ok(ReplyState::Queued));
+        e.hold.wait_held();
+        let paste = paste_of("steer one");
+        t.wait_input(&paste);
+        t.show_reads(&midturn(agent, "bash", "60x40"));
+        e.wait_ready(&t, Err(SUBMIT_NEEDS_YOU));
+        e.hold.at(None);
+        assert_eq!(
+            final_state(&mut m, t.id, p.reply),
+            ReplyState::Unconfirmed,
+            "{agent}"
+        );
+        std::thread::sleep(ms(600));
+        t.expect_input(&paste);
+        assert_eq!(status_of(&mut m, t.id, p.reply), ReplyState::Unconfirmed);
     }
 }
 
