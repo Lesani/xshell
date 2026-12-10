@@ -51,6 +51,7 @@ mod relay_conn;
 mod replies;
 mod rights;
 mod rights_caller;
+mod rights_fence;
 mod rights_ops;
 mod rights_read;
 mod rights_wait;
@@ -107,6 +108,9 @@ pub struct Config {
     pub write_stall_timeout: Duration,
     /// The first message must arrive within this.
     pub hello_timeout: Duration,
+    /// An agent-surface connection with no operation running and nothing received for this
+    /// long is closed (ADR-0023, review F10).
+    pub surface_idle: Duration,
     pub replay_capacity: usize,
     /// Queued output bytes per connection before output is dropped with a notice.
     pub conn_output_cap: usize,
@@ -362,6 +366,10 @@ pub enum TestPoint {
     /// A Relaunch was accepted and is about to start its worker thread (registry locked: do
     /// not block). Returning `true` makes the thread start fail.
     StartWorker,
+    /// The Relaunch worker of an agent surface's Relaunch is about to check the caller's right
+    /// again and signal the old process (registry locked: a hook may block, but must not
+    /// touch the Daemon).
+    RelaunchRecheck,
     /// The Relaunch worker signalled the old process.
     Signalled,
     /// The Relaunch worker stopped waiting for the old process; `exited` says whether it
@@ -436,6 +444,16 @@ pub enum TestPoint {
     /// A reply's readiness was checked and its next write follows, with this Terminal's
     /// screen, prompt and status locked: a hook may block, but must not touch the Terminal.
     SubmitChecked,
+    /// A message of the agent surface passed its rights check and its write follows, with
+    /// the rights fence's read side held and none of the Terminal's locks: a hook may block
+    /// (a rights change then waits), but must not touch the Daemon.
+    SubmitRightsChecked,
+    /// A prompt answer of the agent surface passed its rights check and its write follows,
+    /// the rights fence's read side held, nothing else: as [`TestPoint::SubmitRightsChecked`].
+    KeysRightsChecked,
+    /// A rights change set its candidate rights and is about to save them (registry locked,
+    /// rights fence held): a hook may block, but must not touch the Daemon.
+    RightsStaged,
     /// A `term.submit` reply's outcome is known and about to be answered (no lock held).
     Submitted,
     /// A stopped reply's paste is about to be completed with its end marker (no lock held).
@@ -706,6 +724,7 @@ impl Config {
             refused_open_wait: None,
             write_stall_timeout: Duration::from_secs(60),
             hello_timeout: Duration::from_secs(30),
+            surface_idle: Duration::from_secs(300),
             replay_capacity: xshell_core::terminal::replay::DEFAULT_REPLAY_CAPACITY,
             conn_output_cap: 8 * 1024 * 1024,
             conn_total_cap: 16 * 1024 * 1024,

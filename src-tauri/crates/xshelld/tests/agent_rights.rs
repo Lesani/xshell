@@ -219,7 +219,8 @@ fn only_agent_terminals_hold_rights() {
             &e.rights(
                 a,
                 RightsChange::Grant {
-                    request: Uuid::new_v4()
+                    request: Uuid::new_v4(),
+                    target: None,
                 }
             )
             .unwrap_err()
@@ -685,4 +686,211 @@ fn a_detached_child_without_environment_is_still_its_terminal() {
     let who = op(&mut c, None, AgentOp::Whoami).unwrap();
     assert_eq!(who["kind"], json!("terminal"));
     assert_eq!(who["terminal"], json!(a));
+}
+
+// ── Review fixes of Part A ───────────────────────────────────────────────
+
+/// The pid in `file` once a fake agent wrote it, and the process runs `comm`.
+#[cfg(target_os = "linux")]
+fn pid_in(file: &std::path::Path, comm: &[u8]) -> u32 {
+    let deadline = std::time::Instant::now() + T;
+    let pid: u32 = loop {
+        if let Some(p) = std::fs::read_to_string(file)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+        {
+            break p;
+        }
+        assert!(std::time::Instant::now() < deadline, "no pid in {file:?}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    while std::fs::read(format!("/proc/{pid}/comm")).unwrap_or_default() != comm {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{pid} never became {:?}",
+            String::from_utf8_lossy(comm)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    pid
+}
+
+/// Review F5: a detached process of a Terminal whose name is not UTF-8 is still that
+/// Terminal (its `/proc` lines are read as bytes), never the user.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_caller_whose_process_name_is_not_utf8_is_still_its_terminal() {
+    let mut e = env();
+    let cwd = e.h.project("bytes");
+    let _reaper = FakeReaper(Fake::in_dir(&cwd).pids_log);
+    std::fs::write(
+        cwd.join("agent.sh"),
+        // The process renames itself (no file name here need be valid UTF-8).
+        "setsid env -i sh -c 'printf \"z\\377\" > /proc/$$/comm; echo $$ > detached.pid; \
+         while :; do \"$0\" 1; done' \"$(command -v sleep)\" </dev/null >/dev/null 2>&1 &\n",
+    )
+    .unwrap();
+    let a = Uuid::new_v4();
+    e.desk.open(a, claude_spec(&cwd, None));
+    let pid = pid_in(&cwd.join("detached.pid"), b"z\xff\n");
+    let _child = PidReaper(vec![pid as i32]);
+    let mut c = surface_from(&e.srv, pid);
+    let who = op(&mut c, None, AgentOp::Whoami).unwrap();
+    assert_eq!(who["kind"], json!("terminal"), "{who}");
+    assert_eq!(who["terminal"], json!(a));
+}
+
+/// Review F5: a process left in a Terminal's session after its leader ended is still that
+/// Terminal: membership lasts as long as the session.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_caller_left_in_the_session_after_its_leader_ended_is_still_its_terminal() {
+    let mut e = env();
+    let cwd = e.h.project("orphan");
+    let _reaper = FakeReaper(Fake::in_dir(&cwd).pids_log);
+    std::fs::write(
+        cwd.join("agent.sh"),
+        "sh -c 'trap \"\" HUP; echo $$ > kid.pid; exec sleep 1000' </dev/null >/dev/null 2>&1 &\n\
+         while [ ! -s kid.pid ]; do sleep 0.02; done\nexit 0\n",
+    )
+    .unwrap();
+    let a = Uuid::new_v4();
+    e.desk.open(a, claude_spec(&cwd, None));
+    let pid = pid_in(&cwd.join("kid.pid"), b"sleep\n");
+    let _child = PidReaper(vec![pid as i32]);
+    // The leader has ended.
+    e.desk
+        .terminals_where(|l| l.iter().any(|i| i.terminal == a && i.exit_code.is_some()));
+    let mut c = surface_from(&e.srv, pid);
+    let who = op(&mut c, None, AgentOp::Whoami).unwrap();
+    assert_eq!(who["kind"], json!("terminal"), "{who}");
+    assert_eq!(who["terminal"], json!(a));
+}
+
+/// Review F5: a caller whose process cannot be inspected and that names no valid claim is
+/// refused, not taken for the user.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_caller_that_cannot_be_inspected_is_refused_not_the_user() {
+    let e = env();
+    // No such process: nothing about it can be read.
+    let mut c = surface_from(&e.srv, 999_999_999);
+    let err = op(&mut c, None, AgentOp::Whoami).unwrap_err();
+    assert_eq!(code(&err), "caller_unverified", "{err}");
+}
+
+/// Review F6: whatever the bridge executable is called, a connection that came through it
+/// (its hello says `link.bridged`) is not this Host's own, over the real socket and the
+/// production classifier.
+#[test]
+fn a_bridged_hello_is_not_local_whatever_the_bridge_is_called() {
+    let e = env();
+    let mut c = Client::connect(&e.srv.socket);
+    c.send(
+        &ClientMsg::Hello(xshell_protocol::msg::Hello {
+            protocol: range(1, 1),
+            version: "test".into(),
+            capabilities: vec!["agent.surface".into(), "link.bridged".into()],
+            build: None,
+            desktop: None,
+        }),
+        None,
+    );
+    c.expect_msg("hello", |m| {
+        matches!(m, xshell_protocol::msg::ServerMsg::Hello(_))
+    });
+    let err = op(&mut c, None, AgentOp::Whoami).unwrap_err();
+    assert_eq!(code(&err), "not_local", "{err}");
+}
+
+/// Review F11: an edit of a Terminal's record counts its own rights against the budget.
+#[test]
+fn a_record_edit_counts_the_terminals_own_rights() {
+    let h = TestHome::new();
+    let cwd = h.project("app");
+    let fake = Fake::in_dir(&cwd);
+    let srv = start(&h, |c| {
+        c.max_terminal_bytes = 3000 + xshelld::server::OPTIONAL_FIELDS_BYTES;
+    });
+    let mut e = Env {
+        desk: Client::in_process(&srv, Role::Desktop),
+        srv,
+        _reaper: FakeReaper(fake.pids_log.clone()),
+        cwd,
+        h,
+    };
+    let a = e.claude();
+    let title = |e: &mut Env, n: usize| {
+        let mut meta = serde_json::Map::new();
+        meta.insert("title".into(), json!("x".repeat(n)));
+        e.desk.request(&ClientMsg::TermUpdate {
+            terminal: a,
+            session_id: None,
+            meta: Some(meta),
+        })
+    };
+    // The longest title that fits while it holds no rights.
+    let (mut lo, mut hi) = (0usize, 4000usize);
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2;
+        if title(&mut e, mid).is_ok() {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    assert!(lo > 500, "{lo}");
+    title(&mut e, 0).unwrap();
+    // Links make its rights a few hundred bytes.
+    for _ in 0..3 {
+        let b = e.claude();
+        e.link(a, b, true).unwrap();
+    }
+    let err = title(&mut e, lo - 20).unwrap_err();
+    assert!(err.contains("too large"), "{err}");
+}
+
+/// Review F6: the SSH bridge itself refuses a hello that asks for the agent surface, under
+/// whatever name it is installed (a copy of the real binary, run as `connect`).
+#[test]
+fn the_bridge_refuses_the_agent_surface_under_any_name() {
+    let h = TestHome::new();
+    let _guard = DaemonGuard::new(&h);
+    let renamed = h.root().join("remote-helper");
+    std::fs::copy(bin(), &renamed).unwrap();
+    let mut cmd = std::process::Command::new(&renamed);
+    for (k, v) in bin_cmd(&h).get_envs() {
+        match v {
+            Some(v) => cmd.env(k, v),
+            None => cmd.env_remove(k),
+        };
+    }
+    cmd.arg("connect");
+    let mut p = ConnectProc::spawn(cmd);
+    p.client.send(
+        &ClientMsg::Hello(Hello {
+            protocol: range(1, 1),
+            version: "test".into(),
+            capabilities: vec!["agent.surface".into()],
+            build: None,
+            desktop: None,
+        }),
+        None,
+    );
+    let m = p
+        .client
+        .expect_msg("error", |m| matches!(m, ServerMsg::Error { .. }));
+    let ServerMsg::Error { code, .. } = m else {
+        unreachable!()
+    };
+    assert_eq!(code, "not_local");
+    let deadline = std::time::Instant::now() + T;
+    let status = loop {
+        if let Some(s) = p.child.try_wait().unwrap() {
+            break s;
+        }
+        assert!(std::time::Instant::now() < deadline, "the bridge went on");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert!(!status.success());
 }

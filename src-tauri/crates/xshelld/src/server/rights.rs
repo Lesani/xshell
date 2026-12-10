@@ -135,7 +135,12 @@ pub(crate) fn apply(
         return Ok(false);
     }
     check_budget(d, reg, &edits)?;
+    // From the candidate rights to their save (or their rollback), no guarded write runs:
+    // a write the old rights allowed is done before, and a grant allows one only once saved
+    // (`super::rights_fence`).
+    let fence = d.agent_ops.fence.change();
     let undo = stage(edits);
+    d.test_point(Uuid::nil(), super::TestPoint::RightsStaged);
     let uncertain = match d.commit_staged(reg, None, d.stage_settings()) {
         Ok(()) => false,
         Err(SaveError::NotSaved(e)) => {
@@ -147,6 +152,7 @@ pub(crate) fn apply(
             true
         }
     };
+    drop(fence);
     d.broadcast_terminals(reg);
     Ok(uncertain)
 }
@@ -312,6 +318,7 @@ fn grant_request(
     reg: &Registry,
     holder: &Arc<Terminal>,
     right: &RequestedRight,
+    picked: Option<&TerminalRef>,
     by: &Grantor,
 ) -> Result<(), AgentError> {
     match right {
@@ -322,8 +329,22 @@ fn grant_request(
         RequestedRight::Link {
             target,
             answer_prompts,
+            ..
         } => {
+            // The target the person picked, else the one the request named (G2).
+            let target = picked.or(target.as_ref()).ok_or_else(|| {
+                err(
+                    ErrorCode::BadRequest,
+                    "this request names no Terminal: pick the target to grant it with",
+                )
+            })?;
             let target = listed_agent(reg, local_target(target)?, "target")?;
+            if target.id == holder.id {
+                return Err(err(
+                    ErrorCode::SelfTarget,
+                    "a Terminal cannot hold a Link to itself",
+                ));
+            }
             draft.link(holder, &target, *answer_prompts, by, true)
         }
     }
@@ -382,8 +403,12 @@ pub(crate) fn change(
             }
             draft.of(holder).control = on;
         }
-        RightsChange::Grant { request } | RightsChange::Decline { request } => {
-            let granted = matches!(c, RightsChange::Grant { .. });
+        RightsChange::Grant { request, .. } | RightsChange::Decline { request } => {
+            let picked = match &c {
+                RightsChange::Grant { target, .. } => target.clone(),
+                _ => None,
+            };
+            let granted = picked.is_some() || matches!(c, RightsChange::Grant { .. });
             let Some(req) = holder
                 .rights()
                 .requests
@@ -397,7 +422,7 @@ pub(crate) fn change(
                 ));
             };
             if granted {
-                grant_request(&mut draft, reg, holder, &req.right, by)?;
+                grant_request(&mut draft, reg, holder, &req.right, picked.as_ref(), by)?;
             }
             draft.of(holder).requests.retain(|r| r.id != request);
         }
@@ -470,8 +495,8 @@ pub(crate) fn on_closed(reg: &Registry, id: Uuid) -> Undo {
         let n = (r.links.len(), r.inbound.len());
         r.links.retain(|l| l.target != me);
         r.inbound.retain(|l| l.holder != me);
-        r.requests
-            .retain(|q| !matches!(&q.right, RequestedRight::Link { target, .. } if *target == me));
+        // Requests naming it stay until a person answers them: a request's fate says nothing
+        // about whether its target exists (G2, no oracle).
         if (r.links.len(), r.inbound.len()) != n || r != t.rights() {
             edits.push((t.clone(), r));
         }

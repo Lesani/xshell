@@ -52,13 +52,26 @@ fn err(code: ErrorCode, message: impl Into<String>) -> AgentError {
 }
 
 /// Bind the caller of an operation (registry locked): `pid` is the process at the other end
-/// of the connection, when known.
+/// of the connection, when known; `embedded`: an in-process connection of the program that
+/// runs this Daemon.
+///
+/// Where process membership can be read (Linux, Windows), a reading that failed is not a
+/// verified non-member (review F5): without a valid claim such a caller is refused
+/// (`caller_unverified`), never taken for the user.
 pub(crate) fn bind(
     reg: &Registry,
     claim: Option<&CallerClaim>,
     pid: Option<u32>,
+    embedded: bool,
 ) -> Result<Caller, AgentError> {
-    if let Some(t) = pid.and_then(|p| observe(reg, p)) {
+    let seen = match pid {
+        Some(p) => observe(reg, p),
+        // The process that runs this Daemon in-process (the Desktop, a test): the user.
+        None if embedded => Seen::Outside,
+        None if OBSERVES => Seen::Unknown,
+        None => Seen::Outside,
+    };
+    if let Seen::In(t) = seen {
         let run = t.run;
         if let Some(c) = claim {
             if c.terminal != t.id {
@@ -74,7 +87,14 @@ pub(crate) fn bind(
         return Ok(Caller::Terminal { t, run });
     }
     let Some(c) = claim else {
-        return Ok(Caller::User { pid });
+        return match seen {
+            Seen::Unknown => Err(err(
+                ErrorCode::CallerUnverified,
+                "the calling process could not be checked; run it from a Terminal of xshell \
+                 (with its XSHELL_TERMINAL_ID and XSHELL_TERMINAL_KEY) or outside xshell",
+            )),
+            _ => Ok(Caller::User { pid }),
+        };
     };
     let t = reg.terminals.get(&c.terminal).ok_or_else(|| {
         err(
@@ -109,101 +129,161 @@ pub(crate) fn bind(
     })
 }
 
-/// The listed, running Terminal process `pid` belongs to.
+/// What reading a process's membership found.
+pub(crate) enum Seen {
+    /// It runs in this listed Terminal.
+    In(Arc<Terminal>),
+    /// Verified: in none of them.
+    Outside,
+    /// It could not be read.
+    Unknown,
+}
+
+/// Whether this platform reads process membership (macOS does not, xshell#145).
+const OBSERVES: bool = cfg!(any(target_os = "linux", windows));
+
+/// The listed Terminal process `pid` belongs to (Linux): its session is a Terminal's (the
+/// leader started it with `setsid`; the session lives on, and its id stays reserved, while
+/// any process of it runs, also after the leader ended), or a Terminal's leader is among its
+/// ancestors (a process that left the session with its own `setsid`).
 #[cfg(target_os = "linux")]
-fn observe(reg: &Registry, pid: u32) -> Option<Arc<Terminal>> {
+fn observe(reg: &Registry, pid: u32) -> Seen {
+    observe_with(reg, pid, &stat_fields)
+}
+
+#[cfg(target_os = "linux")]
+fn observe_with(reg: &Registry, pid: u32, stat: &dyn Fn(u32) -> Option<Stat>) -> Seen {
+    let sessions: Vec<(u32, &Arc<Terminal>)> = reg
+        .terminals
+        .values()
+        .filter_map(|t| t.session_leader().map(|p| (p, t)))
+        .collect();
     let leaders: Vec<(u32, &Arc<Terminal>)> = reg
         .terminals
         .values()
         .filter_map(|t| t.leader_pid().map(|p| (p, t)))
         .collect();
-    let find = |p: u32| {
-        leaders
-            .iter()
+    let find = |list: &[(u32, &Arc<Terminal>)], p: u32| {
+        list.iter()
             .find(|(l, _)| *l == p)
             .map(|(_, t)| (*t).clone())
     };
-    // Its session: a Terminal's leader is the session leader (`setsid`).
-    if let Some(t) = session_of(pid).and_then(find) {
-        return Some(t);
+    let Some(me) = stat(pid) else {
+        return Seen::Unknown;
+    };
+    if let Some(t) = find(&sessions, me.session) {
+        return Seen::In(t);
     }
-    // A process that left the session (its own `setsid`): its ancestors.
     let mut p = pid;
+    let mut st = me;
     for _ in 0..64 {
-        if let Some(t) = find(p) {
-            return Some(t);
+        if let Some(t) = find(&leaders, p) {
+            return Seen::In(t);
         }
-        match parent_of(p) {
-            Some(pp) if pp > 1 && pp != p => p = pp,
-            _ => break,
+        match st.parent {
+            0 | 1 => return Seen::Outside,
+            pp if pp == p => return Seen::Outside,
+            pp => {
+                p = pp;
+                st = match stat(p) {
+                    Some(s) => s,
+                    // The parent ended meanwhile: its child was re-parented (to 1 or a
+                    // subreaper); read the child again.
+                    None => return Seen::Unknown,
+                };
+            }
         }
     }
-    None
+    Seen::Unknown
 }
 
 #[cfg(windows)]
-fn observe(reg: &Registry, pid: u32) -> Option<Arc<Terminal>> {
+fn observe(reg: &Registry, pid: u32) -> Seen {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if h.is_null() {
-        return None;
+        return Seen::Unknown;
     }
-    let found = reg
-        .terminals
-        .values()
-        .filter(|t| t.leader_pid().is_some())
-        .find(|t| {
-            t.job().is_some_and(|j| {
-                j.contains(h as std::os::windows::io::RawHandle)
-                    .unwrap_or(false)
-            })
-        })
-        .cloned();
+    let mut seen = Seen::Outside;
+    for t in reg.terminals.values() {
+        let Some(j) = t.job() else { continue };
+        match j.contains(h as std::os::windows::io::RawHandle) {
+            Ok(true) => {
+                seen = Seen::In(t.clone());
+                break;
+            }
+            Ok(false) => {}
+            Err(_) => seen = Seen::Unknown,
+        }
+    }
     unsafe { CloseHandle(h) };
-    found
+    seen
 }
 
 /// macOS and others: no process tree is read (xshell#145); the key decides.
 #[cfg(not(any(target_os = "linux", windows)))]
-fn observe(_reg: &Registry, _pid: u32) -> Option<Arc<Terminal>> {
-    None
+fn observe(_reg: &Registry, _pid: u32) -> Seen {
+    Seen::Outside
 }
 
-/// `/proc/<pid>/stat`: the fields after the command name (which may hold spaces and
-/// parentheses).
+/// What `/proc/<pid>/stat` says about a process's place.
 #[cfg(target_os = "linux")]
-fn stat_fields(pid: u32) -> Option<Vec<String>> {
-    let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let rest = &s[s.rfind(')')? + 1..];
-    Some(rest.split_whitespace().map(str::to_string).collect())
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Stat {
+    pub parent: u32,
+    pub session: u32,
+}
+
+/// `/proc/<pid>/stat` as bytes: the fields after the command name (which may hold spaces,
+/// parentheses and bytes that are not UTF-8).
+#[cfg(target_os = "linux")]
+fn stat_fields(pid: u32) -> Option<Stat> {
+    parse_stat(&std::fs::read(format!("/proc/{pid}/stat")).ok()?)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn parse_stat(b: &[u8]) -> Option<Stat> {
+    let close = b.iter().rposition(|&c| c == b')')?;
+    let rest = std::str::from_utf8(&b[close + 1..]).ok()?;
+    // state ppid pgrp session …
+    let f: Vec<&str> = rest.split_ascii_whitespace().collect();
+    Some(Stat {
+        parent: f.get(1)?.parse().ok()?,
+        session: f.get(3)?.parse().ok()?,
+    })
 }
 
 /// The session id of process `pid`.
-#[cfg(target_os = "linux")]
-pub(crate) fn session_of(pid: u32) -> Option<u32> {
-    // state ppid pgrp session …
-    stat_fields(pid)?.get(3)?.parse().ok()
-}
-
-#[cfg(target_os = "linux")]
-fn parent_of(pid: u32) -> Option<u32> {
-    stat_fields(pid)?.get(1)?.parse().ok()
+#[cfg(all(test, target_os = "linux"))]
+fn session_of(pid: u32) -> Option<u32> {
+    stat_fields(pid).map(|s| s.session)
 }
 
 /// A Terminal named by a caller: a full UUID, or a unique prefix of at least 8 hex digits
-/// among `candidates`.
+/// among `candidates` (the Terminals the caller sees).
 pub(crate) fn resolve<'a>(
     candidates: impl Iterator<Item = &'a Arc<Terminal>>,
     name: &str,
 ) -> Result<Arc<Terminal>, AgentError> {
-    let name = name.trim().to_ascii_lowercase();
     let all: Vec<&Arc<Terminal>> = candidates.collect();
+    let ids: Vec<Uuid> = all.iter().map(|t| t.id).collect();
+    let id = resolve_id(&ids, name)?;
+    Ok(all
+        .into_iter()
+        .find(|t| t.id == id)
+        .expect("resolved among them")
+        .clone())
+}
+
+/// [`resolve`] among ids.
+pub(crate) fn resolve_id(ids: &[Uuid], name: &str) -> Result<Uuid, AgentError> {
+    let name = name.trim().to_ascii_lowercase();
     if let Ok(id) = Uuid::parse_str(&name) {
-        return all
-            .into_iter()
-            .find(|t| t.id == id)
-            .cloned()
+        return ids
+            .iter()
+            .find(|t| **t == id)
+            .copied()
             .ok_or_else(|| err(ErrorCode::UnknownTerminal, format!("unknown terminal {id}")));
     }
     let hex: String = name.chars().filter(|c| *c != '-').collect();
@@ -213,11 +293,11 @@ pub(crate) fn resolve<'a>(
             format!("{name:?} is no terminal id (a UUID or at least 8 hex digits)"),
         ));
     }
-    let mut hits = all
-        .into_iter()
-        .filter(|t| t.id.simple().to_string().starts_with(&hex));
+    let mut hits = ids
+        .iter()
+        .filter(|t| t.simple().to_string().starts_with(&hex));
     match (hits.next(), hits.next()) {
-        (Some(t), None) => Ok(t.clone()),
+        (Some(t), None) => Ok(*t),
         (None, _) => Err(err(
             ErrorCode::UnknownTerminal,
             format!("no terminal starts with {name}"),
@@ -231,12 +311,47 @@ pub(crate) fn resolve<'a>(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[cfg(target_os = "linux")]
     #[test]
     fn this_process_has_a_session_and_a_parent() {
         let me = std::process::id();
-        assert!(super::session_of(me).is_some());
-        assert!(super::parent_of(me).is_some_and(|p| p > 0));
-        assert_eq!(super::session_of(u32::MAX), None);
+        assert!(session_of(me).is_some());
+        assert!(stat_fields(me).is_some_and(|s| s.parent > 0));
+        assert_eq!(session_of(u32::MAX), None);
+    }
+
+    /// Review F5: a command name that is not UTF-8 (and holds a parenthesis and spaces) is
+    /// still read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_name_that_is_not_utf8_is_read() {
+        let mut stat = b"4242 (we\xff\xfe ird) name) S 77 4242 4242 34816 4242 4194560".to_vec();
+        stat.extend_from_slice(b" 0 0 0 0\n");
+        assert_eq!(
+            parse_stat(&stat),
+            Some(Stat {
+                parent: 77,
+                session: 4242
+            })
+        );
+        assert_eq!(parse_stat(b"4242 (no close S 1 2 3"), None);
+    }
+
+    /// Review F9: a prefix resolves among the given ids only.
+    #[test]
+    fn a_prefix_resolves_among_the_candidates_only() {
+        let a = Uuid::parse_str("aaaaaaaa-0000-4000-8000-000000000001").unwrap();
+        let b = Uuid::parse_str("aaaaaaaa-0000-4000-8000-000000000002").unwrap();
+        assert_eq!(resolve_id(&[a], "aaaaaaaa").unwrap(), a);
+        assert_eq!(
+            resolve_id(&[a, b], "aaaaaaaa").unwrap_err().code,
+            ErrorCode::AmbiguousTerminal
+        );
+        assert_eq!(
+            resolve_id(&[a], &b.to_string()).unwrap_err().code,
+            ErrorCode::UnknownTerminal
+        );
     }
 }

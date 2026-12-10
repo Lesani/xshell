@@ -12,6 +12,7 @@ use super::registry::Daemon;
 use super::rights_caller::Caller;
 use super::terminal::Terminal;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -120,6 +121,7 @@ pub(crate) fn wait(
     after: Option<u64>,
     run: Option<u64>,
     timeout_s: Option<u64>,
+    cancel: &AtomicBool,
 ) -> Result<Waited, AgentError> {
     let id = t.id;
     if xshell_core::agent_status::hook_agent(&t.spec()).is_none() && !t.is_exited() {
@@ -159,13 +161,17 @@ pub(crate) fn wait(
     };
     loop {
         let gen = d.agent_ops.waits.gen();
-        // The Terminal as listed now, and the caller's right to it now.
-        let cur = {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(err(ErrorCode::Failed, "the connection ended"));
+        }
+        // The Terminal as listed now, and the caller as listed now (review F2).
+        let (cur, me) = {
             let reg = d.reg.lock().unwrap();
             if reg.closed {
                 return Err(err(ErrorCode::ShuttingDown, "xshelld is exiting"));
             }
-            reg.terminals.get(&id).cloned()
+            let me = super::rights_ops::current_caller(&reg, caller)?;
+            (reg.terminals.get(&id).cloned(), me)
         };
         let Some(cur) = cur else {
             return Ok(done(WaitOutcome::Ended, None, reply, resume(floor)));
@@ -174,7 +180,7 @@ pub(crate) fn wait(
         if cur.close_intent() {
             return Ok(done(WaitOutcome::Ended, Some(&cur), reply, resume(floor)));
         }
-        if !still_may(caller, &cur) {
+        if !still_may(&me, &cur) {
             return Err(err(
                 ErrorCode::NoRight,
                 format!("the Link to {id} was taken back"),
@@ -188,7 +194,10 @@ pub(crate) fn wait(
                 resume(floor),
             ));
         }
+        // One reading of the message per poll: its state and its Enter (review F7).
+        let mut ready = true;
         if let Some(r) = reply {
+            let typed = d.agent_ops.send_record(r).and_then(|s| s.typed);
             let state = d
                 .replies
                 .status(id, &[r])
@@ -196,7 +205,6 @@ pub(crate) fn wait(
                 .next()
                 .map(|s| s.state)
                 .unwrap_or(ReplyState::Unknown);
-            let typed = d.agent_ops.send_record(r).and_then(|s| s.typed);
             match (state, typed) {
                 (ReplyState::Returned { reason }, _) => {
                     let mut w = done(WaitOutcome::Returned, Some(&cur), reply, resume(floor));
@@ -204,12 +212,9 @@ pub(crate) fn wait(
                     return Ok(w);
                 }
                 (ReplyState::Unconfirmed, _) => {
-                    return Ok(done(
-                        WaitOutcome::Unconfirmed,
-                        Some(&cur),
-                        reply,
-                        resume(floor),
-                    ))
+                    let mut w = done(WaitOutcome::Unconfirmed, Some(&cur), reply, resume(floor));
+                    w.left_in_input = true;
+                    return Ok(w);
                 }
                 (_, Some((typed_run, at))) => {
                     if typed_run != run {
@@ -228,18 +233,11 @@ pub(crate) fn wait(
                         format!("message {r} is no longer known to {id}"),
                     ))
                 }
-                // Queued, typing, or sent and not yet recorded: on.
-                _ => {}
+                // Queued, typing, or sent and its Enter not recorded yet: statuses do not
+                // count before it.
+                _ => ready = false,
             }
         }
-        // A message's wait counts statuses only once its Enter is known written.
-        let ready = match reply {
-            None => true,
-            Some(r) => d
-                .agent_ops
-                .send_record(r)
-                .is_some_and(|s| s.typed.is_some()),
-        };
         let info = cur.info();
         if info.exit_code.is_some() {
             return Ok(done(WaitOutcome::Ended, Some(&cur), reply, resume(floor)));
@@ -253,6 +251,11 @@ pub(crate) fn wait(
                     AgentStatus::Working => None,
                 };
                 if let (Some(o), true) = (outcome, floor.is_none_or(|f| at > f)) {
+                    if o == WaitOutcome::Finished {
+                        // The Stop hook can come before the agent wrote its last answer to
+                        // its transcript: give the file a short, bounded settle (G1).
+                        super::rights_read::settle(d, &cur, floor, cancel);
+                    }
                     let mut w = done(o, Some(&cur), reply, resume(Some(at)));
                     w.permission_prompt = info.permission_prompt.clone();
                     return Ok(w);
@@ -306,6 +309,7 @@ fn done(
         status_at_ms,
         reply,
         reason: None,
+        left_in_input: false,
         permission_prompt: None,
         resume,
     }
