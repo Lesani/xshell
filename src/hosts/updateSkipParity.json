@@ -1,0 +1,16 @@
+[
+  { "name": "no status", "status": null, "reason": "offline" },
+  { "name": "connected with an update offered", "status": { "status": "connected", "phase": null, "updateUnavailable": null, "routeUpdateUnavailable": null, "updateAction": "update" }, "reason": null },
+  { "name": "connected, nothing offered", "status": { "status": "connected", "phase": null, "updateUnavailable": null, "routeUpdateUnavailable": null, "updateAction": null }, "reason": "current" },
+  { "name": "upgrade-pending with an update offered", "status": { "status": "upgrade-pending", "phase": null, "updateUnavailable": null, "routeUpdateUnavailable": null, "updateAction": "update" }, "reason": null },
+  { "name": "incompatible with an update offered", "status": { "status": "incompatible", "phase": null, "updateUnavailable": null, "routeUpdateUnavailable": null, "updateAction": "update" }, "reason": null },
+  { "name": "incompatible, nothing offered", "status": { "status": "incompatible", "phase": null, "updateUnavailable": null, "routeUpdateUnavailable": null, "updateAction": null }, "reason": "current" },
+  { "name": "desktop-owned wins over everything", "status": { "status": "offline", "phase": "upgrading", "updateUnavailable": "desktop-owned", "routeUpdateUnavailable": "ring-update-unsupported", "updateAction": "update" }, "reason": "desktop" },
+  { "name": "windows-owner is unsupported", "status": { "status": "connected", "phase": null, "updateUnavailable": "windows-owner", "routeUpdateUnavailable": null, "updateAction": "update" }, "reason": "unsupported" },
+  { "name": "ring update unsupported, even while busy", "status": { "status": "connected", "phase": "installing", "updateUnavailable": null, "routeUpdateUnavailable": "ring-update-unsupported", "updateAction": "update" }, "reason": "unsupported" },
+  { "name": "upgrading is busy, even when offline", "status": { "status": "offline", "phase": "upgrading", "updateUnavailable": null, "routeUpdateUnavailable": null, "updateAction": null }, "reason": "busy" },
+  { "name": "preparing is busy", "status": { "status": "connected", "phase": "preparing", "updateUnavailable": null, "routeUpdateUnavailable": null, "updateAction": "update" }, "reason": "busy" },
+  { "name": "installing is busy", "status": { "status": "reconnecting", "phase": "installing", "updateUnavailable": null, "routeUpdateUnavailable": null, "updateAction": null }, "reason": "busy" },
+  { "name": "probing is not busy: reconnecting is offline", "status": { "status": "reconnecting", "phase": "probing", "updateUnavailable": null, "routeUpdateUnavailable": null, "updateAction": "update" }, "reason": "offline" },
+  { "name": "offline with an update offered", "status": { "status": "offline", "phase": null, "updateUnavailable": null, "routeUpdateUnavailable": null, "updateAction": "update" }, "reason": "offline" }
+]

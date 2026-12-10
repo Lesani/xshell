@@ -81,6 +81,31 @@ export const S = {
   "access.err.failed": "Couldn’t change Agent access: {error}",
   "access.updateNeeded": "Check for xshell updates on Desktop and the Terminal’s Host.",
   "access.pending": "Waiting for Host confirmation…",
+  // Slice 6: an agent with Control asks to remove a device from the Ring. Not in the copy table
+  // yet (implementer's draft, for copy review). The device's role uses the Settings → Ring words.
+  "access.request.unknown": "Asks for access this version of xshell doesn’t know. Update xshell to answer it.",
+  "access.ask.ringRemove.title": "{tab} asks to remove {device}",
+  "access.ask.ringRemove.device": "{name} · {role} · {key}",
+  "access.ask.ringRemove.reason": "Reason: {reason}",
+  "access.ask.ringRemove.expiresIn": "Expires in {time}",
+  "access.ask.ringRemove.expired": "This request has expired.",
+  "access.ask.ringRemove.approve": "Remove",
+  "access.ask.ringRemove.decline": "Decline",
+  "access.ask.ringRemove.removing": "Removing…",
+  "access.ask.ringRemove.approved": "You approved this removal.",
+  "access.ask.ringRemove.declined": "Declined.",
+  "access.ask.ringRemove.warning": "If you approve, this device loses access to your Ring at once. To add it again, pair it again.",
+  "access.ask.ringRemove.err.offline": "Couldn’t reach the Relay. The device was not removed. Try again when you’re online.",
+  "access.ask.ringRemove.err.conflict": "Your Ring changed at the same time. The device was not removed. Try again.",
+  "access.ask.ringRemove.err.uncertain": "Couldn’t confirm the removal. Check Settings → Ring before trying again.",
+  "access.ask.ringRemove.err.busy": "xshell on that Host is busy with another Ring change. Try again in a moment.",
+  "access.ask.ringRemove.err.noDesktop": "The xshell app isn’t running on the agent’s Host. Open it there and try again.",
+  "access.ask.ringRemove.err.noRight": "This agent no longer has Control. The device was not removed.",
+  "access.ask.ringRemove.err.staleRun": "The agent’s Terminal was relaunched. The device was not removed.",
+  "access.ask.ringRemove.err.changed": "The device changed after the agent asked. The device was not removed.",
+  "access.ask.ringRemove.err.expired": "The time to approve this request has ended. The device was not removed.",
+  "access.ask.ringRemove.err.failed": "Couldn’t remove the device: {error}",
+  "tabs.attention.ringRemove": "Asks to remove a device from your Ring",
 } as const;
 
 export type AccessStringKey = keyof typeof S;

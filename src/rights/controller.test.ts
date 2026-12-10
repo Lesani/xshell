@@ -290,6 +290,12 @@ describe("error mapping", () => {
     expect(accessError({ code: "remote", message: "self_target: no" }, add)).toBe("A Terminal can’t have a Link to itself.");
     expect(accessError({ code: "remote", message: "something odd" }, add)).toBe("Couldn’t change Agent access: something odd");
   });
+  it("a Ring removal's grant maps the Daemon's text by its code (slice 6)", () => {
+    const grant = { op: "grant" as const, request: R };
+    expect(accessError({ code: "remote", message: "uncertain: the xshell app did not answer" }, grant, true)).toBe("Couldn’t confirm the removal. Check Settings → Ring before trying again.");
+    expect(accessError({ code: "remote", message: "relay_offline: no Relay" }, grant, true)).toBe("Couldn’t reach the Relay. The device was not removed. Try again when you’re online.");
+    expect(accessError({ code: "remote", message: "own_host: this computer can't be removed" }, grant, true)).toBe("Couldn’t remove the device: this computer can't be removed");
+  });
   it("is shown on the dialog and ends pending", async () => {
     ctl.change(add);
     await refuse({ code: "limit_reached", message: "32" });

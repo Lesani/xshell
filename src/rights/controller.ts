@@ -95,18 +95,48 @@ const CODE_KEYS: Record<string, AccessStringKey> = {
   indeterminate: "access.err.notConfirmed",
 };
 
+// A Ring removal's own codes (slice 6): the Daemon's answer to the grant of a `ring-remove`
+// request, and the command's own "not confirmed".
+const RING_REMOVE_KEYS: Record<string, AccessStringKey> = {
+  relay_offline: "access.ask.ringRemove.err.offline",
+  conflict: "access.ask.ringRemove.err.conflict",
+  uncertain: "access.ask.ringRemove.err.uncertain",
+  timeout: "access.ask.ringRemove.err.uncertain",
+  indeterminate: "access.ask.ringRemove.err.uncertain",
+  desktop_busy: "access.ask.ringRemove.err.busy",
+  no_desktop: "access.ask.ringRemove.err.noDesktop",
+  no_right: "access.ask.ringRemove.err.noRight",
+  caller_stale_run: "access.ask.ringRemove.err.staleRun",
+  member_changed: "access.ask.ringRemove.err.changed",
+  expired: "access.ask.ringRemove.err.expired",
+  not_found: "access.err.requestGone",
+  person_only: "access.err.personOnly",
+  "update-needed": "access.updateNeeded",
+  offline: "access.menu.unavailable.offline",
+};
+
 // Codes whose change may or may not have happened.
-const UNCONFIRMED = new Set(["timeout", "indeterminate"]);
-const errorCode = (e: unknown): string => typeof e === "object" && e && typeof (e as { code?: unknown }).code === "string" ? (e as { code: string }).code : "";
+const UNCONFIRMED = new Set(["timeout", "indeterminate", "uncertain"]);
+// The error's code; a Daemon text that reached us whole (`remote`, `<code>: <message>`) by its prefix.
+const errorCode = (e: unknown): string => {
+  const code = typeof e === "object" && e && typeof (e as { code?: unknown }).code === "string" ? (e as { code: string }).code : "";
+  const message = typeof e === "object" && e && typeof (e as { message?: unknown }).message === "string" ? (e as { message: string }).message : "";
+  return code === "remote" ? /^([a-z_]+):/.exec(message)?.[1] ?? code : code;
+};
 
 // The message for a refused or unconfirmed change; null when the refusal is the wanted end
 // (a Link to remove that is already gone).
-export function accessError(e: unknown, change: RightsChange): string | null {
+// `ringRemove`: the change is the grant of a `ring-remove` request (its own messages).
+export function accessError(e: unknown, change: RightsChange, ringRemove = false): string | null {
   let code = typeof e === "object" && e && typeof (e as { code?: unknown }).code === "string" ? (e as { code: string }).code : "";
   let message = typeof e === "object" && e && typeof (e as { message?: unknown }).message === "string" ? (e as { message: string }).message : e instanceof Error ? e.message : String(e);
   // A Daemon text that reached us whole: `<code>: <message>` (D8).
   const prefixed = code === "remote" ? /^([a-z_]+): ?(.*)$/s.exec(message) : null;
   if (prefixed) { code = prefixed[1]; message = prefixed[2]; }
+  if (ringRemove) {
+    const key = RING_REMOVE_KEYS[code];
+    return key ? fmt(key) : fmt("access.ask.ringRemove.err.failed", { error: message || code });
+  }
   if (code === "not_found") {
     if (change.op === "grant" || change.op === "decline") return fmt("access.err.requestGone");
     if (change.op === "link-remove") return null;
@@ -204,8 +234,20 @@ export class AgentAccessController {
     const req = infoOf(this.snapshot(), d.wire, d.terminal)?.rights?.requests?.find(q => q.id === request);
     if (!req) { this.patch({ error: fmt("access.err.requestGone") }); return; }
     if (req.right.kind === "control") { this.patch({ confirm: { kind: "grant-control", request }, error: null }); return; }
-    if (!pick) return;
+    if (req.right.kind !== "link" || !pick) return; // a Ring removal goes through grantRingRemove; an unknown kind is never granted
     this.patch({ confirm: { kind: "grant-link", request, ...pick }, error: null });
+  };
+
+  // Approve a `ring-remove` request: sent at once (the row itself carries the warning). It may
+  // take up to ~45 s: the Desktop on the requester's Host removes the device through the Relay
+  // before the Daemon answers. Nothing is sent once the request has expired.
+  grantRingRemove = (request: string, now = Date.now()) => {
+    const d = this.state.dialog;
+    if (!d || d.pending || d.confirm) return;
+    const req = infoOf(this.snapshot(), d.wire, d.terminal)?.rights?.requests?.find(q => q.id === request);
+    if (!req || req.right.kind !== "ring-remove") { this.patch({ error: fmt("access.err.requestGone") }); return; }
+    if (now >= req.right.expiresAtMs) { this.patch({ error: fmt("access.ask.ringRemove.err.expired") }); return; }
+    void this.submit(d.terminal, { op: "grant", request }, true);
   };
 
   cancelConfirm = () => { this.patch({ confirm: null }); };
@@ -242,7 +284,7 @@ export class AgentAccessController {
     return this.submit(d.terminal, { op: "grant", request: c.request, target: candidate.ref, answerPrompts: c.answerPrompts });
   };
 
-  private async submit(terminal: string, change: RightsChange) {
+  private async submit(terminal: string, change: RightsChange, ringRemove = false) {
     const d = this.state.dialog;
     if (!d || d.pending) return;
     const tab = this.currentTab();
@@ -252,7 +294,7 @@ export class AgentAccessController {
     const pending: AccessPending = { terminal, change, replied: false, listAtReply: undefined };
     this.patch({ confirm: null, error: null, unconfirmed: null, pending });
     let error: string | null = null, ok = false, unknown = false;
-    try { await changeRights(d.host, terminal, change, this.send); ok = true; } catch (e) { error = accessError(e, change); unknown = UNCONFIRMED.has(errorCode(e)); }
+    try { await changeRights(d.host, terminal, change, this.send); ok = true; } catch (e) { error = accessError(e, change, ringRemove); unknown = UNCONFIRMED.has(errorCode(e)); }
     const now = this.state.dialog;
     if (!now || now.pending !== pending) return; // dismissed or replaced meanwhile
     if (!ok) {
