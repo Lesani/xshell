@@ -45,9 +45,12 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// The point to hold at, and how many threads reached it since it was set.
+type Held = (Option<TestPoint>, usize);
+
 /// Holds the thread that reaches a [`TestPoint`] while it is set.
 #[derive(Clone, Default)]
-struct Hold(Arc<(Mutex<(Option<TestPoint>, usize)>, Condvar)>);
+struct Hold(Arc<(Mutex<Held>, Condvar)>);
 
 impl Hold {
     fn hook(&self) -> TestHook {
@@ -358,7 +361,11 @@ impl Env {
 
     fn marks_file(&self) -> Value {
         let p = self.h.paths().state.with_file_name("attribution.json");
-        serde_json::from_slice(&fs::read(p).unwrap()).unwrap()
+        // Absent: nothing was ever remembered.
+        match fs::read(p) {
+            Ok(b) => serde_json::from_slice(&b).unwrap(),
+            Err(_) => json!({"marks": {}}),
+        }
     }
 }
 
@@ -445,19 +452,31 @@ fn a_typed_message_carries_its_sender_and_a_persons_identical_text_does_not() {
     e.finished(&b);
     for c in [&mut m, &mut d] {
         let ap = c
-            .try_msg(T, |x| matches!(x, ServerMsg::SessionAppend { terminal, .. } if *terminal == b.id))
+            .try_msg(
+                T,
+                |x| matches!(x, ServerMsg::SessionAppend { terminal, .. } if *terminal == b.id),
+            )
             .expect("an append");
         let ap = serde_json::to_value(ap).unwrap();
-        assert_eq!(users(&ap["items"]), vec![(full.clone(), Value::Null)], "{ap}");
+        assert_eq!(
+            users(&ap["items"]),
+            vec![(full.clone(), Value::Null)],
+            "{ap}"
+        );
     }
     // A fresh page still has exactly the one.
     let page = subscribe(&mut m, &b);
-    let senders: Vec<bool> = users(&page["items"]).iter().map(|u| !u.1.is_null()).collect();
+    let senders: Vec<bool> = users(&page["items"])
+        .iter()
+        .map(|u| !u.1.is_null())
+        .collect();
     assert_eq!(senders, vec![false, true, false], "{page}");
     let line = e.last_line(Role::Mobile, &b, |_| true);
     assert_eq!(line.get("sender"), None, "a person's last line: {line}");
     // An agent's read: the user sees the sender; an agent that cannot see the sender reads
     // another agent.
+    let c = e.open();
+    e.link(&c, &b);
     let read = |who: Option<&Term>| {
         e.op(
             who,
@@ -471,12 +490,18 @@ fn a_typed_message_carries_its_sender_and_a_persons_identical_text_does_not() {
     };
     let r = read(None);
     let from: Vec<Value> = users(&r["entries"]).into_iter().map(|u| u.1).collect();
-    assert_eq!(from, vec![Value::Null, sender_json(&a, &host), Value::Null], "{r}");
-    let c = e.open();
-    e.link(&c, &b);
+    assert_eq!(
+        from,
+        vec![Value::Null, sender_json(&a, &host), Value::Null],
+        "{r}"
+    );
     let r = read(Some(&c));
     let from: Vec<Value> = users(&r["entries"]).into_iter().map(|u| u.1).collect();
-    assert_eq!(from, vec![Value::Null, json!({"kind": "other-agent"}), Value::Null], "{r}");
+    assert_eq!(
+        from,
+        vec![Value::Null, json!({"kind": "other-agent"}), Value::Null],
+        "{r}"
+    );
     // A page of older entries carries it too.
     let page = m
         .request(&ClientMsg::SessionSubscribe {
@@ -492,7 +517,11 @@ fn a_typed_message_carries_its_sender_and_a_persons_identical_text_does_not() {
             limit: Some(1),
         })
         .unwrap();
-    assert_eq!(users(&older["items"]), vec![(full, sender_json(&a, &host))], "{older}");
+    assert_eq!(
+        users(&older["items"]),
+        vec![(full, sender_json(&a, &host))],
+        "{older}"
+    );
 }
 
 /// A sender a Mobile is not shown (an agent run through a launch prefix) is "another
@@ -536,7 +565,11 @@ fn a_hidden_sender_is_another_agent_for_a_mobile() {
                "sender": {"kind": "other-agent", "skip": 27}}),
     );
     // Unattributed text naming it (a person pasted a sender line) is hidden as well.
-    e.entry(&b, &format!("From xshell Terminal \"x\" (claude, h, {id8}):\nhi"), now_ms());
+    e.entry(
+        &b,
+        &format!("From xshell Terminal \"x\" (claude, h, {id8}):\nhi"),
+        now_ms(),
+    );
     e.finished(&b);
     let line = e.last_line(Role::Mobile, &b, |t| t.ends_with("hi"));
     assert_eq!(line["text"], "From another xshell agent: hi", "{line}");
@@ -634,10 +667,7 @@ fn a_message_not_typed_is_never_attributed() {
     );
     // Nothing was remembered for b.
     let marks = e.marks_file();
-    assert!(
-        marks["marks"].get(b.id.to_string()).is_none(),
-        "{marks}"
-    );
+    assert!(marks["marks"].get(b.id.to_string()).is_none(), "{marks}");
 }
 
 /// An entry the agent records long after the Enter (a message typed while it works) is
@@ -658,10 +688,17 @@ fn a_delayed_entry_is_attributed() {
     e.entry(&b, &full, now_ms() + 20 * 60 * 1000);
     e.finished(&b);
     let ap = m
-        .try_msg(T, |x| matches!(x, ServerMsg::SessionAppend { terminal, .. } if *terminal == b.id))
+        .try_msg(
+            T,
+            |x| matches!(x, ServerMsg::SessionAppend { terminal, .. } if *terminal == b.id),
+        )
         .expect("an append");
     let ap = serde_json::to_value(ap).unwrap();
-    assert_eq!(users(&ap["items"]), vec![(full, sender_json(&a, &host))], "{ap}");
+    assert_eq!(
+        users(&ap["items"]),
+        vec![(full, sender_json(&a, &host))],
+        "{ap}"
+    );
 }
 
 /// The attribution is the Terminal's: kept across Relaunch and a restart (restore), gone
@@ -697,7 +734,11 @@ fn attribution_survives_relaunch_and_restart_and_goes_with_close() {
         .unwrap();
     assert_eq!(r["relaunched"], json!(true), "{r}");
     let mut m = Client::in_process(&e.srv, Role::Mobile);
-    assert_eq!(users(&subscribe(&mut m, &b)["items"]), want, "after Relaunch");
+    assert_eq!(
+        users(&subscribe(&mut m, &b)["items"]),
+        want,
+        "after Relaunch"
+    );
     // A restart: the Terminals are restored, and so is who typed what.
     let Env {
         desk,
@@ -714,7 +755,11 @@ fn attribution_survives_relaunch_and_restart_and_goes_with_close() {
     let mut e = env_in(h);
     e.reapers = reapers;
     let mut m = Client::in_process(&e.srv, Role::Mobile);
-    assert_eq!(users(&subscribe(&mut m, &b)["items"]), want, "after restart");
+    assert_eq!(
+        users(&subscribe(&mut m, &b)["items"]),
+        want,
+        "after restart"
+    );
     assert!(e.marks_file()["marks"].get(b.id.to_string()).is_some());
     e.desk
         .request(&ClientMsg::TermClose { terminal: b.id })

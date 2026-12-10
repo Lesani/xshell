@@ -120,7 +120,10 @@ fn hmac(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
 
 /// The text as compared: line ends as LF, the ends trimmed.
 fn normalized(text: &str) -> String {
-    text.replace("\r\n", "\n").replace('\r', "\n").trim().to_string()
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .trim()
+        .to_string()
 }
 
 /// The place of an entry in its session file: its id after the generation.
@@ -337,7 +340,11 @@ mod tests {
             user("3:100", Some(5_000), text),
             user("3:200", Some(10_500), "something else"),
             // The message (line ends as the agent stored them).
-            user("3:300", Some(11_000), &format!("{}\r\n", text.replace('\n', "\r\n"))),
+            user(
+                "3:300",
+                Some(11_000),
+                &format!("{}\r\n", text.replace('\n', "\r\n")),
+            ),
             // The same text again afterwards: a person's.
             user("3:400", Some(12_000), text),
         ];
@@ -345,9 +352,15 @@ mod tests {
         let got: Vec<_> = items.iter().map(from).collect();
         assert_eq!(got, vec![None, None, Some(sender(1)), None]);
         // Another generation's ids, the same places: still that entry only.
-        let mut again = vec![user("9:300", Some(11_000), text), user("9:400", Some(12_000), text)];
+        let mut again = vec![
+            user("9:300", Some(11_000), text),
+            user("9:400", Some(12_000), text),
+        ];
         a.mark(t, Some("s"), &mut again);
-        assert_eq!(again.iter().map(from).collect::<Vec<_>>(), vec![Some(sender(1)), None]);
+        assert_eq!(
+            again.iter().map(from).collect::<Vec<_>>(),
+            vec![Some(sender(1)), None]
+        );
         // Another session: nothing.
         let mut other = vec![user("1:300", Some(11_000), text)];
         a.mark(t, Some("x"), &mut other);

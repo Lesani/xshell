@@ -25,11 +25,10 @@ use uuid::Uuid;
 use xshell_core::launch::LaunchSpec;
 use xshell_protocol::agent_control::{
     AgentError, AgentOp, Answered, CallerClaim, CallerKind, ChatSender, Closed, ErrorCode, Grantor,
-    LinkView,
-    Named, Opened, ProjectEntry, ReadPage, Relaunched, RequestedRight, RightRequest, RightsChange,
-    SendState, Sent, TerminalArg, TerminalEntry, TerminalRef, Whoami, OPENS_PER_MINUTE,
-    OPS_PER_MINUTE, REASON_MAX_CHARS, REQUESTS_MAX, REQUESTS_PER_HOUR, SENDER_NAME_MAX_CHARS,
-    SENDS_PER_MINUTE, SEND_HEADER_RESERVE, TARGET_HINT_MAX_CHARS,
+    LinkView, Named, Opened, ProjectEntry, ReadPage, Relaunched, RequestedRight, RightRequest,
+    RightsChange, SendState, Sent, TerminalArg, TerminalEntry, TerminalRef, Whoami,
+    OPENS_PER_MINUTE, OPS_PER_MINUTE, REASON_MAX_CHARS, REQUESTS_MAX, REQUESTS_PER_HOUR,
+    SENDER_NAME_MAX_CHARS, SENDS_PER_MINUTE, SEND_HEADER_RESERVE, TARGET_HINT_MAX_CHARS,
 };
 use xshell_protocol::frame::{Frame, FrameDecoder, MAX_FRAME_LEN};
 use xshell_protocol::msg::{

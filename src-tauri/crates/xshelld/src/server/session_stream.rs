@@ -488,9 +488,8 @@ fn fitted_append(
     mut items: Vec<ChatEntry>,
     before: Option<u64>,
 ) -> Option<Arc<[u8]>> {
-    let build = |items: Vec<ChatEntry>| {
-        append_frame(terminal, gen, reset, session.clone(), items, before)
-    };
+    let build =
+        |items: Vec<ChatEntry>| append_frame(terminal, gen, reset, session.clone(), items, before);
     match build(items.clone()) {
         Some(f) if f.len() <= CHAT_PAGE_MAX_BYTES => Some(f),
         _ if without_senders(&mut items) => build(items).and_then(within_budget),
@@ -950,8 +949,7 @@ impl Worker {
         }
         if !fwd.items.is_empty() {
             shown(&reg, sub.role, &mut fwd.items);
-            if let Some(fr) = fitted_append(k.1, gen, false, key.session.clone(), fwd.items, None)
-            {
+            if let Some(fr) = fitted_append(k.1, gen, false, key.session.clone(), fwd.items, None) {
                 ob.push_control(fr);
             }
         }

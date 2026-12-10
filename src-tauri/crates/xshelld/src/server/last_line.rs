@@ -212,8 +212,7 @@ impl Inner {
             b.retain(|_, until| *until > now);
             !b.contains_key(&id)
         };
-        let (at, title) =
-            xshell_core::last_line::last_line_at_and_title(&d.ctx, &spec, want_title);
+        let (at, title) = xshell_core::last_line::last_line_at_and_title(&d.ctx, &spec, want_title);
         // A user message the Daemon typed says who it came from (`super::attribution`).
         let line = at.map(|a| {
             let mut line = a.line;

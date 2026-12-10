@@ -297,9 +297,7 @@ pub(crate) fn last_line_at_from(
     f: &mut std::fs::File,
     window: u64,
 ) -> Option<(LastLine, u64, serde_json::Value)> {
-    crate::last_line::newest_in_tail_at(f, window, |json| {
-        message(json).map(|m| (m.from, m.text))
-    })
+    crate::last_line::newest_in_tail_at(f, window, |json| message(json).map(|m| (m.from, m.text)))
 }
 
 /// A user or agent message of a Codex rollout.
