@@ -266,7 +266,9 @@ impl<'a> Draft<'a> {
                 answer_prompts,
                 by: by.clone(),
                 at_ms,
-                grant: None,
+                rev: 0,
+                write: None,
+                control: None,
             }),
         }
         Ok(())

@@ -367,7 +367,9 @@ fn a_restore_drops_links_missing_an_end() {
         answer_prompts: answer,
         by: Grantor::Desktop,
         at_ms: 1,
-        grant: None,
+        rev: 0,
+        write: None,
+        control: None,
     };
     save_atomic(
         &h.paths().state,

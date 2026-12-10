@@ -111,10 +111,35 @@ pub struct InboundLink {
     pub by: Grantor,
     #[serde(default)]
     pub at_ms: u64,
-    /// The id of the grant that wrote it, for a Link whose holder is on another Host: the
-    /// version a conditional change across Hosts names (slice 5, E4). Absent otherwise.
+    /// For a Link whose holder is on another Host (slice 5, E4, review P1): the revision of
+    /// this holder's slot on this Terminal, which every write across Hosts names and
+    /// advances (it survives a removal: see [`TerminalRights::removed`]), and the id of the
+    /// write that made it so. 0 and absent otherwise.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rev: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub grant: Option<Uuid>,
+    pub write: Option<Uuid>,
+    /// The Control generation (across Hosts) under which the holder's own Terminal gave
+    /// this Link (review P2): a removal of that generation, or a newer one, drops it.
+    /// Absent: a person gave it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<u64>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// What is left of a removed inbound Link from a Terminal on another Host (a tombstone,
+/// review P1): its slot's revision and last write, so a delayed retry of an older write
+/// meets `conflict` instead of finding the slot empty.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct RemovedLink {
+    pub holder: TerminalRef,
+    pub rev: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write: Option<Uuid>,
 }
 
 /// A right a Terminal asks for.
@@ -163,6 +188,9 @@ pub struct TerminalRights {
     pub control: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requests: Vec<RightRequest>,
+    /// Tombstones of inbound Links from other Hosts (review P1): kept, not shown as Links.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<RemovedLink>,
 }
 
 impl TerminalRights {
@@ -171,6 +199,7 @@ impl TerminalRights {
             && self.inbound.is_empty()
             && !self.control
             && self.requests.is_empty()
+            && self.removed.is_empty()
     }
 
     /// The Link this Terminal holds to `target`.
@@ -422,33 +451,26 @@ pub enum RightsChange {
     },
     /// On the target's Host (slice 5): Terminal `terminal` gets an inbound Link from
     /// `holder`, a Terminal on another Host (`holder.host` set). Conditional and idempotent
-    /// (E4): the record gets the id `grant`; it applies when there is no Link from `holder`
-    /// (`replaces` absent) or the one there has the id `replaces`; a Link already there
-    /// with the id `grant` is answered unchanged; anything else is `conflict`.
+    /// (E4, review P1): see [`crate::peer::PeerWrite`]; a Link already there is replaced.
     #[serde(rename_all = "camelCase")]
     InboundAdd {
         holder: TerminalRef,
         #[serde(default)]
         answer_prompts: bool,
-        grant: Uuid,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        replaces: Option<Uuid>,
+        write: crate::peer::PeerWrite,
     },
-    /// Change Answer prompts of the inbound Link from `holder`, while its id is `grant`
-    /// (absent: whatever it is); otherwise `conflict`.
+    /// Change Answer prompts of the inbound Link from `holder` (a write like any other: it
+    /// advances the revision); no Link there: `conflict`.
     #[serde(rename_all = "camelCase")]
     InboundSetAnswer {
         holder: TerminalRef,
         answer_prompts: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        grant: Option<Uuid>,
+        write: crate::peer::PeerWrite,
     },
-    /// Remove the inbound Link from `holder`; with `grant`, only while its id is that (a
-    /// rollback never removes a newer grant). Already gone: answered as done.
+    /// Remove the inbound Link from `holder`, leaving its tombstone ([`RemovedLink`]).
     InboundRemove {
         holder: TerminalRef,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        grant: Option<Uuid>,
+        write: crate::peer::PeerWrite,
     },
     /// On the holder's Host (slice 5, E10): request `request` was granted with a Link to a
     /// Terminal on another Host, which the Desktop already gave (`inbound-add` there, then
@@ -1100,7 +1122,9 @@ mod tests {
                 answer_prompts: true,
                 by: Grantor::Desktop,
                 at_ms: 2,
-                grant: None,
+                rev: 0,
+                write: None,
+                control: None,
             }],
             control: true,
             requests: vec![RightRequest {
@@ -1109,6 +1133,7 @@ mod tests {
                 reason: None,
                 at_ms: 3,
             }],
+            removed: vec![],
         };
         let v = serde_json::to_value(&r).unwrap();
         assert_eq!(
@@ -1271,45 +1296,27 @@ mod tests {
                 RightsChange::InboundAdd {
                     holder: remote(1),
                     answer_prompts: false,
-                    grant: t(7),
-                    replaces: None,
+                    write: pw(7, 0),
                 },
                 json!({"op": "inbound-add", "holder": {"host": "hkey", "terminal": t(1)},
-                    "answerPrompts": false, "grant": t(7)}),
-            ),
-            (
-                RightsChange::InboundAdd {
-                    holder: remote(1),
-                    answer_prompts: true,
-                    grant: t(8),
-                    replaces: Some(t(7)),
-                },
-                json!({"op": "inbound-add", "holder": {"host": "hkey", "terminal": t(1)},
-                    "answerPrompts": true, "grant": t(8), "replaces": t(7)}),
+                    "answerPrompts": false, "write": {"id": t(7), "expect": 0}}),
             ),
             (
                 RightsChange::InboundSetAnswer {
                     holder: remote(1),
                     answer_prompts: true,
-                    grant: Some(t(8)),
+                    write: pw(8, 1),
                 },
                 json!({"op": "inbound-set-answer", "holder": {"host": "hkey", "terminal": t(1)},
-                    "answerPrompts": true, "grant": t(8)}),
+                    "answerPrompts": true, "write": {"id": t(8), "expect": 1}}),
             ),
             (
                 RightsChange::InboundRemove {
                     holder: remote(1),
-                    grant: None,
-                },
-                json!({"op": "inbound-remove", "holder": {"host": "hkey", "terminal": t(1)}}),
-            ),
-            (
-                RightsChange::InboundRemove {
-                    holder: remote(1),
-                    grant: Some(t(8)),
+                    write: pw(9, 2),
                 },
                 json!({"op": "inbound-remove", "holder": {"host": "hkey", "terminal": t(1)},
-                    "grant": t(8)}),
+                    "write": {"id": t(9), "expect": 2}}),
             ),
             (
                 RightsChange::GrantGiven {
@@ -1326,30 +1333,57 @@ mod tests {
             assert_eq!(serde_json::to_value(&c).unwrap(), want);
             assert_eq!(serde_json::from_value::<RightsChange>(want).unwrap(), c);
         }
-        // `inbound-add` needs its grant id (E4).
-        assert!(serde_json::from_value::<RightsChange>(
-            json!({"op": "inbound-add", "holder": {"host": "hkey", "terminal": t(1)}})
-        )
-        .is_err());
+        // Every inbound write names its write (E4, review P1).
+        for op in ["inbound-add", "inbound-set-answer", "inbound-remove"] {
+            assert!(serde_json::from_value::<RightsChange>(json!({"op": op,
+                "holder": {"host": "hkey", "terminal": t(1)}, "answerPrompts": true}))
+            .is_err());
+        }
     }
 
-    /// An inbound Link's grant id: written only when set, so records before slice 5 read and
-    /// write as they did.
+    fn pw(id: u128, expect: u64) -> crate::peer::PeerWrite {
+        crate::peer::PeerWrite { id: t(id), expect }
+    }
+
+    /// An inbound Link's revision, write and Control generation, and a record's
+    /// tombstones: written only when set, so records before slice 5 read and write as
+    /// they did.
     #[test]
-    fn inbound_link_grant_is_optional() {
+    fn inbound_link_revision_is_optional() {
         let old = json!({"holder": {"terminal": t(4)}, "answerPrompts": true,
             "by": {"kind": "desktop"}, "atMs": 2});
         let l: InboundLink = serde_json::from_value(old.clone()).unwrap();
-        assert_eq!(l.grant, None);
+        assert_eq!((l.rev, l.write, l.control), (0, None, None));
         assert_eq!(serde_json::to_value(&l).unwrap(), old);
         let with = InboundLink {
             holder: remote(4),
-            grant: Some(t(9)),
+            rev: 3,
+            write: Some(t(9)),
+            control: Some(5),
             ..l
         };
         let v = serde_json::to_value(&with).unwrap();
-        assert_eq!(v["grant"], json!(t(9)));
+        assert_eq!(
+            (&v["rev"], &v["write"], &v["control"]),
+            (&json!(3), &json!(t(9)), &json!(5))
+        );
         assert_eq!(serde_json::from_value::<InboundLink>(v).unwrap(), with);
+        let tomb = TerminalRights {
+            removed: vec![RemovedLink {
+                holder: remote(4),
+                rev: 4,
+                write: Some(t(10)),
+            }],
+            ..TerminalRights::default()
+        };
+        assert!(!tomb.is_empty(), "a tombstone keeps its record");
+        let v = serde_json::to_value(&tomb).unwrap();
+        assert_eq!(
+            v,
+            json!({"removed": [{"holder": {"host": "hkey", "terminal": t(4)},
+                "rev": 4, "write": t(10)}]})
+        );
+        assert_eq!(serde_json::from_value::<TerminalRights>(v).unwrap(), tomb);
     }
 
     /// Slice 5: the Ring-wide listings.
