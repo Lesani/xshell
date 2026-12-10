@@ -851,6 +851,9 @@ impl Ops<'_> {
         });
         rights::apply(self.d, &reg, vec![(me.clone(), next)])?;
         crate::log!("INFO", "terminal {} asks for a right (request {id})", me.id);
+        // A Mobile that asked to be told may be pushed (`asks-access`); a Terminal it is not
+        // shown never pushes (checked when it goes out).
+        self.d.push.notify_access(me.id, me.run, id);
         to_value(xshell_protocol::agent_control::Requested {
             request: id,
             pending: true,

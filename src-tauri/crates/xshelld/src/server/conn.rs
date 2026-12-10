@@ -132,6 +132,8 @@ struct Conn {
     carry: HashMap<Uuid, InputCarry>,
     /// The peer process of a local, unbridged connection (pid, uid), read at accept.
     cred: Option<super::desktop::Cred>,
+    /// A Mobile whose hello lists `push.asks-access`: its app reads that push status.
+    reads_asks_access: bool,
 }
 
 pub(crate) fn handle(
@@ -384,11 +386,24 @@ pub(crate) fn handle_from(
             }
         }
     }
+    // A Mobile app that cannot read `asks-access` (an older one, or one rolled back) is
+    // never sent it, whatever its registration says (M7).
+    let reads_asks_access = role == Role::Mobile
+        && theirs
+            .capabilities
+            .iter()
+            .any(|c| c == xshell_protocol::cap::PUSH_ASKS_ACCESS);
+    if role == Role::Mobile && !reads_asks_access {
+        if let Some(p) = peer.as_ref() {
+            d.push.cannot_read_asks_access(p);
+        }
+    }
     let mut c = Conn {
         d: d.clone(),
         id,
         role,
         peer,
+        reads_asks_access,
         ingress,
         ob: ob.clone(),
         touched: HashSet::new(),
@@ -1258,7 +1273,9 @@ impl Conn {
                 triggers,
             } => {
                 let peer = self.peer.as_ref().filter(|_| self.role == Role::Mobile);
-                let r = d.push.register(peer, &blob, &seal_key, triggers);
+                let r = d
+                    .push
+                    .register(peer, &blob, &seal_key, triggers, self.reads_asks_access);
                 reply(&self.ob, id, r)
             }
             // Answered by the session-stream worker.
