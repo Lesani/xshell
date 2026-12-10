@@ -858,15 +858,32 @@ fn the_bridge_refuses_the_agent_surface_under_any_name() {
     let _guard = DaemonGuard::new(&h);
     let renamed = h.root().join("remote-helper");
     std::fs::copy(bin(), &renamed).unwrap();
-    let mut cmd = std::process::Command::new(&renamed);
-    for (k, v) in bin_cmd(&h).get_envs() {
-        match v {
-            Some(v) => cmd.env(k, v),
-            None => cmd.env_remove(k),
-        };
+    let command = || {
+        let mut cmd = std::process::Command::new(&renamed);
+        for (k, v) in bin_cmd(&h).get_envs() {
+            match v {
+                Some(v) => cmd.env(k, v),
+                None => cmd.env_remove(k),
+            };
+        }
+        cmd.arg("connect");
+        cmd
+    };
+    // A child another test forks meanwhile may still hold the copy open for writing
+    // (ETXTBSY) until it execs: try again.
+    let deadline = std::time::Instant::now() + T;
+    while let Err(e) = command()
+        .stdin(std::process::Stdio::null())
+        .arg("--help")
+        .output()
+    {
+        assert!(
+            e.raw_os_error() == Some(26) && std::time::Instant::now() < deadline,
+            "{e}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    cmd.arg("connect");
-    let mut p = ConnectProc::spawn(cmd);
+    let mut p = ConnectProc::spawn(command());
     p.client.send(
         &ClientMsg::Hello(Hello {
             protocol: range(1, 1),
