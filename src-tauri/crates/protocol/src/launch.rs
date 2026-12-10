@@ -27,6 +27,12 @@ pub struct LaunchSpec {
     /// checks them per agent; raw shells and launches through a wrapping shell have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_parameters: Option<Vec<String>>,
+    /// Run the agent from the fully qualified executable found on `PATH` (fully qualified
+    /// entries only), never from the working directory and never through `cmd.exe`: set for
+    /// an agent that another agent opened (ADR-0023, review F4), whose Project may hold a
+    /// planted `claude.exe` or `claude.cmd`. Kept through Relaunch and restore.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_from_path: Option<bool>,
 }
 
 impl LaunchSpec {

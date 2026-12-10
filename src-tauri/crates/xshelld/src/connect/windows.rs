@@ -353,6 +353,8 @@ fn write_all(
 fn pump(pipe: PipeStream, stdio: Arc<StdioHandle>, state: &State, input: bool) -> io::Result<()> {
     let mut pipe = pipe;
     let mut buf = vec![0; BUFFER];
+    // The remote Desktop's hello: marked as bridged, or refused (ADR-0023, review F6).
+    let mut gate = super::hello_gate::HelloGate::default();
     while !state.stopping() {
         let n = match if input {
             stdio.read(&mut buf, state)
@@ -364,7 +366,19 @@ fn pump(pipe: PipeStream, stdio: Arc<StdioHandle>, state: &State, input: bool) -
             Err(e) if e.kind() == io::ErrorKind::Interrupted && !state.stopping() => continue,
             Err(e) => return Err(e),
         };
-        write_all(&buf[..n], state, |bytes| {
+        let gated;
+        let bytes: &[u8] = if input {
+            gated = gate.feed(&buf[..n]).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "the agent surface is not served over SSH",
+                )
+            })?;
+            &gated
+        } else {
+            &buf[..n]
+        };
+        write_all(bytes, state, |bytes| {
             if input {
                 pipe.write(bytes)
             } else {

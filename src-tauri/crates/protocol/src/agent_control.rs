@@ -23,6 +23,8 @@ pub const LINKS_MAX: usize = 32;
 pub const REQUESTS_MAX: usize = 3;
 /// The longest `reason` of a request, in characters.
 pub const REASON_MAX_CHARS: usize = 500;
+/// The longest `targetHint` of a requested Link, in characters.
+pub const TARGET_HINT_MAX_CHARS: usize = 200;
 /// Room kept below `msg::SUBMIT_MAX_BYTES` for the sender line the Daemon writes above a
 /// message: a message's text is at most `SUBMIT_MAX_BYTES - SEND_HEADER_RESERVE` bytes.
 pub const SEND_HEADER_RESERVE: usize = 512;
@@ -115,9 +117,16 @@ pub struct InboundLink {
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum RequestedRight {
+    /// A Link to `target`, or to the Terminal `targetHint` describes to the person (at least
+    /// one of them). A Terminal without rights sees no other Terminal, so it may name its
+    /// target in words; the Daemon never resolves a hint, and answers a request alike whether
+    /// or not its target exists (no oracle). The person who grants picks the target.
     #[serde(rename_all = "camelCase")]
     Link {
-        target: TerminalRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<TerminalRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_hint: Option<String>,
         #[serde(default)]
         answer_prompts: bool,
     },
@@ -235,10 +244,14 @@ pub enum AgentOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
-    /// Grant request `request` of `terminal` (the user only): its [`TerminalRights`].
+    /// Grant request `request` of `terminal` (the user only): its [`TerminalRights`]. For a
+    /// Link, `target` is the Terminal the person picked (needed when the request names none;
+    /// it replaces the one the request named).
     Grant {
         terminal: TerminalArg,
         request: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<TerminalArg>,
     },
     /// Decline it (the user only): its [`TerminalRights`].
     Decline {
@@ -379,6 +392,9 @@ pub enum RightsChange {
     },
     Grant {
         request: Uuid,
+        /// For a requested Link: the target the person picked (see [`AgentOp::Grant`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<TerminalRef>,
     },
     Decline {
         request: Uuid,
@@ -514,6 +530,10 @@ pub struct Sent {
     pub state: SendState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<crate::msg::ReturnReason>,
+    /// The text was pasted but not submitted: it waits in the target's input box, where a
+    /// person may still send or clear it (`unconfirmed`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub left_in_input: bool,
     /// The target's `statusAtMs` when the message was admitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_at_ms: Option<u64>,
@@ -526,6 +546,8 @@ pub struct Sent {
 pub enum SendState {
     Queued,
     Sent,
+    /// Pasted, Enter not written: see `leftInInput`.
+    Unconfirmed,
     Returned,
 }
 
@@ -605,6 +627,9 @@ pub struct Waited {
     /// Why a message was returned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<crate::msg::ReturnReason>,
+    /// `unconfirmed`: the text waits unsent in the target's input box.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub left_in_input: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_prompt: Option<crate::msg::PermissionPrompt>,
     pub resume: WaitResume,
@@ -751,12 +776,46 @@ mod tests {
         TerminalArg::new(s)
     }
 
+    /// G2: a Link may be requested by a hint the person reads, and granted with the target
+    /// the person picked.
+    #[test]
+    fn a_link_is_requested_by_hint_and_granted_with_a_target() {
+        let op = AgentOp::Request {
+            right: RequestedRight::Link {
+                target: None,
+                target_hint: Some("the api session on forge".into()),
+                answer_prompts: false,
+            },
+            reason: None,
+        };
+        let j = r#"{"op":"request","args":{"right":{"kind":"link","targetHint":"the api session on forge","answerPrompts":false}}}"#;
+        assert_eq!(serde_json::to_string(&op).unwrap(), j);
+        assert_eq!(serde_json::from_str::<AgentOp>(j).unwrap(), op);
+        let grant = AgentOp::Grant {
+            terminal: arg("a"),
+            request: t(9),
+            target: Some(arg("b")),
+        };
+        let j = r#"{"op":"grant","args":{"terminal":{"terminal":"a"},"request":"00000000-0000-0000-0000-000000000009","target":{"terminal":"b"}}}"#;
+        assert_eq!(serde_json::to_string(&grant).unwrap(), j);
+        assert_eq!(serde_json::from_str::<AgentOp>(j).unwrap(), grant);
+        let change = RightsChange::Grant {
+            request: t(1),
+            target: Some(TerminalRef::local(t(2))),
+        };
+        assert_eq!(
+            serde_json::to_value(&change).unwrap(),
+            json!({"op": "grant", "request": t(1), "target": {"terminal": t(2)}})
+        );
+    }
+
     /// Every operation's JSON, byte for byte: a change here is a wire break for the Desktop
     /// (slice 4), the Peer (slice 5) and the Mobile (slice 7).
     #[test]
     fn agent_op_round_trips_every_op() {
         let link = RequestedRight::Link {
-            target: TerminalRef::local(t(2)),
+            target: Some(TerminalRef::local(t(2))),
+            target_hint: None,
             answer_prompts: true,
         };
         let cases: Vec<(AgentOp, &str)> = vec![
@@ -786,6 +845,7 @@ mod tests {
                 AgentOp::Grant {
                     terminal: arg("a"),
                     request: t(9),
+                    target: None,
                 },
                 r#"{"op":"grant","args":{"terminal":{"terminal":"a"},"request":"00000000-0000-0000-0000-000000000009"}}"#,
             ),
@@ -976,7 +1036,10 @@ mod tests {
                 json!({"op": "control", "on": true}),
             ),
             (
-                RightsChange::Grant { request: t(1) },
+                RightsChange::Grant {
+                    request: t(1),
+                    target: None,
+                },
                 json!({"op": "grant", "request": t(1)}),
             ),
             (

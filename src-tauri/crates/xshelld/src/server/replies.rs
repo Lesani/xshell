@@ -1404,6 +1404,23 @@ impl Inner {
                     // Its text may wait in the composer: nothing behind it is typed after it.
                     st.return_waiting(terminal, ReturnReason::NotReady, now, &mut drop);
                 }
+                SubmitOutcome::Withheld => {
+                    // ADR-0023, review F8: pasted, Enter withheld because its sender lost
+                    // the right. Nothing removes the text; replies of others behind it stay
+                    // queued (they are typed only into an empty composer).
+                    let item = q.items.remove(n).expect("present");
+                    q.consumed = Some(Consumed::Taken {
+                        run,
+                        at: at.clone(),
+                        partial: true,
+                    });
+                    crate::log!(
+                        "WARN",
+                        "reply {reply} to terminal {terminal}: pasted, Enter withheld (its \
+                         sender lost its right); the text waits in the input box"
+                    );
+                    st.finish(terminal, item, ReplyState::Unconfirmed, now, &mut drop);
+                }
                 SubmitOutcome::NotTyped(_) if closed => {
                     let item = q.items.remove(n).expect("present");
                     st.finish(

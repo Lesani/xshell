@@ -263,30 +263,51 @@ pub(crate) fn handle_from(
         return;
     }
     let _ = sock.set_read_timeout(None);
+    // Through the SSH bridge, whatever its executable is called: the bridge says so in the
+    // hello it relays (review F6).
+    let through_bridge = theirs
+        .capabilities
+        .iter()
+        .any(|c| c == xshell_protocol::cap::LINK_BRIDGED);
+    let ingress = if through_bridge && ingress == Ingress::LocalOrSsh {
+        Ingress::Bridged
+    } else {
+        ingress
+    };
     // The agent surface (ADR-0023): served on its own, never registered as a client.
     if theirs
         .capabilities
         .iter()
         .any(|c| c == xshell_protocol::cap::AGENT_SURFACE)
     {
+        let given = pid;
         let pid = match ingress {
             Ingress::LocalOrSsh | Ingress::Bridged => super::peer::peer_pid(&sock),
-            Ingress::InProcess | Ingress::Relay => pid,
+            Ingress::InProcess | Ingress::Relay => given,
         };
-        let local = match ingress {
-            Ingress::LocalOrSsh | Ingress::InProcess => role == Role::Desktop,
-            // `xshelld ctl`/`mcp` arrive as an `xshelld` peer; the SSH bridge does too.
-            Ingress::Bridged => pid.is_some_and(super::peer::is_surface_client),
-            Ingress::Relay => false,
-        };
+        let local = !through_bridge
+            && match ingress {
+                Ingress::LocalOrSsh | Ingress::InProcess => role == Role::Desktop,
+                // `xshelld ctl`/`mcp` arrive as an `xshelld` peer: only those (by their
+                // command line) are this Host's own.
+                Ingress::Bridged => pid.is_some_and(super::peer::is_surface_client),
+                Ingress::Relay => false,
+            };
+        d.agent_ops.opened(id, &ob);
+        if d.reg.lock().unwrap().closed {
+            ob.close();
+        }
+        let _ = sock.set_read_timeout(Some(d.cfg.surface_idle.min(Duration::from_secs(5))));
         super::rights_ops::Surface {
             d: d.clone(),
             ob: ob.clone(),
             conn: id,
             local,
             pid,
+            embedded: ingress == Ingress::InProcess && given.is_none(),
         }
         .serve(&mut reader);
+        d.agent_ops.closed(id);
         ob.close();
         return;
     }
@@ -1673,6 +1694,8 @@ pub(super) fn close_listed(
     t: Arc<Terminal>,
 ) -> Result<Value, String> {
     let terminal = t.id;
+    // The Links it ends: no write they allowed is left once this is answered.
+    let fence = d.agent_ops.fence.change();
     if t.is_exited() {
         // Nothing left to signal; the pid may already be reused. A close that cannot
         // remove the record is refused (A15).
@@ -1685,6 +1708,7 @@ pub(super) fn close_listed(
                 Err(e)
             }
             r => {
+                drop(fence);
                 d.touch_idle(reg);
                 d.broadcast_terminals(reg);
                 d.replies.closed(terminal);
@@ -1703,6 +1727,7 @@ pub(super) fn close_listed(
                 Err(e)
             }
             r => {
+                drop(fence);
                 if !undo.is_empty() {
                     d.broadcast_terminals(reg);
                 }

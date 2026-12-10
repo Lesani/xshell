@@ -34,8 +34,9 @@ const EXIT_SLACK: Duration = Duration::from_secs(3);
 /// Where a Relaunch's answer goes, once.
 pub(crate) type Done = Box<dyn FnOnce(Result<Value, String>) + Send>;
 
-/// Checked again under the lock right before the replacement starts (ADR-0023: a Relaunch
-/// an agent asked for still needs its right when it takes effect). `Err` refuses it.
+/// Checked under the registry lock when the Relaunch is accepted and again right before the
+/// old process is signalled (ADR-0023, review F3: a Relaunch an agent asked for still needs
+/// its right when it takes effect). `Err` refuses it, with the process untouched.
 pub(crate) type Recheck = Arc<dyn Fn(&Registry) -> Result<(), String> + Send + Sync>;
 
 /// Validate and reserve the Terminal, then end and restart it on a worker thread. Answers
@@ -50,6 +51,11 @@ pub(crate) fn start(
     done: Done,
 ) {
     let mut reg = d.reg.lock().unwrap();
+    if let Some(Err(e)) = recheck.as_ref().map(|c| c(&reg)) {
+        drop(reg);
+        done(Err(e));
+        return;
+    }
     let (t, ended) = match reserve(d, &reg, terminal, &change, role) {
         Ok(Reserved::Started(t, ended)) => (t, ended),
         Ok(Reserved::Unchanged(pid)) => {
@@ -179,11 +185,25 @@ fn run(
     recheck: Option<&Recheck>,
     done: Done,
 ) {
-    let deadline = Instant::now() + d.cfg.kill_grace + EXIT_SLACK;
-    // An ended process is not signalled: its pid may belong to another process by now.
-    if !ended {
+    // The right it was asked with, checked again under the lock it is signalled under: a
+    // refusal leaves the process running and the reservation undone.
+    if let Some(check) = recheck {
+        d.test_point(t.id, TestPoint::RelaunchRecheck);
+        let mut reg = d.reg.lock().unwrap();
+        if let Err(e) = check(&reg) {
+            let rollback = t.abort_relaunch(d, &mut reg);
+            drop(reg);
+            done(Err(with_rollback(e, rollback)));
+            return;
+        }
+        if !ended {
+            t.signal_groups(d.cfg.kill_grace);
+        }
+    } else if !ended {
+        // An ended process is not signalled: its pid may belong to another process by now.
         t.signal_groups(d.cfg.kill_grace);
     }
+    let deadline = Instant::now() + d.cfg.kill_grace + EXIT_SLACK;
     d.test_point(t.id, TestPoint::Signalled);
     let exited = t.wait_exited(deadline);
     let timed_out = d.test_point(t.id, TestPoint::Waited { exited }) || !exited;
@@ -209,13 +229,16 @@ fn run(
         done(Err("terminal was closed during the relaunch".into()));
         return;
     }
-    match replacement(d, &reg, t, change, role, recheck) {
+    match replacement(d, &reg, t, change, role) {
         Ok(next) => {
+            // Guarded writes resolve the listed Terminal: none runs while it changes.
+            let fence = d.agent_ops.fence.change();
             let dropped = t.hand_over(&next);
             let pid = next.info().pid;
             let mut staged = d.stage_settings();
             staged.remember(&next.spec());
             reg.terminals.insert(next.id, next);
+            drop(fence);
             // Replies waiting through the Relaunch go to the replacement's run, also when its
             // save fails below: it runs and is listed either way.
             d.replies.kick(t.id);
@@ -265,13 +288,9 @@ fn replacement(
     t: &Arc<Terminal>,
     change: &RelaunchChange,
     role: Role,
-    recheck: Option<&Recheck>,
 ) -> Result<Arc<Terminal>, SpawnError> {
     if reg.frozen {
         return Err(String::from("xshelld is upgrading or shutting down").into());
-    }
-    if let Some(check) = recheck {
-        check(reg)?;
     }
     let (spec, meta, created_at_ms, size) = t.relaunch_parts();
     role::check_relaunch(role, &spec)?;

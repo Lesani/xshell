@@ -317,7 +317,12 @@ impl Daemon {
         spec: &LaunchSpec,
         meta: &Map<String, Value>,
     ) -> Result<(), String> {
-        let n = terminal::entry_bytes(spec, meta);
+        // Its own rights count too (ADR-0023, review F11): they are listed with it.
+        let n = terminal::entry_bytes(spec, meta)
+            + reg
+                .terminals
+                .get(&id)
+                .map_or(0, |t| super::rights::rights_bytes(&t.rights()));
         if n > self.cfg.max_terminal_bytes {
             return Err(format!(
                 "terminal metadata too large ({n} bytes, max {})",
@@ -998,7 +1003,10 @@ impl Daemon {
         let conns: Vec<Arc<Outbox>> = {
             let mut reg = self.reg.lock().unwrap();
             reg.closed = true;
-            reg.conns.values().map(|p| p.ob.clone()).collect()
+            let mut obs: Vec<Arc<Outbox>> = reg.conns.values().map(|p| p.ob.clone()).collect();
+            // The agent surface's connections too: their waits end, their readers stop.
+            obs.extend(self.agent_ops.close_all());
+            obs
         };
         for ob in &conns {
             ob.close();

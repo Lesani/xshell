@@ -382,7 +382,8 @@ fn enforcement_matrix() {
     let bogus = Uuid::new_v4();
     let not_a_dir = e.h.root().join("nowhere").to_string_lossy().into_owned();
     let long_name = "x".repeat(400);
-    // (operation, expected code per caller in the order above; "ok" for success).
+    // (operation, expected code per caller in the order above; "ok" for success). A
+    // Terminal without rights does not see the target at all: `unknown_terminal` (F9).
     type Case = (
         &'static str,
         Box<dyn Fn(&Term) -> AgentOp>,
@@ -394,13 +395,14 @@ fn enforcement_matrix() {
         (
             "rights of target",
             Box::new(move |x| AgentOp::Rights { of: Some(t(x)) }),
-            ["no_right", "no_right", "no_right", "ok", "ok"],
+            ["unknown_terminal", "no_right", "no_right", "ok", "ok"],
         ),
         (
             "grant",
             Box::new(move |x| AgentOp::Grant {
                 terminal: t(x),
                 request: bogus,
+                target: None,
             }),
             [
                 "person_only",
@@ -507,7 +509,7 @@ fn enforcement_matrix() {
             "send empty",
             Box::new(|x| send(x, " ")),
             [
-                "no_right",
+                "unknown_terminal",
                 "bad_request",
                 "bad_request",
                 "bad_request",
@@ -521,12 +523,12 @@ fn enforcement_matrix() {
                 limit: Some(1),
                 before: None,
             }),
-            ["no_right", "ok", "ok", "ok", "ok"],
+            ["unknown_terminal", "ok", "ok", "ok", "ok"],
         ),
         (
             "wait without time",
             Box::new(|x| wait(x, None, 0)),
-            ["no_right", "ok", "ok", "ok", "ok"],
+            ["unknown_terminal", "ok", "ok", "ok", "ok"],
         ),
         (
             "answer",
@@ -536,7 +538,7 @@ fn enforcement_matrix() {
                 option: 0,
             }),
             [
-                "no_right",
+                "unknown_terminal",
                 "no_right",
                 "already_answered",
                 "no_right",
@@ -564,18 +566,28 @@ fn enforcement_matrix() {
                 holder: Some(TerminalArg::new(x.id.to_string())),
                 target: TerminalArg::new(bogus.to_string()),
             }),
-            ["no_right", "no_right", "no_right", "not_found", "not_found"],
+            [
+                "unknown_terminal",
+                "no_right",
+                "no_right",
+                "not_found",
+                "not_found",
+            ],
         ),
     ];
+    let mut bad = Vec::new();
     for (what, op, want) in &cases {
         for ((who, caller), want) in callers.iter().zip(want) {
             let got = match e.op(*caller, op(&target)) {
                 Ok(_) => "ok".to_string(),
                 Err(err) => code(&err).to_string(),
             };
-            assert_eq!(&got, want, "{what} by {who} on the target");
+            if &got != want {
+                bad.push(format!("{what} by {who}: got {got}, want {want}"));
+            }
         }
     }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
     // A shell is no target of a Link and takes no message.
     for (who, caller) in &callers[3..] {
         let got = e.op(*caller, send(&shell, "hi")).unwrap_err();
@@ -611,7 +623,7 @@ fn enforcement_matrix() {
     .unwrap();
     assert_eq!(
         code(&e.op(Some(&link), send(&target, "hi")).unwrap_err()),
-        "no_right"
+        "unknown_terminal"
     );
     // `no_rights_terminal_lists_only_self`; Control and the user see all.
     let ids = |v: Value| -> Vec<String> {
@@ -660,7 +672,8 @@ fn a_request_waits_for_a_person_and_changes_no_status() {
             Some(&a),
             AgentOp::Request {
                 right: RequestedRight::Link {
-                    target: TerminalRef::local(b.id),
+                    target: Some(TerminalRef::local(b.id)),
+                    target_hint: None,
                     answer_prompts: false,
                 },
                 reason: Some("to hand off the tests".into()),
@@ -680,7 +693,8 @@ fn a_request_waits_for_a_person_and_changes_no_status() {
             Some(&a),
             AgentOp::Request {
                 right: RequestedRight::Link {
-                    target: TerminalRef::local(b.id),
+                    target: Some(TerminalRef::local(b.id)),
+                    target_hint: None,
                     answer_prompts: false
                 },
                 reason: None
@@ -692,6 +706,7 @@ fn a_request_waits_for_a_person_and_changes_no_status() {
     let grant = AgentOp::Grant {
         terminal: a.arg(),
         request,
+        target: None,
     };
     assert_eq!(
         code(&e.op(Some(&a), grant.clone()).unwrap_err()),
@@ -699,7 +714,7 @@ fn a_request_waits_for_a_person_and_changes_no_status() {
     );
     assert_eq!(
         code(&e.op(Some(&a), send(&b, "hi")).unwrap_err()),
-        "no_right"
+        "unknown_terminal"
     );
     // The user grants it: the Link is there, the request gone.
     let r = e.op(None, grant).unwrap();
@@ -712,7 +727,8 @@ fn a_request_waits_for_a_person_and_changes_no_status() {
             Some(&a),
             AgentOp::Request {
                 right: RequestedRight::Link {
-                    target: TerminalRef::local(other),
+                    target: Some(TerminalRef::local(other)),
+                    target_hint: None,
                     answer_prompts: false,
                 },
                 reason: None,
@@ -794,16 +810,33 @@ fn send_refusals() {
     let err = e.op(Some(&a), send(&pi, "hi")).unwrap_err();
     assert_eq!(code(&err), "unsupported_agent");
     assert!(err.contains("pi"), "{err}");
-    // 20 a minute, counted whatever became of them (8 queue, the rest find the queue full).
+    // 20 a minute, counting only messages admitted (F10): 8 queue, the rest find the queue
+    // full and leave the allowance as it was.
     let busy = e.open("claude");
     e.link(&a, &busy, false);
+    for i in 0..21 {
+        let r = e.op(Some(&a), send(&busy, "x"));
+        if i < 8 {
+            r.unwrap();
+        } else {
+            assert_eq!(code(&r.unwrap_err()), "queue_full");
+        }
+    }
+    // The allowance left: 12 more admitted to another target, then `rate_limited`.
+    let mut admitted = 8;
     let mut last = Ok(Value::Null);
-    for _ in 0..21 {
-        last = e.op(Some(&a), send(&busy, "x"));
+    while admitted < 21 {
+        let t = e.open("claude");
+        e.link(&a, &t, false);
+        last = e.op(Some(&a), send(&t, "x"));
+        if last.is_err() {
+            break;
+        }
+        admitted += 1;
     }
     let err = last.unwrap_err();
     assert_eq!(code(&err), "rate_limited", "{err}");
-    let _ = a;
+    assert_eq!(admitted, 20, "only admitted messages count");
 }
 
 /// B4: a message whose Link is taken back while it waits for the paste is not typed: not a
@@ -1036,7 +1069,11 @@ fn read_pages_with_a_checked_cursor() {
             target: TerminalRef::local(b.id),
         },
     );
-    assert_eq!(code(&read(&e, Some(cursor)).unwrap_err()), "no_right");
+    // Without the Link it no longer sees the Terminal (F9).
+    assert_eq!(
+        code(&read(&e, Some(cursor)).unwrap_err()),
+        "unknown_terminal"
+    );
     // An agent whose conversation is not read: the status, and why no entries.
     let pi = e.open("pi");
     let p = e
@@ -1196,4 +1233,583 @@ fn answer_needs_answer_prompts() {
     );
     let err = e.op(Some(&a), answer).unwrap_err();
     assert_ne!(code(&err), "no_right", "{err}");
+}
+
+// ── Review fixes of Part A ───────────────────────────────────────────────
+
+/// Runs `f` on its own thread; `done()` says whether it returned.
+struct Bg<T> {
+    rx: std::sync::mpsc::Receiver<T>,
+}
+
+impl<T: Send + 'static> Bg<T> {
+    fn run(f: impl FnOnce() -> T + Send + 'static) -> Bg<T> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        Bg { rx }
+    }
+
+    fn after(&self, d: Duration) -> Option<T> {
+        self.rx.recv_timeout(d).ok()
+    }
+
+    fn join(self) -> T {
+        self.rx
+            .recv_timeout(T)
+            .expect("the background call never returned")
+    }
+}
+
+/// A Desktop's rights change on a connection of its own, on another thread.
+fn rights_bg(srv: &ServerHandle, t: &Term, change: RightsChange) -> Bg<Result<Value, String>> {
+    let mut c = Client::in_process(srv, Role::Desktop);
+    let terminal = t.id;
+    Bg::run(move || c.request(&ClientMsg::TermRights { terminal, change }))
+}
+
+fn relaunch(e: &mut Env, t: &Term) {
+    let before = argv(&t.cwd).len();
+    let r = e
+        .desk
+        .request(&ClientMsg::TermRelaunch {
+            terminal: t.id,
+            skip_permissions: Some(true),
+            startup_parameters: None,
+        })
+        .unwrap();
+    assert_eq!(r["relaunched"], json!(true), "{r}");
+    let deadline = Instant::now() + T;
+    while argv(&t.cwd).len() <= before {
+        assert!(Instant::now() < deadline, "not relaunched");
+        std::thread::sleep(ms(20));
+    }
+}
+
+/// Review F1 and F8: a revocation is acknowledged only once no write the old right
+/// authorized can still happen. Held with the paste's right checked, the revocation waits;
+/// the paste goes out, the Enter is withheld: `unconfirmed`, the text left in the input box,
+/// and a message of another sender queued behind it is not returned because of it.
+#[test]
+fn a_revocation_waits_for_the_checked_write_and_withholds_the_enter() {
+    let mut e = env();
+    let a = e.open("claude");
+    let b = e.ready();
+    e.link(&a, &b, false);
+    e.hold.at(Some(TestPoint::SubmitRightsChecked));
+    let mut c = surface(&e.srv);
+    let req = c.request_id();
+    c.send(
+        &ClientMsg::AgentOp {
+            caller: Some(a.claim()),
+            op: send(&b, "fenced"),
+        },
+        Some(req),
+    );
+    e.hold.wait_held();
+    assert!(b.input().is_empty(), "held before the paste");
+    // Another sender's message waits behind it.
+    let mut u = surface(&e.srv);
+    let ureq = u.request_id();
+    u.send(
+        &ClientMsg::AgentOp {
+            caller: None,
+            op: send(&b, "the user's"),
+        },
+        Some(ureq),
+    );
+    let revoke = rights_bg(
+        &e.srv,
+        &a,
+        RightsChange::LinkRemove {
+            target: TerminalRef::local(b.id),
+        },
+    );
+    assert!(
+        revoke.after(ms(400)).is_none(),
+        "the revocation was acknowledged while a checked write could still happen"
+    );
+    e.hold.at(None);
+    revoke.join().unwrap();
+    let reply = reply_of(&c.wait_res(req).unwrap());
+    let host = e.op(None, AgentOp::Whoami).unwrap()["hostName"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let id8 = &a.id.simple().to_string()[..8];
+    let mut pasted = typed(&format!(
+        "From xshell Terminal \"unnamed\" (claude, {host}, {id8}):\nfenced"
+    ));
+    pasted.pop(); // no Enter
+    b.expect_input(&pasted);
+    let w = e.op(None, wait(&b, Some(reply), 5)).unwrap();
+    assert_eq!(w["outcome"], json!("unconfirmed"), "{w}");
+    assert_eq!(w["leftInInput"], json!(true), "{w}");
+    // The user's message stays queued (typed only into an empty composer), not returned.
+    let ureply = reply_of(&u.wait_res(ureq).unwrap());
+    let w = e.op(None, wait(&b, Some(ureply), 1)).unwrap();
+    assert_eq!(w["outcome"], json!("timeout"), "{w}");
+}
+
+/// Review F1: a grant whose save fails never authorizes a write, not even while it is
+/// staged: a message queued under an earlier Link stays untyped and ends returned.
+#[test]
+fn a_grant_whose_save_fails_never_authorizes_a_write() {
+    let mut e = env();
+    let a = e.open("claude");
+    let b = e.open("claude"); // no composer yet: the message queues
+    e.link(&a, &b, false);
+    let reply = reply_of(&e.op(Some(&a), send(&b, "later")).unwrap());
+    e.rights(
+        &a,
+        RightsChange::LinkRemove {
+            target: TerminalRef::local(b.id),
+        },
+    );
+    let tmp = e.h.paths().state.with_file_name("terminals.json.tmp");
+    fs::create_dir_all(&tmp).unwrap();
+    e.hold.at(Some(TestPoint::RightsStaged));
+    let grant = rights_bg(
+        &e.srv,
+        &a,
+        RightsChange::LinkAdd {
+            target: TerminalRef::local(b.id),
+            answer_prompts: false,
+        },
+    );
+    e.hold.wait_held();
+    // The composer shows while the grant is staged, unsaved.
+    b.show("claude-composer-idle");
+    std::thread::sleep(ms(400));
+    assert!(b.input().is_empty(), "typed under an unsaved grant");
+    e.hold.at(None);
+    let err = grant.join().unwrap_err();
+    assert_eq!(code(&err), "save_failed", "{err}");
+    fs::remove_dir(&tmp).unwrap();
+    b.expect_input(b"");
+    let w = e.op(None, wait(&b, Some(reply), 5)).unwrap();
+    assert_eq!(w["outcome"], json!("returned"), "{w}");
+}
+
+/// Review F2: a wait answers for the caller as it is now: relaunched mid-wait, its old run
+/// is no caller any more.
+#[test]
+fn a_wait_ends_when_its_caller_is_relaunched() {
+    let mut e = env();
+    let a = e.open("claude");
+    let b = e.open("claude");
+    e.link(&a, &b, false);
+    e.status(&b, AgentStatus::Working);
+    let mut c = surface(&e.srv);
+    let req = c.request_id();
+    c.send(
+        &ClientMsg::AgentOp {
+            caller: Some(a.claim()),
+            op: wait(&b, None, 20),
+        },
+        Some(req),
+    );
+    std::thread::sleep(ms(300));
+    relaunch(&mut e, &a);
+    let started = Instant::now();
+    let err = c.wait_res(req).unwrap_err();
+    assert_eq!(code(&err), "caller_stale_run", "{err}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+/// Review F2: a message queued for a Terminal that is relaunched is not typed into the new
+/// run; its wait says `relaunched`.
+#[test]
+fn a_queued_message_is_not_typed_into_a_relaunched_target() {
+    let mut e = env();
+    let a = e.open("claude");
+    let b = e.open("claude");
+    e.link(&a, &b, false);
+    let reply = reply_of(&e.op(Some(&a), send(&b, "for the old run")).unwrap());
+    relaunch(&mut e, &b);
+    b.show("claude-composer-idle");
+    std::thread::sleep(ms(500));
+    assert!(
+        b.input().is_empty(),
+        "{:?}",
+        String::from_utf8_lossy(&b.input())
+    );
+    let w = e.op(Some(&a), wait(&b, Some(reply), 5)).unwrap();
+    assert_eq!(w["outcome"], json!("relaunched"), "{w}");
+}
+
+/// Review F3: Control taken back while a Relaunch it asked for waits to signal: the target
+/// is not stopped.
+#[test]
+fn a_relaunch_whose_control_is_taken_back_leaves_the_target_running() {
+    let mut e = env();
+    let ctl = e.open("claude");
+    e.rights(&ctl, RightsChange::Control { on: true });
+    let b = e.open("claude");
+    let run = e.info(&b).spec.clone();
+    e.hold.at(Some(TestPoint::RelaunchRecheck));
+    let mut c = surface(&e.srv);
+    let req = c.request_id();
+    c.send(
+        &ClientMsg::AgentOp {
+            caller: Some(ctl.claim()),
+            op: AgentOp::Relaunch {
+                terminal: b.arg(),
+                params: Some(vec!["--model sonnet".into()]),
+                skip_permissions: None,
+            },
+        },
+        Some(req),
+    );
+    e.hold.wait_held();
+    e.rights(&ctl, RightsChange::Control { on: false });
+    e.hold.at(None);
+    let err = c.wait_res(req).unwrap_err();
+    assert_eq!(code(&err), "no_right", "{err}");
+    std::thread::sleep(ms(500));
+    let info = e.info(&b);
+    assert!(info.exit_code.is_none(), "the target was stopped");
+    assert_eq!(info.spec, run);
+    assert_eq!(argv(&b.cwd).len(), 1, "it was started again");
+    // It still runs: its fake agent still takes commands.
+    b.run("true");
+}
+
+/// Review F3: a prompt answer's key is guarded through its write: a revocation of Answer
+/// prompts waits while the checked key is written.
+#[test]
+fn a_prompt_answer_key_is_fenced_against_revocation() {
+    let mut e = env();
+    let a = e.open("claude");
+    let b = e.open("claude");
+    e.link(&a, &b, true);
+    b.show("claude-bash-100x30");
+    e.status(&b, AgentStatus::NeedsYou);
+    let deadline = Instant::now() + T;
+    let prompt = loop {
+        if let Some(p) = e.info(&b).permission_prompt {
+            break p;
+        }
+        assert!(Instant::now() < deadline, "no prompt");
+        std::thread::sleep(ms(20));
+    };
+    e.hold.at(Some(TestPoint::KeysRightsChecked));
+    let mut c = surface(&e.srv);
+    let req = c.request_id();
+    c.send(
+        &ClientMsg::AgentOp {
+            caller: Some(a.claim()),
+            op: AgentOp::Answer {
+                target: b.arg(),
+                prompt: prompt.id,
+                option: 0,
+            },
+        },
+        Some(req),
+    );
+    e.hold.wait_held();
+    let revoke = rights_bg(
+        &e.srv,
+        &a,
+        RightsChange::LinkSetAnswer {
+            target: TerminalRef::local(b.id),
+            answer_prompts: false,
+        },
+    );
+    assert!(
+        revoke.after(ms(400)).is_none(),
+        "the revocation was acknowledged before the checked key was written"
+    );
+    assert!(b.input().is_empty());
+    e.hold.at(None);
+    revoke.join().unwrap();
+    c.wait_res(req).unwrap();
+    let deadline = Instant::now() + T;
+    while b.input().is_empty() {
+        assert!(Instant::now() < deadline, "the key was never written");
+        std::thread::sleep(ms(20));
+    }
+}
+
+/// Review F9: a Terminal that cannot see another cannot learn of it by an id prefix.
+#[test]
+fn a_hidden_terminal_is_unknown_also_by_prefix() {
+    let mut e = env();
+    let a = e.open("claude");
+    let b = e.open("claude");
+    let prefix = b.id.simple().to_string()[..8].to_string();
+    let read = |e: &Env, who: Option<&Term>| {
+        e.op(
+            who,
+            AgentOp::Read {
+                target: TerminalArg::new(prefix.clone()),
+                limit: Some(1),
+                before: None,
+            },
+        )
+    };
+    assert_eq!(code(&read(&e, Some(&a)).unwrap_err()), "unknown_terminal");
+    e.link(&a, &b, false);
+    read(&e, Some(&a)).unwrap();
+    read(&e, None).unwrap();
+}
+
+fn session_file(e: &Env, t: &Term) -> PathBuf {
+    let spec = e.info(t).spec;
+    e.h.home()
+        .join(".claude/projects")
+        .join(xshell_core::claude::encode_project_name(&spec.cwd))
+        .join(format!("{}.jsonl", spec.session_id.unwrap()))
+}
+
+fn read_op(target: &Term, before: Option<String>) -> AgentOp {
+    AgentOp::Read {
+        target: target.arg(),
+        limit: Some(2),
+        before,
+    }
+}
+
+/// Review F9 and F11: a cursor is good for its Terminal and file revision only: not for
+/// another Terminal, not after an in-place rewrite of earlier bytes of the same length.
+#[test]
+fn a_read_cursor_is_bound_to_its_terminal_and_file_revision() {
+    let mut e = env();
+    let a = e.open("claude");
+    let b = e.open("claude");
+    let c = e.open("claude");
+    e.link(&a, &b, false);
+    e.link(&a, &c, false);
+    let (fb, fc) = (session_file(&e, &b), session_file(&e, &c));
+    fs::write(&fb, claude_lines(6)).unwrap();
+    fs::write(&fc, claude_lines(6)).unwrap();
+    let p = e.op(Some(&a), read_op(&b, None)).unwrap();
+    let cursor = p["before"].as_str().unwrap().to_string();
+    assert_eq!(
+        code(
+            &e.op(Some(&a), read_op(&c, Some(cursor.clone())))
+                .unwrap_err()
+        ),
+        "session_changed"
+    );
+    e.op(Some(&a), read_op(&b, Some(cursor.clone()))).unwrap();
+    // The same length, an earlier line changed in place.
+    let rewritten = claude_lines(6).replacen("question 0", "question X", 1);
+    assert_eq!(rewritten.len(), claude_lines(6).len());
+    fs::write(&fb, rewritten).unwrap();
+    assert_eq!(
+        code(&e.op(Some(&a), read_op(&b, Some(cursor))).unwrap_err()),
+        "session_changed"
+    );
+}
+
+/// Review F9: a cursor of a session the Terminal switched away from is not taken again
+/// after it switched back.
+#[test]
+fn a_read_cursor_does_not_survive_a_session_switch_and_back() {
+    let mut e = env();
+    let a = e.open("claude");
+    let b = e.open("claude");
+    e.link(&a, &b, false);
+    let first = e.info(&b).spec.session_id.unwrap();
+    fs::write(session_file(&e, &b), claude_lines(6)).unwrap();
+    let p = e.op(Some(&a), read_op(&b, None)).unwrap();
+    let cursor = p["before"].as_str().unwrap().to_string();
+    let other = Uuid::new_v4().to_string();
+    make_jsonl(&e.h, &b.cwd, &other);
+    let switch = |e: &mut Env, sid: &str| {
+        let deadline = Instant::now() + T;
+        e.desk
+            .request(&ClientMsg::TermUpdate {
+                terminal: b.id,
+                session_id: Some(sid.to_string()),
+                meta: None,
+            })
+            .unwrap();
+        while e.info(&b).spec.session_id.as_deref() != Some(sid) {
+            assert!(Instant::now() < deadline, "no switch to {sid}");
+            std::thread::sleep(ms(20));
+        }
+    };
+    switch(&mut e, &other);
+    switch(&mut e, &first);
+    assert_eq!(
+        code(&e.op(Some(&a), read_op(&b, Some(cursor))).unwrap_err()),
+        "session_changed"
+    );
+}
+
+/// Review F10: a wait whose connection ends is ended at once; its slot is free again.
+#[test]
+fn a_wait_ends_with_its_connection() {
+    let mut e = env();
+    let a = e.open("claude");
+    let b = e.open("claude");
+    e.link(&a, &b, false);
+    e.status(&b, AgentStatus::Working);
+    let claim = a.claim();
+    for _ in 0..4 {
+        let mut c = surface(&e.srv);
+        let req = c.request_id();
+        c.send(
+            &ClientMsg::AgentOp {
+                caller: Some(claim.clone()),
+                op: wait(&b, None, 60),
+            },
+            Some(req),
+        );
+        std::thread::sleep(ms(100));
+        c.shutdown();
+    }
+    let deadline = Instant::now() + T;
+    loop {
+        match e.op(Some(&a), wait(&b, None, 1)) {
+            Ok(w) => {
+                assert_eq!(w["outcome"], json!("timeout"), "{w}");
+                break;
+            }
+            Err(err) => {
+                assert_eq!(code(&err), "limit_reached", "{err}");
+                assert!(
+                    Instant::now() < deadline,
+                    "the dropped waits kept their slots"
+                );
+                std::thread::sleep(ms(100));
+            }
+        }
+    }
+}
+
+/// Review F10: a surface connection that says nothing after its hello is closed.
+#[test]
+fn an_idle_surface_connection_is_closed() {
+    shared_fake_agents();
+    let h = TestHome::new();
+    let srv = start(&h, |c| c.surface_idle = ms(600));
+    let mut c = surface(&srv);
+    c.request(&ClientMsg::AgentOp {
+        caller: None,
+        op: AgentOp::Whoami,
+    })
+    .unwrap();
+    c.expect_eof();
+}
+
+/// Review F11: a wait for a run that a real Relaunch replaced says `relaunched`.
+#[test]
+fn a_wait_for_a_relaunched_run_says_so() {
+    let mut e = env();
+    let a = e.open("claude");
+    let b = e.open("claude");
+    e.link(&a, &b, false);
+    e.status(&b, AgentStatus::Finished);
+    let w = e.op(Some(&a), wait(&b, None, 5)).unwrap();
+    let run = w["resume"]["run"].as_u64().unwrap();
+    relaunch(&mut e, &b);
+    let w = e
+        .op(
+            Some(&a),
+            AgentOp::Wait {
+                target: b.arg(),
+                reply: None,
+                after: None,
+                run: Some(run),
+                timeout_s: Some(5),
+            },
+        )
+        .unwrap();
+    assert_eq!(w["outcome"], json!("relaunched"), "{w}");
+}
+
+/// G1: the Stop hook can come before the agent's last answer reaches its transcript. A
+/// `finished` wait gives the file a short settle, so a read right after has the answer.
+#[test]
+fn a_finished_wait_lets_the_last_answer_reach_the_transcript() {
+    let mut e = env();
+    let a = e.open("claude");
+    let b = e.open("claude");
+    e.link(&a, &b, false);
+    let file = session_file(&e, &b);
+    fs::write(&file, claude_lines(5)).unwrap();
+    e.status(&b, AgentStatus::Working);
+    e.status(&b, AgentStatus::Finished);
+    let late = file.clone();
+    let writer = Bg::run(move || {
+        std::thread::sleep(ms(300));
+        fs::write(&late, claude_lines(6)).unwrap();
+    });
+    let w = e.op(Some(&a), wait(&b, None, 5)).unwrap();
+    assert_eq!(w["outcome"], json!("finished"), "{w}");
+    let p = e.op(Some(&a), read_op(&b, None)).unwrap();
+    let last = p["entries"].as_array().unwrap().last().unwrap().to_string();
+    assert!(last.contains("answer 5"), "{p}");
+    writer.join();
+}
+
+/// G2: a Link may be asked for by a hint or by an id that names nothing; the answer is the
+/// same as for a real target (no oracle). The user grants it with the target picked.
+#[test]
+fn a_link_request_by_hint_is_granted_with_the_picked_target() {
+    let mut e = env();
+    let a = e.open("claude");
+    let b = e.open("claude");
+    let shell = e.shell();
+    let ask = |e: &Env, target: Option<Uuid>, hint: Option<&str>| {
+        e.op(
+            Some(&a),
+            AgentOp::Request {
+                right: RequestedRight::Link {
+                    target: target.map(TerminalRef::local),
+                    target_hint: hint.map(str::to_string),
+                    answer_prompts: false,
+                },
+                reason: None,
+            },
+        )
+    };
+    let shape = |v: &Value| -> Vec<String> {
+        let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+        k.sort();
+        k
+    };
+    let real = ask(&e, Some(b.id), None).unwrap();
+    let missing = ask(&e, Some(Uuid::new_v4()), None).unwrap();
+    let a_shell = ask(&e, Some(shell.id), None).unwrap();
+    assert_eq!(shape(&real), shape(&missing));
+    assert_eq!(shape(&real), shape(&a_shell));
+    assert_eq!(missing["pending"], json!(true));
+    // Three wait at most: decline the two that cannot be granted.
+    for r in [&missing, &a_shell] {
+        e.op(
+            None,
+            AgentOp::Decline {
+                terminal: a.arg(),
+                request: reply_of(&json!({"reply": r["request"]})),
+            },
+        )
+        .unwrap();
+    }
+    let hinted = ask(&e, None, Some("the reviewer in the api project")).unwrap();
+    let request: Uuid = hinted["request"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        code(&ask(&e, None, Some(&"x".repeat(201))).unwrap_err()),
+        "bad_request"
+    );
+    assert_eq!(code(&ask(&e, None, None).unwrap_err()), "bad_request");
+    let listed = e.info(&a).rights.unwrap();
+    let q = listed.requests.iter().find(|q| q.id == request).unwrap();
+    assert!(
+        matches!(&q.right, RequestedRight::Link { target: None, target_hint: Some(h), .. } if h.contains("reviewer"))
+    );
+    // No target picked: refused; with one: the Link is there.
+    let grant = |target: Option<&Term>| AgentOp::Grant {
+        terminal: a.arg(),
+        request,
+        target: target.map(Term::arg),
+    };
+    assert_eq!(code(&e.op(None, grant(None)).unwrap_err()), "bad_request");
+    let r = e.op(None, grant(Some(&b))).unwrap();
+    assert_eq!(r["links"][0]["target"]["terminal"], json!(b.id), "{r}");
+    e.op(Some(&a), read_op(&b, None)).unwrap();
 }

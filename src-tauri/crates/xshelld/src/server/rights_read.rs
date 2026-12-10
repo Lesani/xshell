@@ -1,8 +1,10 @@
 //! `read` of the agent surface: pages of an agent Terminal's conversation, newest first,
 //! read statelessly from its session file. The cursor is opaque to the caller and checked by
-//! the Daemon (B8): it is bound to the target Terminal, its run, the file's identity and what
-//! the file held when the first page was read, and signed with a secret of this Daemon. A
-//! cursor for another Terminal, run, file or a rewritten file is `session_changed`.
+//! the Daemon (B8): it is bound to the target Terminal, its run, the session its spec names
+//! (a generation: a switch away and back counts), the file's identity, and a hash of every
+//! byte the next pages read (all of the file before the cursor's offset: an earlier rewrite
+//! in place counts), and signed with a secret of this Daemon. A cursor for another Terminal,
+//! run, session or file, or a rewritten file, is `session_changed` (review F9).
 
 use super::registry::Daemon;
 use super::terminal::Terminal;
@@ -26,9 +28,10 @@ fn changed() -> AgentError {
 
 #[derive(Serialize, Deserialize, PartialEq, Debug)]
 struct Cursor {
-    /// The target Terminal and its run.
+    /// The target Terminal, its run and its session generation.
     t: uuid::Uuid,
     r: u64,
+    g: u64,
     /// The file's identity.
     dev: u64,
     ino: u64,
@@ -38,6 +41,8 @@ struct Cursor {
     /// Where the next older page ends, and the tree state there.
     off: u64,
     back: BackWire,
+    /// A hash of the file's bytes before `off`.
+    pre: String,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Debug)]
@@ -106,6 +111,25 @@ fn decode(secret: &[u8], s: &str) -> Option<Cursor> {
     serde_json::from_slice(&body).ok()
 }
 
+/// A hash of the first `n` bytes of `f`.
+fn prefix_hash(f: &mut std::fs::File, n: u64) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    f.seek(SeekFrom::Start(0)).ok()?;
+    let mut h = Sha256::new();
+    let mut left = n;
+    let mut buf = vec![0u8; 256 * 1024];
+    while left > 0 {
+        let want = buf.len().min(left as usize);
+        let got = f.read(&mut buf[..want]).ok()?;
+        if got == 0 {
+            return None;
+        }
+        h.update(&buf[..got]);
+        left -= got as u64;
+    }
+    Some(hex(&h.finalize()[..16]))
+}
+
 fn mark_of(f: &mut std::fs::File, end: u64) -> Option<String> {
     let m = chat::tail_mark(f, end)?;
     Some(hex(&Sha256::digest(&m)[..16]))
@@ -125,7 +149,7 @@ pub(crate) fn page(
         Some(s) => {
             let c = decode(secret, s)
                 .ok_or_else(|| err(ErrorCode::BadRequest, "not a cursor of this xshelld"))?;
-            if c.t != t.id || c.r != t.run {
+            if c.t != t.id || c.r != t.run || c.g != t.session_gen() {
                 return Err(changed());
             }
             Some(c)
@@ -153,6 +177,7 @@ pub(crate) fn page(
                 || len < c.end
                 || c.off > c.end
                 || mark_of(&mut f, c.end).as_deref() != Some(c.mark.as_str())
+                || prefix_hash(&mut f, c.off).as_deref() != Some(c.pre.as_str())
             {
                 return Err(changed());
             }
@@ -167,22 +192,73 @@ pub(crate) fn page(
     };
     let pg = chat::page(&mut f, sf.agent, t.run, upper, limit, back);
     page.entries = pg.items;
-    page.before = pg.before.map(|off| {
-        encode(
-            secret,
-            &Cursor {
-                t: t.id,
-                r: t.run,
-                dev,
-                ino,
-                end,
-                mark: mark.clone(),
-                off,
-                back: pg.back.into(),
-            },
-        )
-    });
+    let gen = t.session_gen();
+    page.before = match pg.before {
+        Some(off) => {
+            let pre = prefix_hash(&mut f, off).ok_or_else(changed)?;
+            Some(encode(
+                secret,
+                &Cursor {
+                    t: t.id,
+                    r: t.run,
+                    g: gen,
+                    dev,
+                    ino,
+                    end,
+                    mark: mark.clone(),
+                    off,
+                    back: pg.back.into(),
+                    pre,
+                },
+            ))
+        }
+        None => None,
+    };
     Ok(())
+}
+
+/// How long [`settle`] waits at most for an agent's last answer to reach its transcript.
+const SETTLE_MAX: std::time::Duration = std::time::Duration::from_secs(2);
+const SETTLE_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// The agent reported it finished a turn; give its transcript up to [`SETTLE_MAX`] to show
+/// the turn's final answer (G1): Claude Code's Stop hook can run before it flushed its last
+/// line. Returns once the newest entry is the agent's text (newer than `floor`, a status
+/// stamp, when given), at the cap, or on `cancel`; never fails.
+pub(crate) fn settle(
+    d: &Daemon,
+    t: &Terminal,
+    floor: Option<u64>,
+    cancel: &std::sync::atomic::AtomicBool,
+) {
+    let spec = t.spec();
+    if chat::chat_agent(&spec).is_none() {
+        return;
+    }
+    let until = std::time::Instant::now() + SETTLE_MAX;
+    while !answer_shows(d, t, &spec, floor)
+        && std::time::Instant::now() < until
+        && !cancel.load(std::sync::atomic::Ordering::SeqCst)
+    {
+        std::thread::sleep(SETTLE_POLL);
+    }
+}
+
+/// Whether the newest entry of `t`'s conversation is the agent's text (after `floor`).
+fn answer_shows(d: &Daemon, t: &Terminal, spec: &LaunchSpec, floor: Option<u64>) -> bool {
+    let Some(sf) = chat::session_file(&d.ctx, spec) else {
+        return false;
+    };
+    let Some(mut f) = chat::open(&sf) else {
+        return false;
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let end = chat::complete_end(&mut f, len);
+    let pg = chat::page(&mut f, sf.agent, t.run, end, 1, Back::Free);
+    pg.items.last().is_some_and(|e| {
+        matches!(e.item, xshell_protocol::msg::ChatItem::Agent { .. })
+            && floor.is_none_or(|fl| e.at_ms.is_none_or(|at| at > fl))
+    })
 }
 
 #[cfg(test)]
@@ -194,6 +270,7 @@ mod tests {
         let c = Cursor {
             t: uuid::Uuid::from_u128(1),
             r: 7,
+            g: 0,
             dev: 1,
             ino: 2,
             end: 100,
@@ -202,6 +279,7 @@ mod tests {
             back: BackWire::Expect {
                 u: Some("x".into()),
             },
+            pre: "cd".into(),
         };
         let s = encode(b"secret", &c);
         assert_eq!(decode(b"secret", &s), Some(c));

@@ -8,6 +8,7 @@
 use crate::cli::Opts;
 use crate::paths::Paths;
 
+mod hello_gate;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -192,14 +193,24 @@ mod unix {
                 let mut to_daemon = to_daemon;
                 let mut stdin = io::stdin().lock();
                 let mut buf = vec![0u8; 64 * 1024];
+                // The remote Desktop's hello: marked as bridged, or refused (review F6).
+                let mut gate = super::hello_gate::HelloGate::default();
                 loop {
                     match stdin.read(&mut buf) {
                         Ok(0) => break,
-                        Ok(n) => {
-                            if to_daemon.write_all(&buf[..n]).is_err() {
-                                break;
+                        Ok(n) => match gate.feed(&buf[..n]) {
+                            Ok(fwd) => {
+                                if to_daemon.write_all(&fwd).is_err() {
+                                    break;
+                                }
                             }
-                        }
+                            Err(refusal) => {
+                                let mut out = io::stdout().lock();
+                                let _ = out.write_all(&refusal).and_then(|_| out.flush());
+                                eprintln!("xshelld: the agent surface is not served over SSH");
+                                std::process::exit(1);
+                            }
+                        },
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                         Err(_) => break,
                     }
@@ -207,7 +218,8 @@ mod unix {
                 let _ = to_daemon.shutdown(Shutdown::Write);
             });
         let mut from_daemon = sock;
-        let mut stdout = io::stdout().lock();
+        // Locked per chunk, not for good: the stdin side writes a refusal here too.
+        let mut stdout = io::stdout();
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             match from_daemon.read(&mut buf) {

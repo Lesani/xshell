@@ -18,7 +18,8 @@ use super::ConnId;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Read;
-use std::sync::{mpsc, Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 use xshell_core::launch::LaunchSpec;
@@ -27,9 +28,9 @@ use xshell_protocol::agent_control::{
     Named, Opened, ProjectEntry, ReadPage, Relaunched, RequestedRight, RightRequest, RightsChange,
     SendState, Sent, TerminalArg, TerminalEntry, TerminalRef, Whoami, OPENS_PER_MINUTE,
     OPS_PER_MINUTE, REASON_MAX_CHARS, REQUESTS_MAX, REQUESTS_PER_HOUR, SENDER_NAME_MAX_CHARS,
-    SENDS_PER_MINUTE, SEND_HEADER_RESERVE,
+    SENDS_PER_MINUTE, SEND_HEADER_RESERVE, TARGET_HINT_MAX_CHARS,
 };
-use xshell_protocol::frame::{read_frame, Frame, MAX_FRAME_LEN};
+use xshell_protocol::frame::{Frame, FrameDecoder, MAX_FRAME_LEN};
 use xshell_protocol::msg::{
     decode_inbound, ClientMsg, DecodeError, Inbound, ReplyState, CHAT_PAGE_MAX, PROMPT_ANSWERED,
     PROMPT_NO_OPTION, SUBMIT_MAX_BYTES, SUBMIT_NEEDS_YOU, SUBMIT_NOT_CHAT, SUBMIT_QUEUE_FULL,
@@ -47,6 +48,11 @@ const OPEN_SIZE: (u16, u16) = (120, 40);
 const READ_DEFAULT: usize = 50;
 /// How long a sent message's record is kept for `wait`.
 const SEND_KEEP: Duration = Duration::from_secs(3600);
+/// At most this many sent messages are remembered for `wait` (the oldest go first).
+const SENDS_KEPT_MAX: usize = 4096;
+/// At most this many (caller, kind) limit windows are tracked; past it the least recently
+/// used go (review F10).
+const LIMITS_TRACKED_MAX: usize = 4096;
 
 // ── Daemon state ─────────────────────────────────────────────────────────
 
@@ -77,7 +83,7 @@ pub(crate) struct SendRecord {
     pub run: u64,
     /// Once its Enter was written: the target's run and its `statusAtMs` right after.
     pub typed: Option<(u64, u64)>,
-    at: Instant,
+    pub at: Instant,
 }
 
 /// The agent surface's state in the Daemon.
@@ -87,6 +93,10 @@ pub(crate) struct AgentOps {
     /// Signs read cursors: a cursor is accepted only as this Daemon handed it out.
     secret: [u8; 32],
     pub waits: super::rights_wait::Waits,
+    /// Between rights changes and the guarded writes they authorize.
+    pub fence: super::rights_fence::Fence,
+    /// The open surface connections, closed at shutdown (review F10).
+    surfaces: Mutex<HashMap<ConnId, Arc<Outbox>>>,
 }
 
 impl Default for AgentOps {
@@ -99,6 +109,8 @@ impl Default for AgentOps {
             sends: Mutex::new(HashMap::new()),
             secret,
             waits: Default::default(),
+            fence: Default::default(),
+            surfaces: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -113,6 +125,16 @@ impl AgentOps {
             q.back()
                 .is_some_and(|t| now.duration_since(*t) < Duration::from_secs(3600))
         });
+        while l.len() >= LIMITS_TRACKED_MAX && !l.contains_key(&(who, kind)) {
+            let oldest = l
+                .iter()
+                .min_by_key(|(_, q)| q.back().copied())
+                .map(|(k, _)| *k);
+            match oldest {
+                Some(k) => l.remove(&k),
+                None => break,
+            };
+        }
         let q = l.entry((who, kind)).or_default();
         while q.front().is_some_and(|t| now.duration_since(*t) >= window) {
             q.pop_front();
@@ -128,6 +150,33 @@ impl AgentOps {
         Ok(())
     }
 
+    /// Take back the last use of `kind` by `who` counted by [`AgentOps::hit`]: the use was
+    /// refused after all (only admitted sends count, review F10).
+    fn refund(&self, who: Uuid, kind: Kind) {
+        if let Some(q) = self.limits.lock().unwrap().get_mut(&(who, kind)) {
+            q.pop_back();
+        }
+    }
+
+    /// Track an open surface connection until [`AgentOps::closed`].
+    pub fn opened(&self, conn: ConnId, ob: &Arc<Outbox>) {
+        self.surfaces.lock().unwrap().insert(conn, ob.clone());
+    }
+
+    pub fn closed(&self, conn: ConnId) {
+        self.surfaces.lock().unwrap().remove(&conn);
+    }
+
+    /// Close every surface connection (shutdown): their waits end, their readers see the end.
+    pub fn close_all(&self) -> Vec<Arc<Outbox>> {
+        let obs: Vec<Arc<Outbox>> = self.surfaces.lock().unwrap().values().cloned().collect();
+        for ob in &obs {
+            ob.close();
+        }
+        self.waits.notify();
+        obs
+    }
+
     /// The secret read cursors are signed with.
     pub fn secret(&self) -> &[u8] {
         &self.secret
@@ -137,16 +186,30 @@ impl AgentOps {
         self.sends.lock().unwrap().get(&reply).cloned()
     }
 
-    fn record_send(&self, reply: Uuid, rec: SendRecord) {
+    pub(crate) fn record_send(&self, reply: Uuid, rec: SendRecord) {
         let mut s = self.sends.lock().unwrap();
         s.retain(|_, r| r.at.elapsed() < SEND_KEEP);
+        while s.len() >= SENDS_KEPT_MAX {
+            let oldest = s.iter().min_by_key(|(_, r)| r.at).map(|(k, _)| *k);
+            match oldest {
+                Some(k) => s.remove(&k),
+                None => break,
+            };
+        }
         s.insert(reply, rec);
     }
 
-    fn typed(&self, reply: Uuid, run: u64, at_ms: u64) {
+    fn forget_send(&self, reply: Uuid) {
+        self.sends.lock().unwrap().remove(&reply);
+    }
+
+    /// Message `reply`'s Enter was written to the target's run `run`; every status after it
+    /// is stamped above `at_ms` (called under the target's status lock).
+    pub fn typed(&self, reply: Uuid, run: u64, at_ms: u64) {
         if let Some(r) = self.sends.lock().unwrap().get_mut(&reply) {
             r.typed.get_or_insert((run, at_ms));
         }
+        self.waits.notify();
     }
 }
 
@@ -162,23 +225,89 @@ pub(crate) struct Surface {
     pub local: bool,
     /// The process at the other end, when known.
     pub pid: Option<u32>,
+    /// An in-process connection of the program that runs this Daemon.
+    pub embedded: bool,
 }
 
 impl Surface {
-    /// Serve the connection until it ends.
-    pub fn serve(&self, reader: &mut impl Read) {
-        loop {
-            match read_frame(reader, MAX_FRAME_LEN) {
-                Ok(Some(Frame::Json(j))) => match decode_inbound(&j) {
+    /// Serve the connection until it ends, the peer is idle for `surface_idle`, or the
+    /// Daemon shuts down. Operations run in order on a worker thread while this one keeps
+    /// reading, so a disconnect ends a running `wait` at once (review F10).
+    pub fn serve(self, reader: &mut impl Read) {
+        let me = Arc::new(self);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let busy = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel::<(Option<u64>, Option<CallerClaim>, AgentOp)>();
+        let worker = {
+            let (me, cancel, busy) = (me.clone(), cancel.clone(), busy.clone());
+            std::thread::Builder::new()
+                .name(format!("surface-{}", me.conn))
+                .spawn(move || {
+                    for (id, claim, op) in rx {
+                        if !cancel.load(Ordering::SeqCst) {
+                            let r = me.op(claim.as_ref(), op, &cancel);
+                            super::conn::reply(&me.ob, id, r.map_err(|e| e.wire()));
+                        }
+                        busy.fetch_sub(1, Ordering::SeqCst);
+                    }
+                })
+        };
+        let Ok(worker) = worker else {
+            crate::log!(
+                "WARN",
+                "agent surface {}: no worker thread; closing",
+                me.conn
+            );
+            return;
+        };
+        let mut frames = FrameDecoder::with_max(MAX_FRAME_LEN);
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut idle = Instant::now();
+        'conn: loop {
+            if !me.ob.is_open() {
+                break;
+            }
+            let n = match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if busy.load(Ordering::SeqCst) > 0 {
+                        idle = Instant::now();
+                    } else if idle.elapsed() >= me.d.cfg.surface_idle {
+                        crate::log!("INFO", "agent surface {}: idle; closing", me.conn);
+                        break;
+                    }
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            idle = Instant::now();
+            frames.feed(&buf[..n]);
+            loop {
+                let j = match frames.next_frame() {
+                    Ok(Some(Frame::Json(j))) => j,
+                    Ok(Some(Frame::Unknown { .. })) => continue,
+                    Ok(None) => break,
+                    Ok(Some(Frame::Output { .. })) | Err(_) => break 'conn,
+                };
+                match decode_inbound(&j) {
                     Ok(Inbound {
                         id,
                         msg: ClientMsg::AgentOp { caller, op },
                     }) => {
-                        let r = self.op(caller.as_ref(), op);
-                        super::conn::reply(&self.ob, id, r.map_err(|e| e.wire()));
+                        busy.fetch_add(1, Ordering::SeqCst);
+                        if tx.send((id, caller, op)).is_err() {
+                            break 'conn;
+                        }
                     }
                     Ok(Inbound { id, .. }) => super::conn::reply(
-                        &self.ob,
+                        &me.ob,
                         id,
                         Err(err(
                             ErrorCode::Unsupported,
@@ -190,34 +319,39 @@ impl Surface {
                         crate::log!(
                             "INFO",
                             "agent surface {}: malformed message ({e}); closing",
-                            self.conn
+                            me.conn
                         );
-                        break;
+                        break 'conn;
                     }
                     Err(
                         e @ (DecodeError::UnknownType { id, .. } | DecodeError::Invalid { id, .. }),
                     ) => super::conn::reply(
-                        &self.ob,
+                        &me.ob,
                         id,
                         Err(err(ErrorCode::BadRequest, e.to_string()).wire()),
                     ),
-                },
-                Ok(Some(Frame::Unknown { .. })) => {}
-                Ok(Some(Frame::Output { .. })) | Ok(None) | Err(_) => break,
-            }
-            if !self.ob.is_open() {
-                break;
+                }
             }
         }
+        // Whatever runs ends now: a wait sees `cancel` at its next wake-up.
+        cancel.store(true, Ordering::SeqCst);
+        me.d.agent_ops.waits.notify();
+        drop(tx);
+        let _ = worker.join();
     }
 
     /// One operation: bound, authorized, done and logged.
-    fn op(&self, claim: Option<&CallerClaim>, op: AgentOp) -> Result<Value, AgentError> {
+    fn op(
+        &self,
+        claim: Option<&CallerClaim>,
+        op: AgentOp,
+        cancel: &AtomicBool,
+    ) -> Result<Value, AgentError> {
         let t0 = Instant::now();
         let name = op.name();
         let mut who = "-".to_string();
         let mut target = "-".to_string();
-        let r = self.run(claim, op, &mut who, &mut target);
+        let r = self.run(claim, op, &mut who, &mut target, cancel);
         let outcome = match &r {
             Ok(_) => "ok",
             Err(e) => e.code.as_str(),
@@ -236,6 +370,7 @@ impl Surface {
         op: AgentOp,
         who: &mut String,
         target: &mut String,
+        cancel: &AtomicBool,
     ) -> Result<Value, AgentError> {
         if !self.local {
             return Err(err(
@@ -248,7 +383,7 @@ impl Surface {
             if reg.closed {
                 return Err(err(ErrorCode::ShuttingDown, "xshelld is exiting"));
             }
-            rights_caller::bind(&reg, claim, self.pid)?
+            rights_caller::bind(&reg, claim, self.pid, self.embedded)?
         };
         *who = caller.audit();
         if let Some(t) = caller.terminal() {
@@ -258,6 +393,7 @@ impl Surface {
             d: &self.d,
             caller: &caller,
             target,
+            cancel,
         }
         .dispatch(op)
     }
@@ -390,6 +526,8 @@ struct Ops<'a> {
     d: &'a Arc<Daemon>,
     caller: &'a Caller,
     target: &'a mut String,
+    /// Set when the connection ended or the Daemon shuts down.
+    cancel: &'a AtomicBool,
 }
 
 fn local_arg(a: &TerminalArg) -> Result<(), AgentError> {
@@ -412,8 +550,16 @@ impl Ops<'_> {
             AgentOp::Whoami => to_value(self.whoami()),
             AgentOp::Rights { of } => self.rights(of),
             AgentOp::Request { right, reason } => self.request(right, reason),
-            AgentOp::Grant { terminal, request } => {
-                self.person_change(&terminal, RightsChange::Grant { request })
+            AgentOp::Grant {
+                terminal,
+                request,
+                target,
+            } => {
+                let target = match target {
+                    Some(a) => Some(TerminalRef::local(self.resolve(&a)?.id)),
+                    None => None,
+                };
+                self.person_change(&terminal, RightsChange::Grant { request, target })
             }
             AgentOp::Decline { terminal, request } => {
                 self.person_change(&terminal, RightsChange::Decline { request })
@@ -469,6 +615,7 @@ impl Ops<'_> {
                     after,
                     run,
                     timeout_s,
+                    self.cancel,
                 )
                 .and_then(to_value)
             }
@@ -486,12 +633,15 @@ impl Ops<'_> {
         }
     }
 
-    /// A listed Terminal of this Host as the caller names it.
+    /// A listed Terminal of this Host as the caller names it, among the Terminals the caller
+    /// sees (review F9): the user and Control see every one, another Terminal itself and its
+    /// Links' targets. A hidden Terminal is unknown, whatever is asked of it.
     fn resolve(&mut self, a: &TerminalArg) -> Result<Arc<Terminal>, AgentError> {
         local_arg(a)?;
         let t = {
             let reg = self.d.reg.lock().unwrap();
-            rights_caller::resolve(reg.terminals.values(), &a.terminal)?
+            let caller = current_caller(&reg, self.caller)?;
+            rights_caller::resolve(visible(&reg, &caller), &a.terminal)?
         };
         *self.target = t.id.to_string();
         Ok(t)
@@ -582,6 +732,10 @@ impl Ops<'_> {
             ));
         }
         let reg = self.d.reg.lock().unwrap();
+        let me = match current_caller(&reg, self.caller)? {
+            Caller::Terminal { t, .. } => t,
+            Caller::User { .. } => unreachable!("a Terminal caller stays one"),
+        };
         let mine = me.rights();
         let right = match right {
             RequestedRight::Control => {
@@ -592,43 +746,57 @@ impl Ops<'_> {
             }
             RequestedRight::Link {
                 target,
+                target_hint,
                 answer_prompts,
             } => {
-                if !target.is_local() {
+                // G2: the target as a full id or as words for the person; never resolved
+                // or looked up here, so the answer is the same whether it exists or not.
+                let target_hint = target_hint
+                    .map(|h| h.trim().to_string())
+                    .filter(|h| !h.is_empty());
+                if target_hint
+                    .as_ref()
+                    .is_some_and(|h| h.chars().count() > TARGET_HINT_MAX_CHARS)
+                {
                     return Err(err(
-                        ErrorCode::RemoteUnsupported,
-                        "a Terminal on another Host cannot be linked yet",
+                        ErrorCode::BadRequest,
+                        format!(
+                            "the target hint is longer than {TARGET_HINT_MAX_CHARS} characters"
+                        ),
                     ));
                 }
-                let t = reg.terminals.get(&target.terminal).ok_or_else(|| {
-                    err(
-                        ErrorCode::UnknownTerminal,
-                        format!("unknown terminal {}", target.terminal),
-                    )
-                })?;
-                *self.target = t.id.to_string();
-                if t.id == me.id {
+                if target.is_none() && target_hint.is_none() {
                     return Err(err(
-                        ErrorCode::SelfTarget,
-                        "a Terminal cannot hold a Link to itself",
+                        ErrorCode::BadRequest,
+                        "name the target: its id, or words that tell the person which it is",
                     ));
                 }
-                if !is_agent(&t.spec()) {
-                    return Err(err(
-                        ErrorCode::NotAgent,
-                        format!("{} is a shell, not an agent Terminal", t.id),
-                    ));
-                }
-                if let Some(l) = t.rights().inbound_from(&TerminalRef::local(me.id)) {
-                    if l.answer_prompts || !answer_prompts {
+                if let Some(target) = &target {
+                    if !target.is_local() {
                         return Err(err(
-                            ErrorCode::AlreadyHeld,
-                            format!("this Terminal holds a Link to {}", t.id),
+                            ErrorCode::RemoteUnsupported,
+                            "a Terminal on another Host cannot be linked yet",
                         ));
+                    }
+                    if target.terminal == me.id {
+                        return Err(err(
+                            ErrorCode::SelfTarget,
+                            "a Terminal cannot hold a Link to itself",
+                        ));
+                    }
+                    // What it holds already, from its own record only.
+                    if let Some(l) = mine.links.iter().find(|l| l.target == *target) {
+                        if l.answer_prompts || !answer_prompts {
+                            return Err(err(
+                                ErrorCode::AlreadyHeld,
+                                format!("this Terminal holds a Link to {}", target.terminal),
+                            ));
+                        }
                     }
                 }
                 RequestedRight::Link {
-                    target: TerminalRef::local(t.id),
+                    target: target.map(|t| TerminalRef::local(t.terminal)),
+                    target_hint,
                     answer_prompts,
                 }
             }
@@ -851,6 +1019,9 @@ impl Ops<'_> {
                 startup_parameters: xshell_core::startup_params::normalize(
                     (!params.is_empty()).then_some(params),
                 ),
+                // Opened by an agent: its executable from a fully qualified PATH entry,
+                // never a Project's planted one (review F4).
+                exec_from_path: (!user).then_some(true),
                 ..Default::default()
             }
         };
@@ -875,6 +1046,7 @@ impl Ops<'_> {
                 "xshelld is upgrading or shutting down",
             ));
         }
+        recheck(&reg, self.caller, Need::Powerful, None)?;
         d.check_budget(&reg, id, &spec, &Map::new())
             .map_err(|e| err(ErrorCode::LimitReached, e))?;
         let t = match terminal::spawn_with(
@@ -933,6 +1105,7 @@ impl Ops<'_> {
         let t = self.resolve(a)?;
         let mut reg = self.d.reg.lock().unwrap();
         let t = current(&reg, &t)?;
+        recheck(&reg, self.caller, Need::Powerful, Some(&t))?;
         if reg.frozen {
             return Err(err(
                 ErrorCode::ShuttingDown,
@@ -964,6 +1137,7 @@ impl Ops<'_> {
             .map_err(|e| err(ErrorCode::BadName, e.to_string()))?;
         let reg = self.d.reg.lock().unwrap();
         let t = current(&reg, &t)?;
+        recheck(&reg, self.caller, Need::Powerful, Some(&t))?;
         let (spec, meta) = t.updated(None, Some(patch));
         self.d
             .apply_record_update(&reg, &t, spec, meta, touched)
@@ -1019,11 +1193,10 @@ impl Ops<'_> {
         // At the replacement, under the lock: the caller still may.
         let recheck: Option<super::relaunch::Recheck> = match self.caller {
             Caller::User { .. } => None,
-            Caller::Terminal { t: me, .. } => {
-                let me = Arc::downgrade(me);
-                Some(Arc::new(move |_reg: &Registry| match me.upgrade() {
-                    Some(m) if m.rights().control && !m.close_intent() => Ok(()),
-                    _ => Err("no_right: the caller's Control was taken back".to_string()),
+            Caller::Terminal { .. } => {
+                let caller = self.caller.clone();
+                Some(Arc::new(move |reg: &Registry| {
+                    recheck(reg, &caller, Need::Powerful, None).map_err(|e| e.wire())
                 }))
             }
         };
@@ -1082,13 +1255,23 @@ impl Ops<'_> {
                 format!("{}'s process has ended", t.id),
             ));
         }
-        if let Some(me) = self.me() {
-            self.d.agent_ops.hit(me.id, Kind::Send)?;
+        let me = self.me().map(|m| m.id);
+        if let Some(me) = me {
+            self.d.agent_ops.hit(me, Kind::Send)?;
         }
         let full = format!("{}\n{text}", self.header());
         let reply = Uuid::new_v4();
-        let guard = send_guard(self.d, self.caller, &t, reply);
         let run = t.run;
+        let check = super::rights_fence::WriteCheck {
+            target: t.id,
+            target_run: run,
+            sender: match self.caller {
+                Caller::Terminal { t: c, run } => Some((c.id, *run)),
+                Caller::User { .. } => None,
+            },
+            answer: false,
+            reply: Some(reply),
+        };
         self.d.agent_ops.record_send(
             reply,
             SendRecord {
@@ -1101,9 +1284,9 @@ impl Ops<'_> {
         let status_at_ms = t.info().status_at_ms;
         let mobile = role::sees(Role::Mobile, &spec);
         let agent = xshell_core::chat::chat_agent(&spec);
-        let check = || -> Result<super::replies::Payload, String> {
+        let make = || -> Result<super::replies::Payload, String> {
             let text = xshell_protocol::msg::submit_reply(&full, 0).map_err(|e| e.to_string())?;
-            let typing = terminal::Typing::reply(&[], text.as_deref()).guarded(guard);
+            let typing = terminal::Typing::reply(&[], text.as_deref()).guarded(check);
             Ok(super::replies::Payload {
                 typing,
                 handled: None,
@@ -1114,24 +1297,37 @@ impl Ops<'_> {
         let (tx, rx) = mpsc::channel();
         self.d
             .replies
-            .submit(self.d, &t, reply, mobile, check, move |r| {
+            .submit(self.d, &t, reply, mobile, make, move |r| {
                 let _ = tx.send(r);
             });
         let r = rx
             .recv()
-            .map_err(|_| err(ErrorCode::Failed, "the message was not admitted"))?;
-        let state = r.map_err(|e| {
-            let code = match e.as_str() {
-                _ if e == SUBMIT_NEEDS_YOU => ErrorCode::NeedsYou,
-                _ if e == SUBMIT_QUEUE_FULL => ErrorCode::QueueFull,
-                _ if e == SUBMIT_NOT_CHAT => ErrorCode::UnsupportedAgent,
-                "terminal has exited" => ErrorCode::Exited,
-                _ => ErrorCode::Failed,
-            };
-            err(code, e)
-        })?;
+            .map_err(|_| err(ErrorCode::Failed, "the message was not admitted"));
+        let state = match r.and_then(|r| {
+            r.map_err(|e| {
+                let code = match e.as_str() {
+                    _ if e == SUBMIT_NEEDS_YOU => ErrorCode::NeedsYou,
+                    _ if e == SUBMIT_QUEUE_FULL => ErrorCode::QueueFull,
+                    _ if e == SUBMIT_NOT_CHAT => ErrorCode::UnsupportedAgent,
+                    "terminal has exited" => ErrorCode::Exited,
+                    _ => ErrorCode::Failed,
+                };
+                err(code, e)
+            })
+        }) {
+            Ok(s) => s,
+            Err(e) => {
+                // Not admitted: neither counted nor remembered (review F10).
+                if let Some(me) = me {
+                    self.d.agent_ops.refund(me, Kind::Send);
+                }
+                self.d.agent_ops.forget_send(reply);
+                return Err(e);
+            }
+        };
         let (state, reason) = match state {
-            ReplyState::Sent | ReplyState::Unconfirmed => (SendState::Sent, None),
+            ReplyState::Sent => (SendState::Sent, None),
+            ReplyState::Unconfirmed => (SendState::Unconfirmed, None),
             ReplyState::Returned { reason } => (SendState::Returned, Some(reason)),
             _ => (SendState::Queued, None),
         };
@@ -1139,6 +1335,7 @@ impl Ops<'_> {
             reply,
             state,
             reason,
+            left_in_input: state == SendState::Unconfirmed,
             status_at_ms,
             run,
         })
@@ -1188,15 +1385,28 @@ impl Ops<'_> {
     fn answer(&mut self, a: &TerminalArg, prompt: u64, option: u32) -> Result<Value, AgentError> {
         let t = self.resolve(a)?;
         authorize(self.caller, Need::Answer, Some(&t))?;
-        t.answer(self.d, prompt, option).map_err(|e| {
-            let code = match e.as_str() {
-                PROMPT_ANSWERED => ErrorCode::AlreadyAnswered,
-                PROMPT_NO_OPTION => ErrorCode::BadOption,
-                "terminal has exited" => ErrorCode::Exited,
-                _ => ErrorCode::Failed,
-            };
-            err(code, e)
-        })?;
+        // The key is checked again under the rights fence when it is written (review F3).
+        let check = super::rights_fence::WriteCheck {
+            target: t.id,
+            target_run: t.run,
+            sender: match self.caller {
+                Caller::Terminal { t: c, run } => Some((c.id, *run)),
+                Caller::User { .. } => None,
+            },
+            answer: true,
+            reply: None,
+        };
+        let gate = super::rights_fence::keys_gate(self.d, &t);
+        t.answer_checked(self.d, prompt, option, Some((check, gate)))
+            .map_err(|e| {
+                let code = match e.as_str() {
+                    PROMPT_ANSWERED => ErrorCode::AlreadyAnswered,
+                    PROMPT_NO_OPTION => ErrorCode::BadOption,
+                    "terminal has exited" => ErrorCode::Exited,
+                    _ => ErrorCode::Failed,
+                };
+                err(code, e)
+            })?;
         to_value(Answered { answered: true })
     }
 
@@ -1205,7 +1415,8 @@ impl Ops<'_> {
             Some(h) => {
                 local_arg(&h)?;
                 let reg = self.d.reg.lock().unwrap();
-                rights_caller::resolve(reg.terminals.values(), &h.terminal)
+                let caller = current_caller(&reg, self.caller)?;
+                rights_caller::resolve(visible(&reg, &caller), &h.terminal)
             }
             None => self.me().cloned().ok_or_else(|| {
                 err(
@@ -1238,6 +1449,10 @@ impl Ops<'_> {
         };
         let reg = self.d.reg.lock().unwrap();
         let (h, t) = (current(&reg, &h)?, current(&reg, &t)?);
+        recheck(&reg, self.caller, Need::Powerful, None)?;
+        if answer_prompts {
+            recheck(&reg, self.caller, Need::User, None)?;
+        }
         to_value(rights::link_add(self.d, &reg, &by, &h, &t, answer_prompts)?)
     }
 
@@ -1252,24 +1467,28 @@ impl Ops<'_> {
             authorize(self.caller, Need::Powerful, None)?;
         }
         local_arg(target)?;
-        // Named among the holder's own Links, also one whose target is gone.
+        // Named among the holder's own Links only, also one whose target is gone.
         let links = h.rights().links;
-        let id = match Uuid::parse_str(target.terminal.trim()) {
-            Ok(id) => id,
-            Err(_) => {
-                let reg = self.d.reg.lock().unwrap();
-                rights_caller::resolve(reg.terminals.values(), &target.terminal)?.id
-            }
-        };
-        *self.target = id.to_string();
-        if !links.iter().any(|l| l.target == TerminalRef::local(id)) {
-            return Err(err(
+        let ids: Vec<Uuid> = links
+            .iter()
+            .filter(|l| l.target.is_local())
+            .map(|l| l.target.terminal)
+            .collect();
+        let id = rights_caller::resolve_id(&ids, &target.terminal).map_err(|e| match e.code {
+            ErrorCode::UnknownTerminal => err(
                 ErrorCode::NotFound,
-                format!("{} holds no Link to {id}", h.id),
-            ));
-        }
+                format!("{} holds no Link to {}", h.id, target.terminal.trim()),
+            ),
+            _ => e,
+        })?;
+        *self.target = id.to_string();
         let reg = self.d.reg.lock().unwrap();
         let h = current(&reg, &h)?;
+        if !own {
+            recheck(&reg, self.caller, Need::Powerful, None)?;
+        } else {
+            current_caller(&reg, self.caller)?;
+        }
         to_value(rights::link_remove(
             self.d,
             &reg,
@@ -1279,6 +1498,35 @@ impl Ops<'_> {
     }
 }
 
+/// The caller as the records have it now (registry locked): a Terminal caller is the listed
+/// Terminal in the run that called, not being closed (review F2, F3).
+pub(crate) fn current_caller(reg: &Registry, caller: &Caller) -> Result<Caller, AgentError> {
+    match caller {
+        Caller::User { pid } => Ok(Caller::User { pid: *pid }),
+        Caller::Terminal { t, run } => match reg.terminals.get(&t.id) {
+            Some(now) if now.run == *run && !now.close_intent() => Ok(Caller::Terminal {
+                t: now.clone(),
+                run: *run,
+            }),
+            _ => Err(err(
+                ErrorCode::CallerStaleRun,
+                format!("the calling terminal {} was relaunched or closed", t.id),
+            )),
+        },
+    }
+}
+
+/// `need` checked again for the caller and `target` as the records have them now (registry
+/// locked), right before the effect it authorizes (review F3).
+fn recheck(
+    reg: &Registry,
+    caller: &Caller,
+    need: Need,
+    target: Option<&Terminal>,
+) -> Result<(), AgentError> {
+    authorize(&current_caller(reg, caller)?, need, target)
+}
+
 /// The listed Terminal under `t`'s id now (a Relaunch may have replaced it).
 fn current(reg: &Registry, t: &Arc<Terminal>) -> Result<Arc<Terminal>, AgentError> {
     reg.terminals.get(&t.id).cloned().ok_or_else(|| {
@@ -1286,6 +1534,17 @@ fn current(reg: &Registry, t: &Arc<Terminal>) -> Result<Arc<Terminal>, AgentErro
             ErrorCode::UnknownTerminal,
             format!("terminal {} was closed", t.id),
         )
+    })
+}
+
+/// The Terminals `caller` sees (registry locked): all for the user and Control; else itself
+/// and its Links' targets.
+fn visible<'a>(reg: &'a Registry, caller: &Caller) -> impl Iterator<Item = &'a Arc<Terminal>> {
+    let me = caller.terminal().map(|t| t.id);
+    let all = caller.is_user() || control(caller);
+    reg.terminals.values().filter(move |t| {
+        all || Some(t.id) == me
+            || me.is_some_and(|m| t.rights().inbound_from(&TerminalRef::local(m)).is_some())
     })
 }
 
@@ -1312,42 +1571,6 @@ fn check_takes_messages(t: &Terminal, spec: &LaunchSpec) -> Result<(), AgentErro
         ));
     }
     Ok(())
-}
-
-/// The guard a sent message carries to the write: before its paste and before its Enter the
-/// sender must still hold its right, as the target's record has it now (B4). Its Enter written,
-/// the target's run and stamp are kept for `wait` (B6).
-fn send_guard(
-    d: &Arc<Daemon>,
-    caller: &Caller,
-    target: &Arc<Terminal>,
-    reply: Uuid,
-) -> terminal::ReplyGuard {
-    let (tw, dw): (Weak<Terminal>, Weak<Daemon>) = (Arc::downgrade(target), Arc::downgrade(d));
-    let holder: Option<Weak<Terminal>> = caller.terminal().map(Arc::downgrade);
-    let allowed = {
-        let tw = tw.clone();
-        move || -> bool {
-            let Some(holder) = &holder else {
-                return true;
-            };
-            let (Some(t), Some(h)) = (tw.upgrade(), holder.upgrade()) else {
-                return false;
-            };
-            if h.close_intent() {
-                return false;
-            }
-            t.rights().inbound_from(&TerminalRef::local(h.id)).is_some() || h.rights().control
-        }
-    };
-    let typed = move || {
-        if let (Some(t), Some(d)) = (tw.upgrade(), dw.upgrade()) {
-            let at = t.info().status_at_ms.unwrap_or_else(now_ms);
-            d.agent_ops.typed(reply, t.run, at);
-            d.agent_ops.waits.notify();
-        }
-    };
-    terminal::ReplyGuard::new(allowed, typed)
 }
 
 /// The shell a user's `open --shell` starts.
@@ -1442,6 +1665,34 @@ mod tests {
         assert!(e.retry_after_ms().is_some_and(|ms| ms > 0 && ms <= 60_000));
         // Another Terminal and another kind are counted apart.
         ops.hit(Uuid::new_v4(), Kind::Open).unwrap();
+        ops.hit(t, Kind::Send).unwrap();
+    }
+
+    /// Review F10: the tracking maps have hard caps, and a refunded send does not count.
+    #[test]
+    fn tracking_is_capped_and_refunds_count_nothing() {
+        let ops = AgentOps::default();
+        for _ in 0..LIMITS_TRACKED_MAX + 50 {
+            ops.hit(Uuid::new_v4(), Kind::Op).unwrap();
+        }
+        assert!(ops.limits.lock().unwrap().len() <= LIMITS_TRACKED_MAX);
+        for _ in 0..SENDS_KEPT_MAX + 50 {
+            ops.record_send(
+                Uuid::new_v4(),
+                SendRecord {
+                    target: Uuid::nil(),
+                    run: 1,
+                    typed: None,
+                    at: Instant::now(),
+                },
+            );
+        }
+        assert!(ops.sends.lock().unwrap().len() <= SENDS_KEPT_MAX);
+        let t = Uuid::new_v4();
+        for _ in 0..SENDS_PER_MINUTE * 2 {
+            ops.hit(t, Kind::Send).unwrap();
+            ops.refund(t, Kind::Send);
+        }
         ops.hit(t, Kind::Send).unwrap();
     }
 }
