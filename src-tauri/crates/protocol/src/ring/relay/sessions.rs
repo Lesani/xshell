@@ -51,11 +51,31 @@
 //! Freshness fence per peer. An initiator opens [`SessionsConfig::open_version`] on every
 //! attempt (v1 until release B), each with a new session id, timestamp and, for v2, KEM key.
 //! Nothing ever falls back to another version.
+//!
+//! **Roles** (ADR-0023 "Daemons meet as Peers"): a responder maps the initiator's Roster role
+//! with [`session_role`] and its own role in the head it trusts; it does not answer at all
+//! while that head does not list it. A Daemon takes sessions from Desktops, Mobiles and
+//! other Daemons (role `Daemon`, served as a Peer); a Desktop or Mobile responder refuses a
+//! Daemon. An initiator that is a Daemon opens sessions only to Daemons ([`may_open`]):
+//! refused locally, nothing sent ([`DAEMON_OPENS_DAEMONS`]).
+//!
+//! **Two managers on one Connector** ([`SessionPair`]): a Daemon both answers sessions and
+//! opens its own to other Daemons. One [`Sessions`] keeps one live session per peer, so the
+//! two directions with the same peer live in two managers with directional ownership: the
+//! inbound one only answers (an Acceptor; it never opens), the outbound one only opens (no
+//! Acceptor). First messages go to the inbound one, answers to the outbound one, and DATA to
+//! exactly the one that holds its session id: the inbound one never answers a first message
+//! whose session id the outbound one holds with that peer, and the outbound one never opens
+//! under a session id the inbound one holds. Relay state, presence, errors and every head
+//! (effective membership included) reach both. The outbound one dials each peer once at a
+//! time and never replaces a live session: a second open to the same peer is refused
+//! ([`ALREADY_OPEN`]), so its owner keeps one link per peer and closes it before it dials
+//! again.
 
 use super::super::chain::RosterChain;
 use super::super::noise::{
-    inner, read_hello, session_role, Freshness, Header, Initiator, Kind, NoiseError, Opener,
-    Sealer, Sid, Version,
+    inner, may_open, read_hello, session_role, Freshness, Header, Initiator, Kind, NoiseError,
+    Opener, Sealer, Sid, Version,
 };
 use super::super::{DeviceKeys, Member, RingError, Role, SignKey, SignedRoster};
 use super::connector::{Connector, ConnectorEvents, LinkState};
@@ -109,8 +129,29 @@ pub struct Incoming {
     pub stream: SessionStream,
     /// The peer as the head listed it.
     pub member: Member,
-    /// `Desktop` or `Mobile`.
+    /// `Desktop` or `Mobile`; `Daemon` only on a responder that is itself a Daemon (another
+    /// Daemon's session, to be served as a Peer). See [`session_role`].
     pub role: Role,
+}
+
+/// [`SessionError::Refused`] of an open a Daemon tried to a Desktop or Mobile: refused
+/// before anything was sent.
+pub const DAEMON_OPENS_DAEMONS: &str = "a daemon opens sessions only to daemons";
+/// [`SessionError::Refused`] of an open on the inbound side of a [`SessionPair`].
+pub const ANSWERS_ONLY: &str = "these sessions only answer";
+/// [`SessionError::Refused`] of an open on the outbound side of a [`SessionPair`] while
+/// another open to that peer runs or a session with it is live.
+pub const ALREADY_OPEN: &str = "a session to this peer is open or opening";
+
+/// Which manager of a [`SessionPair`] a [`Sessions`] is, if any.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Side {
+    /// A lone manager (a Desktop, a Mobile, or a Daemon that only answers).
+    Lone,
+    /// Answers only.
+    Inbound,
+    /// Opens only, one session per peer, never replacing a live one.
+    Outbound,
 }
 
 /// Takes accepted sessions once confirmed: the peer's first message on the session has
@@ -345,6 +386,8 @@ struct St {
     terminal: std::collections::HashSet<String>,
     /// The candidate expiry worker is running.
     worker: bool,
+    /// Peers an open runs for (the outbound side of a [`SessionPair`]: one at a time).
+    dialing: std::collections::HashSet<SignKey>,
 }
 
 /// Whether `head` lists `m` with the same keys and role.
@@ -379,6 +422,10 @@ struct Inner {
     expiry: Condvar,
     /// Expiry workers started (one per [`Sessions`], unless one could not start).
     workers_started: std::sync::atomic::AtomicUsize,
+    side: Side,
+    /// The other manager of its [`SessionPair`]. Its state lock is never taken while this
+    /// one's is held (nor the other way round).
+    sibling: Mutex<Weak<Inner>>,
     /// Test only: runs in [`Inner::promote`] between the swap and the Acceptor.
     #[cfg(test)]
     before_accept: Mutex<Option<TestHook>>,
@@ -406,6 +453,29 @@ fn now_ms() -> u64 {
 impl Inner {
     fn connector(&self) -> Option<Arc<Connector>> {
         lk(&self.transport).upgrade()
+    }
+
+    /// Whether a session (live, candidate, expired or an open in flight) with `peer` has the
+    /// id `sid` here. Takes this manager's state lock.
+    fn holds(&self, peer: &SignKey, sid: &Sid) -> bool {
+        let st = lk(&self.st);
+        st.live.get(peer).is_some_and(|slot| slot.holds_sid(sid))
+            || st.pending.get(peer).is_some_and(|p| p.init.sid() == *sid)
+    }
+
+    /// Whether the other manager of this one's [`SessionPair`] holds `sid` with `peer`.
+    /// Never called with this one's state lock held.
+    fn sibling_holds(&self, peer: &SignKey, sid: &Sid) -> bool {
+        lk(&self.sibling)
+            .upgrade()
+            .is_some_and(|s| s.holds(peer, sid))
+    }
+
+    /// This device's own role, as `chain` authorizes it (none: not a member of it).
+    fn my_role(&self, chain: &RosterChain) -> Option<Role> {
+        chain
+            .authorized_member(&self.cfg.keys.sign_key())
+            .map(|m| m.role)
     }
 
     /// Under the state lock: whether a session with `m` may be installed now. The heads it
@@ -681,7 +751,17 @@ impl Inner {
         else {
             return;
         };
-        let role = session_role(hello.member().role);
+        // A device its own trusted head does not list answers nothing: it cannot know which
+        // sessions its role may take.
+        let Some(me) = self.my_role(&chain) else {
+            return;
+        };
+        // A session id the other manager of a pair holds with this peer: never a second
+        // session under it (DATA goes to exactly one manager). No answer.
+        if self.side == Side::Inbound && self.sibling_holds(&from, &hello.sid()) {
+            return;
+        }
+        let role = session_role(hello.member().role, me);
         if role.is_none() && hello.version() == Version::V1 {
             // v1 as it always was: refused at once.
             if let Ok(reply) = hello.refuse("forbidden") {
@@ -887,6 +967,10 @@ impl Inner {
 impl Sessions {
     /// `accept`: take sessions peers open (a Daemon); `None`: only open them.
     pub fn new(cfg: SessionsConfig, accept: Option<Acceptor>) -> Sessions {
+        Sessions::with_side(cfg, accept, Side::Lone)
+    }
+
+    fn with_side(cfg: SessionsConfig, accept: Option<Acceptor>, side: Side) -> Sessions {
         Sessions {
             inner: Arc::new(Inner {
                 cfg,
@@ -896,6 +980,8 @@ impl Sessions {
                 cv: Condvar::new(),
                 expiry: Condvar::new(),
                 workers_started: std::sync::atomic::AtomicUsize::new(0),
+                side,
+                sibling: Mutex::new(Weak::new()),
                 #[cfg(test)]
                 before_accept: Mutex::new(None),
             }),
@@ -1042,7 +1128,40 @@ impl Sessions {
 
     /// Open without abandoning a worker: routing, backpressure and handshake waits all
     /// poll cancellation. Cleanup is bound to this handshake's SID, never another Open.
+    ///
+    /// A Daemon opens only to a Daemon: to anyone else this is refused with
+    /// [`DAEMON_OPENS_DAEMONS`] before anything is sent (checked against the head on every
+    /// attempt). On a [`SessionPair`]'s inbound side it is refused ([`ANSWERS_ONLY`]); on its
+    /// outbound side, while another open to `peer` runs or a session with it is live
+    /// ([`ALREADY_OPEN`]).
     pub fn open_cancellable(
+        &self,
+        peer: &SignKey,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<SessionStream, SessionError> {
+        let inner = &self.inner;
+        match inner.side {
+            Side::Lone => {}
+            Side::Inbound => return Err(SessionError::Refused(ANSWERS_ONLY.into())),
+            Side::Outbound => {
+                let mut st = lk(&inner.st);
+                if st.detached {
+                    return Err(SessionError::Detached);
+                }
+                let live = st
+                    .live
+                    .get(peer)
+                    .is_some_and(|slot| slot.confirmed.as_ref().is_some_and(|s| !s.ended()));
+                if live || !st.dialing.insert(*peer) {
+                    return Err(SessionError::Refused(ALREADY_OPEN.into()));
+                }
+            }
+        }
+        let _dialing = Dialing { inner, peer: *peer };
+        self.open_once(peer, cancelled)
+    }
+
+    fn open_once(
         &self,
         peer: &SignKey,
         cancelled: &dyn Fn() -> bool,
@@ -1069,6 +1188,16 @@ impl Sessions {
                 .authorized_member(peer)
                 .cloned()
                 .ok_or(SessionError::NotMember)?;
+            // The initiator guard (ADR-0023): a Daemon never sends a first message to a
+            // Desktop or Mobile. The outbound side of a pair is a Daemon's, to Daemons only.
+            let me = inner.my_role(&chain);
+            let allowed = match inner.side {
+                Side::Outbound => me == Some(Role::Daemon) && member.role == Role::Daemon,
+                Side::Lone | Side::Inbound => me.is_none_or(|me| may_open(me, member.role)),
+            };
+            if !allowed {
+                return Err(SessionError::Refused(DAEMON_OPENS_DAEMONS.into()));
+            }
             let ts = lk(&inner.st).fresh_out.next(*peer, now_ms());
             // A new session id, timestamp and (v2) KEM key per attempt, always this version.
             let (init, hs1) = Initiator::start_version(
@@ -1080,6 +1209,11 @@ impl Sessions {
             )
             .map_err(SessionError::Noise)?;
             let sid = init.sid();
+            // Never a session id the inbound side holds with this peer (DATA is routed by
+            // it to exactly one manager): draw another.
+            if inner.side == Side::Outbound && inner.sibling_holds(peer, &sid) {
+                continue;
+            }
             let attempt_end = (Instant::now() + inner.cfg.hs_timeout).min(deadline);
             let previous = lk(&inner.st).pending.insert(
                 *peer,
@@ -1173,6 +1307,19 @@ impl Sessions {
                 Some(Err(_)) => std::thread::sleep(Duration::from_millis(10)),
                 None => {}
             }
+        }
+    }
+}
+
+/// Marks an open to `peer` as running for its whole duration (a pair's outbound side).
+struct Dialing<'a> {
+    inner: &'a Arc<Inner>,
+    peer: SignKey,
+}
+impl Drop for Dialing<'_> {
+    fn drop(&mut self) {
+        if self.inner.side == Side::Outbound {
+            lk(&self.inner.st).dialing.remove(&self.peer);
         }
     }
 }
@@ -1535,6 +1682,190 @@ impl ConnectorEvents for SessionEvents {
             n.quota(relay, to);
         }
     }
+    fn accepted(&self) {
+        if let Some(n) = &self.next {
+            n.accepted();
+        }
+    }
+
+    fn removed(&self) {
+        if let Some(n) = &self.next {
+            n.removed();
+        }
+    }
+
+    fn entitlement(&self, token: Option<&str>) {
+        if let Some(n) = &self.next {
+            n.entitlement(token);
+        }
+    }
+}
+
+/// A Daemon's two session managers on one [`Connector`] (ADR-0023 "Daemons meet as Peers";
+/// see the module docs): `inbound` answers sessions any member opens to this Daemon,
+/// `outbound` opens this Daemon's own sessions to other Daemons. Feed it every Connector
+/// event ([`SessionPair::envelope`] and the rest, or [`SessionPairEvents`]): it routes each
+/// envelope to exactly one manager and everything else to both.
+#[derive(Clone)]
+pub struct SessionPair {
+    inbound: Sessions,
+    outbound: Sessions,
+}
+
+impl SessionPair {
+    /// `inbound` answers with `accept`; `outbound` only opens. Both configurations must hold
+    /// the same device keys.
+    pub fn new(inbound: SessionsConfig, accept: Acceptor, outbound: SessionsConfig) -> Self {
+        assert_eq!(
+            inbound.keys.sign_key(),
+            outbound.keys.sign_key(),
+            "one device, one pair"
+        );
+        let i = Sessions::with_side(inbound, Some(accept), Side::Inbound);
+        let o = Sessions::with_side(outbound, None, Side::Outbound);
+        *lk(&i.inner.sibling) = Arc::downgrade(&o.inner);
+        *lk(&o.inner.sibling) = Arc::downgrade(&i.inner);
+        SessionPair {
+            inbound: i,
+            outbound: o,
+        }
+    }
+
+    /// The sessions members open to this Daemon (answers only).
+    pub fn inbound(&self) -> &Sessions {
+        &self.inbound
+    }
+
+    /// The sessions this Daemon opens to other Daemons (opens only).
+    pub fn outbound(&self) -> &Sessions {
+        &self.outbound
+    }
+
+    /// Opens a session to the Daemon `peer` on the outbound side; see
+    /// [`Sessions::open_cancellable`].
+    pub fn open(
+        &self,
+        peer: &SignKey,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<SessionStream, SessionError> {
+        self.outbound.open_cancellable(peer, cancelled)
+    }
+
+    pub fn attach(&self, c: &Arc<Connector>) {
+        self.inbound.attach(c);
+        self.outbound.attach(c);
+    }
+
+    pub fn stop(&self) {
+        self.inbound.stop();
+        self.outbound.stop();
+    }
+
+    /// An envelope from the Connector, to exactly one manager: a first message to the
+    /// inbound one, an answer to the outbound one, DATA to the one that holds its session
+    /// id with `from` (the inbound one when neither does: it drops it).
+    pub fn envelope(&self, from: SignKey, payload: &[u8]) {
+        let Ok((h, _)) = Header::parse(payload) else {
+            return;
+        };
+        match h.kind {
+            Kind::Hs1 => self.inbound.inner.on_hello(from, payload),
+            Kind::Hs2 => self.outbound.inner.on_answer(from, payload),
+            Kind::Data if self.outbound.inner.holds(&from, &h.sid) => {
+                self.outbound.inner.on_data(from, payload)
+            }
+            Kind::Data => self.inbound.inner.on_data(from, payload),
+        }
+    }
+
+    pub fn error(&self, code: &ErrorCode, to: Option<SignKey>) {
+        self.inbound.error(code, to);
+        self.outbound.error(code, to);
+    }
+
+    pub fn state(&self, s: &LinkState) {
+        self.inbound.state(s);
+        self.outbound.state(s);
+    }
+
+    pub fn presence(&self, key: SignKey, p: &MemberPresence) {
+        self.inbound.presence(key, p);
+        self.outbound.presence(key, p);
+    }
+
+    pub fn sweep_chain(&self, chain: &RosterChain) {
+        self.inbound.sweep_chain(chain);
+        self.outbound.sweep_chain(chain);
+    }
+
+    pub fn sweep(&self, head: &SignedRoster) {
+        self.inbound.sweep(head);
+        self.outbound.sweep(head);
+    }
+}
+
+/// [`ConnectorEvents`] that feed a [`SessionPair`] and then pass everything on to `next`,
+/// like [`SessionEvents`].
+pub struct SessionPairEvents {
+    pub pair: SessionPair,
+    pub next: Option<Arc<dyn ConnectorEvents>>,
+}
+
+impl ConnectorEvents for SessionPairEvents {
+    fn state(&self, s: &LinkState) {
+        self.pair.state(s);
+        if let Some(n) = &self.next {
+            n.state(s);
+        }
+    }
+
+    fn roster(&self, chain: &RosterChain) {
+        self.pair.sweep_chain(chain);
+        if let Some(n) = &self.next {
+            n.roster(chain);
+        }
+    }
+
+    fn presence(&self, key: SignKey, p: &MemberPresence) {
+        self.pair.presence(key, p);
+        if let Some(n) = &self.next {
+            n.presence(key, p);
+        }
+    }
+
+    fn farewell(&self, s: &FarewellState) {
+        if let Some(n) = &self.next {
+            n.farewell(s);
+        }
+    }
+
+    fn held(&self, relay: &str, version: u64) {
+        if let Some(n) = &self.next {
+            n.held(relay, version);
+        }
+    }
+
+    fn envelope(&self, from: SignKey, payload: Vec<u8>) {
+        self.pair.envelope(from, &payload);
+        if let Some(n) = &self.next {
+            n.envelope(from, payload);
+        }
+    }
+
+    fn error(&self, code: &ErrorCode, to: Option<SignKey>) {
+        self.pair.error(code, to);
+        if let Some(n) = &self.next {
+            n.error(code, to);
+        }
+    }
+
+    fn quota(&self, relay: &str, to: Option<SignKey>) {
+        self.pair.error(&ErrorCode::Quota, to);
+        if let Some(n) = &self.next {
+            n.quota(relay, to);
+        }
+    }
+
     fn accepted(&self) {
         if let Some(n) = &self.next {
             n.accepted();
@@ -2190,5 +2521,97 @@ mod tests {
             "the reused id got no answer"
         );
         assert_eq!(rig.sent(&b_init.sid(), Kind::Hs2).len(), 1);
+    }
+
+    /// E8: a Daemon's pair never holds one session id in both managers. A first message
+    /// under an id the outbound side holds with that peer gets no answer; DATA under an id
+    /// the inbound side holds goes to it alone.
+    #[test]
+    fn a_pair_owns_each_session_id_in_one_direction() {
+        let relay = TestRelay::start();
+        let ring = TestRing::new(&relay.url());
+        let accepted: Arc<Mutex<Vec<SessionStream>>> = Arc::default();
+        let acc = accepted.clone();
+        let pair = SessionPair::new(
+            SessionsConfig::new(ring.daemon.clone()),
+            Arc::new(move |inc: Incoming| acc.lock().unwrap().push(inc.stream)),
+            SessionsConfig::new(ring.daemon.clone()),
+        );
+        let connector = Arc::new(
+            Connector::start(
+                ConnectorConfig::new(contract::config(
+                    &relay.target(),
+                    &ring.chain,
+                    ring.daemon.clone(),
+                )),
+                Arc::new(Quiet),
+            )
+            .unwrap(),
+        );
+        pair.attach(&connector);
+        wait_until("routing", || connector.routing());
+        let (_mobile, answers) =
+            contract::connect(&relay.target(), &ring.chain, ring.mobile.clone());
+        let mkey = ring.mobile.sign_key();
+        let rid = ring.ring_id();
+        let head = ring.chain.head();
+        let (daemon_m, mobile_m) = (
+            head.member(&ring.daemon.sign_key()).unwrap().clone(),
+            head.member(&mkey).unwrap().clone(),
+        );
+        // The outbound side has an open to the Mobile in flight under `x` (as a Daemon's
+        // never would: only to test the fence).
+        let ts = contract::now_ms();
+        let (init, _) =
+            Initiator::start_version(&ring.daemon, &rid, &mobile_m, ts, Version::V1).unwrap();
+        let x = init.sid();
+        lk(&pair.outbound.inner.st).pending.insert(
+            mkey,
+            Pending {
+                init,
+                member: mobile_m,
+                until: Instant::now() + Duration::from_secs(60),
+                done: None,
+            },
+        );
+        let sent = |sid: &Sid| {
+            answers
+                .envelopes()
+                .into_iter()
+                .filter(|(_, p)| {
+                    Header::parse(p).is_ok_and(|(h, _)| h.kind == Kind::Hs2 && h.sid == *sid)
+                })
+                .count()
+        };
+        // The Mobile's first message under `x`: no answer, no candidate.
+        let (_, hs1) =
+            Initiator::start_with(&ring.mobile, &rid, &daemon_m, ts + 1, x, None, None).unwrap();
+        pair.envelope(mkey, &hs1);
+        assert_eq!(pair.inbound.candidate_sid(&mkey), None);
+        // Under a fresh id: answered and, on its first DATA, handed to the Acceptor.
+        let (mut init, hs1) =
+            Initiator::start_version(&ring.mobile, &rid, &daemon_m, ts + 2, Version::V1).unwrap();
+        let y = init.sid();
+        pair.envelope(mkey, &hs1);
+        wait_until("the answer", || sent(&y) == 1);
+        assert_eq!(sent(&x), 0, "an answer under the outbound side's id");
+        let answer = answers
+            .envelopes()
+            .into_iter()
+            .map(|(_, p)| p)
+            .find(|p| Header::parse(p).is_ok_and(|(h, _)| h.sid == y))
+            .unwrap();
+        let (mut sealer, _) = init.finish(&answer).unwrap().split();
+        pair.envelope(mkey, &sealer.seal(inner::STREAM, b"d0").unwrap());
+        assert_eq!(accepted.lock().unwrap().len(), 1);
+        assert_eq!(queued(&accepted.lock().unwrap()[0]), vec![v(b"d0")]);
+        // The outbound side never saw it: its open is as it was.
+        let st = lk(&pair.outbound.inner.st);
+        assert!(st.live.is_empty());
+        assert!(st.pending.get(&mkey).is_some_and(|p| p.done.is_none()));
+        drop(st);
+        // An answer (HS2) goes to the outbound side only: the inbound side has no pending
+        // open, and would never take it.
+        assert!(lk(&pair.inbound.inner.st).pending.is_empty());
     }
 }

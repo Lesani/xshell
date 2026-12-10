@@ -655,13 +655,24 @@ impl Hello {
     }
 }
 
-/// How a responder maps a member's Roster role to a session: Desktops and Mobiles may open
-/// one, Daemons never (`None`).
-pub fn session_role(role: Role) -> Option<Role> {
-    match role {
-        Role::Desktop | Role::Mobile => Some(role),
-        Role::Daemon => None,
+/// How a responder whose own Roster role is `me` maps the Roster role `peer` of the member
+/// that opens a session (`None`: refused). Desktops and Mobiles may open one to anyone that
+/// answers; a Daemon only to another Daemon (ADR-0023 "Daemons meet as Peers"), which then
+/// serves it as a Peer. A Desktop or Mobile responder never takes a Daemon, so no ordinary
+/// session can carry a Daemon, and a Daemon's session is mapped to nothing but `Daemon`.
+pub fn session_role(peer: Role, me: Role) -> Option<Role> {
+    match (peer, me) {
+        (Role::Desktop | Role::Mobile, _) => Some(peer),
+        (Role::Daemon, Role::Daemon) => Some(Role::Daemon),
+        (Role::Daemon, Role::Desktop | Role::Mobile) => None,
     }
+}
+
+/// Whether a device whose own Roster role is `me` may open a session to a member whose role
+/// is `peer`: a Daemon only to another Daemon, never to a Desktop or a Mobile (whose
+/// responders would refuse it anyway, [`session_role`]); a Desktop or Mobile to anyone.
+pub fn may_open(me: Role, peer: Role) -> bool {
+    me != Role::Daemon || peer == Role::Daemon
 }
 
 /// The newest handshake timestamp accepted per peer, in memory: a first message with a `ts`
@@ -940,7 +951,7 @@ mod tests {
         let r = ring();
         let ((mut is, mut io), (mut rs, mut ro), m) = r.pair(&r.mobile);
         assert_eq!(m.role, Role::Mobile);
-        assert_eq!(session_role(m.role), Some(Role::Mobile));
+        assert_eq!(session_role(m.role, Role::Daemon), Some(Role::Mobile));
         for i in 0..3u8 {
             let env = is.seal(inner::STREAM, &[i; 10]).unwrap();
             assert_eq!(ro.open(&env).unwrap(), (inner::STREAM, vec![i; 10]));
@@ -1230,7 +1241,7 @@ mod tests {
                     .unwrap();
             let hello =
                 read_hello(&r.desk, id, &r.daemon.sign_key(), r.chain.head(), &hs1).unwrap();
-            assert_eq!(session_role(hello.member().role), None);
+            assert_eq!(session_role(hello.member().role, Role::Desktop), None);
             let hs2 = hello.refuse("forbidden").unwrap();
             let body = br#"{"ok":false,"error":"forbidden"}"#;
             assert_eq!(
@@ -1671,7 +1682,7 @@ mod tests {
         // A Daemon-role peer opening a session (it never should) is refused.
         let (mut i, hs1) = Initiator::start(&r.daemon, id, &r.member(&r.desk), 1).unwrap();
         let hello = read_hello(&r.desk, id, &r.daemon.sign_key(), r.chain.head(), &hs1).unwrap();
-        assert_eq!(session_role(hello.member().role), None);
+        assert_eq!(session_role(hello.member().role, Role::Desktop), None);
         let hs2 = hello.refuse("forbidden").unwrap();
         assert_eq!(
             i.finish(&hs2).err(),
@@ -1688,5 +1699,77 @@ mod tests {
         let hello = read_hello(&r.daemon, id, &r.mobile.sign_key(), r.chain.head(), &hs1).unwrap();
         let (_, hs2) = hello.accept().unwrap();
         assert!(i.finish(&hs2).is_ok());
+    }
+
+    /// ADR-0023 "Daemons meet as Peers": every pair of roles. A Daemon reaches only a
+    /// Daemon; a Desktop or Mobile responder never maps anything to `Daemon`, and no
+    /// Desktop or Mobile initiator is ever mapped to `Daemon` by anyone.
+    #[test]
+    fn session_role_table() {
+        use Role::*;
+        let all = [Desktop, Daemon, Mobile];
+        for peer in all {
+            for me in all {
+                let want = match (peer, me) {
+                    (Daemon, Daemon) => Some(Daemon),
+                    (Daemon, _) => None,
+                    (p, _) => Some(p),
+                };
+                assert_eq!(session_role(peer, me), want, "{peer:?} -> {me:?}");
+                assert_eq!(may_open(me, peer), me != Daemon || peer == Daemon);
+                // Never `Daemon` for an ordinary role, and never `Daemon` on a responder that
+                // is not one.
+                if peer != Daemon || me != Daemon {
+                    assert_ne!(session_role(peer, me), Some(Daemon));
+                }
+                // What a Daemon may open, a responder of that role takes.
+                if may_open(me, peer) && me == Daemon {
+                    assert_eq!(session_role(me, peer), Some(Daemon));
+                }
+            }
+        }
+    }
+
+    /// Both versions: a Daemon's first message to another Daemon is read and answered with
+    /// a session whose responder maps it to `Daemon`; the same message to a Desktop is
+    /// refused.
+    #[test]
+    fn daemon_to_daemon_handshake_in_both_versions() {
+        let r = ring();
+        let id = r.chain.ring_id();
+        let other = DeviceKeys::from_seeds(&[7; 32], &[8; 32]);
+        let v3 = r
+            .chain
+            .head()
+            .next(&r.desk, 3, |d| {
+                d.add(Member::new(
+                    "other",
+                    Role::Daemon,
+                    other.sign_key(),
+                    other.noise_key(),
+                    3,
+                ));
+            })
+            .unwrap();
+        let mut heads = r.chain.versions().to_vec();
+        heads.push(v3);
+        let chain = RosterChain::from_chain(heads).unwrap();
+        for v in [Version::V1, Version::V2] {
+            let member = chain.head().member(&r.daemon.sign_key()).unwrap().clone();
+            let (mut i, hs1) = Initiator::start_version(&other, id, &member, 7, v).unwrap();
+            let hello = read_hello(&r.daemon, id, &other.sign_key(), chain.head(), &hs1).unwrap();
+            assert_eq!(
+                session_role(hello.member().role, Role::Daemon),
+                Some(Role::Daemon)
+            );
+            let (rs, hs2) = hello.accept().unwrap();
+            let is = i.finish(&hs2).unwrap();
+            assert_eq!(is.sid(), rs.sid());
+            assert_eq!(is.version(), v);
+            let desk = chain.head().member(&r.desk.sign_key()).unwrap().clone();
+            let (_, hs1) = Initiator::start_version(&other, id, &desk, 8, v).unwrap();
+            let hello = read_hello(&r.desk, id, &other.sign_key(), chain.head(), &hs1).unwrap();
+            assert_eq!(session_role(hello.member().role, Role::Desktop), None);
+        }
     }
 }

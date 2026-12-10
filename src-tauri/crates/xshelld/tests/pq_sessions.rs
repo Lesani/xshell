@@ -15,7 +15,6 @@ use common::*;
 use serde_json::json;
 use xshell_protocol::ring::noise::Version;
 use xshell_protocol::ring::relay::contract;
-use xshell_protocol::ring::relay::sessions::SessionError;
 use xshell_protocol::ring::Role as RingRole;
 
 const FORBIDDEN: &str = "forbidden for mobile";
@@ -64,16 +63,22 @@ fn v2_and_v1_initiators_reach_a_release_a_daemon_over_workerd() {
     assert!(d.call("list_claude_projects", json!({})).is_ok());
     assert!(c.call("list_claude_projects", json!({})).is_ok());
 
-    // A Daemon-role member opening v2 gets the authenticated refusal, not silence.
+    // A Daemon-role member opening v2 (ADR-0023, slice 5): the handshake succeeds and maps
+    // it to `Daemon`; until the Daemon serves Peers, its bridge closes the session at once,
+    // inside the encryption.
     let peer = Peer::on(
         &relay.target(),
         &ring.chain,
         &other_daemon,
         Some(Version::V2),
     );
-    match peer.sessions.open(&daemon) {
-        Err(SessionError::Refused(e)) => assert_eq!(e, "forbidden"),
-        Err(e) => panic!("expected a refusal, got {e}"),
-        Ok(_) => panic!("a daemon opened a session"),
-    }
+    let session = peer
+        .sessions
+        .open(&daemon)
+        .expect("a daemon's v2 session to a daemon is answered");
+    assert_eq!(session.version(), Version::V2);
+    assert_eq!(session.role(), RingRole::Daemon);
+    let _ = std::io::Write::write_all(&mut session.try_clone(), b"\0");
+    assert!(session.wait_closed(std::time::Duration::from_secs(10)));
+    assert_eq!(session.ended().as_deref(), Some("forbidden"));
 }

@@ -258,11 +258,18 @@ fn daemon_role_peer_refused() {
     let (c, _) = contract::connect(&s.r.target(), &s.ring.chain, s.ring.desk.clone());
     c.publish_roster(&next).ok();
     let peer = Peer::new(&s.r, &s.ring.chain, &other);
-    match peer.sessions.open(&s.daemon) {
-        Err(SessionError::Refused(e)) => assert_eq!(e, "forbidden"),
-        Err(e) => panic!("expected a refusal, got {e}"),
-        Ok(_) => panic!("a daemon opened a session"),
-    }
+    // A Daemon takes another Daemon's session (ADR-0023, slice 5) and maps it to `Daemon`;
+    // until it serves Peers, the bridge closes it at once, inside the encryption.
+    let session = peer
+        .sessions
+        .open(&s.daemon)
+        .expect("a daemon's session to a daemon is answered");
+    assert_eq!(session.role(), RingRole::Daemon);
+    // The first message confirms it on the Daemon, which then closes it.
+    let _ = session.try_clone().write_all(b"\0");
+    assert!(session.wait_closed(Duration::from_secs(10)));
+    assert_eq!(session.ended().as_deref(), Some("forbidden"));
+    assert!(!session.is_killed());
 }
 
 #[test]
