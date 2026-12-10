@@ -44,6 +44,9 @@ pub(crate) struct Daemon {
     pub hooks: Option<xshell_core::agent_status::AgentHooks>,
     /// The `BROWSER` helper script every Terminal gets (#129); `None`: none is set.
     pub browser: Option<std::path::PathBuf>,
+    /// Where launched agents find the xshell MCP server (slice 4); `None` without an event
+    /// executable.
+    pub surface: Option<xshell_core::AgentSurface>,
     /// The next Terminal process's run number (see `Terminal::run`).
     pub next_run: AtomicU64,
     /// Hung-up process groups whose SIGKILL is still due, Terminal listed or not.
@@ -916,6 +919,10 @@ impl Daemon {
                 std::time::SystemTime::now(),
             );
             xshell_core::transfer::sweep_idle(Instant::now());
+            {
+                let reg = self.reg.lock().unwrap();
+                super::rights::sweep_requests(&self, &reg);
+            }
             g = self.exit.lock().unwrap();
         }
     }

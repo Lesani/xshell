@@ -1474,6 +1474,14 @@ impl Conn {
                 // `role::check` refused it from a Mobile.
                 let reg = d.reg.lock().unwrap();
                 let r = match role::listed(&reg, self.role, &terminal).cloned() {
+                    // A Terminal that is gone: the code the Desktop maps (slice 4).
+                    Err(_) if !reg.terminals.contains_key(&terminal) => {
+                        Err(xshell_protocol::agent_control::AgentError::new(
+                            xshell_protocol::agent_control::ErrorCode::UnknownTerminal,
+                            format!("unknown terminal {terminal}"),
+                        )
+                        .wire())
+                    }
                     Err(e) => Err(e),
                     Ok(t) => super::rights::change(
                         &d,

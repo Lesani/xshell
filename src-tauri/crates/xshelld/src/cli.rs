@@ -25,7 +25,7 @@ pub enum Command {
     /// `ctl [--socket PATH] [--json] <operation> …`: act on the Terminals of this computer
     /// as an agent or the user (ADR-0023), parsed in `crate::ctl`.
     Ctl(Vec<OsString>),
-    /// `mcp [--socket PATH]`: the same operations as an MCP server on stdin/stdout.
+    /// `mcp [--terminal-only] [--socket PATH]`: the same operations as an MCP server on stdin/stdout.
     Mcp(Vec<OsString>),
     /// `job-exec <job> -- <program> [args…]`: join the Job Object `job`, then run `program`
     /// and exit with its code (Windows; how the Daemon starts each Terminal).

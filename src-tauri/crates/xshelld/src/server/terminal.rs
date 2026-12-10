@@ -1651,7 +1651,12 @@ pub(crate) fn spawn_with(
         terminal: id,
         run,
     });
-    let mut plan = xshell_core::plan_command_first(&d.ctx, &spec, hooks, first)?;
+    // Claude Code and Codex also get the xshell MCP server (slice 4), hooks or not.
+    let (mut plan, skipped) =
+        xshell_core::plan_command_agent(&d.ctx, &spec, hooks, d.surface.as_ref(), first)?;
+    if let Some(why) = skipped {
+        super::agent::surface_skipped(why);
+    }
     // Every Terminal, also a shell and an agent without hooks, can name itself to the agent
     // surface (ADR-0023).
     let caller_key = new_caller_key();

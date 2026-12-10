@@ -38,6 +38,34 @@ pub(crate) fn hooks(cfg: &Config) -> Option<AgentHooks> {
     }
 }
 
+/// The xshell MCP server every Claude Code and Codex launch gets (slice 4): this executable
+/// as `xshelld mcp --terminal-only` on this Daemon's socket. Nothing is written: the
+/// definition goes on the agent's command line. `None` without an event executable.
+pub(crate) fn surface(cfg: &Config) -> Option<xshell_core::AgentSurface> {
+    Some(xshell_core::AgentSurface {
+        exe: cfg.event_exe.clone()?,
+        socket: cfg.paths.socket.to_string_lossy().into_owned(),
+    })
+}
+
+/// Log once per reason that a launch did not get the xshell MCP server.
+pub(crate) fn surface_skipped(why: xshell_core::SurfaceSkipped) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static PREFIX: AtomicBool = AtomicBool::new(false);
+    static SHELL: AtomicBool = AtomicBool::new(false);
+    let once = match why {
+        xshell_core::SurfaceSkipped::Prefix => &PREFIX,
+        xshell_core::SurfaceSkipped::WindowsShell => &SHELL,
+    };
+    if !once.swap(true, Ordering::Relaxed) {
+        crate::log!(
+            "INFO",
+            "agents launch without the xshell MCP server where {} (logged once)",
+            why.as_str()
+        );
+    }
+}
+
 /// The `BROWSER` helper script of this Daemon's Terminals (#129), in the first of
 /// [`browser_dirs`] whose path can be `BROWSER` as it is (no whitespace, `:` or `%`, which
 /// `xdg-open` would split or substitute) and that is a private directory of this user.

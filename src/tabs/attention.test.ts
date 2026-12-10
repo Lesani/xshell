@@ -61,4 +61,15 @@ describe("Desktop completion attention", () => {
     expect([...visibleTerminalIds(tabs, groups, "a")]).toEqual(["a"]);
     for (const active of ["home", "settings", "missing", "b"]) expect(visibleTerminalIds(tabs, groups, active).size).toBe(0);
   });
+  it("Agent access requests rank with needs you (needs you wins), above Working, and show without Agent Status", () => {
+    const live = (status: "working" | "needs-you" | "finished") => ({ status, stale: false });
+    expect(attentionRing(live("needs-you"), info, undefined, f, false, false, 2)).toBe("needs-you");
+    expect(attentionRing(live("working"), info, undefined, f, false, false, 1)).toBe("asks-access");
+    expect(attentionRing(live("finished"), info, undefined, f, false, false, 1)).toBe("asks-access");
+    expect(attentionRing(null, info, undefined, undefined, false, false, 1)).toBe("asks-access");
+    expect(attentionRing({ status: "needs-you", stale: true }, info, undefined, undefined, false, false, 1)).toBe("asks-access");
+    expect(attentionRing(null, info, undefined, undefined, false, true, 1)).toBeNull();
+    expect(attentionRing(null, { ...info, exitCode: 0 }, undefined, undefined, false, false, 1)).toBeNull();
+    expect(attentionRing(null, info, undefined, undefined, false, false, 0)).toBeNull();
+  });
 });

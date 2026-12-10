@@ -1,6 +1,7 @@
 use crate::agent_status::{
     hook_agent, HookAgent, EVENT_EXE_ENV, EVENT_SOCKET_ENV, TERMINAL_ID_ENV, TERMINAL_KEY_ENV,
 };
+pub use crate::agent_surface::AgentSurface;
 use crate::claude::encode_project_name;
 use crate::ctx::HostCtx;
 use crate::direct_exec::{self, DirectExec};
@@ -472,10 +473,49 @@ pub fn plan_command_first(
     hooks: Option<TerminalHooks>,
     first: Option<&str>,
 ) -> Result<CommandPlan, String> {
+    plan_command_agent(ctx, spec, hooks, None, first).map(|(plan, _)| plan)
+}
+
+/// Why a launch did not get the xshell MCP server although its agent takes it
+/// ([`plan_command_agent`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurfaceSkipped {
+    /// The agent runs behind a launch prefix: it may run in another environment (a container,
+    /// another machine) where this Daemon's executable and socket mean nothing.
+    Prefix,
+    /// The agent starts through `cmd.exe` or PowerShell, which would re-parse the inline
+    /// configuration (D9): until the native Windows run proves a form, nothing is added.
+    WindowsShell,
+}
+
+impl SurfaceSkipped {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SurfaceSkipped::Prefix => "the agent runs behind a launch prefix",
+            SurfaceSkipped::WindowsShell => {
+                "the agent starts through cmd.exe or PowerShell, which would re-parse the server definition"
+            }
+        }
+    }
+}
+
+/// [`plan_command_first`], with the agent given the xshell MCP server of `surface` (slice 4)
+/// when it takes one ([`AgentSurface::takes`]: Claude Code and Codex). Its arguments go after
+/// the hook arguments and before the Startup Parameters, so the user's own options come later.
+/// Also answers why the server was left out when the agent takes it but this launch shape
+/// cannot carry it (the caller logs it).
+pub fn plan_command_agent(
+    ctx: &HostCtx,
+    spec: &LaunchSpec,
+    hooks: Option<TerminalHooks>,
+    surface: Option<&AgentSurface>,
+    first: Option<&str>,
+) -> Result<(CommandPlan, Option<SurfaceSkipped>), String> {
     plan_command_inner(
         ctx,
         spec,
         hooks,
+        surface,
         first,
         &|cwd, sid| claude_jsonl_exists(ctx, cwd, sid),
         windows_resolver(),
@@ -489,10 +529,11 @@ fn plan_command_inner(
     ctx: &HostCtx,
     spec: &LaunchSpec,
     hooks: Option<TerminalHooks>,
+    surface: Option<&AgentSurface>,
     first: Option<&str>,
     jsonl_exists: &dyn Fn(&str, &str) -> bool,
     direct: Option<Resolver>,
-) -> Result<CommandPlan, String> {
+) -> Result<(CommandPlan, Option<SurfaceSkipped>), String> {
     let mode = spec.shell_mode.as_deref().unwrap_or("claude");
     let agent_bin = agent_binary(spec.agent.as_deref());
     // The resume check uses the raw cwd, before the empty-cwd fallback below. It is made
@@ -592,6 +633,24 @@ fn plan_command_inner(
             }
         }
         None => {}
+    }
+    // The xshell MCP server (slice 4), whether or not the hooks are set up. Only where the
+    // agent gets its argv word for word: run directly, or through a POSIX shell wrapper that
+    // quotes every word. A launch prefix may run the agent elsewhere; `cmd.exe` and
+    // PowerShell re-parse the words (on Windows also the npm `.cmd` shim behind a wrapper),
+    // so there the server is left out until the native Windows run proves a form (D9).
+    let windows = direct.is_some() || cfg!(windows);
+    let mut skipped = None;
+    if let Some(s) = surface.filter(|_| mode != "raw" && AgentSurface::takes(agent_bin)) {
+        let powershell = effective_shell.is_some_and(|sh| !sh.is_empty())
+            && matches!(shell_kind, "powershell" | "pwsh");
+        if !prefix.is_empty() {
+            skipped = Some(SurfaceSkipped::Prefix);
+        } else if cmd_boundary || powershell || (windows && direct_exec.is_none()) {
+            skipped = Some(SurfaceSkipped::WindowsShell);
+        } else {
+            agent_args.extend(s.args_for(agent_bin));
+        }
     }
     agent_args.extend(param_words);
     // Last: everything after `--` is the message. A first message needs a direct agent, so
@@ -766,12 +825,15 @@ fn plan_command_inner(
     } else {
         spec.cwd.clone()
     };
-    Ok(CommandPlan {
-        program,
-        args,
-        env,
-        cwd,
-    })
+    Ok((
+        CommandPlan {
+            program,
+            args,
+            env,
+            cwd,
+        },
+        skipped,
+    ))
 }
 
 // Pi-only CMD integration accepts literal ASCII path words, with no quoting,
@@ -800,6 +862,18 @@ fn os_default(exec: &str, exec_args: &[String]) -> (String, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The planner without an agent surface, as every launch before slice 4.
+    fn plan_bare(
+        ctx: &HostCtx,
+        spec: &LaunchSpec,
+        hooks: Option<TerminalHooks>,
+        first: Option<&str>,
+        jsonl_exists: &dyn Fn(&str, &str) -> bool,
+        direct: Option<Resolver>,
+    ) -> Result<CommandPlan, String> {
+        plan_command_inner(ctx, spec, hooks, None, first, jsonl_exists, direct).map(|(p, _)| p)
+    }
     use crate::testutil::Fixture;
     use std::ffi::{OsStr, OsString};
 
@@ -1619,7 +1693,7 @@ mod tests {
     fn pi_owned_extension_is_optional_and_argv_safe_across_launch_shapes() {
         let fx = Fixture::new();
         let plan_for = |spec: &LaunchSpec, h: &crate::agent_status::AgentHooks| {
-            plan_command_inner(
+            plan_bare(
                 &fx.ctx(),
                 spec,
                 Some(TerminalHooks {
@@ -1663,8 +1737,7 @@ mod tests {
             };
             let p = plan_for(&s, &h);
             if id == "cmd" {
-                let baseline =
-                    plan_command_inner(&fx.ctx(), &s, None, None, &|_, _| false, None).unwrap();
+                let baseline = plan_bare(&fx.ctx(), &s, None, None, &|_, _| false, None).unwrap();
                 assert_eq!(p, baseline);
                 continue;
             }
@@ -1686,7 +1759,7 @@ mod tests {
         if cfg!(windows) {
             assert_eq!(
                 p,
-                plan_command_inner(&fx.ctx(), &prefixed, None, None, &|_, _| false, None).unwrap()
+                plan_bare(&fx.ctx(), &prefixed, None, None, &|_, _| false, None).unwrap()
             );
         } else {
             assert!(p.args.windows(2).any(|a| a == ["--extension", path]));
@@ -2200,7 +2273,7 @@ mod tests {
         first: Option<&str>,
         resolve: Resolver,
     ) -> Result<CommandPlan, String> {
-        plan_command_inner(
+        plan_bare(
             ctx,
             s,
             h.map(|h| TerminalHooks {
@@ -2290,7 +2363,7 @@ mod tests {
         let plain = direct_plan(&ctx, &claude, None, None, &never).unwrap();
         assert_eq!(
             plain,
-            plan_command_inner(&ctx, &claude, None, None, &|_, _| false, None).unwrap()
+            plan_bare(&ctx, &claude, None, None, &|_, _| false, None).unwrap()
         );
     }
 
@@ -2390,7 +2463,7 @@ mod tests {
                     !first_answer
                 }
             };
-            let r = plan_command_inner(&ctx, &s, None, Some("hi there"), &exists, None);
+            let r = plan_bare(&ctx, &s, None, Some("hi there"), &exists, None);
             assert_eq!(looks.get(), 1, "one look at the session file");
             if first_answer {
                 assert_eq!(r.unwrap_err(), "a first message needs a new chat");
@@ -2424,7 +2497,7 @@ mod tests {
             ..spec("/work")
         };
         for exists in [false, true] {
-            let p = plan_command_inner(&fx.ctx(), &s, None, None, &|_, _| exists, None).unwrap();
+            let p = plan_bare(&fx.ctx(), &s, None, None, &|_, _| exists, None).unwrap();
             let (_, expected) = os_default("pi", &strings(&["--session-id", "custom-id"]));
             assert_eq!(p.args, expected);
         }
@@ -2611,7 +2684,7 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
         let p = direct_plan(&fx.ctx(), &plain, None, None, &|_| unreachable!()).unwrap();
         assert_ne!(p.program, "/opt/agents/claude");
         // Off this OS's Windows resolver, the PATH resolver is used and gives a qualified path.
-        let p = plan_command_inner(&fx.ctx(), &s, None, None, &|_, _| false, None);
+        let p = plan_bare(&fx.ctx(), &s, None, None, &|_, _| false, None);
         if let Ok(p) = p {
             assert!(
                 std::path::Path::new(&p.program).is_absolute(),
@@ -2631,7 +2704,7 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
         };
         assert_eq!(permission_flag("pi"), None);
         assert!(first_message_args(&fx.ctx(), &s, "hello").is_err());
-        let p = plan_command_inner(
+        let p = plan_bare(
             &fx.ctx(),
             &s,
             Some(TerminalHooks {
@@ -2710,7 +2783,7 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
         resolve: Option<Resolver>,
     ) -> Result<CommandPlan, String> {
         let h = hooks();
-        plan_command_inner(
+        plan_bare(
             ctx,
             s,
             Some(TerminalHooks {
@@ -2795,7 +2868,7 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
             },
             &["--thinking high"],
         );
-        let p = plan_command_inner(
+        let p = plan_bare(
             &fx.ctx(),
             &s,
             Some(TerminalHooks {
@@ -2855,7 +2928,7 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
             },
             &["--model opus"],
         );
-        let p = plan_command_inner(&fx.ctx(), &s, None, None, &|_, _| true, None).unwrap();
+        let p = plan_bare(&fx.ctx(), &s, None, None, &|_, _| true, None).unwrap();
         assert_eq!(p.program, "w");
         assert_eq!(
             p.args,
@@ -2969,7 +3042,7 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
             shell_command: Some("/usr/bin/fish".into()),
             ..spec("/w")
         };
-        let p = plan_command_inner(&fx.ctx(), &s, None, None, &|_, _| false, None).unwrap();
+        let p = plan_bare(&fx.ctx(), &s, None, None, &|_, _| false, None).unwrap();
         assert_eq!(
             p.args[2],
             r"claude '--session-id' 'x\\\';cmd;\'' ; exec fish -i".replace(" ;", ";")
@@ -2980,7 +3053,7 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
             shell_command: Some("/bin/bash".into()),
             ..s
         };
-        let p = plan_command_inner(&fx.ctx(), &bash, None, None, &|_, _| false, None).unwrap();
+        let p = plan_bare(&fx.ctx(), &bash, None, None, &|_, _| false, None).unwrap();
         assert_eq!(
             p.args[2],
             r"claude '--session-id' 'x\'\'';cmd;'\'''; exec bash -i"
@@ -3183,5 +3256,352 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
         let e = plan_inner(&fx.ctx(), &s, None, false, None).unwrap_err();
         assert!(!e.contains("abc"), "{e}");
         assert_eq!(Refusal::parse(&e).unwrap().entry, "--settings …");
+    }
+
+    // ── The xshell MCP server in agent launches (slice 4) ──
+
+    fn surface() -> AgentSurface {
+        AgentSurface {
+            exe: "/opt/x shell/xshelld".into(),
+            socket: "/run/x/daemon.sock".into(),
+        }
+    }
+
+    const CLAUDE_MCP: &str = r#"--mcp-config={"mcpServers":{"xshell":{"args":["mcp","--terminal-only","--socket","/run/x/daemon.sock"],"command":"/opt/x shell/xshelld","type":"stdio"}}}"#;
+
+    fn codex_mcp() -> Vec<String> {
+        strings(&[
+            "-c",
+            r#"mcp_servers.xshell.command="/opt/x shell/xshelld""#,
+            "-c",
+            r#"mcp_servers.xshell.args=["mcp","--terminal-only","--socket","/run/x/daemon.sock"]"#,
+            "-c",
+            r#"mcp_servers.xshell.env_vars=["XSHELL_TERMINAL_ID","XSHELL_TERMINAL_KEY"]"#,
+        ])
+    }
+
+    /// The planner with the surface and the test hooks; `jsonl`: the Claude session file
+    /// exists (a resume).
+    fn with_surface(
+        ctx: &HostCtx,
+        s: &LaunchSpec,
+        hooked: bool,
+        first: Option<&str>,
+        jsonl: bool,
+        direct: Option<Resolver>,
+    ) -> Result<(CommandPlan, Option<SurfaceSkipped>), String> {
+        let h = hooks();
+        let sf = surface();
+        plan_command_inner(
+            ctx,
+            s,
+            hooked.then_some(TerminalHooks {
+                hooks: &h,
+                terminal: TID.parse().unwrap(),
+                run: 3,
+            }),
+            Some(&sf),
+            first,
+            &|_, _| jsonl,
+            direct,
+        )
+    }
+
+    fn without_surface(
+        ctx: &HostCtx,
+        s: &LaunchSpec,
+        hooked: bool,
+        first: Option<&str>,
+        jsonl: bool,
+        direct: Option<Resolver>,
+    ) -> Result<CommandPlan, String> {
+        let h = hooks();
+        plan_bare(
+            ctx,
+            s,
+            hooked.then_some(TerminalHooks {
+                hooks: &h,
+                terminal: TID.parse().unwrap(),
+                run: 3,
+            }),
+            first,
+            &|_, _| jsonl,
+            direct,
+        )
+    }
+
+    /// Claude Code: resume or session id, then the permission flag's place, then the hook
+    /// settings, then the one inline `--mcp-config=` word, then the Startup Parameters (a
+    /// user's own `--mcp-config` stays after ours, both load), then `--` and the message.
+    #[cfg(unix)]
+    #[test]
+    fn mcp_claude_new_resume_skip_params_first() {
+        let fx = Fixture::new();
+        let ctx = fx.ctx();
+        let s = LaunchSpec {
+            session_id: Some("sid".into()),
+            skip_permissions: Some(true),
+            startup_parameters: Some(strings(&["--model opus", "--mcp-config ./mine.json"])),
+            ..spec("/w")
+        };
+        let (p, skipped) = with_surface(&ctx, &s, true, Some("hi there"), false, None).unwrap();
+        assert_eq!(skipped, None);
+        assert_eq!(p.program, "claude");
+        assert_eq!(
+            p.args,
+            strings(&[
+                "--dangerously-skip-permissions",
+                "--session-id",
+                "sid",
+                "--settings",
+                "/h/.xshell/daemon/claude-hooks.json",
+                CLAUDE_MCP,
+                "--model",
+                "opus",
+                "--mcp-config",
+                "./mine.json",
+                "--",
+                "hi there",
+            ])
+        );
+        // The surface sets no variable: the identity is the Terminal's own environment.
+        assert_eq!(
+            p.env,
+            without_surface(&ctx, &s, true, Some("hi there"), false, None)
+                .unwrap()
+                .env
+        );
+        assert_builder(&p);
+        // A resume (Relaunch, restore) gets the same server.
+        let (p, _) = with_surface(&ctx, &s, true, None, true, None).unwrap();
+        assert_eq!(
+            p.args,
+            strings(&[
+                "--dangerously-skip-permissions",
+                "--resume",
+                "sid",
+                "--settings",
+                "/h/.xshell/daemon/claude-hooks.json",
+                CLAUDE_MCP,
+                "--model",
+                "opus",
+                "--mcp-config",
+                "./mine.json",
+            ])
+        );
+        // Without hooks (their file failed) the server is still there.
+        let (p, _) = with_surface(&ctx, &spec("/w"), false, None, false, None).unwrap();
+        assert_eq!(p.args, strings(&[CLAUDE_MCP]));
+    }
+
+    /// Codex: after `resume <id>` and the eight hook words come the six server words; a
+    /// user's `-c mcp_servers.xshell.enabled=false` comes last and wins (the opt-out).
+    #[cfg(unix)]
+    #[test]
+    fn mcp_codex_after_resume_positionals() {
+        let fx = Fixture::new();
+        let ctx = fx.ctx();
+        let s = LaunchSpec {
+            agent: Some("codex".into()),
+            session_id: Some("019a-sid".into()),
+            skip_permissions: Some(true),
+            startup_parameters: Some(strings(&["-c mcp_servers.xshell.enabled=false"])),
+            ..spec("/w")
+        };
+        let (p, skipped) = with_surface(&ctx, &s, true, None, false, None).unwrap();
+        assert_eq!(skipped, None);
+        let hook_words = codex_overrides();
+        assert_eq!(hook_words.len(), 8);
+        let mut want = strings(&[
+            "resume",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "019a-sid",
+        ]);
+        want.extend(hook_words);
+        want.extend(codex_mcp());
+        want.extend(strings(&["-c", "mcp_servers.xshell.enabled=false"]));
+        assert_eq!(p.program, "codex");
+        assert_eq!(p.args, want);
+        // A new chat with a first message: the server words come before `--`.
+        let s = LaunchSpec {
+            agent: Some("codex".into()),
+            ..spec("/w")
+        };
+        let (p, _) = with_surface(&ctx, &s, false, Some("go"), false, None).unwrap();
+        let mut want = codex_mcp();
+        want.extend(strings(&["--", "go "]));
+        assert_eq!(p.args, want);
+    }
+
+    /// Agents without a verified per-launch MCP form, and raw shells, plan exactly as without.
+    #[test]
+    fn mcp_cursor_antigravity_opencode_pi_raw_unchanged() {
+        let fx = Fixture::new();
+        let ctx = fx.ctx();
+        for agent in ["cursor", "antigravity", "opencode", "pi"] {
+            let s = LaunchSpec {
+                agent: Some(agent.into()),
+                ..spec("/w")
+            };
+            let (p, skipped) = with_surface(&ctx, &s, true, None, false, None).unwrap();
+            assert_eq!(skipped, None, "{agent}");
+            assert_eq!(
+                p,
+                without_surface(&ctx, &s, true, None, false, None).unwrap(),
+                "{agent}"
+            );
+        }
+        let raw = LaunchSpec {
+            shell_mode: Some("raw".into()),
+            shell_command: Some("bash".into()),
+            ..spec("/w")
+        };
+        let (p, skipped) = with_surface(&ctx, &raw, true, None, false, None).unwrap();
+        assert_eq!(skipped, None);
+        assert_eq!(
+            p,
+            without_surface(&ctx, &raw, true, None, false, None).unwrap()
+        );
+    }
+
+    /// The Desktop's own launches (no surface) are what they were.
+    #[test]
+    fn mcp_none_matches_plan_command_first() {
+        let fx = Fixture::new();
+        let ctx = fx.ctx();
+        let h = hooks();
+        let th = TerminalHooks {
+            hooks: &h,
+            terminal: TID.parse().unwrap(),
+            run: 3,
+        };
+        for agent in ["claude", "codex", "pi"] {
+            let s = LaunchSpec {
+                agent: Some(agent.into()),
+                ..spec("/w")
+            };
+            let (p, skipped) = plan_command_agent(&ctx, &s, Some(th), None, None).unwrap();
+            assert_eq!(skipped, None);
+            assert_eq!(p, plan_command_first(&ctx, &s, Some(th), None).unwrap());
+            assert!(!p.args.iter().any(|a| a.contains("mcp")), "{agent}");
+        }
+    }
+
+    /// POSIX shell wrappers quote the words; PowerShell and `cmd` would re-parse them, so
+    /// there the server is left out and the reason given (D9).
+    #[cfg(unix)]
+    #[test]
+    fn mcp_in_wrappers() {
+        let fx = Fixture::new();
+        let ctx = fx.ctx();
+        let wrapped = |shell_id: &str, shell: &str, agent: &str| {
+            with_surface(
+                &ctx,
+                &LaunchSpec {
+                    agent: Some(agent.into()),
+                    shell_id: Some(shell_id.into()),
+                    shell_command: Some(shell.into()),
+                    ..spec("/w")
+                },
+                false,
+                None,
+                false,
+                None,
+            )
+            .unwrap()
+        };
+        let (p, skipped) = wrapped("bash", "bash", "claude");
+        assert_eq!(skipped, None);
+        assert_eq!(
+            p.args,
+            strings(&["-i", "-c", &format!("claude '{CLAUDE_MCP}'; exec bash -i"),])
+        );
+        let (p, _) = wrapped("fish", "fish", "codex");
+        let quoted: Vec<String> = codex_mcp()
+            .iter()
+            .map(|w| format!("'{}'", w.replace('\\', "\\\\").replace('\'', "\\'")))
+            .collect();
+        assert_eq!(
+            p.args[2],
+            format!("codex {}; exec fish -i", quoted.join(" "))
+        );
+        for (id, sh) in [
+            ("powershell", "powershell.exe"),
+            ("pwsh", "pwsh"),
+            ("cmd", "cmd.exe"),
+        ] {
+            let (p, skipped) = wrapped(id, sh, "claude");
+            assert_eq!(skipped, Some(SurfaceSkipped::WindowsShell), "{id}");
+            assert!(!p.args.iter().any(|a| a.contains("mcp")), "{id}: {p:?}");
+        }
+    }
+
+    /// A launch prefix may run the agent elsewhere: no server, the reason given.
+    #[cfg(unix)]
+    #[test]
+    fn mcp_with_prefix() {
+        let fx = Fixture::new();
+        let ctx = fx.ctx();
+        let s = LaunchSpec {
+            launch_prefix: Some(strings(&["docker", "exec", "-it", "box"])),
+            ..spec("/w")
+        };
+        let (p, skipped) = with_surface(&ctx, &s, false, None, false, None).unwrap();
+        assert_eq!(skipped, Some(SurfaceSkipped::Prefix));
+        assert_eq!(
+            p,
+            without_surface(&ctx, &s, false, None, false, None).unwrap()
+        );
+    }
+
+    /// Windows: through `cmd.exe /C` (no direct executable) the server is left out; with the
+    /// agent run directly it is in the argv, and counts against the command-line budget.
+    #[test]
+    fn mcp_windows_direct_and_budget() {
+        let fx = Fixture::new();
+        let ctx = fx.ctx();
+        let s = spec("C:\\w");
+        let (p, skipped) = with_surface(&ctx, &s, false, None, false, Some(&npm)).unwrap();
+        assert_eq!(skipped, Some(SurfaceSkipped::WindowsShell));
+        // (`cmd.exe /C` on Windows; the stub resolver plans the same words elsewhere.)
+        assert_eq!(p.program, if cfg!(windows) { "cmd.exe" } else { "claude" });
+        assert!(!p.args.iter().any(|a| a.contains("mcp")), "{p:?}");
+        let (p, skipped) =
+            with_surface(&ctx, &s, false, Some("hi there"), false, Some(&npm)).unwrap();
+        assert_eq!(skipped, None);
+        assert_eq!(p.program, NODE);
+        assert_eq!(
+            p.args,
+            strings(&[&format!("{CLI}:claude"), CLAUDE_MCP, "--", "hi there"])
+        );
+        // The server's words count against the budget: a definition that does not fit
+        // refuses the launch rather than dropping words.
+        let h = hooks();
+        let long = AgentSurface {
+            exe: "C:\\xshell\\xshelld.exe".into(),
+            socket: format!(
+                "\\\\.\\pipe\\{}",
+                "p".repeat(direct_exec::COMMAND_LINE_BUDGET)
+            ),
+        };
+        let th = TerminalHooks {
+            hooks: &h,
+            terminal: TID.parse().unwrap(),
+            run: 3,
+        };
+        assert!(without_surface(&ctx, &s, true, Some("hi there"), false, Some(&npm)).is_ok());
+        assert_eq!(
+            plan_command_inner(
+                &ctx,
+                &s,
+                Some(th),
+                Some(&long),
+                Some("hi there"),
+                &|_, _| false,
+                Some(&npm)
+            )
+            .unwrap_err(),
+            direct_exec::TOO_LONG
+        );
     }
 }

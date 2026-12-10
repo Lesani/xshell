@@ -206,7 +206,8 @@ mod tests {
             AgentOp::Grant {
                 terminal: t(a),
                 request: id,
-                target: None
+                target: None,
+                answer_prompts: false
             }
         );
         assert_eq!(
@@ -246,7 +247,19 @@ mod tests {
             AgentOp::Grant {
                 terminal: t(a),
                 request: id,
-                target: Some(t("b2000000"))
+                target: Some(t("b2000000")),
+                answer_prompts: false
+            }
+        );
+        assert_eq!(
+            parsed(&format!(
+                "grant {a} {req} --answer-prompts --target b2000000"
+            )),
+            AgentOp::Grant {
+                terminal: t(a),
+                request: id,
+                target: Some(t("b2000000")),
+                answer_prompts: true
             }
         );
         assert_eq!(parsed("terminals"), AgentOp::Terminals);

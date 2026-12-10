@@ -12,7 +12,10 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 use xshell_core::LaunchSpec;
 use xshell_hostlink::config::validate_one;
-use xshell_hostlink::{HostAccess, HostConfig, HostError, HostSnapshot, HostTestResult};
+use xshell_hostlink::{
+    HostAccess, HostConfig, HostError, HostSnapshot, HostTestResult, RightsError,
+};
+use xshell_protocol::agent_control::{RightsChange, TerminalRights};
 use xshell_protocol::msg::OpenSpec;
 
 pub(crate) fn handle(state: &Hosts, host: &str) -> Result<HostAccess, HostError> {
@@ -392,6 +395,31 @@ pub async fn host_term_relaunch(
     Ok(RelaunchResult { pid })
 }
 
+/// Change a Terminal's rights as the person at this Desktop (`term.rights`, slice 4):
+/// `terminal` is the holder (or requester), `change` the Daemon's `RightsChange` as is.
+/// Answers the Terminal's rights after the change. Errors are `{code, message}` with the
+/// Daemon's own code where it refused (`/scratch/sprint14/slice4-command.md`).
+#[tauri::command]
+pub async fn host_term_rights(
+    state: State<'_, Hosts>,
+    host: String,
+    terminal: String,
+    change: RightsChange,
+) -> Result<TerminalRights, RightsError> {
+    let h = handle(&state, &host)?;
+    let t = uuid(&terminal)?;
+    let (tx, rx) = oneshot::channel();
+    h.term_rights(
+        t,
+        change,
+        Box::new(move |r| {
+            let _ = tx.send(r);
+        }),
+    );
+    rx.await
+        .unwrap_or_else(|_| Err(HostError::offline("the request was dropped").into()))
+}
+
 #[tauri::command]
 pub async fn host_upgrade(
     state: State<'_, Hosts>,
@@ -455,5 +483,95 @@ pub fn list_ssh_hosts() -> Vec<String> {
     match dirs::home_dir() {
         Some(home) => xshell_hostlink::ssh_config::list_hosts(&home),
         None => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The `change` argument exactly as the frontend sends it (camelCase, `op` kebab-case;
+    /// `/scratch/sprint14/slice4-command.md`), for all six ops.
+    #[test]
+    fn host_term_rights_change_from_frontend_shape() {
+        use xshell_protocol::agent_control::TerminalRef;
+        let (b, r) = (Uuid::new_v4(), Uuid::new_v4());
+        let tb = TerminalRef::local(b);
+        let cases = [
+            (
+                json!({"op": "link-add", "target": {"terminal": b}}),
+                RightsChange::LinkAdd {
+                    target: tb.clone(),
+                    answer_prompts: false,
+                },
+            ),
+            (
+                json!({"op": "link-add", "target": {"terminal": b}, "answerPrompts": true}),
+                RightsChange::LinkAdd {
+                    target: tb.clone(),
+                    answer_prompts: true,
+                },
+            ),
+            (
+                json!({"op": "link-set-answer", "target": {"terminal": b}, "answerPrompts": false}),
+                RightsChange::LinkSetAnswer {
+                    target: tb.clone(),
+                    answer_prompts: false,
+                },
+            ),
+            (
+                json!({"op": "link-remove", "target": {"terminal": b}}),
+                RightsChange::LinkRemove { target: tb.clone() },
+            ),
+            (
+                json!({"op": "control", "on": true}),
+                RightsChange::Control { on: true },
+            ),
+            (
+                json!({"op": "grant", "request": r, "target": {"terminal": b}, "answerPrompts": true}),
+                RightsChange::Grant {
+                    request: r,
+                    target: Some(tb.clone()),
+                    answer_prompts: true,
+                },
+            ),
+            (
+                json!({"op": "grant", "request": r}),
+                RightsChange::Grant {
+                    request: r,
+                    target: None,
+                    answer_prompts: false,
+                },
+            ),
+            (
+                json!({"op": "decline", "request": r}),
+                RightsChange::Decline { request: r },
+            ),
+        ];
+        for (j, want) in cases {
+            assert_eq!(
+                serde_json::from_value::<RightsChange>(j.clone()).unwrap(),
+                want,
+                "{j}"
+            );
+        }
+        // A required field missing is refused, not defaulted.
+        assert!(serde_json::from_value::<RightsChange>(
+            json!({"op": "link-set-answer", "target": {"terminal": b}})
+        )
+        .is_err());
+        // The error the frontend gets: the Daemon's code, else the Host code.
+        assert_eq!(
+            serde_json::to_value(RightsError::from(HostError::remote(
+                "self_target: a Terminal cannot hold a Link to itself"
+            )))
+            .unwrap(),
+            json!({"code": "self_target", "message": "a Terminal cannot hold a Link to itself"})
+        );
+        assert_eq!(
+            serde_json::to_value(RightsError::from(HostError::unknown_host("h"))).unwrap()["code"],
+            json!("unknown-host")
+        );
     }
 }

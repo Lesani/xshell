@@ -66,8 +66,87 @@ impl HostError {
             _ => self,
         }
     }
+    /// A connection lost after the request was sent: the Daemon may have applied it, so the
+    /// outcome is unknown (`indeterminate`), unlike `offline` before anything was sent. A
+    /// timeout keeps its own code.
+    pub(crate) fn lost_after_send(self) -> Self {
+        match self.code {
+            HostErrorCode::Offline => Self::new(
+                HostErrorCode::Indeterminate,
+                format!(
+                    "the connection closed before the Daemon answered; outcome unknown: {}",
+                    self.message
+                ),
+            ),
+            _ => self,
+        }
+    }
     pub fn unknown_host(id: &str) -> Self {
         Self::new(HostErrorCode::UnknownHost, format!("unknown host {id}"))
+    }
+}
+
+/// The refusal of `term.rights` before anything is sent: the Host's Daemon lacks
+/// `agent.control`, or the broker owner lacks the `rights` feature. [`RightsError`] names it
+/// `update-needed`.
+pub const RIGHTS_UNSUPPORTED: &str = "Agent access needs a newer xshell";
+
+/// The error of a change of a Terminal's rights (`host_term_rights`), as the frontend sees
+/// it: `code` is the Daemon's error code (snake_case, `already_held`, …) when the Daemon
+/// refused the change, `update-needed` when nothing was sent because the Daemon or the
+/// broker owner is too old, else the [`HostErrorCode`] (kebab-case).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RightsError {
+    pub code: String,
+    pub message: String,
+}
+
+impl RightsError {
+    pub const UPDATE_NEEDED: &'static str = "update-needed";
+
+    /// Read a Daemon refusal (`code: "remote"`, text `<code>: <message>`, D8) and the
+    /// update refusal out of a [`HostError`]; anything else keeps its own code.
+    pub fn from_host(e: HostError) -> RightsError {
+        use xshell_protocol::agent_control::ErrorCode;
+        match e.code {
+            HostErrorCode::Remote => {
+                if let Some((code, message)) = e.message.split_once(": ") {
+                    if let Some(code) = ErrorCode::parse(code) {
+                        return RightsError {
+                            code: code.as_str().to_string(),
+                            message: message.to_string(),
+                        };
+                    }
+                }
+            }
+            HostErrorCode::Invalid if e.message.starts_with(RIGHTS_UNSUPPORTED) => {
+                return RightsError {
+                    code: Self::UPDATE_NEEDED.into(),
+                    message: e.message,
+                }
+            }
+            _ => {}
+        }
+        let code = serde_json::to_value(e.code)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| "remote".into());
+        RightsError {
+            code,
+            message: e.message,
+        }
+    }
+}
+
+impl From<HostError> for RightsError {
+    fn from(e: HostError) -> Self {
+        RightsError::from_host(e)
+    }
+}
+
+impl fmt::Display for RightsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
     }
 }
 
@@ -223,6 +302,44 @@ mod tests {
         assert_eq!(
             HostError::from_daemon("cannot save the terminal list".into()).code,
             HostErrorCode::Remote
+        );
+    }
+
+    #[test]
+    fn rights_error_reads_the_daemon_code() {
+        let e = RightsError::from_host(HostError::remote(
+            "already_held: a41d already holds a Link to b2",
+        ));
+        assert_eq!(e.code, "already_held");
+        assert_eq!(e.message, "a41d already holds a Link to b2");
+        // Not a known code: the whole text, code remote.
+        let e = RightsError::from_host(HostError::remote("unknown thing: x"));
+        assert_eq!(
+            (e.code.as_str(), e.message.as_str()),
+            ("remote", "unknown thing: x")
+        );
+        let e = RightsError::from_host(HostError::invalid(format!(
+            "{RIGHTS_UNSUPPORTED}: update it"
+        )));
+        assert_eq!(e.code, "update-needed");
+        assert_eq!(
+            RightsError::from_host(HostError::offline("gone")).code,
+            "offline"
+        );
+        assert_eq!(
+            RightsError::from_host(HostError::unknown_host("h")).code,
+            "unknown-host"
+        );
+        assert_eq!(
+            RightsError::from_host(HostError::timeout("t").mutation_outcome()).code,
+            "indeterminate"
+        );
+        assert_eq!(
+            serde_json::to_string(&RightsError::from_host(HostError::remote(
+                "not_found: no request"
+            )))
+            .unwrap(),
+            r#"{"code":"not_found","message":"no request"}"#
         );
     }
 

@@ -1,0 +1,330 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { RegistrySnapshot } from "../hosts/registry";
+import type { RightsChange, TerminalRights } from "../hosts/types";
+import type { Tab } from "../types";
+import { accessError, AgentAccessController, LIST_REFRESH_MS, LIST_WAIT_MS } from "./controller";
+import { linkCandidates, accessTerminalOf } from "./model";
+import { KEY_REMOTE, REMOTE, snapshot, tabOf, term, uuid } from "./testKit";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+
+const A = uuid(1), B = uuid(2), C = uuid(3), R = uuid(9);
+let snap: RegistrySnapshot;
+let tabs: Tab[];
+let send: ReturnType<typeof vi.fn>;
+let ctl: AgentAccessController;
+let replies: { resolve: (v: unknown) => void; reject: (e: unknown) => void }[];
+
+function setRights(terminal: string, rights: TerminalRights | null, host = "local") {
+  snap = { ...snap, live: { ...snap.live, [host]: snap.live[host]!.map(t => t.terminal === terminal ? { ...t, rights } : t) } };
+  ctl.invalidate();
+}
+const link = (terminal: string, answerPrompts = false) => ({ target: { terminal }, answerPrompts, by: { kind: "desktop" as const }, atMs: 1 });
+const inbound = (terminal: string, answerPrompts = false, host?: string) => ({ holder: { terminal, ...(host ? { host } : {}) }, answerPrompts, by: { kind: "desktop" as const }, atMs: 1 });
+const linkRequest = (right: Partial<{ target: { terminal: string; host?: string }; targetHint: string; answerPrompts: boolean }>) => ({ id: R, right: { kind: "link" as const, ...right }, atMs: 1 });
+const lastCall = () => send.mock.calls[send.mock.calls.length - 1];
+
+beforeEach(() => {
+  snap = snapshot([term(1, { name: "A" }), term(2, { name: "B" }), term(3, { name: "C" })]);
+  tabs = snap.live.local!.map(t => tabOf(t));
+  replies = [];
+  send = vi.fn(() => new Promise((resolve, reject) => { replies.push({ resolve, reject }); }));
+  ctl = new AgentAccessController(() => tabs, () => snap, send);
+  expect(ctl.open(tabs[0])).toBe(true);
+});
+async function reply(v: unknown = {}) { replies.shift()!.resolve(v); await Promise.resolve(); await Promise.resolve(); }
+async function refuse(e: unknown) { replies.shift()!.reject(e); await Promise.resolve(); await Promise.resolve(); }
+
+describe("immediate changes send their exact arguments", () => {
+  it.each<[string, RightsChange, string | undefined, string]>([
+    ["control off", { op: "control", on: false }, undefined, A],
+    ["link-add", { op: "link-add", target: { terminal: B } }, undefined, A],
+    ["link-set-answer off", { op: "link-set-answer", target: { terminal: B }, answerPrompts: false }, undefined, A],
+    ["link-remove", { op: "link-remove", target: { terminal: B } }, undefined, A],
+    ["decline", { op: "decline", request: R }, undefined, A],
+    ["inbound remove goes to the holder", { op: "link-remove", target: { terminal: A } }, C, C],
+  ])("%s", async (_, change, holder, sentTo) => {
+    ctl.change(change, holder);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(lastCall()).toEqual(["host_term_rights", { host: "local", terminal: sentTo, change }]);
+    expect(ctl.getSnapshot().dialog?.pending).toMatchObject({ terminal: sentTo, replied: false });
+  });
+});
+
+describe("enabling asks first: no invoke before confirmation, none after cancel", () => {
+  it("Control on", async () => {
+    ctl.change({ op: "control", on: true });
+    expect(send).not.toHaveBeenCalled();
+    expect(ctl.getSnapshot().dialog?.confirm).toEqual({ kind: "control" });
+    ctl.cancelConfirm();
+    expect(ctl.getSnapshot().dialog?.confirm).toBeNull(); expect(send).not.toHaveBeenCalled();
+    ctl.change({ op: "control", on: true }); void ctl.confirm();
+    expect(lastCall()).toEqual(["host_term_rights", { host: "local", terminal: A, change: { op: "control", on: true } }]);
+  });
+  it("Answer prompts on a Link", async () => {
+    setRights(A, { links: [link(B)] });
+    ctl.change({ op: "link-set-answer", target: { terminal: B }, answerPrompts: true });
+    expect(send).not.toHaveBeenCalled();
+    ctl.cancelConfirm(); expect(send).not.toHaveBeenCalled();
+    ctl.change({ op: "link-set-answer", target: { terminal: B }, answerPrompts: true }); void ctl.confirm();
+    expect(lastCall()[1]).toEqual({ host: "local", terminal: A, change: { op: "link-set-answer", target: { terminal: B }, answerPrompts: true } });
+  });
+  it("Answer prompts on an inbound entry goes to the holder after confirmation", async () => {
+    setRights(A, { inbound: [inbound(C)] });
+    setRights(C, { links: [link(A)] });
+    ctl.change({ op: "link-set-answer", target: { terminal: A }, answerPrompts: true }, C);
+    expect(send).not.toHaveBeenCalled();
+    expect(ctl.getSnapshot().dialog?.confirm).toMatchObject({ kind: "link-answer", holder: C, inbound: true });
+    ctl.cancelConfirm(); expect(send).not.toHaveBeenCalled();
+    ctl.change({ op: "link-set-answer", target: { terminal: A }, answerPrompts: true }, C); void ctl.confirm();
+    expect(lastCall()[1]).toEqual({ host: "local", terminal: C, change: { op: "link-set-answer", target: { terminal: A }, answerPrompts: true } });
+  });
+  it("link-add with Answer prompts and a direct grant change are never sent by change()", () => {
+    ctl.change({ op: "link-add", target: { terminal: B }, answerPrompts: true });
+    ctl.change({ op: "grant", request: R, target: { terminal: B } });
+    expect(send).not.toHaveBeenCalled();
+  });
+  it("granting a Link: confirmed with the exact target, the person's Answer prompts choice replaces the request's", async () => {
+    setRights(A, { requests: [linkRequest({ targetHint: "the reviewer", answerPrompts: true })] });
+    ctl.requestGrant(R, { target: { terminal: B }, holderName: "A", targetName: "B", answerPrompts: false });
+    expect(send).not.toHaveBeenCalled();
+    expect(ctl.getSnapshot().dialog?.confirm).toMatchObject({ kind: "grant-link", holderName: "A", targetName: "B", answerPrompts: false });
+    ctl.cancelConfirm(); expect(send).not.toHaveBeenCalled();
+    ctl.requestGrant(R, { target: { terminal: B }, holderName: "A", targetName: "B", answerPrompts: false });
+    void ctl.confirm();
+    expect(lastCall()[1]).toEqual({ host: "local", terminal: A, change: { op: "grant", request: R, target: { terminal: B }, answerPrompts: false } });
+  });
+  it("granting Control: confirmed, sent without target or Answer prompts", async () => {
+    setRights(A, { requests: [{ id: R, right: { kind: "control" }, atMs: 1 }] });
+    ctl.requestGrant(R);
+    expect(send).not.toHaveBeenCalled();
+    expect(ctl.getSnapshot().dialog?.confirm).toEqual({ kind: "grant-control", request: R });
+    ctl.cancelConfirm(); expect(send).not.toHaveBeenCalled();
+    ctl.requestGrant(R); void ctl.confirm();
+    expect(lastCall()[1]).toEqual({ host: "local", terminal: A, change: { op: "grant", request: R } });
+  });
+});
+
+describe("rechecked at submit (D6)", () => {
+  it("a confirmation whose Terminal closed is dropped with the dialog; nothing is sent", async () => {
+    ctl.change({ op: "control", on: true });
+    tabs = tabs.slice(1);
+    ctl.invalidate();
+    expect(ctl.getSnapshot().dialog).toBeNull();
+    void ctl.confirm();
+    expect(send).not.toHaveBeenCalled();
+  });
+  it("the dialog closes when its Terminal leaves the list", () => {
+    snap = { ...snap, live: { local: snap.live.local!.filter(t => t.terminal !== A) } };
+    ctl.invalidate();
+    expect(ctl.getSnapshot().dialog).toBeNull();
+  });
+  it("a grant whose request went away meanwhile is not sent", async () => {
+    setRights(A, { requests: [linkRequest({ target: { terminal: B } })] });
+    ctl.requestGrant(R, { target: { terminal: B }, holderName: "A", targetName: "B", answerPrompts: false });
+    setRights(A, {});
+    void ctl.confirm();
+    expect(send).not.toHaveBeenCalled();
+    expect(ctl.getSnapshot().dialog?.error).toBe("This request is no longer pending.");
+  });
+  it("a grant whose target became unavailable is not sent", async () => {
+    setRights(A, { requests: [linkRequest({ target: { terminal: B } })] });
+    ctl.requestGrant(R, { target: { terminal: B }, holderName: "A", targetName: "B", answerPrompts: false });
+    snap = { ...snap, live: { local: snap.live.local!.map(t => t.terminal === B ? { ...t, exitCode: 0 } : t) } };
+    void ctl.confirm();
+    expect(send).not.toHaveBeenCalled();
+  });
+  it("a Host gone offline: an error, nothing sent", async () => {
+    snap = { ...snap, status: { local: { ...snap.status.local, status: "offline" } } };
+    ctl.change({ op: "link-remove", target: { terminal: B } });
+    expect(send).not.toHaveBeenCalled();
+    expect(ctl.getSnapshot().dialog?.error).toBe("Reconnect this Terminal’s Host to manage Agent access.");
+  });
+});
+
+describe("one change at a time; the list is the only authority (D7)", () => {
+  it("single flight", () => {
+    ctl.change({ op: "link-remove", target: { terminal: B } });
+    ctl.change({ op: "decline", request: R });
+    ctl.change({ op: "control", on: true });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(ctl.getSnapshot().dialog?.confirm).toBeNull();
+  });
+  it("reply before list: pending until the next list", async () => {
+    ctl.change({ op: "link-add", target: { terminal: B } });
+    await reply({ links: [link(B)] });
+    expect(ctl.getSnapshot().dialog?.pending).toMatchObject({ replied: true });
+    expect(snap.live.local!.find(t => t.terminal === A)?.rights).toBeUndefined(); // the reply installed nothing
+    setRights(A, { links: [link(B)] });
+    expect(ctl.getSnapshot().dialog?.pending).toBeNull();
+  });
+  it("list before reply: settled at the reply", async () => {
+    ctl.change({ op: "control", on: false });
+    setRights(A, {});
+    expect(ctl.getSnapshot().dialog?.pending).toMatchObject({ replied: false });
+    await reply({});
+    expect(ctl.getSnapshot().dialog?.pending).toBeNull();
+  });
+  it("concurrent decline elsewhere: the grant's refusal says the request is gone; the list shows no request", async () => {
+    setRights(A, { requests: [{ id: R, right: { kind: "control" }, atMs: 1 }] });
+    ctl.requestGrant(R); void ctl.confirm();
+    setRights(A, {});
+    await refuse({ code: "not_found", message: "no such request" });
+    expect(ctl.getSnapshot().dialog).toMatchObject({ pending: null, error: "This request is no longer pending." });
+  });
+  it("concurrent revoke: a reply for a Link the list no longer has ends pending at the next list, no overlay", async () => {
+    setRights(A, { links: [link(B, true)] });
+    ctl.change({ op: "link-set-answer", target: { terminal: B }, answerPrompts: false });
+    await reply({ links: [link(B)] });
+    expect(ctl.getSnapshot().dialog?.pending).not.toBeNull();
+    setRights(A, {});
+    expect(ctl.getSnapshot().dialog).toMatchObject({ pending: null, error: null });
+  });
+  it("concurrent revoke with both lists before the reply: one bounded refresh, then settled on it", async () => {
+    vi.useFakeTimers();
+    try {
+      const refresh = vi.fn(async () => {});
+      ctl = new AgentAccessController(() => tabs, () => snap, send, refresh);
+      ctl.open(tabs[0]);
+      ctl.change({ op: "link-add", target: { terminal: B } });
+      setRights(A, { links: [link(B)] }); // the grant's list
+      setRights(A, {}); // another Desktop removed it again, also before our reply
+      await reply({ links: [link(B)] });
+      expect(ctl.getSnapshot().dialog?.pending).toMatchObject({ replied: true });
+      expect(refresh).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(LIST_WAIT_MS);
+      expect(refresh).toHaveBeenCalledTimes(1);
+      expect(ctl.getSnapshot().dialog).toMatchObject({ pending: null, error: null });
+      expect(ctl.getSnapshot().dialog?.confirm).toBeNull();
+    } finally { vi.useRealTimers(); }
+  });
+  it("a refresh that never answers still ends pending, after its bound", async () => {
+    vi.useFakeTimers();
+    try {
+      const refresh = vi.fn(() => new Promise<void>(() => {}));
+      ctl = new AgentAccessController(() => tabs, () => snap, send, refresh);
+      ctl.open(tabs[0]);
+      ctl.change({ op: "link-add", target: { terminal: B } });
+      await reply({ links: [link(B)] });
+      await vi.advanceTimersByTimeAsync(LIST_WAIT_MS);
+      expect(ctl.getSnapshot().dialog?.pending).not.toBeNull();
+      await vi.advanceTimersByTimeAsync(LIST_REFRESH_MS);
+      expect(ctl.getSnapshot().dialog?.pending).toBeNull();
+    } finally { vi.useRealTimers(); }
+  });
+  it("a list from before the reply never settles it; a newer list does, with no refresh", async () => {
+    vi.useFakeTimers();
+    try {
+      const refresh = vi.fn(async () => {});
+      ctl = new AgentAccessController(() => tabs, () => snap, send, refresh);
+      ctl.open(tabs[0]);
+      ctl.change({ op: "link-add", target: { terminal: B } });
+      setRights(A, { links: [link(C)] }); // unrelated, before the reply
+      await reply({ links: [link(B)] });
+      expect(ctl.getSnapshot().dialog?.pending).not.toBeNull();
+      setRights(A, { links: [link(B)] });
+      expect(ctl.getSnapshot().dialog?.pending).toBeNull();
+      await vi.advanceTimersByTimeAsync(LIST_WAIT_MS + LIST_REFRESH_MS);
+      expect(refresh).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+  it("a grant onto an existing Link: the confirmation says what it does, and is shown again if the Link changed", async () => {
+    setRights(A, { links: [link(B)], requests: [linkRequest({ target: { terminal: B }, answerPrompts: true })] });
+    const holder = accessTerminalOf(tabs[0], snap)!;
+    const b = linkCandidates(holder, tabs, snap, "grant")[0].candidates.find(c => c.terminal === B)!;
+    expect(b.disabled).toBeUndefined();
+    expect(b.existing).toEqual({ answerPrompts: false });
+    expect(linkCandidates(holder, tabs, snap)[0].candidates.find(c => c.terminal === B)!.disabled).toBe("linked");
+    ctl.requestGrant(R, { target: b.ref, holderName: "A", targetName: "B", answerPrompts: true, existing: b.existing });
+    setRights(A, { links: [link(B, true)], requests: [linkRequest({ target: { terminal: B }, answerPrompts: true })] });
+    await ctl.confirm();
+    expect(send).not.toHaveBeenCalled();
+    expect(ctl.getSnapshot().dialog?.confirm).toMatchObject({ kind: "grant-link", existing: { answerPrompts: true } });
+    void ctl.confirm();
+    expect(lastCall()).toEqual(["host_term_rights", { host: "local", terminal: A, change: { op: "grant", request: R, target: { terminal: B }, answerPrompts: true } }]);
+  });
+  it("a timed-out change: the error stays on an unrelated or older list, and clears when a newer list shows the change", async () => {
+    ctl.change({ op: "link-add", target: { terminal: B } });
+    await refuse({ code: "timeout", message: "" });
+    expect(ctl.getSnapshot().dialog?.error).toBe("Couldn’t confirm the change. Check Agent access before trying again.");
+    ctl.invalidate(); // the same list again
+    expect(ctl.getSnapshot().dialog?.error).not.toBeNull();
+    setRights(A, { links: [link(C)] }); // newer, without the change
+    expect(ctl.getSnapshot().dialog?.error).not.toBeNull();
+    setRights(A, { links: [link(C), link(B)] }); // newer, with it
+    expect(ctl.getSnapshot().dialog).toMatchObject({ error: null, unconfirmed: null, pending: null });
+  });
+  it("a refused change keeps its error whatever the list shows", async () => {
+    ctl.change({ op: "link-add", target: { terminal: B } });
+    await refuse({ code: "limit_reached", message: "" });
+    setRights(A, { links: [link(B)] });
+    expect(ctl.getSnapshot().dialog?.error).not.toBeNull();
+  });
+  it("a reply after the dialog closed changes nothing", async () => {
+    ctl.change({ op: "decline", request: R });
+    ctl.dismiss();
+    await refuse({ code: "timeout", message: "" });
+    expect(ctl.getSnapshot().dialog).toBeNull();
+  });
+});
+
+describe("error mapping", () => {
+  const add: RightsChange = { op: "link-add", target: { terminal: B } };
+  it.each([
+    ["already_held", "This agent already has the requested access."],
+    ["limit_reached", "This Terminal can’t hold more Links. Remove a Link before adding another."],
+    ["not_agent", "Agent access is only for agent Terminals."],
+    ["self_target", "A Terminal can’t have a Link to itself."],
+    ["unknown_terminal", "One of the Terminals is no longer available."],
+    ["remote_unsupported", "You can’t change Links between Hosts yet."],
+    ["exited", "The agent has exited."],
+    ["person_only", "Only a person can make this change."],
+    ["timeout", "Couldn’t confirm the change. Check Agent access before trying again."],
+    ["indeterminate", "Couldn’t confirm the change. Check Agent access before trying again."],
+    ["update-needed", "Check for xshell updates on Desktop and the Terminal’s Host."],
+    ["bad_request", "Couldn’t change Agent access: boom"],
+  ])("%s", (code, text) => { expect(accessError({ code, message: "boom" }, add)).toBe(text); });
+  it("not_found depends on the change; a whole Daemon text is parsed for its code", () => {
+    expect(accessError({ code: "not_found", message: "" }, { op: "decline", request: R })).toBe("This request is no longer pending.");
+    expect(accessError({ code: "not_found", message: "" }, { op: "link-remove", target: { terminal: B } })).toBeNull();
+    expect(accessError({ code: "remote", message: "self_target: no" }, add)).toBe("A Terminal can’t have a Link to itself.");
+    expect(accessError({ code: "remote", message: "something odd" }, add)).toBe("Couldn’t change Agent access: something odd");
+  });
+  it("is shown on the dialog and ends pending", async () => {
+    ctl.change(add);
+    await refuse({ code: "limit_reached", message: "32" });
+    expect(ctl.getSnapshot().dialog).toMatchObject({ pending: null, error: "This Terminal can’t hold more Links. Remove a Link before adding another." });
+  });
+});
+
+describe("a remote Host (D5)", () => {
+  it("a grant between two Terminals on the same remote Host omits host and goes to that Host", async () => {
+    snap = snapshot([], [term(1, { name: "A", rights: { requests: [linkRequest({ targetHint: "the other one" })] } }), term(2, { name: "B" })]);
+    tabs = snap.live[REMOTE]!.map(t => tabOf(t, REMOTE));
+    ctl = new AgentAccessController(() => tabs, () => snap, send);
+    expect(ctl.open(tabs[0])).toBe(true);
+    const holder = accessTerminalOf(tabs[0], snap)!;
+    const b = linkCandidates(holder, tabs, snap).flatMap(g => g.candidates).find(c => c.terminal === B)!;
+    expect(b.ref).toEqual({ terminal: B });
+    ctl.requestGrant(R, { target: b.ref, holderName: "A", targetName: "B", answerPrompts: false });
+    void ctl.confirm();
+    expect(lastCall()).toEqual(["host_term_rights", { host: REMOTE, terminal: A, change: { op: "grant", request: R, target: { terminal: B }, answerPrompts: false } }]);
+  });
+  it("a target on another Host cannot be granted (otherHost)", async () => {
+    snap = snapshot([term(1, { name: "A", rights: { requests: [linkRequest({ target: { host: KEY_REMOTE, terminal: B } })] } })], [term(2, { name: "B" })]);
+    tabs = [tabOf(snap.live.local![0])];
+    ctl = new AgentAccessController(() => tabs, () => snap, send);
+    ctl.open(tabs[0]);
+    ctl.requestGrant(R, { target: { host: KEY_REMOTE, terminal: B }, holderName: "A", targetName: "B", answerPrompts: false });
+    void ctl.confirm();
+    expect(send).not.toHaveBeenCalled();
+  });
+});
+
+describe("open", () => {
+  it("refuses an unavailable Terminal", () => {
+    const shell = term(4, { shell: true });
+    snap = { ...snap, live: { local: [...snap.live.local!, shell] } };
+    expect(new AgentAccessController(() => tabs, () => snap, send).open(tabOf(shell))).toBe(false);
+  });
+});

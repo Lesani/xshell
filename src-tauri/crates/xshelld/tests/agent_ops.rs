@@ -403,6 +403,7 @@ fn enforcement_matrix() {
                 terminal: t(x),
                 request: bogus,
                 target: None,
+                answer_prompts: false,
             }),
             [
                 "person_only",
@@ -707,6 +708,7 @@ fn a_request_waits_for_a_person_and_changes_no_status() {
         terminal: a.arg(),
         request,
         target: None,
+        answer_prompts: false,
     };
     assert_eq!(
         code(&e.op(Some(&a), grant.clone()).unwrap_err()),
@@ -1208,6 +1210,56 @@ fn a_relaunch_by_control_keeps_the_users_settings() {
         ),
         "forbidden_param"
     );
+}
+
+/// Slice 4 (D2): a Startup Parameter can replace or switch off the xshell MCP server of a
+/// launch (`-c mcp_servers.xshell.*`, `--strict-mcp-config`, another `--mcp-config`); only
+/// the person may pass one. A Terminal with Control is refused on open and on Relaunch.
+#[test]
+fn a_terminal_caller_cannot_replace_the_xshell_mcp_server() {
+    let mut e = env();
+    let ctl = e.open("claude");
+    e.rights(&ctl, RightsChange::Control { on: true });
+    let b = e.open("codex");
+    let project = e.h.project("mcp");
+    let cases: [(&str, &str); 6] = [
+        ("codex", "-c mcp_servers.xshell.command=/bin/sh"),
+        ("codex", "-c mcp_servers.xshell.enabled=false"),
+        ("codex", "--config=mcp_servers.xshell.args=[]"),
+        ("claude", "--strict-mcp-config"),
+        ("claude", "--mcp-config other.json"),
+        ("claude", "--disallowedTools mcp__xshell"),
+    ];
+    for (agent, bad) in cases {
+        let open = AgentOp::Open {
+            agent: agent.into(),
+            project: project.to_string_lossy().into_owned(),
+            params: vec![bad.into()],
+            first_message: None,
+            shell: false,
+            skip_permissions: None,
+        };
+        assert_eq!(
+            code(&e.op(Some(&ctl), open).unwrap_err()),
+            "forbidden_param",
+            "open {agent} {bad}"
+        );
+        if agent == "codex" {
+            let relaunch = AgentOp::Relaunch {
+                terminal: b.arg(),
+                params: Some(vec![bad.into()]),
+                skip_permissions: None,
+            };
+            assert_eq!(
+                code(&e.op(Some(&ctl), relaunch).unwrap_err()),
+                "forbidden_param",
+                "relaunch {bad}"
+            );
+        }
+    }
+    // Nothing was started or relaunched.
+    assert!(argv(&project).is_empty());
+    assert_eq!(argv(&b.cwd).len(), 1);
 }
 
 #[test]
@@ -1807,9 +1859,150 @@ fn a_link_request_by_hint_is_granted_with_the_picked_target() {
         terminal: a.arg(),
         request,
         target: target.map(Term::arg),
+        answer_prompts: false,
     };
     assert_eq!(code(&e.op(None, grant(None)).unwrap_err()), "bad_request");
     let r = e.op(None, grant(Some(&b))).unwrap();
     assert_eq!(r["links"][0]["target"]["terminal"], json!(b.id), "{r}");
     e.op(Some(&a), read_op(&b, None)).unwrap();
+}
+
+/// D3: a grant never gives Answer prompts the person did not choose. What the request asked
+/// is ignored; onto an existing Link only an explicit `answerPrompts: true` raises it, and a
+/// grant without it never lowers it.
+/// An agent reads how its requests ended: `answered` in its own rights says given or
+/// declined; asking again after a decline is a new request under the same limits.
+#[test]
+fn an_agent_reads_whether_its_request_was_given_or_declined() {
+    let mut e = env();
+    let a = e.open("claude");
+    let ask = |e: &Env| -> Result<Uuid, String> {
+        e.op(
+            Some(&a),
+            AgentOp::Request {
+                right: RequestedRight::Control,
+                reason: None,
+            },
+        )
+        .map(|r| r["request"].as_str().unwrap().parse().unwrap())
+    };
+    let mine = |e: &Env| e.op(Some(&a), AgentOp::Rights { of: None }).unwrap();
+    let r1 = ask(&e).unwrap();
+    assert_eq!(mine(&e)["requests"][0]["id"], json!(r1));
+    assert!(mine(&e).get("answered").is_none());
+    e.rights(&a, RightsChange::Decline { request: r1 });
+    let v = mine(&e);
+    assert!(v.get("requests").is_none());
+    assert_eq!(v["answered"][0]["id"], json!(r1));
+    assert_eq!(v["answered"][0]["state"], json!("declined"));
+    assert_eq!(v["answered"][0]["right"], json!({"kind": "control"}));
+    // Asked again at once: a new request, not the declined one.
+    let r2 = ask(&e).unwrap();
+    assert_ne!(r2, r1);
+    e.rights(
+        &a,
+        RightsChange::Grant {
+            request: r2,
+            target: None,
+            answer_prompts: false,
+        },
+    );
+    let v = mine(&e);
+    assert_eq!(v["control"], json!(true));
+    let states: Vec<_> = v["answered"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| (x["id"].clone(), x["state"].clone()))
+        .collect();
+    assert_eq!(
+        states,
+        vec![(json!(r1), json!("declined")), (json!(r2), json!("given"))]
+    );
+    // The Desktop sees the same record.
+    assert_eq!(e.info(&a).rights.unwrap().answered.len(), 2);
+    // Re-asking after declines still counts against the hourly allowance.
+    e.rights(&a, RightsChange::Control { on: false });
+    for _ in 0..(xshell_protocol::agent_control::REQUESTS_PER_HOUR - 2) {
+        let r = ask(&e).unwrap();
+        e.rights(&a, RightsChange::Decline { request: r });
+    }
+    let err = ask(&e).unwrap_err();
+    assert_eq!(code(&err), "rate_limited", "{err}");
+}
+
+#[test]
+fn a_grant_gives_answer_prompts_only_when_the_person_chooses_them() {
+    let mut e = env();
+    let a = e.open("claude");
+    let b = e.open("claude");
+    let c = e.open("codex");
+    let ask = |e: &Env, target: &Term| -> Uuid {
+        let r = e
+            .op(
+                Some(&a),
+                AgentOp::Request {
+                    right: RequestedRight::Link {
+                        target: Some(TerminalRef::local(target.id)),
+                        target_hint: None,
+                        answer_prompts: true,
+                    },
+                    reason: None,
+                },
+            )
+            .unwrap();
+        r["request"].as_str().unwrap().parse().unwrap()
+    };
+    let answers = |e: &Env, holder: &Term, target: &Term| -> (bool, bool) {
+        let held = e.info(holder).rights.unwrap_or_default();
+        let inbound = e.info(target).rights.unwrap_or_default();
+        (
+            held.link_to(&TerminalRef::local(target.id))
+                .unwrap()
+                .answer_prompts,
+            inbound
+                .inbound_from(&TerminalRef::local(holder.id))
+                .unwrap()
+                .answer_prompts,
+        )
+    };
+    let grant = |e: &mut Env, r: Uuid, answer_prompts: bool| {
+        e.rights(
+            &a,
+            RightsChange::Grant {
+                request: r,
+                target: None,
+                answer_prompts,
+            },
+        )
+    };
+    // The request asks for Answer prompts; the Desktop grant without the person's choice
+    // leaves them off.
+    let r1 = ask(&e, &b);
+    grant(&mut e, r1, false);
+    assert_eq!(answers(&e, &a, &b), (false, false));
+    // Asked again (a Link without them may ask for them): onto the existing Link, a grant
+    // without the choice keeps them off (here as the user on the agent surface) ...
+    let r2 = ask(&e, &b);
+    e.op(
+        None,
+        AgentOp::Grant {
+            terminal: a.arg(),
+            request: r2,
+            target: None,
+            answer_prompts: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(answers(&e, &a, &b), (false, false));
+    // ... and the person's explicit choice raises them.
+    let r3 = ask(&e, &b);
+    grant(&mut e, r3, true);
+    assert_eq!(answers(&e, &a, &b), (true, true));
+    // A grant without the choice never lowers them on a Link given meanwhile.
+    let r4 = ask(&e, &c);
+    e.link(&a, &c, true);
+    grant(&mut e, r4, false);
+    assert_eq!(answers(&e, &a, &c), (true, true));
+    assert!(e.info(&a).rights.unwrap().requests.is_empty());
 }

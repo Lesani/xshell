@@ -23,6 +23,10 @@ const FEATURE_ATTENDED: &str = "attended";
 const FEATURE_SIZE: &str = "size";
 /// A welcome feature (Lesani/xshell#127): the owner takes [`BrokerOperation::Reply`].
 const FEATURE_REPLY: &str = "reply";
+/// A welcome feature (slice 4): the owner takes [`BrokerOperation::Rights`]. A client
+/// refuses the operation at admission, under the owner-epoch lock, when the current owner
+/// lacks it (D8).
+const FEATURE_RIGHTS: &str = "rights";
 const MAX_PENDING: usize = 256;
 const MAX_ATTACHMENTS: usize = 64;
 const REPLAY: usize = 2 * 1024 * 1024;
@@ -115,6 +119,12 @@ pub(crate) enum BrokerOperation {
         startup_parameters: Option<Vec<String>>,
     },
     Kick,
+    /// `term.rights`: a person's change of a Terminal's rights. Sent only to an owner whose
+    /// welcome lists [`FEATURE_RIGHTS`].
+    Rights {
+        terminal: Uuid,
+        change: xshell_protocol::agent_control::RightsChange,
+    },
     /// `term.attended` of the follower process `attendant`. Sent only to an owner whose
     /// welcome lists [`FEATURE_ATTENDED`]: an older owner does not know the operation.
     Attended {
@@ -820,7 +830,11 @@ impl Session {
                         profile_id,
                         owner_epoch: broker.epoch,
                         client_id: self.id,
-                        features: vec![FEATURE_ATTENDED.into(), FEATURE_REPLY.into()],
+                        features: vec![
+                            FEATURE_ATTENDED.into(),
+                            FEATURE_REPLY.into(),
+                            FEATURE_RIGHTS.into(),
+                        ],
                     },
                     false,
                 );
@@ -1208,6 +1222,22 @@ impl Session {
                     }),
                 );
             }
+            BrokerOperation::Rights { terminal, change } => {
+                let session = self.clone();
+                h.term_rights(
+                    terminal,
+                    change,
+                    Box::new(move |r| {
+                        session.finish(
+                            id,
+                            r.and_then(|rights| {
+                                serde_json::to_value(rights)
+                                    .map_err(|e| HostError::invalid(e.to_string()))
+                            }),
+                        )
+                    }),
+                );
+            }
             BrokerOperation::Kick => match raw.kick_admitted() {
                 Ok(()) => {
                     raw.kick();
@@ -1391,6 +1421,8 @@ struct ClientState {
     attended: bool,
     /// The current owner takes [`BrokerOperation::Reply`].
     reply: bool,
+    /// The current owner takes [`BrokerOperation::Rights`].
+    rights: bool,
     client: Option<Uuid>,
     hosts: Vec<AvailableHost>,
     snapshots: Vec<HostSnapshot>,
@@ -1425,6 +1457,7 @@ impl BrokerClient {
                 epoch: None,
                 attended: false,
                 reply: false,
+                rights: false,
                 client: None,
                 hosts: Vec::new(),
                 snapshots: Vec::new(),
@@ -1531,6 +1564,14 @@ impl BrokerClient {
             let epoch = st
                 .epoch
                 .ok_or_else(|| HostError::offline("Host broker reconnecting"))?;
+            // Checked with the epoch it belongs to: a new owner's welcome sets both (D8).
+            if matches!(operation, BrokerOperation::Rights { .. }) && !st.rights {
+                return Err(HostError::invalid(format!(
+                    "{}: the xshell window that holds this Host's connection is older; \
+                     update xshell",
+                    crate::errors::RIGHTS_UNSUPPORTED
+                )));
+            }
             if proxy.connection_generation != self.generation.load(Ordering::Acquire) {
                 return Err(HostError::offline(
                     "Host broker owner changed; obtain current access",
@@ -1734,6 +1775,7 @@ impl BrokerClient {
             st.client = None;
             st.attended = false;
             st.reply = false;
+            st.rights = false;
             for desired in st.desired.values_mut() {
                 desired.epoch = 0;
                 desired.needs_reset = true;
@@ -1779,6 +1821,7 @@ impl BrokerClient {
                 st.epoch = Some(owner_epoch);
                 st.attended = features.iter().any(|f| f == FEATURE_ATTENDED);
                 st.reply = features.iter().any(|f| f == FEATURE_REPLY);
+                st.rights = features.iter().any(|f| f == FEATURE_RIGHTS);
                 st.client = Some(client_id);
                 st.sequence = 0;
             }
@@ -2284,6 +2327,27 @@ impl BrokerHostProxy {
                     v.get("pid")
                         .and_then(Value::as_u64)
                         .and_then(|p| p.try_into().ok())
+                }))
+            }),
+        );
+    }
+    pub fn term_rights(
+        &self,
+        terminal: Uuid,
+        change: xshell_protocol::agent_control::RightsChange,
+        w: Box<
+            dyn FnOnce(Result<xshell_protocol::agent_control::TerminalRights, HostError>) + Send,
+        >,
+    ) {
+        self.client.request(
+            self,
+            BrokerOperation::Rights { terminal, change },
+            None,
+            Box::new(move |r| {
+                w(r.and_then(|v| {
+                    serde_json::from_value(v).map_err(|e| {
+                        HostError::remote(format!("the owner's rights answer is unreadable: {e}"))
+                    })
                 }))
             }),
         );
@@ -3633,5 +3697,222 @@ mod server_resync_tests {
             "last-subscriber Resync retained every replay permit/table slot"
         );
         broker.stop();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod rights_tests {
+    use super::*;
+    use crate::config::test_host;
+    use crate::manager::tests::{test_config, NullObserver};
+    use serde_json::json;
+    use xshell_protocol::agent_control::{RightsChange, TerminalRef};
+
+    /// The owner forwards `term.rights` to the Host's Daemon and returns its answer, a
+    /// refusal included as the Daemon's text (the follower reads the code, D8).
+    #[test]
+    fn broker_forwards_rights() {
+        let manager = Arc::new(Manager::new(test_config(Arc::new(NullObserver))));
+        let broker = Broker::new("rights".into(), &manager);
+        let out = Outbox::new(broker.assembly.clone());
+        let session = broker.session(out.clone());
+        let (mut reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let queue = out.clone();
+        let writing = std::thread::spawn(move || queue.write_to(&mut writer));
+        session
+            .receive(ClientMessage::Hello {
+                version: VERSION,
+                profile_id: "rights".into(),
+                features: vec![],
+            })
+            .unwrap();
+        let welcome: Event = broker_ipc::read(&mut reader, &broker.assembly).unwrap();
+        assert!(
+            matches!(&welcome, Event::Welcome { features, .. } if features.iter().any(|f| f == FEATURE_RIGHTS))
+        );
+        let _snapshot: Event = broker_ipc::read(&mut reader, &broker.assembly).unwrap();
+        let key = xshell_protocol::ring::DeviceKeys::generate()
+            .unwrap()
+            .sign_key();
+        let host = manager.test_publish_broker_target(test_host("h_abcdefgh", "rights"), key);
+        let (t, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let (mut peer, _link, gen, _) = crate::handle::tests::connect_full(
+            &host.sh,
+            vec![crate::handle::tests::info(t)],
+            crate::link::LinkLimits::default(),
+            &["term", xshell_protocol::cap::AGENT_CONTROL],
+        );
+        // The Ring alias is verified on this connection, as the Relay route does.
+        assert!(host.sh.observe_identity(gen, key));
+        let expected = host.input_target();
+        let request = |id: u64, change: RightsChange| {
+            ClientMessage::Request(Box::new(BrokerRequest {
+                owner_epoch: broker.epoch,
+                request_id: id,
+                host: "h_abcdefgh".into(),
+                canonical: key,
+                expected,
+                operation: BrokerOperation::Rights {
+                    terminal: t,
+                    change,
+                },
+            }))
+        };
+        let change = RightsChange::LinkAdd {
+            target: TerminalRef::local(b),
+            answer_prompts: false,
+        };
+        session.receive(request(1, change)).unwrap();
+        let m = peer.expect("term.rights");
+        assert_eq!(m["terminal"], json!(t));
+        assert_eq!(
+            m["change"],
+            json!({"op": "link-add", "target": {"terminal": b}, "answerPrompts": false})
+        );
+        let link = json!({"target": {"terminal": b}, "answerPrompts": false,
+                          "by": {"kind": "desktop"}, "atMs": 3});
+        peer.reply(m["id"].as_u64().unwrap(), Ok(json!({"links": [link]})));
+        let reply: Event = broker_ipc::read(&mut reader, &broker.assembly).unwrap();
+        let Event::Reply {
+            request_id: 1,
+            result: Ok(v),
+        } = reply
+        else {
+            panic!("no reply")
+        };
+        assert_eq!(
+            serde_json::from_value::<xshell_protocol::agent_control::TerminalRights>(v)
+                .unwrap()
+                .links
+                .len(),
+            1
+        );
+
+        session
+            .receive(request(2, RightsChange::Control { on: true }))
+            .unwrap();
+        let m = peer.expect("term.rights");
+        peer.reply(
+            m["id"].as_u64().unwrap(),
+            Err("already_held: it already holds Control".into()),
+        );
+        let reply: Event = broker_ipc::read(&mut reader, &broker.assembly).unwrap();
+        let Event::Reply {
+            request_id: 2,
+            result: Err(e),
+        } = reply
+        else {
+            panic!("no refusal")
+        };
+        let e = crate::RightsError::from_host(e);
+        assert_eq!(
+            (e.code.as_str(), e.message.as_str()),
+            ("already_held", "it already holds Control")
+        );
+        broker.stop();
+        out.stop();
+        writing.join().unwrap().unwrap();
+    }
+
+    fn client_with_host(features: Vec<String>) -> (Arc<BrokerClient>, String) {
+        let manager = Arc::new(Manager::new(test_config(Arc::new(NullObserver))));
+        // The client keeps only a weak reference; keep the Manager alive for the test.
+        let client = BrokerClient::new("profile".into(), &manager);
+        std::mem::forget(manager);
+        let key = xshell_protocol::ring::DeviceKeys::generate()
+            .unwrap()
+            .sign_key();
+        let host = super::super::hosts::relay_host_id(&key);
+        client
+            .receive(Event::Welcome {
+                version: VERSION,
+                profile_id: "profile".into(),
+                owner_epoch: Uuid::new_v4(),
+                client_id: Uuid::new_v4(),
+                features,
+            })
+            .unwrap();
+        {
+            let mut st = client.state.lock().unwrap();
+            st.hosts = vec![AvailableHost {
+                id: host.clone(),
+                aliases: vec![host.clone()],
+                name: "h".into(),
+                color: None,
+                daemon_key: Some(key),
+                routes: vec![super::super::hosts::RouteKind::Relay],
+                active_route: super::super::hosts::RouteKind::Relay,
+                reachability: super::super::hosts::Reachability::Online,
+            }];
+            let mut status = crate::HostStatus::initial(&host, "test", None, 1);
+            status.set_kind(crate::StatusKind::Connected);
+            status.link_generation = 1;
+            st.snapshots = vec![HostSnapshot {
+                status,
+                terminals: None,
+            }];
+        }
+        *client.out.lock().unwrap() = Some(Outbox::new(Arc::new(Assembly::default())));
+        (client, host)
+    }
+
+    /// An owner without the feature never gets the operation: refused at admission
+    /// (`update-needed`), nothing pending.
+    #[test]
+    fn broker_owner_without_rights_feature_refuses() {
+        let (client, host) = client_with_host(vec![FEATURE_REPLY.into()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        client.proxy(&host).unwrap().term_rights(
+            Uuid::new_v4(),
+            RightsChange::Control { on: true },
+            Box::new(move |r| tx.send(r).unwrap()),
+        );
+        let e = rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(crate::RightsError::from_host(e).code, "update-needed");
+        assert!(client.state.lock().unwrap().pending.is_empty());
+        client.stop();
+    }
+
+    /// With the feature the request is admitted, and the owner's answers reach the caller:
+    /// the Daemon's code on a refusal, the rights on success.
+    #[test]
+    fn broker_client_reads_the_owners_rights_answers() {
+        let (client, host) = client_with_host(vec![FEATURE_RIGHTS.into()]);
+        let proxy = client.proxy(&host).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let send = |tx: std::sync::mpsc::Sender<_>| {
+            proxy.term_rights(
+                Uuid::new_v4(),
+                RightsChange::Control { on: true },
+                Box::new(move |r| tx.send(r).unwrap()),
+            );
+            let st = client.state.lock().unwrap();
+            assert_eq!(st.pending.len(), 1);
+            *st.pending.keys().next().unwrap()
+        };
+        let id = send(tx.clone());
+        client
+            .receive(Event::Reply {
+                request_id: id,
+                result: Err(HostError::remote("person_only: only a person")),
+            })
+            .unwrap();
+        let e = crate::RightsError::from_host(rx.recv().unwrap().unwrap_err());
+        assert_eq!(e.code, "person_only");
+        let id = send(tx);
+        client
+            .receive(Event::Reply {
+                request_id: id,
+                result: Ok(json!({"control": true})),
+            })
+            .unwrap();
+        assert!(rx.recv().unwrap().unwrap().control);
+        client.stop();
     }
 }

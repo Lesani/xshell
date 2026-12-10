@@ -37,7 +37,7 @@ pub use dial::NamedPipeDialer;
 #[cfg(unix)]
 pub use dial::UnixSocketDialer;
 pub use dial::{connect_local, Connection, DialError, Dialed, Dialer, LocalStream};
-pub use errors::{HostError, HostErrorCode, HostErrorHint, SwitchError};
+pub use errors::{HostError, HostErrorCode, HostErrorHint, RightsError, SwitchError};
 pub use handle::{HostHandle, TermSink};
 pub use install::{BinarySource, ChainSource, DirSource, Fetched, FileSource, Origin, Wanted};
 pub use link::{OwnerPush, Waiter};
