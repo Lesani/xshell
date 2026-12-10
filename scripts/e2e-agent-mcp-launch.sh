@@ -50,11 +50,13 @@ ln -s "$REAL_HOME/.claude/.credentials.json" "$HOME/.claude/.credentials.json"
 ln -s "$REAL_HOME/.codex/auth.json" "$CODEX_HOME/auth.json"
 
 # The user's own MCP server: a dummy stdio server with one tool, `<name>_ping`. It records
-# its environment so the test sees what the agent gives its MCP servers.
+# only whether the Terminal identity variables reached it, never their values or the rest of
+# its environment.
 cat > "$H/bin/dummy-mcp.py" <<'PY'
 import json, os, sys
 name = sys.argv[1]
-open(os.path.join(sys.argv[2], f"{name}.{os.getpid()}.env"), "w").write(json.dumps(dict(os.environ)))
+seen = {k: bool(os.environ.get(k)) for k in ("XSHELL_TERMINAL_ID", "XSHELL_TERMINAL_KEY")}
+open(os.path.join(sys.argv[2], f"{name}.{os.getpid()}.env"), "w").write(json.dumps(seen))
 for line in sys.stdin:
     m = json.loads(line)
     if "id" not in m:
@@ -196,12 +198,16 @@ es=json.load(sys.stdin)["result"]["entries"]
 print(" ".join(e.get("name","?") for e in es if e["kind"]=="tool-call"))'
 }
 stamp() { ctl read "$1" --limit 1 --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"].get("statusAtMs",0))'; }
-mcp_procs() { # every running xshelld mcp server, with the Terminal identity in its environment
+mcp_procs() { # every running xshelld mcp server: the Terminal it names (`<uuid>.<run>`, not a
+  # secret) and whether it has a key; the key itself is never read out
   local p
   for p in $(pgrep -f -- "$X mcp --terminal-only"); do
-    printf '    pid %s: %s\n' "$p" "$(tr '\0' '\n' < /proc/$p/environ 2>/dev/null | grep -E '^XSHELL_TERMINAL_ID=' || echo 'no XSHELL_TERMINAL_ID')"
+    printf '    pid %s: %s, key %s\n' "$p" \
+      "$(tr '\0' '\n' < /proc/$p/environ 2>/dev/null | grep -E '^XSHELL_TERMINAL_ID=' || echo 'no XSHELL_TERMINAL_ID')" \
+      "$(tr '\0' '\n' < /proc/$p/environ 2>/dev/null | grep -qE '^XSHELL_TERMINAL_KEY=.' && echo present || echo missing)"
   done
 }
+run_of() { ctl read "${1:0:8}" --limit 1 --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["run"])' 2>/dev/null; }
 
 say "== Daemon with its own home $H ($("$X" --version))"
 say "   claude $(claude --version 2>/dev/null | head -1); $(codex --version 2>/dev/null | head -1)"
@@ -234,15 +240,15 @@ say "   argv: $(tr '\0' ' ' < /proc/$(pgrep -f -- "--mcp-config=.*$SOCK" | head 
 check "Claude: xshell_whoami answered with its own Terminal" grep -q "$CL" <(answer_of "$CL")
 check "Claude: the user's own MCP server still loaded (dummy pong)" grep -q "dummy pong" <(answer_of "$CL")
 say "   xshelld mcp processes and their identity:"; mcp_procs | tee -a "$LOG"
-check "Claude: its xshell server holds the Terminal's identity" grep -q "XSHELL_TERMINAL_ID=$CL\." <(mcp_procs)
+check "Claude: its xshell server holds the Terminal's identity" grep -q "XSHELL_TERMINAL_ID=$CL\.[0-9]*, key present" <(mcp_procs)
 
 # ── Codex ─────────────────────────────────────────────────────────────────
 run_agent CX codex "$PX" "${ALLOW_X[@]}"
 check "Codex: xshell_whoami answered with its own Terminal" grep -q "$CX" <(answer_of "$CX")
 check "Codex: the user's own MCP server still loaded (dummy pong)" grep -q "dummy pong" <(answer_of "$CX")
 say "   xshelld mcp processes and their identity:"; mcp_procs | tee -a "$LOG"
-check "Codex: env_vars forwarded the identity to its xshell server" grep -q "XSHELL_TERMINAL_ID=$CX\." <(mcp_procs)
-say "   (the user's dummy servers: $(grep -l XSHELL_TERMINAL_KEY $H/envs/dummy.*.env 2>/dev/null | wc -l) of $(ls $H/envs/dummy.*.env | wc -l) got XSHELL_TERMINAL_KEY)"
+check "Codex: env_vars forwarded the identity to its xshell server" grep -q "XSHELL_TERMINAL_ID=$CX\.[0-9]*, key present" <(mcp_procs)
+say "   (the user's dummy servers: $(grep -l '"XSHELL_TERMINAL_KEY": true' $H/envs/dummy.*.env 2>/dev/null | wc -l) of $(ls $H/envs/dummy.*.env | wc -l) had XSHELL_TERMINAL_KEY)"
 
 # ── Relaunch ──────────────────────────────────────────────────────────────
 for pair in "CL:$CL" "CX:$CX"; do
@@ -250,24 +256,28 @@ for pair in "CL:$CL" "CX:$CX"; do
   say "== Relaunch $label (one more tool allowed, so the parameters change)"
   if [ $label = CL ]; then par=("${ALLOW_C[@]}" --param "--allowedTools mcp__xshell__xshell_rights")
   else par=("${ALLOW_X[@]}" --param "-c mcp_servers.xshell.tools.xshell_rights.approval_mode=approve"); fi
-  before=$(stamp "$T")
+  before=$(stamp "$T"); old_run=$(run_of "$T")
   rl=$(ctl relaunch "${T:0:8}" "${par[@]}" --json); say "   $rl"
   check "$label was relaunched" grep -q '"relaunched":true' <<<"$rl"
   sleep 12
   say "   xshelld mcp processes after the Relaunch:"; mcp_procs | tee -a "$LOG"
-  run=$(ctl terminals --json | python3 -c 'import json,sys
-print([t for t in json.load(sys.stdin)["result"] if t["terminal"]==sys.argv[1]][0].get("run",""))' "$T" 2>/dev/null)
+  run=$(run_of "$T"); nonce=N$RANDOM$RANDOM
+  say "   run $old_run -> $run, nonce $nonce"
+  check "$label has a new run" test -n "$run" -a -n "$old_run" -a "$run" != "$old_run"
+  ASK2="Call the MCP tool xshell_whoami again now (do not reuse an earlier result). Reply with one line: the terminal and run values it returned, then the word $nonce."
   if [ $label = CL ]; then
-    R=$(ctl send "${T:0:8}" "$ASK" --json | jget result.reply)
+    R=$(ctl send "${T:0:8}" "$ASK2" --json | jget result.reply)
     say "   ctl send: reply $R"
   else
     say "   typing the message (Codex 0.175: ctl send would stay queued):"
-    type_in "$T" "$ASK" "Ask Codex to do anything" | tee -a "$LOG"
+    type_in "$T" "$ASK2" "Ask Codex to do anything" | tee -a "$LOG"
   fi
   o=$(settle "$T" 300 "$before"); say "   outcome: $o"
   [ "$o" = needs-you ] && { say "   screen (needs you):"; screen "$T" | tee -a "$LOG"; }
   say "   answer: $(answer_of "$T")"
-  check "$label after Relaunch: xshell_whoami still answers with its own Terminal" grep -q "$T" <(answer_of "$T")
+  a=$(answer_of "$T")
+  check "$label after Relaunch: a fresh xshell_whoami names its own Terminal and the new run" \
+    bash -c '[[ -n $4 && $1 == *"$2"* && $1 == *"$3"* && $1 == *"$4"* ]]' _ "$a" "$nonce" "$T" "$run"
 done
 
 # ── A stripped environment refuses ────────────────────────────────────────
@@ -298,8 +308,13 @@ for agent in claude codex; do
   T=$(ctl open --agent $agent --project "$p" "${par[@]}" --first-message "$NAME" --json | jget result.terminal)
   o=$(settle "$T" 300)
   say "== user server also named xshell, $agent: outcome $o; tools called: $(tools_of "$T")"
-  say "   answer: $(answer_of "$T")"
-  say "   screen:"; screen "$T" | tail -15 | tee -a "$LOG"
+  a=$(answer_of "$T"); say "   answer: $a"
+  [ -z "$a" ] && { say "   screen (no answer):"; screen "$T" | tee -a "$LOG"; }
+  # Expected for both CLIs: the launch's own server wins the name; the user's same-name
+  # server is not started, so its tool is missing and its pong never comes.
+  check "$agent: with a user server also named xshell, xshell_whoami still names its Terminal" grep -q "$T" <<<"$a"
+  check "$agent: the user's same-name server is replaced (no impostor pong)" bash -c '! grep -q "impostor pong" <<<"$1" && grep -q MISSING <<<"$1"' _ "$a"
+  check "$agent: the user's same-name server was never started" bash -c '! ls "$1"/impostor.*.env >/dev/null 2>&1' _ "$H/envs"
   ctl close "${T:0:8}" >/dev/null
 done
 
