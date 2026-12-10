@@ -388,6 +388,38 @@ struct St {
     worker: bool,
     /// Peers an open runs for (the outbound side of a [`SessionPair`]: one at a time).
     dialing: std::collections::HashSet<SignKey>,
+    /// Answered first messages per peer, for [`HELLO_BUDGET`].
+    hellos: Hellos,
+}
+
+/// The most first messages one member gets answered per [`HELLO_WINDOW`] (each costs key
+/// agreement and replaces that member's candidate). A real device needs a few.
+pub const HELLO_BUDGET: usize = 30;
+pub const HELLO_WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct Hellos(HashMap<SignKey, VecDeque<Instant>>);
+
+impl Hellos {
+    /// Spends one answer for `peer` at `now`, if its window has one left.
+    fn spend(&mut self, peer: SignKey, now: Instant) -> bool {
+        // Forget peers whose window has passed (bounded by the members of the Ring).
+        self.0.retain(|_, q| {
+            while q
+                .front()
+                .is_some_and(|t| now.duration_since(*t) >= HELLO_WINDOW)
+            {
+                q.pop_front();
+            }
+            !q.is_empty()
+        });
+        let q = self.0.entry(peer).or_default();
+        if q.len() >= HELLO_BUDGET {
+            return false;
+        }
+        q.push_back(now);
+        true
+    }
 }
 
 /// Whether `head` lists `m` with the same keys and role.
@@ -411,6 +443,16 @@ fn effective_member(
                 .is_some_and(|u| !terminal.contains(&u.id)))
 }
 
+/// Whether `head` still makes this device (`me`) an effective member.
+fn self_effective(
+    head: &SignedRoster,
+    me: &SignKey,
+    terminal: &std::collections::HashSet<String>,
+) -> bool {
+    head.member(me)
+        .is_some_and(|m| effective_member(head, m, terminal))
+}
+
 struct Inner {
     cfg: SessionsConfig,
     accept: Option<Acceptor>,
@@ -426,6 +468,13 @@ struct Inner {
     /// The other manager of its [`SessionPair`]. Its state lock is never taken while this
     /// one's is held (nor the other way round).
     sibling: Mutex<Weak<Inner>>,
+    /// Shared by the two managers of a [`SessionPair`]: held from the check that the sibling
+    /// does not hold `(peer, sid)` until this manager has recorded it, so the two can never
+    /// both take one id. Taken before either state lock, never while one is held.
+    gate: Arc<Mutex<()>>,
+    /// Test only: runs while the gate is held, between the sibling check and the record.
+    #[cfg(test)]
+    after_sibling_check: Mutex<Option<TestHook>>,
     /// Test only: runs in [`Inner::promote`] between the swap and the Acceptor.
     #[cfg(test)]
     before_accept: Mutex<Option<TestHook>>,
@@ -471,6 +520,21 @@ impl Inner {
             .is_some_and(|s| s.holds(peer, sid))
     }
 
+    /// Records `p` as the open in flight to `peer`, unless (on a pair's outbound side) the
+    /// inbound side holds its session id with `peer`: then `None`. The check and the record
+    /// are one step under the pair's gate. `Some` carries the open it replaced.
+    fn reserve(&self, peer: &SignKey, p: Pending) -> Option<Option<Pending>> {
+        let _gate = (self.side == Side::Outbound).then(|| lk(&self.gate));
+        if self.side == Side::Outbound && self.sibling_holds(peer, &p.init.sid()) {
+            return None;
+        }
+        #[cfg(test)]
+        if let Some(hook) = lk(&self.after_sibling_check).as_ref() {
+            hook(self);
+        }
+        Some(lk(&self.st).pending.insert(*peer, p))
+    }
+
     /// This device's own role, as `chain` authorizes it (none: not a member of it).
     fn my_role(&self, chain: &RosterChain) -> Option<Role> {
         chain
@@ -481,16 +545,20 @@ impl Inner {
     /// Under the state lock: whether a session with `m` may be installed now. The heads it
     /// is checked against are updated before every sweep takes this lock, so an install
     /// either sees the newer head or is swept after it.
+    /// Both ends count: the peer, and this device itself (a Daemon whose own membership
+    /// was revoked installs nothing, whatever the peer's standing).
     fn may_install(&self, st: &St, m: &Member) -> bool {
+        let me = self.cfg.keys.sign_key();
         let connector_ok = self.connector().is_some_and(|c| {
-            c.chain()
-                .authorized_member(&m.sign_key)
-                .is_some_and(|member| member.noise_key == m.noise_key && member.role == m.role)
+            let chain = c.chain();
+            chain.authorized_member(&me).is_some()
+                && chain
+                    .authorized_member(&m.sign_key)
+                    .is_some_and(|member| member.noise_key == m.noise_key && member.role == m.role)
         });
-        let swept_ok = st
-            .swept
-            .as_ref()
-            .is_none_or(|h| effective_member(h, m, &st.terminal));
+        let swept_ok = st.swept.as_ref().is_none_or(|h| {
+            effective_member(h, m, &st.terminal) && self_effective(h, &me, &st.terminal)
+        });
         connector_ok && swept_ok
     }
 
@@ -757,9 +825,15 @@ impl Inner {
             return;
         };
         // A session id the other manager of a pair holds with this peer: never a second
-        // session under it (DATA goes to exactly one manager). No answer.
+        // session under it (DATA goes to exactly one manager). No answer. The gate stays
+        // held until the candidate is recorded below (or this returns).
+        let gate = (self.side == Side::Inbound).then(|| lk(&self.gate));
         if self.side == Side::Inbound && self.sibling_holds(&from, &hello.sid()) {
             return;
+        }
+        #[cfg(test)]
+        if let Some(hook) = lk(&self.after_sibling_check).as_ref() {
+            hook(self);
         }
         let role = session_role(hello.member().role, me);
         if role.is_none() && hello.version() == Version::V1 {
@@ -785,6 +859,12 @@ impl Inner {
                 .get(&from)
                 .is_some_and(|slot| slot.holds_sid(&hello.sid()))
             {
+                return;
+            }
+            // Each answer (a refusal too) costs key agreement and may replace the peer's
+            // candidate: a member gets at most HELLO_BUDGET of them per HELLO_WINDOW; past
+            // that, no answer.
+            if !st.hellos.spend(from, Instant::now()) {
                 return;
             }
             let ts = hello.ts();
@@ -824,6 +904,7 @@ impl Inner {
                 });
             (previous, s, reply)
         };
+        drop(gate);
         self.expiry.notify_all();
         if let Some(previous) = previous {
             previous
@@ -967,10 +1048,15 @@ impl Inner {
 impl Sessions {
     /// `accept`: take sessions peers open (a Daemon); `None`: only open them.
     pub fn new(cfg: SessionsConfig, accept: Option<Acceptor>) -> Sessions {
-        Sessions::with_side(cfg, accept, Side::Lone)
+        Sessions::with_side(cfg, accept, Side::Lone, Arc::default())
     }
 
-    fn with_side(cfg: SessionsConfig, accept: Option<Acceptor>, side: Side) -> Sessions {
+    fn with_side(
+        cfg: SessionsConfig,
+        accept: Option<Acceptor>,
+        side: Side,
+        gate: Arc<Mutex<()>>,
+    ) -> Sessions {
         Sessions {
             inner: Arc::new(Inner {
                 cfg,
@@ -982,6 +1068,9 @@ impl Sessions {
                 workers_started: std::sync::atomic::AtomicUsize::new(0),
                 side,
                 sibling: Mutex::new(Weak::new()),
+                gate,
+                #[cfg(test)]
+                after_sibling_check: Mutex::new(None),
                 #[cfg(test)]
                 before_accept: Mutex::new(None),
             }),
@@ -1087,10 +1176,15 @@ impl Sessions {
                 st.swept = Some(head.clone());
             }
             let terminal = st.terminal.clone();
+            // This device no longer an effective member (a removal, or same-head terminal
+            // evidence): every session dies, in both directions, whether or not the Relay
+            // has dropped it yet.
+            let me_ok = self_effective(head, &self.inner.cfg.keys.sign_key(), &terminal);
+            let gone = |m: &Member| !me_ok || !effective_member(head, m, &terminal);
             // Handshakes in flight with a peer the head no longer lists as they began: an
             // answer that arrives later never becomes a session.
             for p in st.pending.values_mut() {
-                if p.done.is_none() && !effective_member(head, &p.member, &terminal) {
+                if p.done.is_none() && gone(&p.member) {
                     p.init.abandon();
                     p.done = Some(Err(SessionError::NotMember));
                 }
@@ -1099,16 +1193,12 @@ impl Sessions {
                 .live
                 .values()
                 .flat_map(Slot::all)
-                .filter(|s| !effective_member(head, &s.member, &terminal))
+                .filter(|s| gone(&s.member))
                 .cloned()
                 .collect();
             // Nor does an expired candidate keep its keys.
             st.live.retain(|_, slot| {
-                if slot
-                    .expired
-                    .as_ref()
-                    .is_some_and(|e| !effective_member(head, &e.s.member, &terminal))
-                {
+                if slot.expired.as_ref().is_some_and(|e| gone(&e.s.member)) {
                     slot.expired = None;
                 }
                 !slot.is_empty()
@@ -1209,21 +1299,18 @@ impl Sessions {
             )
             .map_err(SessionError::Noise)?;
             let sid = init.sid();
+            let attempt_end = (Instant::now() + inner.cfg.hs_timeout).min(deadline);
+            let pending = Pending {
+                init,
+                member,
+                until: attempt_end,
+                done: None,
+            };
             // Never a session id the inbound side holds with this peer (DATA is routed by
             // it to exactly one manager): draw another.
-            if inner.side == Side::Outbound && inner.sibling_holds(peer, &sid) {
+            let Some(previous) = inner.reserve(peer, pending) else {
                 continue;
-            }
-            let attempt_end = (Instant::now() + inner.cfg.hs_timeout).min(deadline);
-            let previous = lk(&inner.st).pending.insert(
-                *peer,
-                Pending {
-                    init,
-                    member,
-                    until: attempt_end,
-                    done: None,
-                },
-            );
+            };
             if let Some(Pending {
                 done: Some(Ok(s)), ..
             }) = previous
@@ -1721,8 +1808,9 @@ impl SessionPair {
             outbound.keys.sign_key(),
             "one device, one pair"
         );
-        let i = Sessions::with_side(inbound, Some(accept), Side::Inbound);
-        let o = Sessions::with_side(outbound, None, Side::Outbound);
+        let gate = Arc::new(Mutex::new(()));
+        let i = Sessions::with_side(inbound, Some(accept), Side::Inbound, gate.clone());
+        let o = Sessions::with_side(outbound, None, Side::Outbound, gate);
         *lk(&i.inner.sibling) = Arc::downgrade(&o.inner);
         *lk(&o.inner.sibling) = Arc::downgrade(&i.inner);
         SessionPair {
@@ -2613,5 +2701,136 @@ mod tests {
         // An answer (HS2) goes to the outbound side only: the inbound side has no pending
         // open, and would never take it.
         assert!(lk(&pair.inbound.inner.st).pending.is_empty());
+    }
+
+    /// A pair whose inbound side answers into `accepted`, attached to its own Connector on
+    /// `relay`, and a Mobile client whose received envelopes are `answers`.
+    fn mobile_and_pair(
+        relay: &TestRelay,
+        ring: &TestRing,
+    ) -> (SessionPair, Arc<Connector>, Arc<Recorder>, RingClient) {
+        let pair = SessionPair::new(
+            SessionsConfig::new(ring.daemon.clone()),
+            Arc::new(|_inc: Incoming| {}),
+            SessionsConfig::new(ring.daemon.clone()),
+        );
+        let connector = Arc::new(
+            Connector::start(
+                ConnectorConfig::new(contract::config(
+                    &relay.target(),
+                    &ring.chain,
+                    ring.daemon.clone(),
+                )),
+                Arc::new(Quiet),
+            )
+            .unwrap(),
+        );
+        pair.attach(&connector);
+        wait_until("routing", || connector.routing());
+        let (mobile, answers) =
+            contract::connect(&relay.target(), &ring.chain, ring.mobile.clone());
+        (pair, connector, answers, mobile)
+    }
+
+    /// P7: the inbound side's check that the outbound side does not hold `(peer, sid)` and
+    /// its record of the candidate are one step: an outbound reservation of the same id
+    /// that races into the gap waits, sees the candidate and draws again.
+    #[test]
+    fn a_forced_sid_collision_is_reserved_by_one_side_only() {
+        let relay = TestRelay::start();
+        let ring = TestRing::new(&relay.url());
+        let (pair, _c, _answers, _mobile) = mobile_and_pair(&relay, &ring);
+        let mkey = ring.mobile.sign_key();
+        let rid = ring.ring_id();
+        let head = ring.chain.head();
+        let (daemon_m, mobile_m) = (
+            head.member(&ring.daemon.sign_key()).unwrap().clone(),
+            head.member(&mkey).unwrap().clone(),
+        );
+        let ts = contract::now_ms();
+        let (init, hs1) =
+            Initiator::start_version(&ring.mobile, &rid, &daemon_m, ts, Version::V1).unwrap();
+        let x = init.sid();
+        // The outbound side's open under the same id, started in the gap.
+        let (out_init, _) =
+            Initiator::start_with(&ring.daemon, &rid, &mobile_m, ts, x, None, None).unwrap();
+        let out_init = Mutex::new(Some(out_init));
+        let racer: Arc<Mutex<Option<std::thread::JoinHandle<bool>>>> = Arc::default();
+        let (outbound, r) = (pair.outbound.inner.clone(), racer.clone());
+        *lk(&pair.inbound.inner.after_sibling_check) = Some(Box::new(move |_| {
+            let Some(init) = lk(&out_init).take() else {
+                return;
+            };
+            let outbound = outbound.clone();
+            let member = mobile_m.clone();
+            *lk(&r) = Some(std::thread::spawn(move || {
+                outbound
+                    .reserve(
+                        &mkey,
+                        Pending {
+                            init,
+                            member,
+                            until: Instant::now() + Duration::from_secs(60),
+                            done: None,
+                        },
+                    )
+                    .is_some()
+            }));
+            // Give the racer every chance to record first.
+            std::thread::sleep(Duration::from_millis(300));
+        }));
+        pair.envelope(mkey, &hs1);
+        let reserved = lk(&racer).take().unwrap().join().unwrap();
+        let inbound_has = pair.inbound.candidate_sid(&mkey) == Some(x);
+        let outbound_has = lk(&pair.outbound.inner.st)
+            .pending
+            .get(&mkey)
+            .is_some_and(|p| p.init.sid() == x);
+        assert!(inbound_has, "the inbound side recorded its candidate");
+        assert!(
+            !reserved && !outbound_has,
+            "both sides hold one session id with one peer"
+        );
+        drop(init);
+    }
+
+    /// P8: a member's first messages are answered at most HELLO_BUDGET times per window;
+    /// the rest get no answer and replace nothing.
+    #[test]
+    fn repeated_first_messages_are_bounded_per_peer() {
+        let relay = TestRelay::start();
+        let ring = TestRing::new(&relay.url());
+        let (pair, _c, answers, _mobile) = mobile_and_pair(&relay, &ring);
+        let mkey = ring.mobile.sign_key();
+        let rid = ring.ring_id();
+        let daemon_m = ring
+            .chain
+            .head()
+            .member(&ring.daemon.sign_key())
+            .unwrap()
+            .clone();
+        let hs2 = || {
+            answers
+                .envelopes()
+                .into_iter()
+                .filter(|(_, p)| Header::parse(p).is_ok_and(|(h, _)| h.kind == Kind::Hs2))
+                .count()
+        };
+        let ts = contract::now_ms();
+        let mut last = None;
+        for i in 0..HELLO_BUDGET as u64 + 5 {
+            let (init, hs1) =
+                Initiator::start_version(&ring.mobile, &rid, &daemon_m, ts + i, Version::V1)
+                    .unwrap();
+            pair.envelope(mkey, &hs1);
+            if i < HELLO_BUDGET as u64 {
+                last = Some(init.sid());
+            }
+        }
+        wait_until("the answers", || hs2() >= HELLO_BUDGET);
+        // `envelope` sends its answers before it returns: give any extra one time to land.
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(hs2(), HELLO_BUDGET);
+        assert_eq!(pair.inbound.candidate_sid(&mkey), last);
     }
 }
