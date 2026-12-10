@@ -129,8 +129,16 @@ fn read_line(input: &mut impl BufRead) -> std::io::Result<Option<Result<Vec<u8>,
     }
 }
 
+/// What `xshelld mcp --terminal-only` prints, and exits 2 with, when its environment holds no
+/// complete Terminal identity (copy `mcp.noIdentity`).
+pub const NO_IDENTITY: &str = "xshell: no Terminal identity";
+
 /// Serve MCP on `input` and `output` until the input ends; exit code 0. `args` are what
-/// follows `xshelld mcp` (`--socket PATH`). The caller claim is read from `env` once.
+/// follows `xshelld mcp` (`[--terminal-only] [--socket PATH]`). The caller claim is read from
+/// `env` once. With `--terminal-only` (every agent launch's server, slice 4 D1) a missing,
+/// partial, empty or malformed claim exits 2 with [`NO_IDENTITY`] before anything is read
+/// or any Daemon call is made: a server whose agent stripped its environment must never act
+/// as the user.
 pub fn mcp_main(
     args: &[OsString],
     env: &dyn Fn(&str) -> Option<OsString>,
@@ -141,20 +149,30 @@ pub fn mcp_main(
     err: &mut dyn Write,
 ) -> i32 {
     let mut socket = None;
+    let mut terminal_only = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.to_str() {
+            Some(xshell_core::agent_surface::TERMINAL_ONLY_FLAG) => terminal_only = true,
             Some("--socket") => socket = it.next().map(PathBuf::from),
             Some(s) if s.starts_with("--socket=") => {
                 socket = Some(PathBuf::from(&s["--socket=".len()..]))
             }
             _ => {
-                let _ = writeln!(err, "usage: xshelld mcp [--socket PATH]");
+                let _ = writeln!(err, "usage: xshelld mcp [--terminal-only] [--socket PATH]");
                 return 2;
             }
         }
     }
     let claim = match claim_from_env(env) {
+        Ok(None) if terminal_only => {
+            let _ = writeln!(err, "{NO_IDENTITY}");
+            return 2;
+        }
+        Err(e) if terminal_only => {
+            let _ = writeln!(err, "{NO_IDENTITY} ({e})");
+            return 2;
+        }
         Ok(c) => c,
         Err(e) => {
             let _ = writeln!(err, "xshell: {e}");
@@ -659,6 +677,95 @@ mod tests {
             }
         ) && s.2 == Duration::from_secs(40)));
         assert!(seen.iter().any(|s| matches!(&s.1, AgentOp::Wait { target, reply: Some(_), after: Some(12), run: Some(4), .. } if target.terminal == "a41d0000")));
+    }
+
+    /// D1: with `--terminal-only`, no complete identity → exit 2, the copy text, zero Daemon
+    /// calls, nothing written to the client.
+    #[test]
+    fn terminal_only_refuses_without_a_complete_identity() {
+        let id = "6f1c4b9e-0000-4000-8000-0000000000aa";
+        let cases: Vec<(&str, Vec<(&'static str, String)>)> = vec![
+            ("missing", vec![]),
+            (
+                "no key",
+                vec![("XSHELL_TERMINAL_ID", format!("{id}.2"))],
+            ),
+            ("no id", vec![("XSHELL_TERMINAL_KEY", "k".into())]),
+            (
+                "empty key",
+                vec![
+                    ("XSHELL_TERMINAL_ID", format!("{id}.2")),
+                    ("XSHELL_TERMINAL_KEY", String::new()),
+                ],
+            ),
+            (
+                "empty id",
+                vec![
+                    ("XSHELL_TERMINAL_ID", String::new()),
+                    ("XSHELL_TERMINAL_KEY", "k".into()),
+                ],
+            ),
+            (
+                "malformed id",
+                vec![
+                    ("XSHELL_TERMINAL_ID", "not-a-terminal".into()),
+                    ("XSHELL_TERMINAL_KEY", "k".into()),
+                ],
+            ),
+        ];
+        for (what, vars) in cases {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls2 = calls.clone();
+            let send: Arc<SendFn> = Arc::new(move |_, _, _, _| {
+                calls2.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({}))
+            });
+            let envf = move |k: &str| {
+                vars.iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| OsString::from(v))
+                    .or_else(|| (k == "XSHELL_EVENT_SOCKET").then(|| "/env.sock".into()))
+            };
+            let out = Sink::default();
+            let mut err = Vec::new();
+            let code = mcp_main(
+                &["--terminal-only".into(), "--socket".into(), "/x.sock".into()],
+                &envf,
+                None,
+                Cursor::new(call(1, "xshell_whoami", json!({})).into_bytes()),
+                out.clone(),
+                send,
+                &mut err,
+            );
+            assert_eq!(code, 2, "{what}");
+            let err = String::from_utf8(err).unwrap();
+            assert!(err.starts_with(NO_IDENTITY), "{what}: {err}");
+            assert_eq!(calls.load(Ordering::SeqCst), 0, "{what}");
+            assert!(out.0.lock().unwrap().is_empty(), "{what}");
+        }
+        // With a complete identity it serves, and the claim is sent.
+        let seen: Seen = Default::default();
+        let seen2 = seen.clone();
+        let send: Arc<SendFn> = Arc::new(move |_, c, op, t| {
+            seen2.lock().unwrap().push((c.cloned(), op.clone(), t));
+            Ok(json!({}))
+        });
+        let envf = move |k: &str| match k {
+            "XSHELL_TERMINAL_ID" => Some(OsString::from(format!("{id}.2"))),
+            "XSHELL_TERMINAL_KEY" => Some(OsString::from("key")),
+            _ => None,
+        };
+        let code = mcp_main(
+            &["--terminal-only".into(), "--socket".into(), "/x.sock".into()],
+            &envf,
+            None,
+            Cursor::new(call(1, "xshell_whoami", json!({})).into_bytes()),
+            Sink::default(),
+            send,
+            &mut Vec::new(),
+        );
+        assert_eq!(code, 0);
+        assert_eq!(seen.lock().unwrap()[0].0.as_ref().unwrap().run, 2);
     }
 
     #[test]
