@@ -1442,6 +1442,20 @@ impl Conn {
                     Box::new(move |r| reply(&ob, id, r)),
                 );
             }
+            ClientMsg::AgentOp { .. } => reply(
+                &self.ob,
+                id,
+                Err(xshell_protocol::agent_control::AgentError::new(
+                    xshell_protocol::agent_control::ErrorCode::Unsupported,
+                    "agent.op is not supported yet",
+                )
+                .wire()),
+            ),
+            ClientMsg::TermRights { .. } => reply(
+                &self.ob,
+                id,
+                Err("unsupported: term.rights is not supported yet".into()),
+            ),
             ClientMsg::DaemonUpgrade => {
                 // Before the lock: whether the Ring is connected (a trial build must be
                 // again, C2).

@@ -4139,6 +4139,7 @@ pub(crate) mod tests {
 
     pub fn info(t: Uuid) -> TerminalInfo {
         TerminalInfo {
+            rights: None,
             completion_attention: None,
             terminal: t,
             spec: LaunchSpec::default(),

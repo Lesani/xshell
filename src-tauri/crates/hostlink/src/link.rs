@@ -188,6 +188,8 @@ fn what(msg: &ClientMsg) -> &'static str {
         ClientMsg::TermSubmit { .. } => "term.submit",
         ClientMsg::TermSubmitStatus { .. } => "term.submit-status",
         ClientMsg::TermSubmitCancel { .. } => "term.submit-cancel",
+        ClientMsg::AgentOp { .. } => "agent.op",
+        ClientMsg::TermRights { .. } => "term.rights",
     }
 }
 
@@ -832,6 +834,7 @@ mod tests {
 
     fn info(t: Uuid) -> TerminalInfo {
         TerminalInfo {
+            rights: None,
             completion_attention: None,
             terminal: t,
             spec: LaunchSpec::default(),

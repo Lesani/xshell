@@ -271,6 +271,10 @@ pub(crate) fn check(role: Role, ctx: &HostCtx, msg: &ClientMsg) -> Result<(), St
         | ClientMsg::TermSubmitStatus { .. }
         | ClientMsg::TermSubmitCancel { .. }
         | ClientMsg::TermInputHandled { .. } => Ok(()),
+        // The agent surface is this Host's own (ADR-0023); rights are given by a person at a
+        // computer Desktop (a Mobile's confirmed change is a later slice).
+        ClientMsg::AgentOp { .. } => Err(forbidden("agent.op")),
+        ClientMsg::TermRights { .. } => Err(forbidden("term.rights")),
     }
 }
 

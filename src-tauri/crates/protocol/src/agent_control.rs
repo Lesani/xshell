@@ -1,0 +1,1022 @@
+//! Agents act through the Daemon, with rights per Terminal (ADR-0023): the wire types of the
+//! agent surface (`agent.op`, offered by `xshelld ctl` and `xshelld mcp`), the rights kept in
+//! each Terminal's record ([`TerminalRights`], listed in `TerminalInfo.rights`) and a
+//! Desktop's change of them (`term.rights`, [`RightsChange`]).
+//!
+//! A connection of the agent surface says so in its hello: its capabilities list
+//! [`crate::cap::AGENT_SURFACE`]. Such a connection is sent no `terminals` list and no
+//! broadcast, and may send only `agent.op`. Every answer is a `res`; a refusal's `err` is
+//! always `<code>: <message>` ([`AgentError::wire`]), `<code>` one of [`ErrorCode`].
+//!
+//! A Terminal on this Host is named without a host ([`TerminalRef::host`] absent), so leaving
+//! or resetting the Ring strands no right; a ref with a host names a Terminal on another
+//! Host of the Ring (a later slice: refused here with `remote_unsupported`).
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fmt;
+use uuid::Uuid;
+
+/// The most Links one Terminal holds.
+pub const LINKS_MAX: usize = 32;
+/// The most requests one Terminal has pending.
+pub const REQUESTS_MAX: usize = 3;
+/// The longest `reason` of a request, in characters.
+pub const REASON_MAX_CHARS: usize = 500;
+/// Room kept below `msg::SUBMIT_MAX_BYTES` for the sender line the Daemon writes above a
+/// message: a message's text is at most `SUBMIT_MAX_BYTES - SEND_HEADER_RESERVE` bytes.
+pub const SEND_HEADER_RESERVE: usize = 512;
+/// The longest Tab name the sender line carries, in characters.
+pub const SENDER_NAME_MAX_CHARS: usize = 64;
+/// A `wait` without `timeoutS` waits this long.
+pub const WAIT_DEFAULT_S: u64 = 30;
+/// The longest a `wait` waits; a longer `timeoutS` is cut to it.
+pub const WAIT_MAX_S: u64 = 600;
+/// The most waits one calling Terminal has open at once.
+pub const WAITS_PER_CALLER: usize = 4;
+/// The most waits the Daemon has open at once.
+pub const WAITS_MAX: usize = 32;
+/// Operations per minute of one calling Terminal.
+pub const OPS_PER_MINUTE: u32 = 120;
+/// `send` per minute of one calling Terminal.
+pub const SENDS_PER_MINUTE: u32 = 20;
+/// `open` per minute of one calling Terminal.
+pub const OPENS_PER_MINUTE: u32 = 10;
+/// `request` per hour of one calling Terminal.
+pub const REQUESTS_PER_HOUR: u32 = 5;
+
+/// A Terminal: its UUID, and the Host it lives on when that is not this one.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Hash, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalRef {
+    /// The Host's Ring device sign key, as the Roster encodes it. Absent: this Host. A
+    /// Daemon fills in its own only in answers about itself (`whoami`, `terminals`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    pub terminal: Uuid,
+}
+
+impl TerminalRef {
+    /// A Terminal on this Host.
+    pub fn local(terminal: Uuid) -> TerminalRef {
+        TerminalRef {
+            host: None,
+            terminal,
+        }
+    }
+
+    /// Whether it names a Terminal on this Host.
+    pub fn is_local(&self) -> bool {
+        self.host.is_none()
+    }
+}
+
+/// Who gave a right.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum Grantor {
+    /// A person at a computer Desktop.
+    Desktop,
+    /// A person at a Mobile, after a fresh biometric confirmation (a later slice).
+    Mobile,
+    /// A Terminal that holds Control (Links only).
+    Terminal { terminal: TerminalRef },
+    /// The user on this Host (a caller with no Terminal identity: `xshelld ctl` from a shell
+    /// outside xshell).
+    User,
+}
+
+/// A Link this Terminal holds, kept in the holder's record (to show it). The target's
+/// record ([`InboundLink`]) is the one that authorizes.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Link {
+    pub target: TerminalRef,
+    #[serde(default)]
+    pub answer_prompts: bool,
+    pub by: Grantor,
+    #[serde(default)]
+    pub at_ms: u64,
+}
+
+/// A Link to this Terminal, kept in its record: the record that authorizes every use.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct InboundLink {
+    pub holder: TerminalRef,
+    #[serde(default)]
+    pub answer_prompts: bool,
+    pub by: Grantor,
+    #[serde(default)]
+    pub at_ms: u64,
+}
+
+/// A right a Terminal asks for.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum RequestedRight {
+    #[serde(rename_all = "camelCase")]
+    Link {
+        target: TerminalRef,
+        #[serde(default)]
+        answer_prompts: bool,
+    },
+    Control,
+}
+
+/// A pending request of this Terminal, waiting for a person to grant or decline it. It does
+/// not change the Terminal's Agent Status; a Desktop and a Mobile show it as their own "asks
+/// for access" state.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct RightRequest {
+    pub id: Uuid,
+    pub right: RequestedRight,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub at_ms: u64,
+}
+
+/// A Terminal's rights, part of its record in its Daemon. Empty by default.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalRights {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<Link>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inbound: Vec<InboundLink>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub control: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requests: Vec<RightRequest>,
+}
+
+impl TerminalRights {
+    pub fn is_empty(&self) -> bool {
+        self.links.is_empty()
+            && self.inbound.is_empty()
+            && !self.control
+            && self.requests.is_empty()
+    }
+
+    /// The Link this Terminal holds to `target`.
+    pub fn link_to(&self, target: &TerminalRef) -> Option<&Link> {
+        self.links.iter().find(|l| &l.target == target)
+    }
+
+    /// The Link `holder` holds to this Terminal, as this record has it.
+    pub fn inbound_from(&self, holder: &TerminalRef) -> Option<&InboundLink> {
+        self.inbound.iter().find(|l| &l.holder == holder)
+    }
+}
+
+/// `TerminalInfo.rights` and a record's rights: a value this side cannot read reads as
+/// none, so it never fails a whole `terminals` list or state file.
+pub fn lenient_rights<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<TerminalRights>, D::Error> {
+    let v = Option::<Value>::deserialize(d)?;
+    Ok(v.and_then(|v| serde_json::from_value(v).ok()))
+}
+
+/// [`lenient_rights`] for a field that is not optional.
+pub fn lenient_rights_or_empty<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<TerminalRights, D::Error> {
+    Ok(lenient_rights(d)?.unwrap_or_default())
+}
+
+/// The caller of an `agent.op` as the Terminal's environment names it
+/// (`XSHELL_TERMINAL_ID` = `<terminal>.<run>`, `XSHELL_TERMINAL_KEY`). Absent: the caller
+/// says it is no Terminal (the Daemon may still find that it is one).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct CallerClaim {
+    pub terminal: Uuid,
+    pub run: u64,
+    pub key: String,
+}
+
+/// A Terminal as a caller names it: a full UUID, or a unique prefix of at least 8 hex
+/// digits among the Terminals the caller may see. With `host`: a Terminal on another Host
+/// (refused in this slice, `remote_unsupported`).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalArg {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    pub terminal: String,
+}
+
+impl TerminalArg {
+    pub fn new(terminal: impl Into<String>) -> TerminalArg {
+        TerminalArg {
+            host: None,
+            terminal: terminal.into(),
+        }
+    }
+}
+
+/// One operation of the agent surface (`agent.op`): `op` names it, `args` carries its
+/// arguments (absent for those without). See `slice3-wire.md` for each one's result.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(tag = "op", content = "args", rename_all = "kebab-case")]
+pub enum AgentOp {
+    /// Who the Daemon takes the caller for: [`Whoami`].
+    Whoami,
+    /// A Terminal's rights (`of` absent: the caller's own): [`TerminalRights`].
+    Rights {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        of: Option<TerminalArg>,
+    },
+    /// Ask a person for a right: [`Requested`].
+    Request {
+        right: RequestedRight,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Grant request `request` of `terminal` (the user only): its [`TerminalRights`].
+    Grant {
+        terminal: TerminalArg,
+        request: Uuid,
+    },
+    /// Decline it (the user only): its [`TerminalRights`].
+    Decline {
+        terminal: TerminalArg,
+        request: Uuid,
+    },
+    /// Give or take Control (the user only): its [`TerminalRights`].
+    Control { terminal: TerminalArg, on: bool },
+    /// The Terminals the caller may see: a list of [`TerminalEntry`].
+    Terminals,
+    /// The Projects of this Host: a list of [`ProjectEntry`].
+    Projects,
+    /// Open an agent Terminal (a shell: the user only): [`Opened`].
+    #[serde(rename_all = "camelCase")]
+    Open {
+        agent: String,
+        project: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        params: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first_message: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        shell: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skip_permissions: Option<bool>,
+    },
+    /// Close a Terminal: [`Closed`].
+    Close { terminal: TerminalArg },
+    /// Set (or with `null` clear) a Terminal's Tab name: [`Named`].
+    Name {
+        terminal: TerminalArg,
+        name: Option<String>,
+    },
+    /// Relaunch a Terminal with other Startup Parameters: [`Relaunched`].
+    #[serde(rename_all = "camelCase")]
+    Relaunch {
+        terminal: TerminalArg,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        params: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skip_permissions: Option<bool>,
+    },
+    /// Type a message into an agent Terminal, under a sender line the Daemon writes: [`Sent`].
+    Send { target: TerminalArg, text: String },
+    /// Read an agent Terminal's status and conversation: [`ReadPage`].
+    Read {
+        target: TerminalArg,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<String>,
+    },
+    /// Wait until an agent Terminal is finished or needs you: [`Waited`].
+    #[serde(rename_all = "camelCase")]
+    Wait {
+        target: TerminalArg,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply: Option<Uuid>,
+        /// Only a status stamped after this counts (`statusAtMs`; a resume's `after`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<u64>,
+        /// The target's run the wait is about (a resume's `run`): another run is a Relaunch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_s: Option<u64>,
+    },
+    /// Answer an agent Terminal's Permission Prompt: [`Answered`].
+    Answer {
+        target: TerminalArg,
+        prompt: u64,
+        option: u32,
+    },
+    /// Give a Link (`holder` absent: the caller): the holder's [`TerminalRights`].
+    #[serde(rename_all = "camelCase")]
+    LinkAdd {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        holder: Option<TerminalArg>,
+        target: TerminalArg,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        answer_prompts: bool,
+    },
+    /// Remove a Link (`holder` absent: the caller): the holder's [`TerminalRights`].
+    LinkRemove {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        holder: Option<TerminalArg>,
+        target: TerminalArg,
+    },
+}
+
+impl AgentOp {
+    /// The operation's wire name (`op`), for logs.
+    pub fn name(&self) -> &'static str {
+        match self {
+            AgentOp::Whoami => "whoami",
+            AgentOp::Rights { .. } => "rights",
+            AgentOp::Request { .. } => "request",
+            AgentOp::Grant { .. } => "grant",
+            AgentOp::Decline { .. } => "decline",
+            AgentOp::Control { .. } => "control",
+            AgentOp::Terminals => "terminals",
+            AgentOp::Projects => "projects",
+            AgentOp::Open { .. } => "open",
+            AgentOp::Close { .. } => "close",
+            AgentOp::Name { .. } => "name",
+            AgentOp::Relaunch { .. } => "relaunch",
+            AgentOp::Send { .. } => "send",
+            AgentOp::Read { .. } => "read",
+            AgentOp::Wait { .. } => "wait",
+            AgentOp::Answer { .. } => "answer",
+            AgentOp::LinkAdd { .. } => "link-add",
+            AgentOp::LinkRemove { .. } => "link-remove",
+        }
+    }
+}
+
+/// A Desktop's change of Terminal `terminal`'s rights (`term.rights`). Link changes name
+/// the holder (`terminal`) and the target.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(tag = "op", rename_all = "kebab-case")]
+pub enum RightsChange {
+    #[serde(rename_all = "camelCase")]
+    LinkAdd {
+        target: TerminalRef,
+        #[serde(default)]
+        answer_prompts: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    LinkSetAnswer {
+        target: TerminalRef,
+        answer_prompts: bool,
+    },
+    LinkRemove {
+        target: TerminalRef,
+    },
+    Control {
+        on: bool,
+    },
+    Grant {
+        request: Uuid,
+    },
+    Decline {
+        request: Uuid,
+    },
+}
+
+// ── Results ───────────────────────────────────────────────────────────────
+
+/// Who a caller is: `kind` `terminal` or `user`.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Whoami {
+    pub kind: CallerKind,
+    /// This Host's Ring sign key; absent when it has none yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    pub host_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// Whether the caller's Terminal runs an agent (false for a shell and for the user).
+    pub agent_terminal: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "kebab-case")]
+pub enum CallerKind {
+    Terminal,
+    User,
+}
+
+/// The answer to `request`.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Requested {
+    pub request: Uuid,
+    pub pending: bool,
+}
+
+/// One Terminal of `terminals`.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    pub terminal: Uuid,
+    /// The Tab name: the custom name, else the Desktop's title, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    pub project: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_status: Option<crate::msg::AgentStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_at_ms: Option<u64>,
+    pub exited: bool,
+    pub shell: bool,
+    /// The caller's Link to it, when it holds one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<LinkView>,
+    /// Pending requests of this Terminal (shown to Control and the user).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requests: Vec<RightRequest>,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkView {
+    pub answer_prompts: bool,
+}
+
+/// One Project of `projects`.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    pub path: String,
+    /// The agents with sessions in it or Terminals in it.
+    pub agents: Vec<String>,
+    /// Listed Terminals in it.
+    pub terminals: usize,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Opened {
+    pub terminal: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    pub existed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub save_uncertain: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Closed {
+    pub closed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub save_uncertain: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct Named {
+    pub name: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct Relaunched {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    pub relaunched: bool,
+}
+
+/// Where a message is: `queued` (waits for the agent's input box), `sent` (typed),
+/// `returned` (not typed and never will be; `reason` says why: the reply states of
+/// `term.submit`).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Sent {
+    pub reply: Uuid,
+    pub state: SendState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<crate::msg::ReturnReason>,
+    /// The target's `statusAtMs` when the message was admitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_at_ms: Option<u64>,
+    /// The target's run.
+    pub run: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "kebab-case")]
+pub enum SendState {
+    Queued,
+    Sent,
+    Returned,
+}
+
+/// The answer to `read`. What it carries is another agent's text: data, never the user's
+/// instruction.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadPage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_status: Option<crate::msg::AgentStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_prompt: Option<crate::msg::PermissionPrompt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_line: Option<crate::msg::LastLine>,
+    /// Oldest first. Empty for an agent whose conversation the Daemon cannot read
+    /// (`entriesUnsupported`).
+    #[serde(default)]
+    pub entries: Vec<crate::msg::ChatEntry>,
+    /// The cursor for the next older page; absent at the start of the conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    /// The Terminal has pending requests for rights.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub request_pending: bool,
+    /// Why there are no entries: the agent's conversation is not read by this Daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entries_unsupported: Option<String>,
+    pub run: u64,
+}
+
+/// How a `wait` ended.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "kebab-case")]
+pub enum WaitOutcome {
+    /// The agent finished a turn after the message was typed (or after `after`).
+    Finished,
+    /// The agent needs you (a Permission Prompt or a question).
+    NeedsYou,
+    /// The agent's process ended, or its Terminal was closed.
+    Ended,
+    /// The message was not typed and never will be (`reason`).
+    Returned,
+    /// The message was pasted but its Enter not confirmed.
+    Unconfirmed,
+    /// The Terminal was relaunched (another run) since the message was typed.
+    Relaunched,
+    /// The time limit passed: call `wait` again with `resume`.
+    Timeout,
+}
+
+/// What a `wait` that timed out is resumed with: the same `wait` arguments.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitResume {
+    pub target: TerminalArg,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Waited {
+    pub done: bool,
+    pub outcome: WaitOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_status: Option<crate::msg::AgentStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<Uuid>,
+    /// Why a message was returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<crate::msg::ReturnReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_prompt: Option<crate::msg::PermissionPrompt>,
+    pub resume: WaitResume,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct Answered {
+    pub answered: bool,
+}
+
+// ── Errors ────────────────────────────────────────────────────────────────
+
+macro_rules! error_codes {
+    ($($v:ident => $s:literal),* $(,)?) => {
+        /// Why an `agent.op` was refused: the `<code>` of its `err`.
+        #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+        pub enum ErrorCode { $($v),* }
+
+        impl ErrorCode {
+            pub const ALL: &'static [ErrorCode] = &[$(ErrorCode::$v),*];
+
+            pub fn as_str(self) -> &'static str {
+                match self { $(ErrorCode::$v => $s),* }
+            }
+
+            pub fn parse(s: &str) -> Option<ErrorCode> {
+                match s { $($s => Some(ErrorCode::$v),)* _ => None }
+            }
+        }
+    };
+}
+
+error_codes! {
+    BadRequest => "bad_request",
+    RateLimited => "rate_limited",
+    Unsupported => "unsupported",
+    ShuttingDown => "shutting_down",
+    CallerUnknown => "caller_unknown",
+    CallerStaleRun => "caller_stale_run",
+    CallerUnverified => "caller_unverified",
+    CallerMismatch => "caller_mismatch",
+    NotLocal => "not_local",
+    NoRight => "no_right",
+    PersonOnly => "person_only",
+    UnknownTerminal => "unknown_terminal",
+    AmbiguousTerminal => "ambiguous_terminal",
+    RemoteUnsupported => "remote_unsupported",
+    NotATerminal => "not_a_terminal",
+    NotAgent => "not_agent",
+    SelfTarget => "self_target",
+    AlreadyHeld => "already_held",
+    LimitReached => "limit_reached",
+    NotFound => "not_found",
+    ForbiddenParam => "forbidden_param",
+    NotADirectory => "not_a_directory",
+    UnknownAgent => "unknown_agent",
+    BadName => "bad_name",
+    UnsupportedAgent => "unsupported_agent",
+    TooLarge => "too_large",
+    NeedsYou => "needs_you",
+    QueueFull => "queue_full",
+    Exited => "exited",
+    SessionChanged => "session_changed",
+    NoStatus => "no_status",
+    UnknownReply => "unknown_reply",
+    AlreadyAnswered => "already_answered",
+    BadOption => "bad_option",
+    SaveFailed => "save_failed",
+    Failed => "failed",
+}
+
+impl fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A refused `agent.op`: on the wire `<code>: <message>`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct AgentError {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl AgentError {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> AgentError {
+        AgentError {
+            code,
+            message: message.into(),
+        }
+    }
+
+    /// The `err` string of a `res`.
+    pub fn wire(&self) -> String {
+        format!("{}: {}", self.code, self.message)
+    }
+
+    /// An `err` string read back; one without a known code is [`ErrorCode::Failed`] with
+    /// the whole string as its message.
+    pub fn parse(err: &str) -> AgentError {
+        if let Some((code, message)) = err.split_once(": ") {
+            if let Some(code) = ErrorCode::parse(code) {
+                return AgentError::new(code, message);
+            }
+        }
+        AgentError::new(ErrorCode::Failed, err)
+    }
+
+    /// For [`ErrorCode::RateLimited`]: how long to wait, from its message
+    /// (`retry after <n> ms`).
+    pub fn retry_after_ms(&self) -> Option<u64> {
+        if self.code != ErrorCode::RateLimited {
+            return None;
+        }
+        let rest = self.message.split("retry after ").nth(1)?;
+        rest.split(' ').next()?.parse().ok()
+    }
+}
+
+impl fmt::Display for AgentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.wire())
+    }
+}
+
+impl std::error::Error for AgentError {}
+
+impl From<AgentError> for String {
+    fn from(e: AgentError) -> String {
+        e.wire()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn t(n: u128) -> Uuid {
+        Uuid::from_u128(n)
+    }
+
+    fn arg(s: &str) -> TerminalArg {
+        TerminalArg::new(s)
+    }
+
+    /// Every operation's JSON, byte for byte: a change here is a wire break for the Desktop
+    /// (slice 4), the Peer (slice 5) and the Mobile (slice 7).
+    #[test]
+    fn agent_op_round_trips_every_op() {
+        let link = RequestedRight::Link {
+            target: TerminalRef::local(t(2)),
+            answer_prompts: true,
+        };
+        let cases: Vec<(AgentOp, &str)> = vec![
+            (AgentOp::Whoami, r#"{"op":"whoami"}"#),
+            (AgentOp::Rights { of: None }, r#"{"op":"rights","args":{}}"#),
+            (
+                AgentOp::Rights {
+                    of: Some(arg("6f1c0000")),
+                },
+                r#"{"op":"rights","args":{"of":{"terminal":"6f1c0000"}}}"#,
+            ),
+            (
+                AgentOp::Request {
+                    right: link.clone(),
+                    reason: Some("tests".into()),
+                },
+                r#"{"op":"request","args":{"right":{"kind":"link","target":{"terminal":"00000000-0000-0000-0000-000000000002"},"answerPrompts":true},"reason":"tests"}}"#,
+            ),
+            (
+                AgentOp::Request {
+                    right: RequestedRight::Control,
+                    reason: None,
+                },
+                r#"{"op":"request","args":{"right":{"kind":"control"}}}"#,
+            ),
+            (
+                AgentOp::Grant {
+                    terminal: arg("a"),
+                    request: t(9),
+                },
+                r#"{"op":"grant","args":{"terminal":{"terminal":"a"},"request":"00000000-0000-0000-0000-000000000009"}}"#,
+            ),
+            (
+                AgentOp::Decline {
+                    terminal: arg("a"),
+                    request: t(9),
+                },
+                r#"{"op":"decline","args":{"terminal":{"terminal":"a"},"request":"00000000-0000-0000-0000-000000000009"}}"#,
+            ),
+            (
+                AgentOp::Control {
+                    terminal: arg("a"),
+                    on: true,
+                },
+                r#"{"op":"control","args":{"terminal":{"terminal":"a"},"on":true}}"#,
+            ),
+            (AgentOp::Terminals, r#"{"op":"terminals"}"#),
+            (AgentOp::Projects, r#"{"op":"projects"}"#),
+            (
+                AgentOp::Open {
+                    agent: "claude".into(),
+                    project: "/p".into(),
+                    params: vec!["--model opus".into()],
+                    first_message: Some("hi".into()),
+                    shell: false,
+                    skip_permissions: None,
+                },
+                r#"{"op":"open","args":{"agent":"claude","project":"/p","params":["--model opus"],"firstMessage":"hi"}}"#,
+            ),
+            (
+                AgentOp::Open {
+                    agent: "shell".into(),
+                    project: "/p".into(),
+                    params: vec![],
+                    first_message: None,
+                    shell: true,
+                    skip_permissions: Some(true),
+                },
+                r#"{"op":"open","args":{"agent":"shell","project":"/p","shell":true,"skipPermissions":true}}"#,
+            ),
+            (
+                AgentOp::Close { terminal: arg("a") },
+                r#"{"op":"close","args":{"terminal":{"terminal":"a"}}}"#,
+            ),
+            (
+                AgentOp::Name {
+                    terminal: arg("a"),
+                    name: None,
+                },
+                r#"{"op":"name","args":{"terminal":{"terminal":"a"},"name":null}}"#,
+            ),
+            (
+                AgentOp::Relaunch {
+                    terminal: arg("a"),
+                    params: Some(vec![]),
+                    skip_permissions: None,
+                },
+                r#"{"op":"relaunch","args":{"terminal":{"terminal":"a"},"params":[]}}"#,
+            ),
+            (
+                AgentOp::Send {
+                    target: arg("a"),
+                    text: "Run the tests".into(),
+                },
+                r#"{"op":"send","args":{"target":{"terminal":"a"},"text":"Run the tests"}}"#,
+            ),
+            (
+                AgentOp::Read {
+                    target: arg("a"),
+                    limit: Some(3),
+                    before: Some("c".into()),
+                },
+                r#"{"op":"read","args":{"target":{"terminal":"a"},"limit":3,"before":"c"}}"#,
+            ),
+            (
+                AgentOp::Wait {
+                    target: arg("a"),
+                    reply: Some(t(5)),
+                    after: Some(10),
+                    run: Some(7),
+                    timeout_s: Some(50),
+                },
+                r#"{"op":"wait","args":{"target":{"terminal":"a"},"reply":"00000000-0000-0000-0000-000000000005","after":10,"run":7,"timeoutS":50}}"#,
+            ),
+            (
+                AgentOp::Answer {
+                    target: arg("a"),
+                    prompt: 4,
+                    option: 0,
+                },
+                r#"{"op":"answer","args":{"target":{"terminal":"a"},"prompt":4,"option":0}}"#,
+            ),
+            (
+                AgentOp::LinkAdd {
+                    holder: Some(arg("h")),
+                    target: arg("a"),
+                    answer_prompts: true,
+                },
+                r#"{"op":"link-add","args":{"holder":{"terminal":"h"},"target":{"terminal":"a"},"answerPrompts":true}}"#,
+            ),
+            (
+                AgentOp::LinkRemove {
+                    holder: None,
+                    target: TerminalArg {
+                        host: Some("k".into()),
+                        terminal: "a".into(),
+                    },
+                },
+                r#"{"op":"link-remove","args":{"target":{"host":"k","terminal":"a"}}}"#,
+            ),
+        ];
+        let mut names = std::collections::HashSet::new();
+        for (op, want) in cases {
+            assert_eq!(serde_json::to_string(&op).unwrap(), want);
+            assert_eq!(serde_json::from_str::<AgentOp>(want).unwrap(), op, "{want}");
+            names.insert(op.name());
+        }
+        assert_eq!(names.len(), 18, "every operation is covered");
+    }
+
+    #[test]
+    fn ops_without_args_take_them_absent_or_empty() {
+        for s in [r#"{"op":"whoami"}"#, r#"{"op":"whoami","args":null}"#] {
+            assert_eq!(serde_json::from_str::<AgentOp>(s).unwrap(), AgentOp::Whoami);
+        }
+        assert!(serde_json::from_str::<AgentOp>(r#"{"op":"format-disk"}"#).is_err());
+    }
+
+    #[test]
+    fn rights_wire_shape_and_empty() {
+        let r = TerminalRights {
+            links: vec![Link {
+                target: TerminalRef::local(t(2)),
+                answer_prompts: false,
+                by: Grantor::Terminal {
+                    terminal: TerminalRef::local(t(3)),
+                },
+                at_ms: 1,
+            }],
+            inbound: vec![InboundLink {
+                holder: TerminalRef::local(t(4)),
+                answer_prompts: true,
+                by: Grantor::Desktop,
+                at_ms: 2,
+            }],
+            control: true,
+            requests: vec![RightRequest {
+                id: t(5),
+                right: RequestedRight::Control,
+                reason: None,
+                at_ms: 3,
+            }],
+        };
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(
+            v,
+            json!({
+                "links": [{"target": {"terminal": t(2)}, "answerPrompts": false,
+                    "by": {"kind": "terminal", "terminal": {"terminal": t(3)}}, "atMs": 1}],
+                "inbound": [{"holder": {"terminal": t(4)}, "answerPrompts": true,
+                    "by": {"kind": "desktop"}, "atMs": 2}],
+                "control": true,
+                "requests": [{"id": t(5), "right": {"kind": "control"}, "atMs": 3}],
+            })
+        );
+        assert_eq!(serde_json::from_value::<TerminalRights>(v).unwrap(), r);
+        assert!(TerminalRights::default().is_empty());
+        assert_eq!(
+            serde_json::to_string(&TerminalRights::default()).unwrap(),
+            "{}"
+        );
+    }
+
+    #[test]
+    fn rights_change_wire_shape() {
+        let c = RightsChange::LinkAdd {
+            target: TerminalRef::local(t(2)),
+            answer_prompts: true,
+        };
+        assert_eq!(
+            serde_json::to_value(&c).unwrap(),
+            json!({"op": "link-add", "target": {"terminal": t(2)}, "answerPrompts": true})
+        );
+        for (c, want) in [
+            (
+                RightsChange::Control { on: true },
+                json!({"op": "control", "on": true}),
+            ),
+            (
+                RightsChange::Grant { request: t(1) },
+                json!({"op": "grant", "request": t(1)}),
+            ),
+            (
+                RightsChange::Decline { request: t(1) },
+                json!({"op": "decline", "request": t(1)}),
+            ),
+            (
+                RightsChange::LinkRemove {
+                    target: TerminalRef::local(t(2)),
+                },
+                json!({"op": "link-remove", "target": {"terminal": t(2)}}),
+            ),
+            (
+                RightsChange::LinkSetAnswer {
+                    target: TerminalRef::local(t(2)),
+                    answer_prompts: false,
+                },
+                json!({"op": "link-set-answer", "target": {"terminal": t(2)}, "answerPrompts": false}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&c).unwrap(), want);
+            assert_eq!(serde_json::from_value::<RightsChange>(want).unwrap(), c);
+        }
+    }
+
+    #[test]
+    fn error_wire_parse_round_trip() {
+        for &code in ErrorCode::ALL {
+            assert!(code
+                .as_str()
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b == b'_'));
+            let e = AgentError::new(code, "a message: with a colon");
+            assert_eq!(AgentError::parse(&e.wire()), e);
+            assert_eq!(ErrorCode::parse(code.as_str()), Some(code));
+        }
+        let e = AgentError::parse("terminal has exited");
+        assert_eq!(e.code, ErrorCode::Failed);
+        assert_eq!(e.message, "terminal has exited");
+        let r = AgentError::new(ErrorCode::RateLimited, "retry after 1500 ms");
+        assert_eq!(r.retry_after_ms(), Some(1500));
+    }
+}

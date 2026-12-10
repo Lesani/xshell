@@ -3839,6 +3839,7 @@ impl Terminal {
             (status, at, c.completion_attention.clone())
         };
         TerminalInfo {
+            rights: None,
             completion_attention,
             terminal: self.id,
             spec: r.spec.clone(),
@@ -5055,6 +5056,7 @@ mod status_tests {
             PROMPT_OPTION_MAX_CHARS, PROMPT_TEXT_MAX_CHARS,
         };
         let bare = TerminalInfo {
+            rights: None,
             completion_attention: None,
             terminal: Uuid::new_v4(),
             spec: LaunchSpec::default(),
