@@ -1,10 +1,12 @@
 //! Operational access without exposing the elected owner's private Relay handle.
 use crate::handle::{InputTarget, UpdateTarget};
 use crate::ring::broker::BrokerHostProxy;
+use crate::RightsError;
 use crate::{HostConfig, HostError, HostHandle, HostSnapshot, HostStatus, TermSink, Waiter};
 use serde_json::{Map, Value};
 use std::sync::Arc;
 use uuid::Uuid;
+use xshell_protocol::agent_control::{RightsChange, TerminalRights};
 use xshell_protocol::msg::{OpenReply, OpenSpec, TerminalInfo};
 
 #[derive(Clone)]
@@ -139,6 +141,18 @@ impl HostAccess {
         w: Box<dyn FnOnce(Result<Option<u32>, HostError>) + Send>,
     ) {
         delegate!(self, term_relaunch, terminal, skip, startup_parameters, w)
+    }
+    /// `term.rights` on the direct link or through the broker owner. Both routes answer the
+    /// same [`RightsError`]: a Daemon refusal carries the Daemon's code (D8).
+    pub fn term_rights(
+        &self,
+        terminal: Uuid,
+        change: RightsChange,
+        w: Box<dyn FnOnce(Result<TerminalRights, RightsError>) + Send>,
+    ) {
+        let w: Box<dyn FnOnce(Result<TerminalRights, HostError>) + Send> =
+            Box::new(move |r| w(r.map_err(RightsError::from_host)));
+        delegate!(self, term_rights, terminal, change, w)
     }
     pub fn upgrade(&self, w: Waiter) {
         delegate!(self, upgrade, w)
