@@ -1818,6 +1818,7 @@ mod tests {
         let t = terminal::unresolved(
             d,
             PersistedTerminal {
+                rights: Default::default(),
                 terminal: Uuid::new_v4(),
                 spec,
                 meta,
@@ -1851,6 +1852,7 @@ mod tests {
         let t = terminal::unresolved(
             &d,
             PersistedTerminal {
+                rights: Default::default(),
                 terminal: Uuid::new_v4(),
                 spec: LaunchSpec {
                     agent: Some("pi".into()),

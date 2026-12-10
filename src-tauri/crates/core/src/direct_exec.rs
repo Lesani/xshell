@@ -367,6 +367,51 @@ fn is_app_exec_alias(_: &Path) -> bool {
     false
 }
 
+/// `bin` as the first executable file named so in the fully qualified `path_entries`, in
+/// order (Unix): never the working directory, never an empty or relative entry (ADR-0023,
+/// review F4: an agent another agent opens must not run a Project's planted `claude`).
+pub fn resolve_on_path(
+    bin: &str,
+    path_entries: &[String],
+    is_exec: &dyn Fn(&Path) -> bool,
+) -> Result<DirectExec, String> {
+    if bin.is_empty() || bin.contains('/') || bin.contains('\\') {
+        return Err(format!("{bin:?} is no agent name"));
+    }
+    path_entries
+        .iter()
+        .filter(|d| !d.is_empty() && Path::new(d.as_str()).is_absolute())
+        .map(|d| Path::new(d.as_str()).join(bin))
+        .find(|p| is_exec(p))
+        .map(|program| DirectExec {
+            program,
+            lead_args: Vec::new(),
+        })
+        .ok_or_else(|| {
+            format!("{bin} is not installed in a fully qualified PATH directory of this Host")
+        })
+}
+
+/// [`resolve_on_path`] against this process's `PATH` (a Terminal inherits it) and the real
+/// file system.
+pub fn resolve_on_path_env(bin: &str) -> Result<DirectExec, String> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let entries: Vec<String> = std::env::split_paths(&path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    resolve_on_path(bin, &entries, &|p| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        }
+        #[cfg(not(unix))]
+        {
+            runnable_file(p)
+        }
+    })
+}
+
 /// What `bin` runs as in a new Windows Terminal, without `cmd.exe` (see the module docs).
 pub fn resolve_direct_env(bin: &str) -> Result<DirectExec, String> {
     let mut env = CommandBuilder::new("cmd.exe");
@@ -423,6 +468,26 @@ pub fn fits_command_line<S: AsRef<OsStr>>(argv: &[S]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review F4: only fully qualified PATH entries count; a relative or empty one (the
+    /// working directory, where a Project may plant `claude`) never does.
+    #[test]
+    fn the_path_resolver_skips_relative_and_empty_entries() {
+        let entries: Vec<String> = ["", ".", "bin", "/usr/local/bin", "/usr/bin"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let seen = std::cell::RefCell::new(Vec::new());
+        let is_exec = |p: &Path| {
+            seen.borrow_mut().push(p.to_path_buf());
+            p == Path::new("/usr/bin/claude") || !p.is_absolute()
+        };
+        let d = resolve_on_path("claude", &entries, &is_exec).unwrap();
+        assert_eq!(d.program, Path::new("/usr/bin/claude"));
+        assert!(seen.borrow().iter().all(|p| p.is_absolute()), "{seen:?}");
+        assert!(resolve_on_path("claude", &["".into(), ".".into()], &|_| true).is_err());
+        assert!(resolve_on_path("../claude", &entries, &|_| true).is_err());
+    }
     use std::cell::RefCell;
     use std::fs;
 

@@ -23,6 +23,8 @@ use xshell_protocol::terminal_meta::{
 
 pub(crate) struct Daemon {
     pub cfg: Config,
+    /// The agent surface (ADR-0023): its limits, sent messages and waits.
+    pub agent_ops: super::rights_ops::AgentOps,
     pub ctx: Arc<HostCtx>,
     pub reg: Mutex<Registry>,
     /// Set once by the first `exit`.
@@ -272,6 +274,8 @@ impl Daemon {
     /// Send every connection the current `terminals` list for its role. Both lists come from
     /// one snapshot, each is encoded once, and only for a role that is connected.
     pub fn broadcast_terminals(&self, reg: &Registry) {
+        // A wait of the agent surface looks again.
+        self.agent_ops.waits.notify();
         let (desk, mob) = reg.conns.values().fold((false, false), |(d, m), p| {
             (d || p.role == Role::Desktop, m || p.role == Role::Mobile)
         });
@@ -313,7 +317,12 @@ impl Daemon {
         spec: &LaunchSpec,
         meta: &Map<String, Value>,
     ) -> Result<(), String> {
-        let n = terminal::entry_bytes(spec, meta);
+        // Its own rights count too (ADR-0023, review F11): they are listed with it.
+        let n = terminal::entry_bytes(spec, meta)
+            + reg
+                .terminals
+                .get(&id)
+                .map_or(0, |t| super::rights::rights_bytes(&t.rights()));
         if n > self.cfg.max_terminal_bytes {
             return Err(format!(
                 "terminal metadata too large ({n} bytes, max {})",
@@ -796,6 +805,7 @@ impl Daemon {
                 Ok(t) => {
                     // Prompt ids continue above the previous run's, whatever the clock says.
                     t.restore_prompt_floor(floor);
+                    t.set_rights(p.rights);
                     reg.terminals.insert(t.id, t);
                 }
                 Err(e) => {
@@ -812,6 +822,8 @@ impl Daemon {
             self.last_lines.request(t.id);
         }
         warn_restored_duplicates(&reg);
+        // A Link whose other end did not come back ends on both sides (saved below).
+        super::rights::sweep_restored(&reg);
         if had > 0 || self.cfg.paths.state.exists() {
             self.persist(&reg);
         }
@@ -991,7 +1003,10 @@ impl Daemon {
         let conns: Vec<Arc<Outbox>> = {
             let mut reg = self.reg.lock().unwrap();
             reg.closed = true;
-            reg.conns.values().map(|p| p.ob.clone()).collect()
+            let mut obs: Vec<Arc<Outbox>> = reg.conns.values().map(|p| p.ob.clone()).collect();
+            // The agent surface's connections too: their waits end, their readers stop.
+            obs.extend(self.agent_ops.close_all());
+            obs
         };
         for ob in &conns {
             ob.close();

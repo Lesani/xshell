@@ -735,9 +735,10 @@ fn hookless_daemon_launches_agents_as_before() {
     };
     fake.wait_pids(1);
     assert_eq!(fake.raw_launches()[0], vec!["--session-id", SID]);
-    assert!(!fs::read_to_string(cwd.join("env.log"))
-        .unwrap_or_default()
-        .contains("XSHELL_TERMINAL_ID"));
+    // No hooks, but the Terminal still names itself to the agent surface (ADR-0023).
+    let env = fs::read_to_string(cwd.join("env.log")).unwrap_or_default();
+    assert!(env.contains("XSHELL_TERMINAL_ID"), "{env}");
+    assert!(env.contains("XSHELL_TERMINAL_KEY"), "{env}");
     assert!(!h.paths().claude_hooks.exists());
 }
 

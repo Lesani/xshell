@@ -1,0 +1,1698 @@
+//! The agent surface (ADR-0023): `agent.op` from `xshelld ctl` and `xshelld mcp` on this
+//! Host's local socket. A connection whose hello lists `agent.surface` is served here and
+//! nowhere else: it is not registered as a client, is sent no `terminals` list and no
+//! broadcast, and may send `agent.op` only.
+//!
+//! Each operation binds its caller first (`super::rights_caller`), then checks the right it
+//! needs against the records (`super::rights`; a Link is checked in its target's record), and
+//! is logged in one audit line without the text, names or reasons it carries. [`authorize`]
+//! is the whole table of who may do what.
+
+use super::outbox::Outbox;
+use super::registry::{now_ms, Daemon, Registry, SaveError};
+use super::rights::{self, is_agent};
+use super::rights_caller::{self, Caller};
+use super::role::{self, Role};
+use super::terminal::{self, Terminal};
+use super::ConnId;
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::Read;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+use xshell_core::launch::LaunchSpec;
+use xshell_protocol::agent_control::{
+    AgentError, AgentOp, Answered, CallerClaim, CallerKind, Closed, ErrorCode, Grantor, LinkView,
+    Named, Opened, ProjectEntry, ReadPage, Relaunched, RequestedRight, RightRequest, RightsChange,
+    SendState, Sent, TerminalArg, TerminalEntry, TerminalRef, Whoami, OPENS_PER_MINUTE,
+    OPS_PER_MINUTE, REASON_MAX_CHARS, REQUESTS_MAX, REQUESTS_PER_HOUR, SENDER_NAME_MAX_CHARS,
+    SENDS_PER_MINUTE, SEND_HEADER_RESERVE, TARGET_HINT_MAX_CHARS,
+};
+use xshell_protocol::frame::{Frame, FrameDecoder, MAX_FRAME_LEN};
+use xshell_protocol::msg::{
+    decode_inbound, ClientMsg, DecodeError, Inbound, ReplyState, CHAT_PAGE_MAX, PROMPT_ANSWERED,
+    PROMPT_NO_OPTION, SUBMIT_MAX_BYTES, SUBMIT_NEEDS_YOU, SUBMIT_NOT_CHAT, SUBMIT_QUEUE_FULL,
+};
+
+fn err(code: ErrorCode, message: impl Into<String>) -> AgentError {
+    AgentError::new(code, message)
+}
+
+/// The agents an `open` starts, by the name a caller gives.
+const AGENTS: &[&str] = &["claude", "codex", "pi", "cursor", "opencode", "antigravity"];
+/// The size a Terminal opened from the agent surface starts with, until a Desktop attaches.
+const OPEN_SIZE: (u16, u16) = (120, 40);
+/// A `read` without `limit`.
+const READ_DEFAULT: usize = 50;
+/// How long a sent message's record is kept for `wait`.
+const SEND_KEEP: Duration = Duration::from_secs(3600);
+/// At most this many sent messages are remembered for `wait` (the oldest go first).
+const SENDS_KEPT_MAX: usize = 4096;
+/// At most this many (caller, kind) limit windows are tracked; past it the least recently
+/// used go (review F10).
+const LIMITS_TRACKED_MAX: usize = 4096;
+
+// ── Daemon state ─────────────────────────────────────────────────────────
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Kind {
+    Op,
+    Send,
+    Open,
+    Request,
+}
+
+impl Kind {
+    fn limit(self) -> (usize, Duration) {
+        match self {
+            Kind::Op => (OPS_PER_MINUTE as usize, Duration::from_secs(60)),
+            Kind::Send => (SENDS_PER_MINUTE as usize, Duration::from_secs(60)),
+            Kind::Open => (OPENS_PER_MINUTE as usize, Duration::from_secs(60)),
+            Kind::Request => (REQUESTS_PER_HOUR as usize, Duration::from_secs(3600)),
+        }
+    }
+}
+
+/// A message sent through the surface, for `wait`.
+#[derive(Clone, Debug)]
+pub(crate) struct SendRecord {
+    pub target: Uuid,
+    /// The target's run it was admitted on.
+    pub run: u64,
+    /// Once its Enter was written: the target's run and its `statusAtMs` right after.
+    pub typed: Option<(u64, u64)>,
+    pub at: Instant,
+}
+
+/// The agent surface's state in the Daemon.
+pub(crate) struct AgentOps {
+    limits: Mutex<HashMap<(Uuid, Kind), VecDeque<Instant>>>,
+    sends: Mutex<HashMap<Uuid, SendRecord>>,
+    /// Signs read cursors: a cursor is accepted only as this Daemon handed it out.
+    secret: [u8; 32],
+    pub waits: super::rights_wait::Waits,
+    /// Between rights changes and the guarded writes they authorize.
+    pub fence: super::rights_fence::Fence,
+    /// The open surface connections, closed at shutdown (review F10).
+    surfaces: Mutex<HashMap<ConnId, Arc<Outbox>>>,
+}
+
+impl Default for AgentOps {
+    fn default() -> Self {
+        let mut secret = [0u8; 32];
+        secret[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+        secret[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+        AgentOps {
+            limits: Mutex::new(HashMap::new()),
+            sends: Mutex::new(HashMap::new()),
+            secret,
+            waits: Default::default(),
+            fence: Default::default(),
+            surfaces: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl AgentOps {
+    /// Count one use of `kind` by Terminal `who`, or refuse it (`rate_limited`).
+    fn hit(&self, who: Uuid, kind: Kind) -> Result<(), AgentError> {
+        let (max, window) = kind.limit();
+        let now = Instant::now();
+        let mut l = self.limits.lock().unwrap();
+        l.retain(|_, q| {
+            q.back()
+                .is_some_and(|t| now.duration_since(*t) < Duration::from_secs(3600))
+        });
+        while l.len() >= LIMITS_TRACKED_MAX && !l.contains_key(&(who, kind)) {
+            let oldest = l
+                .iter()
+                .min_by_key(|(_, q)| q.back().copied())
+                .map(|(k, _)| *k);
+            match oldest {
+                Some(k) => l.remove(&k),
+                None => break,
+            };
+        }
+        let q = l.entry((who, kind)).or_default();
+        while q.front().is_some_and(|t| now.duration_since(*t) >= window) {
+            q.pop_front();
+        }
+        if q.len() >= max {
+            let wait = window.saturating_sub(now.duration_since(q[0]));
+            return Err(err(
+                ErrorCode::RateLimited,
+                format!("retry after {} ms", wait.as_millis().max(1)),
+            ));
+        }
+        q.push_back(now);
+        Ok(())
+    }
+
+    /// Take back the last use of `kind` by `who` counted by [`AgentOps::hit`]: the use was
+    /// refused after all (only admitted sends count, review F10).
+    fn refund(&self, who: Uuid, kind: Kind) {
+        if let Some(q) = self.limits.lock().unwrap().get_mut(&(who, kind)) {
+            q.pop_back();
+        }
+    }
+
+    /// Track an open surface connection until [`AgentOps::closed`].
+    pub fn opened(&self, conn: ConnId, ob: &Arc<Outbox>) {
+        self.surfaces.lock().unwrap().insert(conn, ob.clone());
+    }
+
+    pub fn closed(&self, conn: ConnId) {
+        self.surfaces.lock().unwrap().remove(&conn);
+    }
+
+    /// Close every surface connection (shutdown): their waits end, their readers see the end.
+    pub fn close_all(&self) -> Vec<Arc<Outbox>> {
+        let obs: Vec<Arc<Outbox>> = self.surfaces.lock().unwrap().values().cloned().collect();
+        for ob in &obs {
+            ob.close();
+        }
+        self.waits.notify();
+        obs
+    }
+
+    /// The secret read cursors are signed with.
+    pub fn secret(&self) -> &[u8] {
+        &self.secret
+    }
+
+    pub fn send_record(&self, reply: Uuid) -> Option<SendRecord> {
+        self.sends.lock().unwrap().get(&reply).cloned()
+    }
+
+    pub(crate) fn record_send(&self, reply: Uuid, rec: SendRecord) {
+        let mut s = self.sends.lock().unwrap();
+        s.retain(|_, r| r.at.elapsed() < SEND_KEEP);
+        while s.len() >= SENDS_KEPT_MAX {
+            let oldest = s.iter().min_by_key(|(_, r)| r.at).map(|(k, _)| *k);
+            match oldest {
+                Some(k) => s.remove(&k),
+                None => break,
+            };
+        }
+        s.insert(reply, rec);
+    }
+
+    fn forget_send(&self, reply: Uuid) {
+        self.sends.lock().unwrap().remove(&reply);
+    }
+
+    /// Message `reply`'s Enter was written to the target's run `run`; every status after it
+    /// is stamped above `at_ms` (called under the target's status lock).
+    pub fn typed(&self, reply: Uuid, run: u64, at_ms: u64) {
+        if let Some(r) = self.sends.lock().unwrap().get_mut(&reply) {
+            r.typed.get_or_insert((run, at_ms));
+        }
+        self.waits.notify();
+    }
+}
+
+// ── The connection ───────────────────────────────────────────────────────
+
+/// One connection of the agent surface.
+pub(crate) struct Surface {
+    pub d: Arc<Daemon>,
+    pub ob: Arc<Outbox>,
+    pub conn: ConnId,
+    /// Whether it is this Host's own: a direct local connection, or `xshelld ctl`/`mcp`.
+    /// The SSH bridge and the Relay are not.
+    pub local: bool,
+    /// The process at the other end, when known.
+    pub pid: Option<u32>,
+    /// An in-process connection of the program that runs this Daemon.
+    pub embedded: bool,
+}
+
+impl Surface {
+    /// Serve the connection until it ends, the peer is idle for `surface_idle`, or the
+    /// Daemon shuts down. Operations run in order on a worker thread while this one keeps
+    /// reading, so a disconnect ends a running `wait` at once (review F10).
+    pub fn serve(self, reader: &mut impl Read) {
+        let me = Arc::new(self);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let busy = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel::<(Option<u64>, Option<CallerClaim>, AgentOp)>();
+        let worker = {
+            let (me, cancel, busy) = (me.clone(), cancel.clone(), busy.clone());
+            std::thread::Builder::new()
+                .name(format!("surface-{}", me.conn))
+                .spawn(move || {
+                    for (id, claim, op) in rx {
+                        if !cancel.load(Ordering::SeqCst) {
+                            let r = me.op(claim.as_ref(), op, &cancel);
+                            super::conn::reply(&me.ob, id, r.map_err(|e| e.wire()));
+                        }
+                        busy.fetch_sub(1, Ordering::SeqCst);
+                    }
+                })
+        };
+        let Ok(worker) = worker else {
+            crate::log!(
+                "WARN",
+                "agent surface {}: no worker thread; closing",
+                me.conn
+            );
+            return;
+        };
+        let mut frames = FrameDecoder::with_max(MAX_FRAME_LEN);
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut idle = Instant::now();
+        'conn: loop {
+            if !me.ob.is_open() {
+                break;
+            }
+            let n = match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if busy.load(Ordering::SeqCst) > 0 {
+                        idle = Instant::now();
+                    } else if idle.elapsed() >= me.d.cfg.surface_idle {
+                        crate::log!("INFO", "agent surface {}: idle; closing", me.conn);
+                        break;
+                    }
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            idle = Instant::now();
+            frames.feed(&buf[..n]);
+            loop {
+                let j = match frames.next_frame() {
+                    Ok(Some(Frame::Json(j))) => j,
+                    Ok(Some(Frame::Unknown { .. })) => continue,
+                    Ok(None) => break,
+                    Ok(Some(Frame::Output { .. })) | Err(_) => break 'conn,
+                };
+                match decode_inbound(&j) {
+                    Ok(Inbound {
+                        id,
+                        msg: ClientMsg::AgentOp { caller, op },
+                    }) => {
+                        busy.fetch_add(1, Ordering::SeqCst);
+                        if tx.send((id, caller, op)).is_err() {
+                            break 'conn;
+                        }
+                    }
+                    Ok(Inbound { id, .. }) => super::conn::reply(
+                        &me.ob,
+                        id,
+                        Err(err(
+                            ErrorCode::Unsupported,
+                            "this connection carries agent.op only",
+                        )
+                        .wire()),
+                    ),
+                    Err(DecodeError::Malformed(e)) => {
+                        crate::log!(
+                            "INFO",
+                            "agent surface {}: malformed message ({e}); closing",
+                            me.conn
+                        );
+                        break 'conn;
+                    }
+                    Err(
+                        e @ (DecodeError::UnknownType { id, .. } | DecodeError::Invalid { id, .. }),
+                    ) => super::conn::reply(
+                        &me.ob,
+                        id,
+                        Err(err(ErrorCode::BadRequest, e.to_string()).wire()),
+                    ),
+                }
+            }
+        }
+        // Whatever runs ends now: a wait sees `cancel` at its next wake-up.
+        cancel.store(true, Ordering::SeqCst);
+        me.d.agent_ops.waits.notify();
+        drop(tx);
+        let _ = worker.join();
+    }
+
+    /// One operation: bound, authorized, done and logged.
+    fn op(
+        &self,
+        claim: Option<&CallerClaim>,
+        op: AgentOp,
+        cancel: &AtomicBool,
+    ) -> Result<Value, AgentError> {
+        let t0 = Instant::now();
+        let name = op.name();
+        let mut who = "-".to_string();
+        let mut target = "-".to_string();
+        let r = self.run(claim, op, &mut who, &mut target, cancel);
+        let outcome = match &r {
+            Ok(_) => "ok",
+            Err(e) => e.code.as_str(),
+        };
+        crate::log!(
+            "INFO",
+            "agent-op caller={who} op={name} target={target} outcome={outcome} ms={}",
+            t0.elapsed().as_millis()
+        );
+        r
+    }
+
+    fn run(
+        &self,
+        claim: Option<&CallerClaim>,
+        op: AgentOp,
+        who: &mut String,
+        target: &mut String,
+        cancel: &AtomicBool,
+    ) -> Result<Value, AgentError> {
+        if !self.local {
+            return Err(err(
+                ErrorCode::NotLocal,
+                "the agent surface is served on this Host's own socket only",
+            ));
+        }
+        let caller = {
+            let reg = self.d.reg.lock().unwrap();
+            if reg.closed {
+                return Err(err(ErrorCode::ShuttingDown, "xshelld is exiting"));
+            }
+            rights_caller::bind(&reg, claim, self.pid, self.embedded)?
+        };
+        *who = caller.audit();
+        if let Some(t) = caller.terminal() {
+            self.d.agent_ops.hit(t.id, Kind::Op)?;
+        }
+        Ops {
+            d: &self.d,
+            caller: &caller,
+            target,
+            cancel,
+        }
+        .dispatch(op)
+    }
+}
+
+fn to_value<T: serde::Serialize>(v: T) -> Result<Value, AgentError> {
+    serde_json::to_value(v).map_err(|e| err(ErrorCode::Failed, e.to_string()))
+}
+
+/// The Tab name of a Terminal: its custom name, else the Desktop's title.
+pub(crate) fn tab_name(meta: &Map<String, Value>) -> Option<String> {
+    xshell_protocol::terminal_meta::custom_title(meta)
+        .or_else(|| meta.get("title").and_then(Value::as_str))
+        .map(str::to_string)
+        .filter(|s| !s.trim().is_empty())
+}
+
+/// What the right to use a Terminal rests on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Basis {
+    User,
+    Control,
+    Link { answer_prompts: bool },
+}
+
+// ── Authorization: the whole table ───────────────────────────────────────
+
+/// The right an operation needs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Need {
+    /// Every caller.
+    Any,
+    /// The user (a person's own decision: grant, decline, Control).
+    User,
+    /// Control or the user.
+    Powerful,
+    /// A Link to the target, Control or the user.
+    Use,
+    /// A Link with Answer prompts, or the user (Control is not enough).
+    Answer,
+}
+
+fn need(op: &AgentOp) -> Need {
+    match op {
+        AgentOp::Whoami | AgentOp::Rights { .. } | AgentOp::Request { .. } => Need::Any,
+        AgentOp::Terminals | AgentOp::LinkRemove { .. } => Need::Any,
+        AgentOp::Grant { .. } | AgentOp::Decline { .. } | AgentOp::Control { .. } => Need::User,
+        AgentOp::Projects
+        | AgentOp::Open { .. }
+        | AgentOp::Close { .. }
+        | AgentOp::Name { .. }
+        | AgentOp::Relaunch { .. }
+        | AgentOp::LinkAdd { .. } => Need::Powerful,
+        AgentOp::Send { .. } | AgentOp::Read { .. } | AgentOp::Wait { .. } => Need::Use,
+        AgentOp::Answer { .. } => Need::Answer,
+    }
+}
+
+/// Whether `caller` holds Control.
+fn control(caller: &Caller) -> bool {
+    caller.terminal().is_some_and(|t| t.rights().control)
+}
+
+/// The caller's basis for using `target`, if any, as `target`'s record has it.
+fn basis(caller: &Caller, target: &Terminal) -> Option<Basis> {
+    match caller {
+        Caller::User { .. } => Some(Basis::User),
+        Caller::Terminal { t, .. } => {
+            let link = target
+                .rights()
+                .inbound_from(&TerminalRef::local(t.id))
+                .map(|l| Basis::Link {
+                    answer_prompts: l.answer_prompts,
+                });
+            match link {
+                Some(Basis::Link {
+                    answer_prompts: true,
+                }) => link,
+                _ if t.rights().control => Some(Basis::Control),
+                _ => link,
+            }
+        }
+    }
+}
+
+/// Check `need` for `caller` (and `target`, for the uses of a Terminal).
+fn authorize(caller: &Caller, need: Need, target: Option<&Terminal>) -> Result<(), AgentError> {
+    let ok = match need {
+        Need::Any => true,
+        Need::User => {
+            if !caller.is_user() {
+                return Err(err(
+                    ErrorCode::PersonOnly,
+                    "only a person gives this right (the Desktop, or xshelld ctl outside xshell)",
+                ));
+            }
+            true
+        }
+        Need::Powerful => caller.is_user() || control(caller),
+        Need::Use => target.is_some_and(|t| basis(caller, t).is_some()),
+        Need::Answer => target.is_some_and(|t| {
+            matches!(
+                basis(caller, t),
+                Some(
+                    Basis::User
+                        | Basis::Link {
+                            answer_prompts: true
+                        }
+                )
+            )
+        }),
+    };
+    if ok {
+        return Ok(());
+    }
+    let msg = match (need, target) {
+        (Need::Answer, Some(t)) => format!(
+            "answering {}'s prompts needs a Link with Answer prompts; request one",
+            t.id
+        ),
+        (_, Some(t)) => format!("no Link to {}; request one with request", t.id),
+        _ => "this needs Control; request it with request".into(),
+    };
+    Err(err(ErrorCode::NoRight, msg))
+}
+
+// ── Operations ───────────────────────────────────────────────────────────
+
+struct Ops<'a> {
+    d: &'a Arc<Daemon>,
+    caller: &'a Caller,
+    target: &'a mut String,
+    /// Set when the connection ended or the Daemon shuts down.
+    cancel: &'a AtomicBool,
+}
+
+fn local_arg(a: &TerminalArg) -> Result<(), AgentError> {
+    if a.host.is_some() {
+        return Err(err(
+            ErrorCode::RemoteUnsupported,
+            "a Terminal on another Host cannot be reached yet",
+        ));
+    }
+    Ok(())
+}
+
+impl Ops<'_> {
+    fn dispatch(mut self, op: AgentOp) -> Result<Value, AgentError> {
+        let need = need(&op);
+        if matches!(need, Need::User | Need::Powerful) {
+            authorize(self.caller, need, None)?;
+        }
+        match op {
+            AgentOp::Whoami => to_value(self.whoami()),
+            AgentOp::Rights { of } => self.rights(of),
+            AgentOp::Request { right, reason } => self.request(right, reason),
+            AgentOp::Grant {
+                terminal,
+                request,
+                target,
+            } => {
+                let target = match target {
+                    Some(a) => Some(TerminalRef::local(self.resolve(&a)?.id)),
+                    None => None,
+                };
+                self.person_change(&terminal, RightsChange::Grant { request, target })
+            }
+            AgentOp::Decline { terminal, request } => {
+                self.person_change(&terminal, RightsChange::Decline { request })
+            }
+            AgentOp::Control { terminal, on } => {
+                self.person_change(&terminal, RightsChange::Control { on })
+            }
+            AgentOp::Terminals => self.terminals(),
+            AgentOp::Projects => self.projects(),
+            AgentOp::Open {
+                agent,
+                project,
+                params,
+                first_message,
+                shell,
+                skip_permissions,
+            } => self.open(
+                agent,
+                project,
+                params,
+                first_message,
+                shell,
+                skip_permissions,
+            ),
+            AgentOp::Close { terminal } => self.close(&terminal),
+            AgentOp::Name { terminal, name } => self.name(&terminal, name),
+            AgentOp::Relaunch {
+                terminal,
+                params,
+                skip_permissions,
+            } => self.relaunch(&terminal, params, skip_permissions),
+            AgentOp::Send { target, text } => self.send(&target, text),
+            AgentOp::Read {
+                target,
+                limit,
+                before,
+            } => self.read(&target, limit, before),
+            AgentOp::Wait {
+                target,
+                reply,
+                after,
+                run,
+                timeout_s,
+            } => {
+                let t = self.resolve(&target)?;
+                authorize(self.caller, Need::Use, Some(&t))?;
+                super::rights_wait::wait(
+                    self.d,
+                    self.caller,
+                    &t,
+                    target,
+                    reply,
+                    after,
+                    run,
+                    timeout_s,
+                    self.cancel,
+                )
+                .and_then(to_value)
+            }
+            AgentOp::Answer {
+                target,
+                prompt,
+                option,
+            } => self.answer(&target, prompt, option),
+            AgentOp::LinkAdd {
+                holder,
+                target,
+                answer_prompts,
+            } => self.link_add(holder, &target, answer_prompts),
+            AgentOp::LinkRemove { holder, target } => self.link_remove(holder, &target),
+        }
+    }
+
+    /// A listed Terminal of this Host as the caller names it, among the Terminals the caller
+    /// sees (review F9): the user and Control see every one, another Terminal itself and its
+    /// Links' targets. A hidden Terminal is unknown, whatever is asked of it.
+    fn resolve(&mut self, a: &TerminalArg) -> Result<Arc<Terminal>, AgentError> {
+        local_arg(a)?;
+        let t = {
+            let reg = self.d.reg.lock().unwrap();
+            let caller = current_caller(&reg, self.caller)?;
+            rights_caller::resolve(visible(&reg, &caller), &a.terminal)?
+        };
+        *self.target = t.id.to_string();
+        Ok(t)
+    }
+
+    fn me(&self) -> Option<&Arc<Terminal>> {
+        self.caller.terminal()
+    }
+
+    fn whoami(&self) -> Whoami {
+        let host = self.d.ring.sign_key_if_any();
+        let host_name = super::ring::host_name();
+        match self.caller {
+            Caller::User { .. } => Whoami {
+                kind: CallerKind::User,
+                host,
+                host_name,
+                terminal: None,
+                run: None,
+                name: None,
+                agent: None,
+                project: None,
+                agent_terminal: false,
+            },
+            Caller::Terminal { t, run } => {
+                let info = t.info();
+                Whoami {
+                    kind: CallerKind::Terminal,
+                    host,
+                    host_name,
+                    terminal: Some(t.id),
+                    run: Some(*run),
+                    name: tab_name(&info.meta),
+                    agent: info.spec.agent.clone(),
+                    project: Some(info.spec.cwd.clone()),
+                    agent_terminal: is_agent(&info.spec),
+                }
+            }
+        }
+    }
+
+    fn rights(&mut self, of: Option<TerminalArg>) -> Result<Value, AgentError> {
+        let t = match of {
+            None => self.me().cloned().ok_or_else(|| {
+                err(
+                    ErrorCode::BadRequest,
+                    "the user holds no rights; name a Terminal with of",
+                )
+            })?,
+            Some(a) => {
+                let t = self.resolve(&a)?;
+                if self.me().is_none_or(|m| m.id != t.id) {
+                    authorize(self.caller, Need::Powerful, None)?;
+                }
+                t
+            }
+        };
+        to_value(t.rights())
+    }
+
+    fn request(
+        &mut self,
+        right: RequestedRight,
+        reason: Option<String>,
+    ) -> Result<Value, AgentError> {
+        let Some(me) = self.me().cloned() else {
+            return Err(err(
+                ErrorCode::NotATerminal,
+                "the user needs no rights; only a Terminal requests them",
+            ));
+        };
+        if !is_agent(&me.spec()) {
+            return Err(err(
+                ErrorCode::NotAgent,
+                "a shell holds no rights; only an agent Terminal requests them",
+            ));
+        }
+        let reason = reason
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty());
+        if reason
+            .as_ref()
+            .is_some_and(|r| r.chars().count() > REASON_MAX_CHARS)
+        {
+            return Err(err(
+                ErrorCode::BadRequest,
+                format!("the reason is longer than {REASON_MAX_CHARS} characters"),
+            ));
+        }
+        let reg = self.d.reg.lock().unwrap();
+        let me = match current_caller(&reg, self.caller)? {
+            Caller::Terminal { t, .. } => t,
+            Caller::User { .. } => unreachable!("a Terminal caller stays one"),
+        };
+        let mine = me.rights();
+        let right = match right {
+            RequestedRight::Control => {
+                if mine.control {
+                    return Err(err(ErrorCode::AlreadyHeld, "this Terminal holds Control"));
+                }
+                RequestedRight::Control
+            }
+            RequestedRight::Link {
+                target,
+                target_hint,
+                answer_prompts,
+            } => {
+                // G2: the target as a full id or as words for the person; never resolved
+                // or looked up here, so the answer is the same whether it exists or not.
+                let target_hint = target_hint
+                    .map(|h| h.trim().to_string())
+                    .filter(|h| !h.is_empty());
+                if target_hint
+                    .as_ref()
+                    .is_some_and(|h| h.chars().count() > TARGET_HINT_MAX_CHARS)
+                {
+                    return Err(err(
+                        ErrorCode::BadRequest,
+                        format!(
+                            "the target hint is longer than {TARGET_HINT_MAX_CHARS} characters"
+                        ),
+                    ));
+                }
+                if target.is_none() && target_hint.is_none() {
+                    return Err(err(
+                        ErrorCode::BadRequest,
+                        "name the target: its id, or words that tell the person which it is",
+                    ));
+                }
+                if let Some(target) = &target {
+                    if !target.is_local() {
+                        return Err(err(
+                            ErrorCode::RemoteUnsupported,
+                            "a Terminal on another Host cannot be linked yet",
+                        ));
+                    }
+                    if target.terminal == me.id {
+                        return Err(err(
+                            ErrorCode::SelfTarget,
+                            "a Terminal cannot hold a Link to itself",
+                        ));
+                    }
+                    // What it holds already, from its own record only.
+                    if let Some(l) = mine.links.iter().find(|l| l.target == *target) {
+                        if l.answer_prompts || !answer_prompts {
+                            return Err(err(
+                                ErrorCode::AlreadyHeld,
+                                format!("this Terminal holds a Link to {}", target.terminal),
+                            ));
+                        }
+                    }
+                }
+                RequestedRight::Link {
+                    target: target.map(|t| TerminalRef::local(t.terminal)),
+                    target_hint,
+                    answer_prompts,
+                }
+            }
+        };
+        if let Some(same) = mine.requests.iter().find(|r| r.right == right) {
+            return to_value(xshell_protocol::agent_control::Requested {
+                request: same.id,
+                pending: true,
+            });
+        }
+        if mine.requests.len() >= REQUESTS_MAX {
+            return Err(err(
+                ErrorCode::LimitReached,
+                format!("at most {REQUESTS_MAX} requests wait at once"),
+            ));
+        }
+        self.d.agent_ops.hit(me.id, Kind::Request)?;
+        let id = Uuid::new_v4();
+        let mut next = mine;
+        next.requests.push(RightRequest {
+            id,
+            right,
+            reason,
+            at_ms: now_ms(),
+        });
+        rights::apply(self.d, &reg, vec![(me.clone(), next)])?;
+        crate::log!("INFO", "terminal {} asks for a right (request {id})", me.id);
+        to_value(xshell_protocol::agent_control::Requested {
+            request: id,
+            pending: true,
+        })
+    }
+
+    fn person_change(&mut self, a: &TerminalArg, c: RightsChange) -> Result<Value, AgentError> {
+        let t = self.resolve(a)?;
+        let reg = self.d.reg.lock().unwrap();
+        let t = current(&reg, &t)?;
+        to_value(rights::change(self.d, &reg, &Grantor::User, &t, c)?)
+    }
+
+    fn terminals(&mut self) -> Result<Value, AgentError> {
+        let reg = self.d.reg.lock().unwrap();
+        let powerful = self.caller.is_user() || control(self.caller);
+        let host = self.d.ring.sign_key_if_any();
+        let me = self.me().map(|t| t.id);
+        let mut out = Vec::new();
+        for t in reg.terminals.values() {
+            let link = me.and_then(|m| {
+                t.rights()
+                    .inbound_from(&TerminalRef::local(m))
+                    .map(|l| LinkView {
+                        answer_prompts: l.answer_prompts,
+                    })
+            });
+            if !(powerful || Some(t.id) == me || link.is_some()) {
+                continue;
+            }
+            let info = t.info();
+            out.push(TerminalEntry {
+                host: host.clone(),
+                terminal: t.id,
+                name: tab_name(&info.meta),
+                agent: is_agent(&info.spec)
+                    .then(|| info.spec.agent.clone().unwrap_or_else(|| "claude".into())),
+                project: info.spec.cwd.clone(),
+                agent_status: info.agent_status,
+                status_at_ms: info.status_at_ms,
+                exited: info.exit_code.is_some(),
+                shell: !is_agent(&info.spec),
+                link,
+                requests: if powerful {
+                    info.rights.map(|r| r.requests).unwrap_or_default()
+                } else {
+                    Vec::new()
+                },
+            });
+        }
+        to_value(out)
+    }
+
+    fn projects(&mut self) -> Result<Value, AgentError> {
+        let mut by: BTreeMap<String, (Vec<String>, usize)> = BTreeMap::new();
+        let mut add = |path: String, agent: Option<&str>, terminal: bool| {
+            if path.is_empty() {
+                return;
+            }
+            let e = by.entry(path).or_default();
+            if let Some(a) = agent {
+                if !e.0.iter().any(|x| x == a) {
+                    e.0.push(a.to_string());
+                }
+            }
+            if terminal {
+                e.1 += 1;
+            }
+        };
+        let ctx = &self.d.ctx;
+        for p in xshell_core::claude::list_claude_projects(ctx) {
+            add(p.path, Some("claude"), false);
+        }
+        for r in xshell_core::codex::rollouts(ctx) {
+            add(r.meta.cwd, Some("codex"), false);
+        }
+        for p in xshell_core::cursor::list_cursor_projects(ctx) {
+            add(p.path, Some("cursor"), false);
+        }
+        for p in xshell_core::opencode::list_opencode_projects(ctx) {
+            add(p.path, Some("opencode"), false);
+        }
+        for p in xshell_core::antigravity::list_antigravity_projects(ctx) {
+            add(p.path, Some("antigravity"), false);
+        }
+        {
+            let reg = self.d.reg.lock().unwrap();
+            for t in reg.terminals.values() {
+                let s = t.spec();
+                let agent =
+                    is_agent(&s).then(|| s.agent.clone().unwrap_or_else(|| "claude".into()));
+                add(s.cwd.clone(), agent.as_deref(), true);
+            }
+        }
+        let host = self.d.ring.sign_key_if_any();
+        to_value(
+            by.into_iter()
+                .map(|(path, (mut agents, terminals))| {
+                    agents.sort();
+                    ProjectEntry {
+                        host: host.clone(),
+                        path,
+                        agents,
+                        terminals,
+                    }
+                })
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// The first line of a message or first message from this caller.
+    fn header(&self) -> String {
+        let host = super::ring::host_name();
+        match self.caller {
+            Caller::User { .. } => format!("From the user (xshelld ctl, {host}):"),
+            Caller::Terminal { t, .. } => {
+                let info = t.info();
+                let name = tab_name(&info.meta)
+                    .and_then(|n| xshell_protocol::terminal_meta::normalize_custom_title(&n).ok())
+                    .unwrap_or_else(|| "unnamed".into());
+                let name: String = name
+                    .chars()
+                    .filter(|c| *c != '"' && !c.is_control())
+                    .take(SENDER_NAME_MAX_CHARS)
+                    .collect();
+                let agent = info.spec.agent.clone().unwrap_or_else(|| "agent".into());
+                let id8 = &t.id.simple().to_string()[..8];
+                format!("From xshell Terminal \"{name}\" ({agent}, {host}, {id8}):")
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open(
+        &mut self,
+        agent: String,
+        project: String,
+        params: Vec<String>,
+        first_message: Option<String>,
+        shell: bool,
+        skip_permissions: Option<bool>,
+    ) -> Result<Value, AgentError> {
+        let user = self.caller.is_user();
+        if shell && !user {
+            return Err(err(
+                ErrorCode::PersonOnly,
+                "only the user opens a shell; Control opens agents",
+            ));
+        }
+        if skip_permissions.is_some() && !user {
+            return Err(err(
+                ErrorCode::ForbiddenParam,
+                "skipPermissions is set by a person only",
+            ));
+        }
+        if let Some(me) = self.me() {
+            self.d.agent_ops.hit(me.id, Kind::Open)?;
+        }
+        let path = std::path::Path::new(&project);
+        if !path.is_absolute() || !path.is_dir() {
+            return Err(err(
+                ErrorCode::NotADirectory,
+                format!("{project} is not a directory (give an absolute path)"),
+            ));
+        }
+        let spec = if shell {
+            if !params.is_empty() || first_message.is_some() {
+                return Err(err(
+                    ErrorCode::BadRequest,
+                    "a shell takes no parameters and no first message",
+                ));
+            }
+            LaunchSpec {
+                cwd: project.clone(),
+                shell_mode: Some("raw".into()),
+                shell_command: Some(default_shell()),
+                ..Default::default()
+            }
+        } else {
+            if !AGENTS.contains(&agent.as_str()) {
+                return Err(err(
+                    ErrorCode::UnknownAgent,
+                    format!("unknown agent {agent:?} (one of {})", AGENTS.join(", ")),
+                ));
+            }
+            if !user {
+                check_allowed_params(&agent, &params)?;
+            }
+            LaunchSpec {
+                agent: Some(agent.clone()),
+                cwd: project.clone(),
+                skip_permissions: skip_permissions.filter(|s| *s),
+                startup_parameters: xshell_core::startup_params::normalize(
+                    (!params.is_empty()).then_some(params),
+                ),
+                // Opened by an agent: its executable from a fully qualified PATH entry,
+                // never a Project's planted one (review F4).
+                exec_from_path: (!user).then_some(true),
+                ..Default::default()
+            }
+        };
+        let first = first_message.map(|m| {
+            if user {
+                m
+            } else {
+                format!("{}\n{m}", self.header())
+            }
+        });
+        if let Some(m) = first.as_deref() {
+            xshell_core::first_message_args(&self.d.ctx, &spec, m)
+                .map_err(|e| err(ErrorCode::BadRequest, e))?;
+        }
+        let d = self.d;
+        let id = Uuid::new_v4();
+        *self.target = id.to_string();
+        let mut reg = d.reg.lock().unwrap();
+        if reg.frozen {
+            return Err(err(
+                ErrorCode::ShuttingDown,
+                "xshelld is upgrading or shutting down",
+            ));
+        }
+        recheck(&reg, self.caller, Need::Powerful, None)?;
+        d.check_budget(&reg, id, &spec, &Map::new())
+            .map_err(|e| err(ErrorCode::LimitReached, e))?;
+        let t = match terminal::spawn_with(
+            d,
+            id,
+            spec,
+            Map::new(),
+            OPEN_SIZE,
+            now_ms(),
+            first.as_deref(),
+            |_| {},
+        ) {
+            Ok(t) => t,
+            Err(e) => {
+                drop(reg);
+                if let Some(t) = e.started {
+                    t.end_and_wait(d.cfg.kill_grace, Instant::now() + d.cfg.kill_grace * 2);
+                }
+                return Err(err(ErrorCode::Failed, e.message));
+            }
+        };
+        let pid = t.info().pid;
+        reg.terminals.insert(id, t.clone());
+        let mut staged = d.stage_settings();
+        staged.remember(&t.spec());
+        let save_uncertain = match d.commit_staged(&reg, None, staged) {
+            Ok(()) => false,
+            Err(SaveError::Uncertain(e)) => {
+                crate::log!(
+                    "WARN",
+                    "terminal {id} opened, but its save is not confirmed durable: {e}"
+                );
+                true
+            }
+            Err(SaveError::NotSaved(e)) => {
+                reg.terminals.remove(&id);
+                drop(reg);
+                t.end_and_wait(d.cfg.kill_grace, Instant::now() + d.cfg.kill_grace * 2);
+                return Err(err(ErrorCode::SaveFailed, e));
+            }
+        };
+        d.touch_idle(&mut reg);
+        d.broadcast_terminals(&reg);
+        drop(reg);
+        d.last_lines.request(id);
+        to_value(Opened {
+            terminal: id,
+            host: d.ring.sign_key_if_any(),
+            pid,
+            existed: false,
+            save_uncertain,
+        })
+    }
+
+    fn close(&mut self, a: &TerminalArg) -> Result<Value, AgentError> {
+        let t = self.resolve(a)?;
+        let mut reg = self.d.reg.lock().unwrap();
+        let t = current(&reg, &t)?;
+        recheck(&reg, self.caller, Need::Powerful, Some(&t))?;
+        if reg.frozen {
+            return Err(err(
+                ErrorCode::ShuttingDown,
+                "xshelld is upgrading or shutting down",
+            ));
+        }
+        if t.is_unresolved() && t.close_intent() {
+            return to_value(Closed {
+                closed: true,
+                save_uncertain: false,
+            });
+        }
+        super::conn::close_listed(self.d, &mut reg, t)
+            .map_err(|e| err(ErrorCode::SaveFailed, e))?;
+        to_value(Closed {
+            closed: true,
+            save_uncertain: false,
+        })
+    }
+
+    fn name(&mut self, a: &TerminalArg, name: Option<String>) -> Result<Value, AgentError> {
+        let t = self.resolve(a)?;
+        let mut patch = Map::new();
+        patch.insert(
+            xshell_protocol::terminal_meta::CUSTOM_TITLE_KEY.into(),
+            name.map_or(Value::Null, Value::String),
+        );
+        let touched = xshell_protocol::terminal_meta::normalize_custom_title_patch(&mut patch)
+            .map_err(|e| err(ErrorCode::BadName, e.to_string()))?;
+        let reg = self.d.reg.lock().unwrap();
+        let t = current(&reg, &t)?;
+        recheck(&reg, self.caller, Need::Powerful, Some(&t))?;
+        let (spec, meta) = t.updated(None, Some(patch));
+        self.d
+            .apply_record_update(&reg, &t, spec, meta, touched)
+            .map_err(|e| match e {
+                SaveError::NotSaved(e) => err(ErrorCode::SaveFailed, e),
+                SaveError::Uncertain(e) => err(ErrorCode::SaveFailed, e),
+            })?;
+        let name = xshell_protocol::terminal_meta::custom_title(&t.info().meta).map(str::to_string);
+        to_value(Named { name })
+    }
+
+    fn relaunch(
+        &mut self,
+        a: &TerminalArg,
+        params: Option<Vec<String>>,
+        skip_permissions: Option<bool>,
+    ) -> Result<Value, AgentError> {
+        let t = self.resolve(a)?;
+        let user = self.caller.is_user();
+        let current_spec = t.spec();
+        let startup_parameters = match params {
+            None => None,
+            Some(p) if user => Some(p),
+            Some(p) => {
+                // A Terminal caller changes only the allowlisted parameters; everything the
+                // user set stays.
+                let agent = current_spec
+                    .agent
+                    .clone()
+                    .unwrap_or_else(|| "claude".into());
+                check_allowed_params(&agent, &p)?;
+                let mut kept: Vec<String> = current_spec
+                    .startup_parameters
+                    .clone()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|e| check_allowed_params(&agent, std::slice::from_ref(e)).is_err())
+                    .collect();
+                kept.extend(p);
+                Some(kept)
+            }
+        };
+        if skip_permissions.is_some() && !user {
+            return Err(err(
+                ErrorCode::ForbiddenParam,
+                "skipPermissions is set by a person only",
+            ));
+        }
+        let change = xshell_core::launch::RelaunchChange {
+            skip_permissions,
+            startup_parameters,
+        };
+        // At the replacement, under the lock: the caller still may.
+        let recheck: Option<super::relaunch::Recheck> = match self.caller {
+            Caller::User { .. } => None,
+            Caller::Terminal { .. } => {
+                let caller = self.caller.clone();
+                Some(Arc::new(move |reg: &Registry| {
+                    recheck(reg, &caller, Need::Powerful, None).map_err(|e| e.wire())
+                }))
+            }
+        };
+        let (tx, rx) = mpsc::channel();
+        super::relaunch::start(
+            self.d,
+            t.id,
+            change,
+            Role::Desktop,
+            recheck,
+            Box::new(move |r| {
+                let _ = tx.send(r);
+            }),
+        );
+        let r = rx
+            .recv()
+            .map_err(|_| err(ErrorCode::Failed, "the relaunch ended without an answer"))?;
+        match r {
+            Ok(v) => to_value(Relaunched {
+                pid: v["pid"].as_u64().map(|p| p as u32),
+                relaunched: v["relaunched"].as_bool().unwrap_or(false),
+            }),
+            Err(e) => Err(AgentError::parse(&e)).map_err(|mut e: AgentError| {
+                if e.code == ErrorCode::Failed && e.message.contains("startup parameter") {
+                    e.code = ErrorCode::ForbiddenParam;
+                }
+                e
+            }),
+        }
+    }
+
+    fn send(&mut self, a: &TerminalArg, text: String) -> Result<Value, AgentError> {
+        let t = self.resolve(a)?;
+        if self.me().is_some_and(|m| m.id == t.id) {
+            return Err(err(
+                ErrorCode::SelfTarget,
+                "a Terminal cannot send to itself",
+            ));
+        }
+        authorize(self.caller, Need::Use, Some(&t))?;
+        let spec = t.spec();
+        check_takes_messages(&t, &spec)?;
+        if text.trim().is_empty() {
+            return Err(err(ErrorCode::BadRequest, "the message is empty"));
+        }
+        let max = SUBMIT_MAX_BYTES - SEND_HEADER_RESERVE;
+        if text.len() > max {
+            return Err(err(
+                ErrorCode::TooLarge,
+                format!("the message is {} bytes, at most {max}", text.len()),
+            ));
+        }
+        if t.is_exited() {
+            return Err(err(
+                ErrorCode::Exited,
+                format!("{}'s process has ended", t.id),
+            ));
+        }
+        let me = self.me().map(|m| m.id);
+        if let Some(me) = me {
+            self.d.agent_ops.hit(me, Kind::Send)?;
+        }
+        let full = format!("{}\n{text}", self.header());
+        let reply = Uuid::new_v4();
+        let run = t.run;
+        let check = super::rights_fence::WriteCheck {
+            target: t.id,
+            target_run: run,
+            sender: match self.caller {
+                Caller::Terminal { t: c, run } => Some((c.id, *run)),
+                Caller::User { .. } => None,
+            },
+            answer: false,
+            reply: Some(reply),
+        };
+        self.d.agent_ops.record_send(
+            reply,
+            SendRecord {
+                target: t.id,
+                run,
+                typed: None,
+                at: Instant::now(),
+            },
+        );
+        let status_at_ms = t.info().status_at_ms;
+        let mobile = role::sees(Role::Mobile, &spec);
+        let agent = xshell_core::chat::chat_agent(&spec);
+        let make = || -> Result<super::replies::Payload, String> {
+            let text = xshell_protocol::msg::submit_reply(&full, 0).map_err(|e| e.to_string())?;
+            let typing = terminal::Typing::reply(&[], text.as_deref()).guarded(check);
+            Ok(super::replies::Payload {
+                typing,
+                handled: None,
+                hold: None,
+                expect: super::replies::Expect::of(text.as_deref(), 0, agent),
+            })
+        };
+        let (tx, rx) = mpsc::channel();
+        self.d
+            .replies
+            .submit(self.d, &t, reply, mobile, make, move |r| {
+                let _ = tx.send(r);
+            });
+        let r = rx
+            .recv()
+            .map_err(|_| err(ErrorCode::Failed, "the message was not admitted"));
+        let state = match r.and_then(|r| {
+            r.map_err(|e| {
+                let code = match e.as_str() {
+                    _ if e == SUBMIT_NEEDS_YOU => ErrorCode::NeedsYou,
+                    _ if e == SUBMIT_QUEUE_FULL => ErrorCode::QueueFull,
+                    _ if e == SUBMIT_NOT_CHAT => ErrorCode::UnsupportedAgent,
+                    "terminal has exited" => ErrorCode::Exited,
+                    _ => ErrorCode::Failed,
+                };
+                err(code, e)
+            })
+        }) {
+            Ok(s) => s,
+            Err(e) => {
+                // Not admitted: neither counted nor remembered (review F10).
+                if let Some(me) = me {
+                    self.d.agent_ops.refund(me, Kind::Send);
+                }
+                self.d.agent_ops.forget_send(reply);
+                return Err(e);
+            }
+        };
+        let (state, reason) = match state {
+            ReplyState::Sent => (SendState::Sent, None),
+            ReplyState::Unconfirmed => (SendState::Unconfirmed, None),
+            ReplyState::Returned { reason } => (SendState::Returned, Some(reason)),
+            _ => (SendState::Queued, None),
+        };
+        to_value(Sent {
+            reply,
+            state,
+            reason,
+            left_in_input: state == SendState::Unconfirmed,
+            status_at_ms,
+            run,
+        })
+    }
+
+    fn read(
+        &mut self,
+        a: &TerminalArg,
+        limit: Option<u32>,
+        before: Option<String>,
+    ) -> Result<Value, AgentError> {
+        let t = self.resolve(a)?;
+        authorize(self.caller, Need::Use, Some(&t))?;
+        let info = t.info();
+        if !is_agent(&info.spec) {
+            return Err(err(
+                ErrorCode::NotAgent,
+                format!("{} is a shell, not an agent Terminal", t.id),
+            ));
+        }
+        let mut page = ReadPage {
+            agent_status: info.agent_status,
+            status_at_ms: info.status_at_ms,
+            permission_prompt: info.permission_prompt.clone(),
+            last_line: info.last_line.clone(),
+            entries: Vec::new(),
+            before: None,
+            request_pending: info.rights.as_ref().is_some_and(|r| !r.requests.is_empty()),
+            entries_unsupported: None,
+            run: t.run,
+        };
+        if xshell_core::chat::chat_agent(&info.spec).is_none() {
+            page.entries_unsupported = Some(format!(
+                "the conversation of {} is not read by xshell",
+                info.spec.agent.as_deref().unwrap_or("this agent")
+            ));
+            if before.is_some() {
+                return Err(err(ErrorCode::SessionChanged, "no conversation to page"));
+            }
+            return to_value(page);
+        }
+        let limit = (limit.map_or(READ_DEFAULT, |l| l as usize)).clamp(1, CHAT_PAGE_MAX as usize);
+        super::rights_read::page(self.d, &t, &info.spec, limit, before, &mut page)?;
+        to_value(page)
+    }
+
+    fn answer(&mut self, a: &TerminalArg, prompt: u64, option: u32) -> Result<Value, AgentError> {
+        let t = self.resolve(a)?;
+        authorize(self.caller, Need::Answer, Some(&t))?;
+        // The key is checked again under the rights fence when it is written (review F3).
+        let check = super::rights_fence::WriteCheck {
+            target: t.id,
+            target_run: t.run,
+            sender: match self.caller {
+                Caller::Terminal { t: c, run } => Some((c.id, *run)),
+                Caller::User { .. } => None,
+            },
+            answer: true,
+            reply: None,
+        };
+        let gate = super::rights_fence::keys_gate(self.d, &t);
+        t.answer_checked(self.d, prompt, option, Some((check, gate)))
+            .map_err(|e| {
+                let code = match e.as_str() {
+                    PROMPT_ANSWERED => ErrorCode::AlreadyAnswered,
+                    PROMPT_NO_OPTION => ErrorCode::BadOption,
+                    "terminal has exited" => ErrorCode::Exited,
+                    _ => ErrorCode::Failed,
+                };
+                err(code, e)
+            })?;
+        to_value(Answered { answered: true })
+    }
+
+    fn holder(&mut self, holder: Option<TerminalArg>) -> Result<Arc<Terminal>, AgentError> {
+        match holder {
+            Some(h) => {
+                local_arg(&h)?;
+                let reg = self.d.reg.lock().unwrap();
+                let caller = current_caller(&reg, self.caller)?;
+                rights_caller::resolve(visible(&reg, &caller), &h.terminal)
+            }
+            None => self.me().cloned().ok_or_else(|| {
+                err(
+                    ErrorCode::BadRequest,
+                    "the user holds no Links: name the holder",
+                )
+            }),
+        }
+    }
+
+    fn link_add(
+        &mut self,
+        holder: Option<TerminalArg>,
+        target: &TerminalArg,
+        answer_prompts: bool,
+    ) -> Result<Value, AgentError> {
+        if answer_prompts && !self.caller.is_user() {
+            return Err(err(
+                ErrorCode::PersonOnly,
+                "Answer prompts is given by a person only",
+            ));
+        }
+        let h = self.holder(holder)?;
+        let t = self.resolve(target)?;
+        let by = match self.caller {
+            Caller::User { .. } => Grantor::User,
+            Caller::Terminal { t: me, .. } => Grantor::Terminal {
+                terminal: TerminalRef::local(me.id),
+            },
+        };
+        let reg = self.d.reg.lock().unwrap();
+        let (h, t) = (current(&reg, &h)?, current(&reg, &t)?);
+        recheck(&reg, self.caller, Need::Powerful, None)?;
+        if answer_prompts {
+            recheck(&reg, self.caller, Need::User, None)?;
+        }
+        to_value(rights::link_add(self.d, &reg, &by, &h, &t, answer_prompts)?)
+    }
+
+    fn link_remove(
+        &mut self,
+        holder: Option<TerminalArg>,
+        target: &TerminalArg,
+    ) -> Result<Value, AgentError> {
+        let h = self.holder(holder)?;
+        let own = self.me().is_some_and(|m| m.id == h.id);
+        if !own {
+            authorize(self.caller, Need::Powerful, None)?;
+        }
+        local_arg(target)?;
+        // Named among the holder's own Links only, also one whose target is gone.
+        let links = h.rights().links;
+        let ids: Vec<Uuid> = links
+            .iter()
+            .filter(|l| l.target.is_local())
+            .map(|l| l.target.terminal)
+            .collect();
+        let id = rights_caller::resolve_id(&ids, &target.terminal).map_err(|e| match e.code {
+            ErrorCode::UnknownTerminal => err(
+                ErrorCode::NotFound,
+                format!("{} holds no Link to {}", h.id, target.terminal.trim()),
+            ),
+            _ => e,
+        })?;
+        *self.target = id.to_string();
+        let reg = self.d.reg.lock().unwrap();
+        let h = current(&reg, &h)?;
+        if !own {
+            recheck(&reg, self.caller, Need::Powerful, None)?;
+        } else {
+            current_caller(&reg, self.caller)?;
+        }
+        to_value(rights::link_remove(
+            self.d,
+            &reg,
+            &h,
+            &TerminalRef::local(id),
+        )?)
+    }
+}
+
+/// The caller as the records have it now (registry locked): a Terminal caller is the listed
+/// Terminal in the run that called, not being closed (review F2, F3).
+pub(crate) fn current_caller(reg: &Registry, caller: &Caller) -> Result<Caller, AgentError> {
+    match caller {
+        Caller::User { pid } => Ok(Caller::User { pid: *pid }),
+        Caller::Terminal { t, run } => match reg.terminals.get(&t.id) {
+            Some(now) if now.run == *run && !now.close_intent() => Ok(Caller::Terminal {
+                t: now.clone(),
+                run: *run,
+            }),
+            _ => Err(err(
+                ErrorCode::CallerStaleRun,
+                format!("the calling terminal {} was relaunched or closed", t.id),
+            )),
+        },
+    }
+}
+
+/// `need` checked again for the caller and `target` as the records have them now (registry
+/// locked), right before the effect it authorizes (review F3).
+fn recheck(
+    reg: &Registry,
+    caller: &Caller,
+    need: Need,
+    target: Option<&Terminal>,
+) -> Result<(), AgentError> {
+    authorize(&current_caller(reg, caller)?, need, target)
+}
+
+/// The listed Terminal under `t`'s id now (a Relaunch may have replaced it).
+fn current(reg: &Registry, t: &Arc<Terminal>) -> Result<Arc<Terminal>, AgentError> {
+    reg.terminals.get(&t.id).cloned().ok_or_else(|| {
+        err(
+            ErrorCode::UnknownTerminal,
+            format!("terminal {} was closed", t.id),
+        )
+    })
+}
+
+/// The Terminals `caller` sees (registry locked): all for the user and Control; else itself
+/// and its Links' targets.
+fn visible<'a>(reg: &'a Registry, caller: &Caller) -> impl Iterator<Item = &'a Arc<Terminal>> {
+    let me = caller.terminal().map(|t| t.id);
+    let all = caller.is_user() || control(caller);
+    reg.terminals.values().filter(move |t| {
+        all || Some(t.id) == me
+            || me.is_some_and(|m| t.rights().inbound_from(&TerminalRef::local(m)).is_some())
+    })
+}
+
+/// Whether a Terminal takes messages from the surface: Claude Code and Codex, run directly.
+fn check_takes_messages(t: &Terminal, spec: &LaunchSpec) -> Result<(), AgentError> {
+    if !is_agent(spec) {
+        return Err(err(
+            ErrorCode::NotAgent,
+            format!("{} is a shell, not an agent Terminal", t.id),
+        ));
+    }
+    if xshell_core::chat::chat_agent(spec).is_none() {
+        let agent = spec.agent.as_deref().unwrap_or("claude");
+        let how = if spec.is_direct_agent() {
+            String::new()
+        } else {
+            " run through a shell or wrapper".to_string()
+        };
+        return Err(err(
+            ErrorCode::UnsupportedAgent,
+            format!(
+                "{agent}{how} does not take messages from xshell yet (Claude Code and Codex do)"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The shell a user's `open --shell` starts.
+fn default_shell() -> String {
+    #[cfg(windows)]
+    {
+        std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into())
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var("SHELL")
+            .ok()
+            .filter(|s| std::path::Path::new(s).is_absolute())
+            .unwrap_or_else(|| "/bin/sh".into())
+    }
+}
+
+/// The Startup Parameters a Terminal caller may set (B3): the model and the reasoning effort,
+/// as each agent spells them. Anything else, and any value that is not a plain word, is
+/// refused (`forbidden_param`).
+fn check_allowed_params(agent: &str, params: &[String]) -> Result<(), AgentError> {
+    let value_ok = |v: &str| {
+        !v.is_empty()
+            && v.len() <= 100
+            && v.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._:/-[]".contains(c))
+    };
+    let options: &[&str] = match agent {
+        "claude" => &["--model"],
+        "codex" => &["--model", "-m"],
+        "pi" => &["--model", "--thinking"],
+        "opencode" => &["--model", "-m"],
+        "cursor" => &["--model"],
+        _ => &[],
+    };
+    for raw in params {
+        let words = xshell_core::startup_params::split_words(raw.trim())
+            .map_err(|e| err(ErrorCode::ForbiddenParam, e))?;
+        let ok = match words.as_slice() {
+            [opt, v] if options.contains(&opt.as_str()) => value_ok(v),
+            [one] => one.split_once('=').is_some_and(|(opt, v)| {
+                opt.starts_with("--") && options.contains(&opt) && value_ok(v)
+            }),
+            [c, kv] if agent == "codex" && (c == "-c" || c == "--config") => kv
+                .split_once('=')
+                .is_some_and(|(k, v)| k == "model_reasoning_effort" && value_ok(v)),
+            _ => false,
+        };
+        if !ok {
+            return Err(err(
+                ErrorCode::ForbiddenParam,
+                format!(
+                    "a Terminal may set only the model and the reasoning effort of {agent}; not {:?}",
+                    raw.trim()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_callers_set_only_model_and_effort() {
+        let ok = |a: &str, p: &[&str]| {
+            check_allowed_params(a, &p.iter().map(|s| s.to_string()).collect::<Vec<_>>()).is_ok()
+        };
+        assert!(ok("claude", &["--model opus"]));
+        assert!(ok("claude", &["--model=claude-opus-4-1"]));
+        assert!(ok("codex", &["-m gpt-5", "-c model_reasoning_effort=high"]));
+        assert!(ok("pi", &["--thinking high"]));
+        assert!(!ok("claude", &["--dangerously-skip-permissions"]));
+        assert!(!ok("claude", &["--mcp-config x.json"]));
+        assert!(!ok("claude", &["--model $(rm -rf /)"]));
+        assert!(!ok("codex", &["-c sandbox_mode=danger-full-access"]));
+        assert!(!ok("antigravity", &["--model x"]));
+        assert!(!ok("claude", &["--model a --settings b"]));
+    }
+
+    #[test]
+    fn limits_refuse_with_a_retry_time() {
+        let ops = AgentOps::default();
+        let t = Uuid::new_v4();
+        for _ in 0..OPENS_PER_MINUTE {
+            ops.hit(t, Kind::Open).unwrap();
+        }
+        let e = ops.hit(t, Kind::Open).unwrap_err();
+        assert_eq!(e.code, ErrorCode::RateLimited);
+        assert!(e.retry_after_ms().is_some_and(|ms| ms > 0 && ms <= 60_000));
+        // Another Terminal and another kind are counted apart.
+        ops.hit(Uuid::new_v4(), Kind::Open).unwrap();
+        ops.hit(t, Kind::Send).unwrap();
+    }
+
+    /// Review F10: the tracking maps have hard caps, and a refunded send does not count.
+    #[test]
+    fn tracking_is_capped_and_refunds_count_nothing() {
+        let ops = AgentOps::default();
+        for _ in 0..LIMITS_TRACKED_MAX + 50 {
+            ops.hit(Uuid::new_v4(), Kind::Op).unwrap();
+        }
+        assert!(ops.limits.lock().unwrap().len() <= LIMITS_TRACKED_MAX);
+        for _ in 0..SENDS_KEPT_MAX + 50 {
+            ops.record_send(
+                Uuid::new_v4(),
+                SendRecord {
+                    target: Uuid::nil(),
+                    run: 1,
+                    typed: None,
+                    at: Instant::now(),
+                },
+            );
+        }
+        assert!(ops.sends.lock().unwrap().len() <= SENDS_KEPT_MAX);
+        let t = Uuid::new_v4();
+        for _ in 0..SENDS_PER_MINUTE * 2 {
+            ops.hit(t, Kind::Send).unwrap();
+            ops.refund(t, Kind::Send);
+        }
+        ops.hit(t, Kind::Send).unwrap();
+    }
+}

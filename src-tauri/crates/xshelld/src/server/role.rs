@@ -271,6 +271,10 @@ pub(crate) fn check(role: Role, ctx: &HostCtx, msg: &ClientMsg) -> Result<(), St
         | ClientMsg::TermSubmitStatus { .. }
         | ClientMsg::TermSubmitCancel { .. }
         | ClientMsg::TermInputHandled { .. } => Ok(()),
+        // The agent surface is this Host's own (ADR-0023); rights are given by a person at a
+        // computer Desktop (a Mobile's confirmed change is a later slice).
+        ClientMsg::AgentOp { .. } => Err(forbidden("agent.op")),
+        ClientMsg::TermRights { .. } => Err(forbidden("term.rights")),
     }
 }
 
@@ -1067,6 +1071,7 @@ pub(crate) mod tests {
                 }
             };
         Arc::new(Daemon {
+            agent_ops: Default::default(),
             cfg: Config::new(dir.into(), paths),
             ctx: Arc::new(HostCtx::with_home(dir, dir)),
             drops: crate::server::drops::Drops::new(std::time::Duration::from_secs(600)),
@@ -1142,6 +1147,7 @@ pub(crate) mod tests {
         let t = terminal::unresolved(
             d,
             PersistedTerminal {
+                rights: Default::default(),
                 terminal: id,
                 spec,
                 meta: Map::new(),

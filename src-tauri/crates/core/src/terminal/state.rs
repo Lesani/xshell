@@ -9,6 +9,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
+use xshell_protocol::agent_control::TerminalRights;
 
 pub const STATE_VERSION: u32 = 1;
 
@@ -59,6 +60,14 @@ pub struct PersistedTerminal {
     /// starts the Terminal again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub closing: bool,
+    /// The Terminal's rights (ADR-0023): its Links, the Links to it, Control and pending
+    /// requests. Kept across restore and Relaunch; a value that cannot be read is none.
+    #[serde(
+        default,
+        skip_serializing_if = "TerminalRights::is_empty",
+        deserialize_with = "xshell_protocol::agent_control::lenient_rights_or_empty"
+    )]
+    pub rights: TerminalRights,
 }
 
 /// The settings of one agent session (Startup Parameters, Lesani/xshell#141): what opening
@@ -292,6 +301,7 @@ mod tests {
         let mut meta = Map::new();
         meta.insert("title".into(), json!("T"));
         PersistedTerminal {
+            rights: Default::default(),
             terminal: Uuid::new_v4(),
             spec: LaunchSpec {
                 cwd: cwd.into(),

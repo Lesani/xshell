@@ -458,6 +458,26 @@ pub enum ClientMsg {
     /// or sent stays as it is; `unknown` when not known).
     #[serde(rename = "term.submit-cancel")]
     TermSubmitCancel { terminal: Uuid, reply: Uuid },
+    /// An operation of the agent surface (ADR-0023, capability `agent.control`): sent only on
+    /// a connection whose hello lists [`crate::cap::AGENT_SURFACE`], by `xshelld ctl` and
+    /// `xshelld mcp`, on this Host's local socket. `caller` is the Terminal the caller's
+    /// environment names; absent for the user. Answered with the operation's result or
+    /// `<code>: <message>` ([`crate::agent_control::AgentError`]).
+    #[serde(rename = "agent.op")]
+    AgentOp {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller: Option<crate::agent_control::CallerClaim>,
+        #[serde(flatten)]
+        op: crate::agent_control::AgentOp,
+    },
+    /// A person at this Desktop changes Terminal `terminal`'s rights (ADR-0023, capability
+    /// `agent.control`): answered with its [`crate::agent_control::TerminalRights`].
+    /// Desktop only.
+    #[serde(rename = "term.rights")]
+    TermRights {
+        terminal: Uuid,
+        change: crate::agent_control::RightsChange,
+    },
 }
 
 /// Where a Chat View reply is ([`ClientMsg::TermSubmit`]), tagged `state`.
@@ -1259,6 +1279,8 @@ const CLIENT_TYPES: &[&str] = &[
     "term.submit",
     "term.submit-status",
     "term.submit-cancel",
+    "agent.op",
+    "term.rights",
 ];
 
 /// The longest `firstMessage` a `term.open` may carry, in bytes of UTF-8.
@@ -1353,6 +1375,15 @@ pub struct TerminalInfo {
         deserialize_with = "lenient_permission_prompt"
     )]
     pub permission_prompt: Option<PermissionPrompt>,
+    /// The Terminal's rights (ADR-0023, capability `agent.control`): its Links, the Links
+    /// to it, Control and pending requests. Absent when it has none, and from older
+    /// Daemons; a value this side cannot read reads as absent.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::agent_control::lenient_rights"
+    )]
+    pub rights: Option<crate::agent_control::TerminalRights>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -1939,6 +1970,7 @@ mod tests {
     fn terminals_roundtrip_startup_parameters() {
         let list = ServerMsg::Terminals {
             list: vec![TerminalInfo {
+                rights: None,
                 completion_attention: None,
                 terminal: Uuid::new_v4(),
                 spec: LaunchSpec {
@@ -2317,6 +2349,7 @@ mod tests {
     fn terminals_roundtrip_skip_permissions() {
         let list = ServerMsg::Terminals {
             list: vec![TerminalInfo {
+                rights: None,
                 completion_attention: None,
                 terminal: Uuid::new_v4(),
                 spec: LaunchSpec {
@@ -2344,6 +2377,7 @@ mod tests {
         let id = Uuid::new_v4();
         let list = ServerMsg::Terminals {
             list: vec![TerminalInfo {
+                rights: None,
                 completion_attention: None,
                 terminal: id,
                 spec: LaunchSpec::default(),
@@ -2477,6 +2511,7 @@ mod tests {
 
     fn info_with(status: Option<AgentStatus>) -> TerminalInfo {
         TerminalInfo {
+            rights: None,
             completion_attention: None,
             terminal: Uuid::new_v4(),
             spec: LaunchSpec::default(),
@@ -4048,5 +4083,145 @@ mod reply_queue_tests {
         assert!(!ReplyState::Queued.is_final() && !ReplyState::Typing.is_final());
         assert_eq!(SUBMIT_QUEUE_MAX, 8);
         assert_eq!(SUBMIT_STATUS_MAX, 16);
+    }
+}
+
+#[cfg(test)]
+mod agent_control_tests {
+    use super::*;
+    use crate::agent_control::{
+        AgentOp, CallerClaim, RightsChange, TerminalArg, TerminalRef, TerminalRights,
+    };
+    use serde_json::json;
+
+    /// `agent.op` and `term.rights` are known client types, carried flat on the envelope:
+    /// `{"t":"agent.op","id":1,"caller":{…},"op":"send","args":{…}}`.
+    #[test]
+    fn agent_op_envelope_round_trips() {
+        let t = Uuid::from_u128(1);
+        let msg = ClientMsg::AgentOp {
+            caller: Some(CallerClaim {
+                terminal: t,
+                run: 7,
+                key: "k".into(),
+            }),
+            op: AgentOp::Send {
+                target: TerminalArg::new("a41d0000"),
+                text: "Run the tests".into(),
+            },
+        };
+        let frame = encode_msg(&msg, Some(1)).unwrap();
+        let json = &frame[5..];
+        assert_eq!(
+            serde_json::from_slice::<Value>(json).unwrap(),
+            json!({"id": 1, "t": "agent.op", "caller": {"terminal": t, "run": 7, "key": "k"},
+                "op": "send", "args": {"target": {"terminal": "a41d0000"}, "text": "Run the tests"}})
+        );
+        let back = decode_inbound(json).unwrap();
+        assert_eq!(back.id, Some(1));
+        assert_eq!(back.msg, msg);
+        // The user: no caller; an operation without arguments.
+        let user = decode_inbound(br#"{"t":"agent.op","id":2,"op":"whoami"}"#).unwrap();
+        assert_eq!(
+            user.msg,
+            ClientMsg::AgentOp {
+                caller: None,
+                op: AgentOp::Whoami
+            }
+        );
+        // An unknown operation is answerable, not a broken connection.
+        assert!(matches!(
+            decode_inbound(br#"{"t":"agent.op","id":3,"op":"format-disk"}"#),
+            Err(DecodeError::Invalid { id: Some(3), .. })
+        ));
+        let rights = ClientMsg::TermRights {
+            terminal: t,
+            change: RightsChange::Control { on: true },
+        };
+        let v = serde_json::to_value(&rights).unwrap();
+        assert_eq!(
+            v,
+            json!({"t": "term.rights", "terminal": t, "change": {"op": "control", "on": true}})
+        );
+        assert_eq!(
+            decode_inbound(&serde_json::to_vec(&v).unwrap())
+                .unwrap()
+                .msg,
+            rights
+        );
+        assert!(CLIENT_TYPES.contains(&"agent.op") && CLIENT_TYPES.contains(&"term.rights"));
+    }
+
+    fn info_json() -> Value {
+        json!({"terminal": Uuid::from_u128(1), "spec": {"cwd": "/p"}, "meta": {},
+            "createdAtMs": 1, "pid": null, "exitCode": null})
+    }
+
+    #[test]
+    fn terminal_info_without_rights_decodes() {
+        let i: TerminalInfo = serde_json::from_value(info_json()).unwrap();
+        assert_eq!(i.rights, None);
+        // And it is not written when there are none.
+        assert!(serde_json::to_value(&i).unwrap().get("rights").is_none());
+    }
+
+    /// The pinned Mobile decodes the list with the struct as it was before rights: the new
+    /// field is ignored, everything else reads the same.
+    #[test]
+    fn old_terminal_info_struct_ignores_rights() {
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(rename_all = "camelCase")]
+        struct Old {
+            terminal: Uuid,
+            spec: LaunchSpec,
+            meta: Map<String, Value>,
+            created_at_ms: u64,
+            pid: Option<u32>,
+            exit_code: Option<i32>,
+            #[serde(default)]
+            agent_status: Option<AgentStatus>,
+            #[serde(default)]
+            status_at_ms: Option<u64>,
+        }
+        let mut with = info_json();
+        with["agentStatus"] = json!("working");
+        with["statusAtMs"] = json!(5);
+        let without: Old = serde_json::from_value(with.clone()).unwrap();
+        with["rights"] = json!({"control": true, "requests": [{"id": Uuid::from_u128(9),
+            "right": {"kind": "control"}, "atMs": 3}]});
+        let old: Old = serde_json::from_value(with.clone()).unwrap();
+        assert_eq!(old, without);
+        let new: TerminalInfo = serde_json::from_value(with).unwrap();
+        assert!(new.rights.unwrap().control);
+    }
+
+    #[test]
+    fn lenient_rights_drops_garbage() {
+        for bad in [
+            json!("yes"),
+            json!({"links": 3}),
+            json!({"control": "maybe"}),
+            json!([1]),
+        ] {
+            let mut v = info_json();
+            v["rights"] = bad;
+            let list: ServerMsg =
+                serde_json::from_value(json!({"t": "terminals", "list": [v, info_json()]}))
+                    .unwrap();
+            let ServerMsg::Terminals { list } = list else {
+                panic!()
+            };
+            assert_eq!(list.len(), 2, "the list survives");
+            assert_eq!(list[0].rights, None);
+        }
+        let mut v = info_json();
+        v["rights"] = json!({"links": [{"target": {"terminal": Uuid::from_u128(2)},
+            "by": {"kind": "desktop"}}]});
+        let i: TerminalInfo = serde_json::from_value(v).unwrap();
+        assert_eq!(
+            i.rights.unwrap().links[0].target,
+            TerminalRef::local(Uuid::from_u128(2))
+        );
+        assert!(TerminalRights::default().is_empty());
     }
 }

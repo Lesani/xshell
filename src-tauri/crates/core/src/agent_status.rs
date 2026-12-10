@@ -37,6 +37,10 @@ pub const TERMINAL_ID_ENV: &str = "XSHELL_TERMINAL_ID";
 pub const EVENT_SOCKET_ENV: &str = "XSHELL_EVENT_SOCKET";
 /// The helper executable captured by the per-launch Pi extension.
 pub const EVENT_EXE_ENV: &str = "XSHELL_EVENT_EXE";
+/// A secret of the Terminal's run (ADR-0023): with [`TERMINAL_ID_ENV`] it names the caller of
+/// `xshelld ctl` and `xshelld mcp` where the Daemon cannot see the calling process. New for
+/// every run, kept only in the Daemon's memory.
+pub const TERMINAL_KEY_ENV: &str = "XSHELL_TERMINAL_KEY";
 
 /// The agents whose hooks report an Agent Status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

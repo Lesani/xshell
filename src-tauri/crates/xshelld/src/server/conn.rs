@@ -7,7 +7,7 @@ use super::calls::spawn_call;
 use super::outbox::{writer_loop, Outbox, PaceCfg};
 use super::prompt_cell::InputCarry;
 use super::registry::SaveError;
-use super::registry::{frame, now_ms, Daemon};
+use super::registry::{frame, now_ms, Daemon, Registry};
 use super::relaunch;
 use super::replies;
 use super::role::{self, Role};
@@ -263,6 +263,54 @@ pub(crate) fn handle_from(
         return;
     }
     let _ = sock.set_read_timeout(None);
+    // Through the SSH bridge, whatever its executable is called: the bridge says so in the
+    // hello it relays (review F6).
+    let through_bridge = theirs
+        .capabilities
+        .iter()
+        .any(|c| c == xshell_protocol::cap::LINK_BRIDGED);
+    let ingress = if through_bridge && ingress == Ingress::LocalOrSsh {
+        Ingress::Bridged
+    } else {
+        ingress
+    };
+    // The agent surface (ADR-0023): served on its own, never registered as a client.
+    if theirs
+        .capabilities
+        .iter()
+        .any(|c| c == xshell_protocol::cap::AGENT_SURFACE)
+    {
+        let given = pid;
+        let pid = match ingress {
+            Ingress::LocalOrSsh | Ingress::Bridged => super::peer::peer_pid(&sock),
+            Ingress::InProcess | Ingress::Relay => given,
+        };
+        let local = !through_bridge
+            && match ingress {
+                Ingress::LocalOrSsh | Ingress::InProcess => role == Role::Desktop,
+                // `xshelld ctl`/`mcp` arrive as an `xshelld` peer: only those (by their
+                // command line) are this Host's own.
+                Ingress::Bridged => pid.is_some_and(super::peer::is_surface_client),
+                Ingress::Relay => false,
+            };
+        d.agent_ops.opened(id, &ob);
+        if d.reg.lock().unwrap().closed {
+            ob.close();
+        }
+        let _ = sock.set_read_timeout(Some(d.cfg.surface_idle.min(Duration::from_secs(5))));
+        super::rights_ops::Surface {
+            d: d.clone(),
+            ob: ob.clone(),
+            conn: id,
+            local,
+            pid,
+            embedded: ingress == Ingress::InProcess && given.is_none(),
+        }
+        .serve(&mut reader);
+        d.agent_ops.closed(id);
+        ob.close();
+        return;
+    }
     // A Desktop that asks for `term.size` notices gets them, while this Daemon offers them.
     if role == Role::Desktop
         && offered(&d.cfg, xshell_protocol::cap::TERM_SIZE_DESKTOP)
@@ -847,40 +895,7 @@ impl Conn {
                     // stays a cleanup record (leader kept, its session held) until a start
                     // confirms it; another Close changes nothing.
                     Ok(t) if t.is_unresolved() && t.close_intent() => Ok(Value::Null),
-                    Ok(t) if t.is_exited() => {
-                        // Nothing left to signal; the pid may already be reused. A close that
-                        // cannot remove the record is refused (A15).
-                        reg.terminals.remove(&terminal);
-                        match d.commit_staged(&reg, None, d.stage_settings()) {
-                            Err(SaveError::NotSaved(e)) => {
-                                reg.terminals.insert(terminal, t);
-                                Err(e)
-                            }
-                            r => {
-                                d.touch_idle(&mut reg);
-                                d.broadcast_terminals(&reg);
-                                d.replies.closed(terminal);
-                                close_saved(terminal, r)
-                            }
-                        }
-                    }
-                    Ok(t) => {
-                        // The intent first, in the state file: a restart before the process
-                        // has ended ends it and does not start it again.
-                        t.set_close_intent(true);
-                        match d.commit_staged(&reg, None, d.stage_settings()) {
-                            Err(SaveError::NotSaved(e)) => {
-                                t.set_close_intent(false);
-                                Err(e)
-                            }
-                            r => {
-                                t.kill(d.cfg.kill_grace);
-                                // Its waiting replies are returned (`ended`) at once.
-                                d.replies.kick(terminal);
-                                close_saved(terminal, r)
-                            }
-                        }
-                    }
+                    Ok(t) => close_listed(&d, &mut reg, t),
                 };
                 drop(reg);
                 reply(&self.ob, id, r);
@@ -942,17 +957,20 @@ impl Conn {
                 terminal,
                 skip_permissions,
                 startup_parameters,
-            } => relaunch::start(
-                &d,
-                &self.ob,
-                id,
-                terminal,
-                xshell_core::RelaunchChange {
-                    skip_permissions,
-                    startup_parameters,
-                },
-                self.role,
-            ),
+            } => {
+                let ob = self.ob.clone();
+                relaunch::start(
+                    &d,
+                    terminal,
+                    xshell_core::RelaunchChange {
+                        skip_permissions,
+                        startup_parameters,
+                    },
+                    self.role,
+                    None,
+                    Box::new(move |r| reply(&ob, id, r)),
+                )
+            }
             // Not typing: no burst of output pacing, no size claim, nothing touched.
             ClientMsg::TermAnswer {
                 terminal,
@@ -1442,6 +1460,34 @@ impl Conn {
                     Box::new(move |r| reply(&ob, id, r)),
                 );
             }
+            // Only a connection that said it is the agent surface carries it.
+            ClientMsg::AgentOp { .. } => reply(
+                &self.ob,
+                id,
+                Err(xshell_protocol::agent_control::AgentError::new(
+                    xshell_protocol::agent_control::ErrorCode::Unsupported,
+                    "agent.op needs a connection of the agent surface (xshelld ctl, xshelld mcp)",
+                )
+                .wire()),
+            ),
+            ClientMsg::TermRights { terminal, change } => {
+                // `role::check` refused it from a Mobile.
+                let reg = d.reg.lock().unwrap();
+                let r = match role::listed(&reg, self.role, &terminal).cloned() {
+                    Err(e) => Err(e),
+                    Ok(t) => super::rights::change(
+                        &d,
+                        &reg,
+                        &xshell_protocol::agent_control::Grantor::Desktop,
+                        &t,
+                        change,
+                    )
+                    .map_err(String::from)
+                    .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string())),
+                };
+                drop(reg);
+                reply(&self.ob, id, r);
+            }
             ClientMsg::DaemonUpgrade => {
                 // Before the lock: whether the Ring is connected (a trial build must be
                 // again, C2).
@@ -1639,6 +1685,61 @@ fn selected_linux(
 
 /// The answer to a Close whose save was put in place: success, also when its durability
 /// could not be confirmed (logged): the Close has taken effect and is in the state file.
+/// Close listed Terminal `t` (registry locked, not frozen, not already closing): an exited
+/// one is removed, a live one marked closing and ended. Its rights end with it, on both
+/// ends of every Link, in the same save; a save that did not take changes nothing.
+pub(super) fn close_listed(
+    d: &Arc<Daemon>,
+    reg: &mut Registry,
+    t: Arc<Terminal>,
+) -> Result<Value, String> {
+    let terminal = t.id;
+    // The Links it ends: no write they allowed is left once this is answered.
+    let fence = d.agent_ops.fence.change();
+    if t.is_exited() {
+        // Nothing left to signal; the pid may already be reused. A close that cannot
+        // remove the record is refused (A15).
+        let undo = super::rights::on_closed(reg, terminal);
+        reg.terminals.remove(&terminal);
+        match d.commit_staged(reg, None, d.stage_settings()) {
+            Err(SaveError::NotSaved(e)) => {
+                reg.terminals.insert(terminal, t);
+                undo.rollback();
+                Err(e)
+            }
+            r => {
+                drop(fence);
+                d.touch_idle(reg);
+                d.broadcast_terminals(reg);
+                d.replies.closed(terminal);
+                close_saved(terminal, r)
+            }
+        }
+    } else {
+        // The intent first, in the state file: a restart before the process has ended ends
+        // it and does not start it again.
+        t.set_close_intent(true);
+        let undo = super::rights::on_closed(reg, terminal);
+        match d.commit_staged(reg, None, d.stage_settings()) {
+            Err(SaveError::NotSaved(e)) => {
+                t.set_close_intent(false);
+                undo.rollback();
+                Err(e)
+            }
+            r => {
+                drop(fence);
+                if !undo.is_empty() {
+                    d.broadcast_terminals(reg);
+                }
+                t.kill(d.cfg.kill_grace);
+                // Its waiting replies are returned (`ended`) at once.
+                d.replies.kick(terminal);
+                close_saved(terminal, r)
+            }
+        }
+    }
+}
+
 fn close_saved(terminal: Uuid, r: Result<(), SaveError>) -> Result<Value, String> {
     if let Err(e) = r {
         crate::log!(

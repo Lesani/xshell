@@ -88,6 +88,18 @@ _Avoid_: restart. A **Daemon** starting its **Terminals** again after its own re
 Text the user adds to an agent's command line, written as the parameter itself (`--model opus`), with no separate name. Startup Parameters and the skip-permissions flag belong to the agent session and are kept with it on its **Host**: every start of that session uses them, after a restart, an update or reopening it from the history. Changes are collected (tick offered ones, type new ones) and applied together by one Relaunch. A **Desktop** and a **Mobile** each keep, per agent, the list of every Startup Parameter it has seen on a session and offers them; an entry can be removed from the list only while no session holds it.
 _Avoid_: flag, option, argument (for the user-facing concept); launch prefix (a command the agent runs under, set by the **Host**)
 
+**Link**:
+A right of one agent **Terminal** over one other agent **Terminal**, on any **Host** of the **Ring**: send it a message, read its conversation and **Agent Status**, wait for it. One-way, named, kept in both **Daemons**' records. **Answer prompts** is an addition to one Link that also lets the holder answer the target's **Permission Prompts**.
+_Avoid_: channel, connection, pairing (reserved for devices), subscription
+
+**Control**:
+A right of one agent **Terminal** to act as the user does at a **Desktop**: see and manage every **Terminal** of the **Ring**, give and remove **Links**, administer the **Ring**. Given only by a person.
+_Avoid_: admin, root, supervisor, orchestrator
+
+**Peer**:
+The connection role one **Daemon** has at another when it carries a request for one of its own **Terminals**; it can do only what that **Terminal**'s **Links** or **Control**, as the receiving **Daemon** holds them, allow.
+_Avoid_: daemon link, bridge
+
 ### Relay and pairing
 
 **Relay**:
@@ -172,6 +184,10 @@ A **Desktop**'s personal arrangement of pinned **Projects** into folders, with t
 - A **Computer Device** appears as one device for membership management; removing it revokes both its computer **Desktop** and **Local Host** **Daemon** identities together
 - Revocation immediately disconnects the removed identities' existing **Relay** sessions and rejects reconnection; peers close their sessions on receiving the signed revocation, without stopping the removed computer's local **Terminals**
 - Activity from either identity keeps the whole **Computer Device** enrolled; it expires only when neither identity has been connected within the inactivity timeout. **Mobiles** and standalone headless **Hosts** track their own activity
+- An agent reaches xshell through its own **Host**'s **Daemon** (`xshelld ctl`, `xshelld mcp`); a **Terminal** has no rights until a person gives it a **Link** or **Control** (ADR-0023). A **Terminal** without a right may request it, which shows as needs you. A person gives rights at a computer **Desktop** or at a **Mobile** after a fresh biometric confirmation; a **Control** **Terminal** may give **Links** only
+- A message from one **Terminal** to another is typed as soon as the target shows its input box, mid-turn too, headed by the sender's name and **Host**; never into a **Permission Prompt** or menu. The answer is never delivered back: the sender waits and reads it from the target's session
+- A **Daemon** accepts that a **Terminal** on another **Host** holds **Control** only from a person, never from a **Peer**
+- **Ring** administration by an agent is carried out by a running computer **Desktop** on the agent's **Host** and needs **Control**; removing a device additionally asks a person once
 - **Device Code** input ignores capitalization and accepts spaces or hyphens between words
 - A device-join QR contains only the same **Device Code** words plus a marker identifying it as a join-ring device code; it carries no separate credential or **Relay** URL, and scanning uses the same adoption flow as typing the words
 - **Pairing** takes two steps and no confirmation on the joining machine: it shows its **Device Code**, and typing that code on any device already in the **Ring** adopts it. A machine is adoptable only while it shows its code

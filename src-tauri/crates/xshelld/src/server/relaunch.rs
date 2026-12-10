@@ -14,14 +14,12 @@
 //! The new settings are stored for the session (`session_settings`) with the save that lists
 //! the replacement; a Relaunch whose save failed says so in its reply.
 
-use super::conn::reply;
-use super::outbox::Outbox;
 use super::registry::SaveError;
 use super::registry::{Daemon, Registry};
 use super::role::{self, Role};
 use super::terminal::{self, SpawnError, Terminal};
 use super::TestPoint;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -33,28 +31,41 @@ use xshell_protocol::msg::SESSION_OPEN;
 /// up. SIGKILL is sent at the grace, so this only covers reaping and draining its output.
 const EXIT_SLACK: Duration = Duration::from_secs(3);
 
+/// Where a Relaunch's answer goes, once.
+pub(crate) type Done = Box<dyn FnOnce(Result<Value, String>) + Send>;
+
+/// Checked under the registry lock when the Relaunch is accepted and again right before the
+/// old process is signalled (ADR-0023, review F3: a Relaunch an agent asked for still needs
+/// its right when it takes effect). `Err` refuses it, with the process untouched.
+pub(crate) type Recheck = Arc<dyn Fn(&Registry) -> Result<(), String> + Send + Sync>;
+
 /// Validate and reserve the Terminal, then end and restart it on a worker thread. Answers
 /// `{pid, relaunched}`; `relaunched` is false when a running Terminal has the requested
 /// settings already.
 pub(crate) fn start(
     d: &Arc<Daemon>,
-    ob: &Arc<Outbox>,
-    id: Option<u64>,
     terminal: Uuid,
     change: RelaunchChange,
     role: Role,
+    recheck: Option<Recheck>,
+    done: Done,
 ) {
     let mut reg = d.reg.lock().unwrap();
+    if let Some(Err(e)) = recheck.as_ref().map(|c| c(&reg)) {
+        drop(reg);
+        done(Err(e));
+        return;
+    }
     let (t, ended) = match reserve(d, &reg, terminal, &change, role) {
         Ok(Reserved::Started(t, ended)) => (t, ended),
         Ok(Reserved::Unchanged(pid)) => {
             drop(reg);
-            reply(ob, id, Ok(json!({ "pid": pid, "relaunched": false })));
+            done(Ok(json!({ "pid": pid, "relaunched": false })));
             return;
         }
         Err(e) => {
             drop(reg);
-            reply(ob, id, Err(e));
+            done(Err(e));
             return;
         }
     };
@@ -65,36 +76,36 @@ pub(crate) fn start(
     if let Err(SaveError::NotSaved(e)) = d.commit_staged(&reg, None, d.stage_settings()) {
         let rollback = t.abort_relaunch(d, &mut reg);
         drop(reg);
-        reply(
-            ob,
-            id,
-            Err(with_rollback(
-                format!("cannot save the relaunch: {e}"),
-                rollback,
-            )),
-        );
+        done(Err(with_rollback(
+            format!("cannot save the relaunch: {e}"),
+            rollback,
+        )));
         return;
     }
-    let (d2, t2, ob2) = (d.clone(), t.clone(), ob.clone());
+    let d2 = d.clone();
+    let t2 = t.clone();
+    // The worker answers; if it cannot start, this thread does.
+    let slot = Arc::new(std::sync::Mutex::new(Some(done)));
+    let slot2 = slot.clone();
     let r = if d.test_point(terminal, TestPoint::StartWorker) {
         Err(std::io::Error::other("refused by a test hook"))
     } else {
         std::thread::Builder::new()
             .name(format!("relaunch-{}", &terminal.simple().to_string()[..8]))
-            .spawn(move || run(&d2, &t2, &change, ended, role, &ob2, id))
+            .spawn(move || {
+                let done = slot2.lock().unwrap().take().expect("answered once");
+                run(&d2, &t2, &change, ended, role, recheck.as_ref(), done)
+            })
             .map(drop)
     };
     if let Err(e) = r {
         let rollback = t.abort_relaunch(d, &mut reg);
         drop(reg);
-        reply(
-            ob,
-            id,
-            Err(with_rollback(
-                format!("cannot start the relaunch: {e}"),
-                rollback,
-            )),
-        );
+        let done = slot.lock().unwrap().take().expect("answered once");
+        done(Err(with_rollback(
+            format!("cannot start the relaunch: {e}"),
+            rollback,
+        )));
     }
 }
 
@@ -171,14 +182,28 @@ fn run(
     change: &RelaunchChange,
     ended: bool,
     role: Role,
-    ob: &Arc<Outbox>,
-    id: Option<u64>,
+    recheck: Option<&Recheck>,
+    done: Done,
 ) {
-    let deadline = Instant::now() + d.cfg.kill_grace + EXIT_SLACK;
-    // An ended process is not signalled: its pid may belong to another process by now.
-    if !ended {
+    // The right it was asked with, checked again under the lock it is signalled under: a
+    // refusal leaves the process running and the reservation undone.
+    if let Some(check) = recheck {
+        d.test_point(t.id, TestPoint::RelaunchRecheck);
+        let mut reg = d.reg.lock().unwrap();
+        if let Err(e) = check(&reg) {
+            let rollback = t.abort_relaunch(d, &mut reg);
+            drop(reg);
+            done(Err(with_rollback(e, rollback)));
+            return;
+        }
+        if !ended {
+            t.signal_groups(d.cfg.kill_grace);
+        }
+    } else if !ended {
+        // An ended process is not signalled: its pid may belong to another process by now.
         t.signal_groups(d.cfg.kill_grace);
     }
+    let deadline = Instant::now() + d.cfg.kill_grace + EXIT_SLACK;
     d.test_point(t.id, TestPoint::Signalled);
     let exited = t.wait_exited(deadline);
     let timed_out = d.test_point(t.id, TestPoint::Waited { exited }) || !exited;
@@ -193,32 +218,27 @@ fn run(
         // Its exit may have landed since the wait gave up; it is published now, once.
         let rollback = t.abort_relaunch(d, &mut reg);
         drop(reg);
-        reply(
-            ob,
-            id,
-            Err(with_rollback(
-                "previous process did not exit".into(),
-                rollback,
-            )),
-        );
+        done(Err(with_rollback(
+            "previous process did not exit".into(),
+            rollback,
+        )));
         return;
     }
     if !d.is_current(&reg, t) {
         drop(reg);
-        reply(
-            ob,
-            id,
-            Err("terminal was closed during the relaunch".into()),
-        );
+        done(Err("terminal was closed during the relaunch".into()));
         return;
     }
     match replacement(d, &reg, t, change, role) {
         Ok(next) => {
+            // Guarded writes resolve the listed Terminal: none runs while it changes.
+            let fence = d.agent_ops.fence.change();
             let dropped = t.hand_over(&next);
             let pid = next.info().pid;
             let mut staged = d.stage_settings();
             staged.remember(&next.spec());
             reg.terminals.insert(next.id, next);
+            drop(fence);
             // Replies waiting through the Relaunch go to the replacement's run, also when its
             // save fails below: it runs and is listed either way.
             d.replies.kick(t.id);
@@ -239,7 +259,7 @@ fn run(
                     pid.unwrap_or(0)
                 )),
             };
-            reply(ob, id, r);
+            done(r);
         }
         Err(e) => {
             if let Some(failed) = e.started {
@@ -254,7 +274,7 @@ fn run(
             }
             let rollback = t.abort_relaunch(d, &mut reg);
             drop(reg);
-            reply(ob, id, Err(with_rollback(e.message, rollback)));
+            done(Err(with_rollback(e.message, rollback)));
         }
     }
 }

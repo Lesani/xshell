@@ -962,6 +962,7 @@ fn rjw15_state_upgrades() {
     make_jsonl(&h, &cwd, SID);
     let t = Uuid::new_v4();
     let record = PersistedTerminal {
+        rights: Default::default(),
         terminal: t,
         spec: LaunchSpec {
             skip_permissions: Some(true),
@@ -996,6 +997,7 @@ fn settings_seeded_only_once() {
     let cwd = h.project("app");
     make_jsonl(&h, &cwd, SID);
     let record = PersistedTerminal {
+        rights: Default::default(),
         terminal: Uuid::new_v4(),
         spec: LaunchSpec {
             skip_permissions: Some(true),
@@ -1496,6 +1498,7 @@ fn unresolved_closed_record_stays_until_confirmed_gone() {
     let cwd = h.project("app");
     let t = Uuid::new_v4();
     let record = PersistedTerminal {
+        rights: Default::default(),
         terminal: t,
         spec: claude_spec(&cwd, Some(SID)),
         meta: serde_json::Map::new(),

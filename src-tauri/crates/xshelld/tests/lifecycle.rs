@@ -116,6 +116,7 @@ fn failed_relaunch_dropped() {
     let good = Uuid::new_v4();
     let bad = Uuid::new_v4();
     let entry = |id: Uuid, cwd: &str| PersistedTerminal {
+        rights: Default::default(),
         terminal: id,
         spec: sh_spec(std::path::Path::new(cwd)),
         meta: Default::default(),
@@ -191,6 +192,7 @@ fn persisted(id: Uuid, cwd: &std::path::Path, title: &str) -> PersistedTerminal 
     let mut meta = serde_json::Map::new();
     meta.insert("title".into(), json!(title));
     PersistedTerminal {
+        rights: Default::default(),
         terminal: id,
         spec: sh_spec(cwd),
         meta,

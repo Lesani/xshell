@@ -1,0 +1,604 @@
+//! Rights per Terminal (ADR-0023): Links, Answer prompts, Control and pending requests, kept
+//! in each Terminal's record like its custom name. They survive restore and Relaunch, are
+//! listed in `terminals` (`TerminalInfo.rights`) and end when the Terminal is closed, at
+//! either end of a Link.
+//!
+//! A Link is kept twice on this Host: in the holder's record (`links`, to show it) and in the
+//! target's (`inbound`), which is the one that authorizes. Both change together, in one save:
+//! [`apply`] sets the candidate rights, saves one snapshot of every record, and puts the old
+//! ones back when the save did not take. Every change runs under the registry lock.
+//!
+//! Who may change what is decided by the callers: a person at a Desktop (`term.rights`,
+//! [`change`] with [`Grantor::Desktop`]), the user or a Control Terminal on the agent surface
+//! (`super::rights_ops`). This module keeps the records consistent.
+
+use super::registry::{now_ms, Daemon, Registry, SaveError};
+use super::terminal::Terminal;
+use std::collections::HashMap;
+use std::sync::Arc;
+use uuid::Uuid;
+use xshell_core::launch::LaunchSpec;
+use xshell_protocol::agent_control::{
+    AgentError, ErrorCode, Grantor, InboundLink, Link, RequestedRight, RightsChange, TerminalRef,
+    TerminalRights, LINKS_MAX,
+};
+
+/// Per-entry overhead of rights in the `terminals` list on top of their JSON.
+const RIGHTS_OVERHEAD: usize = 16;
+
+/// What `rights` add to a Terminal's entry in the `terminals` list (and its record).
+pub(crate) fn rights_bytes(rights: &TerminalRights) -> usize {
+    if rights.is_empty() {
+        return 0;
+    }
+    serde_json::to_vec(rights).map_or(usize::MAX / 4, |b| b.len()) + RIGHTS_OVERHEAD
+}
+
+/// Whether `spec` runs an agent (anything but a raw shell): only such a Terminal holds rights
+/// or is the target of a Link.
+pub(crate) fn is_agent(spec: &LaunchSpec) -> bool {
+    spec.shell_mode.as_deref() != Some("raw")
+}
+
+fn err(code: ErrorCode, message: impl Into<String>) -> AgentError {
+    AgentError::new(code, message)
+}
+
+/// The old rights of the Terminals an edit changed, to put back.
+#[must_use]
+pub(crate) struct Undo(Vec<(Arc<Terminal>, TerminalRights)>);
+
+impl Undo {
+    pub fn rollback(self) {
+        for (t, r) in self.0.into_iter().rev() {
+            t.set_rights(r);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// Set each Terminal's candidate rights (registry locked); the old ones are returned.
+pub(crate) fn stage(edits: Vec<(Arc<Terminal>, TerminalRights)>) -> Undo {
+    Undo(
+        edits
+            .into_iter()
+            .map(|(t, r)| {
+                let old = t.rights();
+                t.set_rights(r);
+                (t, old)
+            })
+            .collect(),
+    )
+}
+
+/// Refuse edits that would make an entry or the whole `terminals` list exceed its budget:
+/// every edited Terminal is counted with its candidate rights.
+fn check_budget(
+    d: &Daemon,
+    reg: &Registry,
+    edits: &[(Arc<Terminal>, TerminalRights)],
+) -> Result<(), AgentError> {
+    let mut total = 0usize;
+    for t in reg.terminals.values() {
+        let n = match edits.iter().find(|(e, _)| Arc::ptr_eq(e, t)) {
+            Some((_, r)) => {
+                let n = t.entry_bytes_with_rights(r);
+                if n > d.cfg.max_terminal_bytes {
+                    return Err(err(
+                        ErrorCode::LimitReached,
+                        format!(
+                            "terminal record too large ({n} bytes, max {})",
+                            d.cfg.max_terminal_bytes
+                        ),
+                    ));
+                }
+                n
+            }
+            None => t.entry_bytes(),
+        };
+        total = total.saturating_add(n);
+    }
+    if total > d.cfg.max_list_bytes {
+        return Err(err(
+            ErrorCode::LimitReached,
+            format!(
+                "terminal list too large ({total} bytes, max {})",
+                d.cfg.max_list_bytes
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Put `edits` in place as one saved change and publish the list: checked against the list
+/// budget, then set, then saved with every record; a save that did not take puts every old
+/// value back (`save_failed`). `Ok(true)`: saved, but not confirmed durable (logged).
+pub(crate) fn apply(
+    d: &Daemon,
+    reg: &Registry,
+    edits: Vec<(Arc<Terminal>, TerminalRights)>,
+) -> Result<bool, AgentError> {
+    if reg.frozen {
+        return Err(err(
+            ErrorCode::ShuttingDown,
+            "xshelld is upgrading or shutting down",
+        ));
+    }
+    let edits: Vec<_> = edits
+        .into_iter()
+        .filter(|(t, r)| t.rights() != *r)
+        .collect();
+    if edits.is_empty() {
+        return Ok(false);
+    }
+    check_budget(d, reg, &edits)?;
+    // From the candidate rights to their save (or their rollback), no guarded write runs:
+    // a write the old rights allowed is done before, and a grant allows one only once saved
+    // (`super::rights_fence`).
+    let fence = d.agent_ops.fence.change();
+    let undo = stage(edits);
+    d.test_point(Uuid::nil(), super::TestPoint::RightsStaged);
+    let uncertain = match d.commit_staged(reg, None, d.stage_settings()) {
+        Ok(()) => false,
+        Err(SaveError::NotSaved(e)) => {
+            undo.rollback();
+            return Err(err(ErrorCode::SaveFailed, e));
+        }
+        Err(SaveError::Uncertain(e)) => {
+            crate::log!("WARN", "rights changed, but not confirmed durable: {e}");
+            true
+        }
+    };
+    drop(fence);
+    d.broadcast_terminals(reg);
+    Ok(uncertain)
+}
+
+/// The listed agent Terminal `id` on this Host, for a Link's target or holder.
+fn listed_agent(reg: &Registry, id: Uuid, what: &str) -> Result<Arc<Terminal>, AgentError> {
+    let t = reg
+        .terminals
+        .get(&id)
+        .ok_or_else(|| err(ErrorCode::UnknownTerminal, format!("unknown terminal {id}")))?;
+    if !is_agent(&t.spec()) {
+        return Err(err(
+            ErrorCode::NotAgent,
+            format!("the {what} {id} is a shell, not an agent Terminal"),
+        ));
+    }
+    if t.close_intent() {
+        return Err(err(
+            ErrorCode::UnknownTerminal,
+            format!("the {what} {id} is being closed"),
+        ));
+    }
+    Ok(t.clone())
+}
+
+/// A Link's target on this Host; one on another Host is a later slice.
+fn local_target(target: &TerminalRef) -> Result<Uuid, AgentError> {
+    if !target.is_local() {
+        return Err(err(
+            ErrorCode::RemoteUnsupported,
+            "a Terminal on another Host cannot be linked yet",
+        ));
+    }
+    Ok(target.terminal)
+}
+
+/// Candidate rights of a set of Terminals being edited together.
+struct Draft<'a> {
+    reg: &'a Registry,
+    rights: HashMap<Uuid, (Arc<Terminal>, TerminalRights)>,
+}
+
+impl<'a> Draft<'a> {
+    fn new(reg: &'a Registry) -> Draft<'a> {
+        Draft {
+            reg,
+            rights: HashMap::new(),
+        }
+    }
+
+    fn of(&mut self, t: &Arc<Terminal>) -> &mut TerminalRights {
+        &mut self
+            .rights
+            .entry(t.id)
+            .or_insert_with(|| (t.clone(), t.rights()))
+            .1
+    }
+
+    fn edits(self) -> Vec<(Arc<Terminal>, TerminalRights)> {
+        self.rights.into_values().collect()
+    }
+
+    /// Add `holder`'s Link to `target` on both records (or change its Answer prompts).
+    /// `exists`: what an existing Link means (`Err` refuses, `Ok` updates it).
+    fn link(
+        &mut self,
+        holder: &Arc<Terminal>,
+        target: &Arc<Terminal>,
+        answer_prompts: bool,
+        by: &Grantor,
+        update: bool,
+    ) -> Result<(), AgentError> {
+        if holder.id == target.id {
+            return Err(err(
+                ErrorCode::SelfTarget,
+                "a Terminal cannot hold a Link to itself",
+            ));
+        }
+        let at_ms = now_ms();
+        let tref = TerminalRef::local(target.id);
+        let href = TerminalRef::local(holder.id);
+        let hr = self.of(holder);
+        match hr.links.iter_mut().find(|l| l.target == tref) {
+            Some(_) if !update => {
+                return Err(err(
+                    ErrorCode::AlreadyHeld,
+                    format!("{} already holds a Link to {}", holder.id, target.id),
+                ))
+            }
+            Some(l) => l.answer_prompts = answer_prompts,
+            None => {
+                if hr.links.len() >= LINKS_MAX {
+                    return Err(err(
+                        ErrorCode::LimitReached,
+                        format!("a Terminal holds at most {LINKS_MAX} Links"),
+                    ));
+                }
+                hr.links.push(Link {
+                    target: tref,
+                    answer_prompts,
+                    by: by.clone(),
+                    at_ms,
+                });
+            }
+        }
+        let tr = self.of(target);
+        match tr.inbound.iter_mut().find(|l| l.holder == href) {
+            Some(l) => l.answer_prompts = answer_prompts,
+            None => tr.inbound.push(InboundLink {
+                holder: href,
+                answer_prompts,
+                by: by.clone(),
+                at_ms,
+            }),
+        }
+        Ok(())
+    }
+
+    /// Change Answer prompts of an existing Link.
+    fn set_answer(
+        &mut self,
+        holder: &Arc<Terminal>,
+        target: &Arc<Terminal>,
+        answer_prompts: bool,
+        by: &Grantor,
+    ) -> Result<(), AgentError> {
+        if self
+            .of(holder)
+            .link_to(&TerminalRef::local(target.id))
+            .is_none()
+        {
+            return Err(err(
+                ErrorCode::NotFound,
+                format!("{} holds no Link to {}", holder.id, target.id),
+            ));
+        }
+        self.link(holder, target, answer_prompts, by, true)
+    }
+
+    /// Remove `holder`'s Link to `target` (local ids) from whichever records are listed.
+    fn unlink(&mut self, holder: Uuid, target: Uuid) -> bool {
+        let (tref, href) = (TerminalRef::local(target), TerminalRef::local(holder));
+        let mut found = false;
+        if let Some(h) = self.reg.terminals.get(&holder).cloned() {
+            let hr = self.of(&h);
+            let n = hr.links.len();
+            hr.links.retain(|l| l.target != tref);
+            found |= hr.links.len() != n;
+        }
+        if let Some(t) = self.reg.terminals.get(&target).cloned() {
+            let tr = self.of(&t);
+            let n = tr.inbound.len();
+            tr.inbound.retain(|l| l.holder != href);
+            found |= tr.inbound.len() != n;
+        }
+        found
+    }
+}
+
+/// What a granted request does, before it is removed from the requester's record.
+fn grant_request(
+    draft: &mut Draft<'_>,
+    reg: &Registry,
+    holder: &Arc<Terminal>,
+    right: &RequestedRight,
+    picked: Option<&TerminalRef>,
+    by: &Grantor,
+) -> Result<(), AgentError> {
+    match right {
+        RequestedRight::Control => {
+            draft.of(holder).control = true;
+            Ok(())
+        }
+        RequestedRight::Link {
+            target,
+            answer_prompts,
+            ..
+        } => {
+            // The target the person picked, else the one the request named (G2).
+            let target = picked.or(target.as_ref()).ok_or_else(|| {
+                err(
+                    ErrorCode::BadRequest,
+                    "this request names no Terminal: pick the target to grant it with",
+                )
+            })?;
+            let target = listed_agent(reg, local_target(target)?, "target")?;
+            if target.id == holder.id {
+                return Err(err(
+                    ErrorCode::SelfTarget,
+                    "a Terminal cannot hold a Link to itself",
+                ));
+            }
+            draft.link(holder, &target, *answer_prompts, by, true)
+        }
+    }
+}
+
+/// Change Terminal `holder`'s rights as a person does (`by`: a Desktop, or the user on the
+/// agent surface) and save it; its rights after the change.
+pub(crate) fn change(
+    d: &Daemon,
+    reg: &Registry,
+    by: &Grantor,
+    holder: &Arc<Terminal>,
+    c: RightsChange,
+) -> Result<TerminalRights, AgentError> {
+    let mut draft = Draft::new(reg);
+    let agent = || -> Result<(), AgentError> {
+        if is_agent(&holder.spec()) {
+            Ok(())
+        } else {
+            Err(err(
+                ErrorCode::NotAgent,
+                format!(
+                    "{} is a shell: only an agent Terminal holds rights",
+                    holder.id
+                ),
+            ))
+        }
+    };
+    match c {
+        RightsChange::LinkAdd {
+            target,
+            answer_prompts,
+        } => {
+            agent()?;
+            let target = listed_agent(reg, local_target(&target)?, "target")?;
+            draft.link(holder, &target, answer_prompts, by, false)?;
+        }
+        RightsChange::LinkSetAnswer {
+            target,
+            answer_prompts,
+        } => {
+            let target = listed_agent(reg, local_target(&target)?, "target")?;
+            draft.set_answer(holder, &target, answer_prompts, by)?;
+        }
+        RightsChange::LinkRemove { target } => {
+            if !draft.unlink(holder.id, local_target(&target)?) {
+                return Err(err(
+                    ErrorCode::NotFound,
+                    format!("{} holds no Link to {}", holder.id, target.terminal),
+                ));
+            }
+        }
+        RightsChange::Control { on } => {
+            if on {
+                agent()?;
+            }
+            draft.of(holder).control = on;
+        }
+        RightsChange::Grant { request, .. } | RightsChange::Decline { request } => {
+            let picked = match &c {
+                RightsChange::Grant { target, .. } => target.clone(),
+                _ => None,
+            };
+            let granted = picked.is_some() || matches!(c, RightsChange::Grant { .. });
+            let Some(req) = holder
+                .rights()
+                .requests
+                .iter()
+                .find(|r| r.id == request)
+                .cloned()
+            else {
+                return Err(err(
+                    ErrorCode::NotFound,
+                    format!("{} has no request {request}", holder.id),
+                ));
+            };
+            if granted {
+                grant_request(&mut draft, reg, holder, &req.right, picked.as_ref(), by)?;
+            }
+            draft.of(holder).requests.retain(|r| r.id != request);
+        }
+    }
+    apply(d, reg, draft.edits())?;
+    Ok(holder.rights())
+}
+
+/// A Terminal (holder `holder`) gives or removes a Link it may give (Control, or its own
+/// removal): like [`change`], with `by` naming it.
+pub(crate) fn link_add(
+    d: &Daemon,
+    reg: &Registry,
+    by: &Grantor,
+    holder: &Arc<Terminal>,
+    target: &Arc<Terminal>,
+    answer_prompts: bool,
+) -> Result<TerminalRights, AgentError> {
+    if !is_agent(&holder.spec()) {
+        return Err(err(
+            ErrorCode::NotAgent,
+            format!(
+                "{} is a shell: only an agent Terminal holds rights",
+                holder.id
+            ),
+        ));
+    }
+    if !is_agent(&target.spec()) {
+        return Err(err(
+            ErrorCode::NotAgent,
+            format!("the target {} is a shell, not an agent Terminal", target.id),
+        ));
+    }
+    let mut draft = Draft::new(reg);
+    draft.link(holder, target, answer_prompts, by, false)?;
+    apply(d, reg, draft.edits())?;
+    Ok(holder.rights())
+}
+
+/// Remove `holder`'s Link to `target`.
+pub(crate) fn link_remove(
+    d: &Daemon,
+    reg: &Registry,
+    holder: &Arc<Terminal>,
+    target: &TerminalRef,
+) -> Result<TerminalRights, AgentError> {
+    let mut draft = Draft::new(reg);
+    if !draft.unlink(holder.id, local_target(target)?) {
+        return Err(err(
+            ErrorCode::NotFound,
+            format!("{} holds no Link to {}", holder.id, target.terminal),
+        ));
+    }
+    apply(d, reg, draft.edits())?;
+    Ok(holder.rights())
+}
+
+/// The edits that end the rights of Terminal `id`, which is being closed: every Link to it
+/// and from it, on both ends, and its own record's rights. Staged in place (registry
+/// locked), to be saved with the close itself; the [`Undo`] puts them back if that save does
+/// not take.
+pub(crate) fn on_closed(reg: &Registry, id: Uuid) -> Undo {
+    let me = TerminalRef::local(id);
+    let mut edits = Vec::new();
+    for t in reg.terminals.values() {
+        if t.id == id {
+            continue;
+        }
+        let mut r = t.rights();
+        let n = (r.links.len(), r.inbound.len());
+        r.links.retain(|l| l.target != me);
+        r.inbound.retain(|l| l.holder != me);
+        // Requests naming it stay until a person answers them: a request's fate says nothing
+        // about whether its target exists (G2, no oracle).
+        if (r.links.len(), r.inbound.len()) != n || r != t.rights() {
+            edits.push((t.clone(), r));
+        }
+    }
+    if let Some(closing) = reg.terminals.get(&id) {
+        if !closing.rights().is_empty() {
+            edits.push((closing.clone(), TerminalRights::default()));
+        }
+    }
+    stage(edits)
+}
+
+/// After a restore: both records of every local Link must be there. A Link whose other end
+/// was not restored (or is no agent Terminal) is dropped on both sides, and a shell keeps no
+/// rights. The target's record decides Answer prompts. Registry locked; `true` when
+/// something changed (the restore saves it).
+pub(crate) fn sweep_restored(reg: &Registry) -> bool {
+    let listed = |id: &Uuid| reg.terminals.get(id).cloned();
+    let mut changed = false;
+    let all: Vec<(Arc<Terminal>, TerminalRights, bool)> = reg
+        .terminals
+        .values()
+        .map(|t| (t.clone(), t.rights(), is_agent(&t.spec())))
+        .collect();
+    let rights_of = |id: &Uuid| {
+        all.iter()
+            .find(|(t, _, _)| t.id == *id)
+            .map(|(_, r, agent)| (r.clone(), *agent))
+    };
+    for (t, r, agent) in &all {
+        let me = TerminalRef::local(t.id);
+        let mut n = r.clone();
+        if !agent {
+            n = TerminalRights::default();
+        } else {
+            n.links.retain_mut(|l| {
+                if !l.target.is_local() {
+                    // Another Host's Terminal: kept for a later slice.
+                    return true;
+                }
+                match rights_of(&l.target.terminal) {
+                    Some((tr, true)) if listed(&l.target.terminal).is_some() => {
+                        match tr.inbound_from(&me) {
+                            Some(i) => {
+                                l.answer_prompts = i.answer_prompts;
+                                true
+                            }
+                            None => false,
+                        }
+                    }
+                    _ => false,
+                }
+            });
+            n.inbound.retain(|l| {
+                if !l.holder.is_local() {
+                    return true;
+                }
+                matches!(
+                    rights_of(&l.holder.terminal),
+                    Some((hr, true)) if hr.link_to(&me).is_some()
+                )
+            });
+        }
+        if n != *r {
+            crate::log!(
+                "WARN",
+                "terminal {}: rights whose other end was not restored are dropped",
+                t.id
+            );
+            t.set_rights(n);
+            changed = true;
+        }
+    }
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rights_cost_nothing_when_empty() {
+        assert_eq!(rights_bytes(&TerminalRights::default()), 0);
+        let r = TerminalRights {
+            control: true,
+            ..Default::default()
+        };
+        assert!(rights_bytes(&r) > RIGHTS_OVERHEAD);
+    }
+
+    #[test]
+    fn a_raw_shell_is_no_agent() {
+        let shell = LaunchSpec {
+            shell_mode: Some("raw".into()),
+            ..Default::default()
+        };
+        assert!(!is_agent(&shell));
+        assert!(is_agent(&LaunchSpec::default()));
+        assert!(is_agent(&LaunchSpec {
+            agent: Some("pi".into()),
+            shell_mode: Some("bash".into()),
+            ..Default::default()
+        }));
+    }
+}

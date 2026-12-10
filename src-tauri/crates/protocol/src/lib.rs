@@ -3,6 +3,7 @@
 //! runtime can drive it. With the `ring` feature (on by default) also the [`ring`] module: device
 //! keys, the Roster and the Relay protocol; `relay-client` adds the Relay client.
 
+pub mod agent_control;
 pub mod backoff;
 pub mod build;
 pub mod correlate;
@@ -70,6 +71,7 @@ pub const CAPABILITIES: &[&str] = &[
     cap::TERM_SUBMIT,
     #[cfg(unix)]
     cap::TERM_SUBMIT_FILES,
+    cap::AGENT_CONTROL,
 ];
 
 /// The names in [`CAPABILITIES`], so peers gate on a constant instead of a string literal.
@@ -220,6 +222,17 @@ pub mod cap {
     /// only (files with replies are not measured on Windows).
     #[cfg(unix)]
     pub const TERM_SUBMIT_FILES: &str = "term.submit-files";
+    /// Not offered: the SSH bridge (`xshelld connect`) adds it to the hello it relays, so
+    /// the Daemon knows the connection comes through the bridge whatever the bridge's file
+    /// is called (ADR-0023, review F6). Such a connection is never the agent surface.
+    pub const LINK_BRIDGED: &str = "link.bridged";
+    /// The agent surface (ADR-0023): `agent.op` from `xshelld ctl` and `xshelld mcp` on the
+    /// local socket, rights per Terminal (`TerminalInfo.rights`) and a Desktop's
+    /// `term.rights`.
+    pub const AGENT_CONTROL: &str = "agent.control";
+    /// Listed in the hello of an agent-surface client (`xshelld ctl`, `xshelld mcp`), never
+    /// in a Daemon's: the connection carries `agent.op` only, and is sent nothing else.
+    pub const AGENT_SURFACE: &str = "agent.surface";
     /// The file-transfer `call` methods: `file_stat`, `file_read`, `make_dir` and
     /// `upload_begin`/`upload_chunk`/`upload_commit`/`upload_abort` (Desktop only).
     pub const FILE_TRANSFER: &str = "file.transfer";

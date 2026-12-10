@@ -729,6 +729,13 @@ impl Client {
         c
     }
 
+    /// A client over `s`, which stays open while the client lives.
+    pub fn over(s: UnixStream) -> Client {
+        let mut c = Client::from_io(s.try_clone().unwrap(), s.try_clone().unwrap());
+        c._keep = Some(s);
+        c
+    }
+
     /// The bare client of an in-process connection, before any hello.
     pub fn in_process_raw(srv: &ServerHandle, role: Role) -> Client {
         let s = srv.connect_in_process(role).unwrap();

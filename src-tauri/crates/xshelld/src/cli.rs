@@ -22,6 +22,11 @@ pub enum Command {
     /// `open-url [--socket PATH] [--] <url>`: the `BROWSER` helper of a Terminal (#129, see
     /// `xshell_core::open_url::open_url_main`), parsed there.
     OpenUrl(Vec<OsString>),
+    /// `ctl [--socket PATH] [--json] <operation> …`: act on the Terminals of this computer
+    /// as an agent or the user (ADR-0023), parsed in `crate::ctl`.
+    Ctl(Vec<OsString>),
+    /// `mcp [--socket PATH]`: the same operations as an MCP server on stdin/stdout.
+    Mcp(Vec<OsString>),
     /// `job-exec <job> -- <program> [args…]`: join the Job Object `job`, then run `program`
     /// and exit with its code (Windows; how the Daemon starts each Terminal).
     JobExec {
@@ -170,6 +175,9 @@ commands:
   event       report an agent's status (run by agent hooks inside Terminals)
   open-url    open a link on the xshell Desktop attending this Terminal (BROWSER inside
               Terminals); exits non-zero when nothing opened
+  ctl         act on this computer's Terminals as an agent or the user (send, read, wait,
+              open, rights; --json for scripts); see `xshelld ctl --help`
+  mcp         the same as an MCP server on stdin/stdout, for agents without a shell
   --version   print name, version and protocol range as one line of JSON
 
 options:
@@ -274,6 +282,8 @@ pub fn parse(
         "self-install" => return Ok(Command::SelfInstall(args.collect())),
         "event" => return Ok(Command::Event(args.collect())),
         "open-url" => return Ok(Command::OpenUrl(args.collect())),
+        "ctl" => return Ok(Command::Ctl(args.collect())),
+        "mcp" => return Ok(Command::Mcp(args.collect())),
         "job-exec" => return parse_job_exec(args),
         "console-mode" => return parse_console_mode(args),
         "service" => return parse_service(args, env),
@@ -895,6 +905,24 @@ mod tests {
         );
         assert_eq!(run(&["event"], &[]), Ok(Command::Event(vec![])));
         assert!(USAGE.contains("event"));
+    }
+
+    #[test]
+    fn parses_ctl_and_mcp_commands() {
+        assert_eq!(
+            run(&["ctl", "send", "a41d0000", "--json", "hi"], &[]),
+            Ok(Command::Ctl(
+                ["send", "a41d0000", "--json", "hi"]
+                    .map(Into::into)
+                    .to_vec()
+            ))
+        );
+        assert_eq!(run(&["ctl"], &[]), Ok(Command::Ctl(vec![])));
+        assert_eq!(
+            run(&["mcp", "--socket", "/x"], &[]),
+            Ok(Command::Mcp(["--socket", "/x"].map(Into::into).to_vec()))
+        );
+        assert!(USAGE.contains("ctl ") && USAGE.contains("mcp "));
     }
 
     #[test]

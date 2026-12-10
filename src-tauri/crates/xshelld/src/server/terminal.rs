@@ -6,6 +6,7 @@ use super::prompt_cell::{Outcome, PromptCell, Read as PromptRead};
 use super::registry::{frame, now_ms, overflowed, Daemon, Overflow, Registry};
 use super::replies::{Evidence, Expect};
 use super::reply_gate::Readiness;
+use super::rights_fence::WriteCheck;
 use super::size::SizeArbiter;
 use super::{ConnId, TestPoint};
 use portable_pty::{native_pty_system, MasterPty, PtySize};
@@ -27,6 +28,7 @@ use xshell_core::prompt::{
 };
 use xshell_core::terminal::replay::ReplayBuffer;
 use xshell_core::terminal::state::{Leader, PersistedTerminal, ProcIdentity};
+use xshell_protocol::agent_control::TerminalRights;
 use xshell_protocol::msg::{
     encode_res, CompletionAttention, LastLine, ReturnReason, ServerMsg, TerminalInfo,
     PROMPT_ANSWERED, SUBMIT_NEEDS_YOU, SUBMIT_NOT_CHAT, SUBMIT_NO_NONBLOCK, SUBMIT_NO_VT_INPUT,
@@ -78,6 +80,12 @@ struct Record {
     /// A `term.close` was accepted: persisted (`closing`) before the close is acknowledged,
     /// so a restart in between ends the process instead of starting it again.
     close_intent: bool,
+    /// Its rights (ADR-0023). Changed only under the registry lock (`super::rights`), and
+    /// handed to a Relaunch's replacement under the lock that lists it.
+    rights: TerminalRights,
+    /// Bumped whenever the spec names another agent session (not saved): a read cursor of
+    /// an earlier session is never taken again, also after a switch back (review F9).
+    session_gen: u64,
 }
 
 struct TermIo {
@@ -365,9 +373,27 @@ pub(crate) fn fence_exclusive<T>(f: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 pub(crate) enum Input {
     /// Bytes written as they are.
     Bytes(Vec<u8>),
+    /// A prompt answer of the agent surface: written only while its sender still holds the
+    /// right, checked under the rights fence right before each write (review F3).
+    Keys(Box<Keys>),
     /// A reply from the Chat View (`term.submit`).
     Submit(Box<Submit>),
 }
+
+/// A guarded prompt answer ([`Input::Keys`]).
+pub(crate) struct Keys {
+    pub data: Vec<u8>,
+    /// Writes what the PTY takes now if the sender still may: the refusal ([`REVOKED`]), or
+    /// the write's result.
+    pub gate: KeysGate,
+}
+
+/// Makes the gate of a guarded prompt answer for its check (given by the agent surface,
+/// which knows the Daemon and the Terminal).
+pub(crate) type KeysGateFactory = Box<dyn FnOnce(WriteCheck) -> KeysGate + Send>;
+
+pub(crate) type KeysGate =
+    Box<dyn FnMut(&mut WriteNow<'_>) -> Result<std::io::Result<usize>, String> + Send>;
 
 /// Which write of a reply the gate runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -402,6 +428,10 @@ pub(crate) enum SubmitOutcome {
     NotTyped(String),
     /// Some of the paste was written but Enter was not: never typed again.
     Unconfirmed,
+    /// As [`SubmitOutcome::Unconfirmed`], because its sender lost the right to the Terminal
+    /// between the paste and Enter (ADR-0023, review F8): the text stays in the agent's input
+    /// box, nothing removes it, and replies of others behind it stay queued.
+    Withheld,
 }
 
 pub(crate) type SubmitDone = Box<dyn FnOnce(SubmitOutcome) + Send>;
@@ -478,6 +508,8 @@ pub(crate) struct Submit {
     blocked: Option<Box<dyn FnOnce() + Send>>,
     /// Some of the paste was written.
     pasted: bool,
+    /// The gate refused a write with [`REVOKED`].
+    withheld: bool,
     /// Set by the gate right after a positive write of the paste, before anything else.
     pub wrote: Arc<AtomicBool>,
     /// Each bracketed paste's start and end marker is a piece of its own, and no piece ends
@@ -508,6 +540,7 @@ impl Submit {
             close_verified: false,
             blocked: None,
             pasted: false,
+            withheld: false,
             wrote: Arc::default(),
             markers_alone: false,
             max_piece: SUBMIT_CHUNK,
@@ -553,6 +586,9 @@ impl Submit {
     fn finish(&mut self, r: Result<(), String>) {
         let outcome = match r {
             Ok(()) => SubmitOutcome::Typed,
+            Err(_) if self.withheld && (self.pasted || self.wrote.load(Ordering::SeqCst)) => {
+                SubmitOutcome::Withheld
+            }
             Err(_) if self.pasted || self.wrote.load(Ordering::SeqCst) => {
                 SubmitOutcome::Unconfirmed
             }
@@ -660,7 +696,14 @@ pub(crate) struct Typing {
     /// Where a file's paste ends: nothing more is typed until the agent shows that file
     /// attached.
     waits: Vec<usize>,
+    /// A message of the agent surface: checked right before each write of its paste and
+    /// its Enter, under the rights fence (`super::rights_fence`).
+    guard: Option<WriteCheck>,
 }
+
+/// Why a guarded reply or key was not written: its sender lost the right to the Terminal
+/// (or the Terminal was relaunched since it was admitted).
+pub(crate) const REVOKED: &str = "the sender's right to this terminal was taken back";
 
 impl Typing {
     /// Each of `paths` (as [`typed_path`] gives them) as a bracketed paste of its own
@@ -674,12 +717,19 @@ impl Typing {
         &self.bytes
     }
 
+    /// This reply, checked by `guard` before each of its writes.
+    pub fn guarded(mut self, guard: WriteCheck) -> Self {
+        self.guard = Some(guard);
+        self
+    }
+
     pub fn reply(paths: &[String], text: Option<&str>) -> Self {
         let mut t = Typing {
             bytes: Vec::new(),
             frames: Vec::new(),
             text_spans: Vec::new(),
             waits: Vec::new(),
+            guard: None,
         };
         let paste = |t: &mut Typing, s: &str| {
             let start = t.bytes.len();
@@ -900,7 +950,12 @@ fn gated(
     data: &[u8],
 ) -> std::io::Result<Step> {
     match (s.gate)(step, &mut || w.write_now(data)) {
-        Err(e) => Ok(Step::Refused(e)),
+        Err(e) => {
+            if e == REVOKED {
+                s.withheld = true;
+            }
+            Ok(Step::Refused(e))
+        }
         Ok(Ok(0)) => Ok(Step::Full),
         Ok(Ok(n)) => Ok(Step::Wrote(n)),
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::Unsupported => {
@@ -1017,6 +1072,7 @@ pub(crate) fn write_item(
             });
             return r;
         }
+        Input::Keys(k) => return write_keys(w, *k, sleep),
         Input::Submit(s) => s,
     };
     let (mut off, mut waited, mut stale) = (0, Duration::ZERO, 0);
@@ -1119,6 +1175,57 @@ pub(crate) fn write_item(
     Ok(())
 }
 
+/// Write a guarded prompt answer: each write through its gate, without blocking; a refusal
+/// before the first byte drops it (nothing is written), one after it the rest (a key is not
+/// left half typed). A PTY that takes nothing for [`SUBMIT_STALL`] drops what is left.
+fn write_keys(w: &mut dyn PtyIn, mut k: Keys, sleep: &dyn Fn(Duration)) -> std::io::Result<()> {
+    let (mut off, mut waited) = (0, Duration::ZERO);
+    while off < k.data.len() {
+        let rest = k.data[off..].to_vec();
+        match (k.gate)(&mut || w.write_now(&rest)) {
+            Err(e) if off == 0 => {
+                crate::log!("INFO", "a prompt answer was not typed: {e}");
+                return Ok(());
+            }
+            Err(_) => {
+                // The rest whatever the right: a key half typed would be worse.
+                return w.write_all(&rest).and_then(|_| w.flush());
+            }
+            Ok(Ok(n)) if n > 0 => {
+                off += n;
+                waited = Duration::ZERO;
+            }
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::Unsupported => {
+                crate::log!(
+                    "INFO",
+                    "a prompt answer was not typed: {SUBMIT_NO_NONBLOCK}"
+                );
+                return Ok(());
+            }
+            Ok(Err(e))
+                if !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                return Err(e)
+            }
+            Ok(_) if waited < SUBMIT_STALL => {
+                sleep(SUBMIT_WAIT);
+                waited += SUBMIT_WAIT;
+            }
+            Ok(_) => {
+                crate::log!(
+                    "WARN",
+                    "a prompt answer was not typed: the terminal takes no input"
+                );
+                return Ok(());
+            }
+        }
+    }
+    w.flush()
+}
+
 /// The reply's reading of the input mode before a write of `step`: [`Submit::vet`], or
 /// none (always allowed).
 fn vet(s: &mut Submit, step: SubmitStep) -> Result<Duration, String> {
@@ -1214,6 +1321,9 @@ pub(crate) struct Terminal {
     input: Mutex<Option<SyncSender<Input>>>,
     /// The session leader; portable-pty runs it under `setsid`, so it is also the pgid.
     pid: Option<u32>,
+    /// The secret of this run in its environment (`XSHELL_TERMINAL_KEY`, ADR-0023): proves a
+    /// caller of the agent surface is this run. Memory only.
+    caller_key: String,
     start_time: Option<u64>,
     life: Mutex<Life>,
     life_cv: Condvar,
@@ -1488,6 +1598,34 @@ pub(crate) fn spawn(
     spawn_with(d, id, spec, meta, (cols, rows), created_at_ms, None, |_| {}).map_err(|e| e.message)
 }
 
+/// A new secret for a run: 256 random bits as hex.
+fn new_caller_key() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+/// The agent surface's names of this run in its environment: `XSHELL_TERMINAL_ID`,
+/// `XSHELL_TERMINAL_KEY`, the socket and (when known) the `xshelld` executable. A hook plan
+/// that set one already keeps its value.
+fn caller_env(env: &mut Vec<(String, String)>, d: &Daemon, id: Uuid, run: u64, key: &str) {
+    use xshell_core::agent_status::{
+        EVENT_EXE_ENV, EVENT_SOCKET_ENV, TERMINAL_ID_ENV, TERMINAL_KEY_ENV,
+    };
+    let mut add = |k: &str, v: String| {
+        if !env.iter().any(|(e, _)| e == k) {
+            env.push((k.to_string(), v));
+        }
+    };
+    add(TERMINAL_ID_ENV, format!("{id}.{run}"));
+    add(TERMINAL_KEY_ENV, key.to_string());
+    add(
+        EVENT_SOCKET_ENV,
+        d.cfg.paths.socket.to_string_lossy().into_owned(),
+    );
+    if let Some(exe) = &d.cfg.event_exe {
+        add(EVENT_EXE_ENV, exe.to_string_lossy().into_owned());
+    }
+}
+
 /// [`spawn`], calling `spawned` with the new process's identity as soon as it exists, before
 /// any of its threads start. `first` is a new chat's first message (`term.open` only): it
 /// goes to this launch's argv and nowhere else, so a restore or Relaunch never sends it again.
@@ -1514,6 +1652,10 @@ pub(crate) fn spawn_with(
         run,
     });
     let mut plan = xshell_core::plan_command_first(&d.ctx, &spec, hooks, first)?;
+    // Every Terminal, also a shell and an agent without hooks, can name itself to the agent
+    // surface (ADR-0023).
+    let caller_key = new_caller_key();
+    caller_env(&mut plan.env, d, id, run, &caller_key);
     // Links its programs open go to the Desktop attending it (#129).
     if let Some(script) = &d.browser {
         plan.env
@@ -1664,6 +1806,8 @@ pub(crate) fn spawn_with(
             pending: None,
             replacement: None,
             close_intent: false,
+            rights: TerminalRights::default(),
+            session_gen: 0,
         }),
         io: Mutex::new(TermIo {
             master: Some(master),
@@ -1677,6 +1821,7 @@ pub(crate) fn spawn_with(
         }),
         input: Mutex::new(Some(tx)),
         pid,
+        caller_key,
         start_time,
         life: Mutex::new(Life::default()),
         life_cv: Condvar::new(),
@@ -2120,6 +2265,18 @@ impl Terminal {
     /// from that check until the key is queued and the prompt spent: no output lands in
     /// between.
     pub fn answer(&self, d: &Daemon, id: u64, option: u32) -> Result<(), String> {
+        self.answer_checked(d, id, option, None)
+    }
+
+    /// [`Terminal::answer`]; with `check` (the agent surface) its key is written only while
+    /// the sender still holds Answer prompts, checked under the rights fence at the write.
+    pub fn answer_checked(
+        &self,
+        d: &Daemon,
+        id: u64,
+        option: u32,
+        check: Option<(WriteCheck, KeysGateFactory)>,
+    ) -> Result<(), String> {
         let keys = {
             let g = self.screen.lock().unwrap();
             let mut p = self.prompt.lock().unwrap();
@@ -2135,7 +2292,14 @@ impl Terminal {
             d.test_point(self.id, super::TestPoint::AnswerChecked);
             let input = self.input.lock().unwrap();
             let tx = input.as_ref().ok_or("terminal has exited")?;
-            match tx.try_send(Input::Bytes(keys.clone())) {
+            let item = match check {
+                Some((check, make)) => Input::Keys(Box::new(Keys {
+                    data: keys.clone(),
+                    gate: make(check),
+                })),
+                None => Input::Bytes(keys.clone()),
+            };
+            match tx.try_send(item) {
                 Ok(()) => {}
                 Err(TrySendError::Full(_)) => return Err("input backlog full".into()),
                 Err(TrySendError::Disconnected(_)) => return Err("terminal has exited".into()),
@@ -2272,6 +2436,7 @@ impl Terminal {
     /// needs-you, none since the reply started, and no output unfed count there too.
     ///
     /// On Windows every write also needs an Agent Status other than `Ended` (B2).
+    #[allow(clippy::too_many_arguments)]
     fn write_if_ready(
         &self,
         d: &Daemon,
@@ -2280,7 +2445,23 @@ impl Terminal {
         images: &AtomicUsize,
         mode: Option<&ReplyMode>,
         at: &Attempt,
+        rights: Option<(&WriteCheck, &super::rights_fence::Resolved)>,
     ) -> Result<std::io::Result<usize>, String> {
+        // A message of the agent surface: its sender's right, under the fence's read side
+        // from here to the write (taken before this Terminal's locks; released before
+        // anything that takes the registry, below).
+        let fence = &d.agent_ops.fence;
+        let rights_held = match rights {
+            Some((check, resolved)) => {
+                let held = fence.read();
+                if !check.allows(fence, resolved, self).map_err(String::from)? {
+                    return Err(REVOKED.into());
+                }
+                d.test_point(self.id, TestPoint::SubmitRightsChecked);
+                Some((held, check))
+            }
+            None => None,
+        };
         // Completing a stopped paste is written whatever the readiness on Unix: its end marker
         // is what keeps the next key out of the paste. On Windows only for the same reader.
         let check = step != SubmitStep::Close;
@@ -2459,13 +2640,24 @@ impl Terminal {
             m.spend();
         }
         let mut changed = None;
+        let mut entered_at = None;
         if step == SubmitStep::Enter && matches!(r, Ok(n) if n > 0) {
             let ch = c.tracker.on_input(b"\r");
             if c.stamp(ch, now_ms()) {
                 changed = Some(c.listed().0);
             }
+            // The stamp every status after this Enter is above, read under the status lock
+            // it is stamped under (review F7).
+            entered_at = Some(c.last_stamp());
         }
         drop(c);
+        if let (Some((_, check)), Some(at)) = (&rights_held, entered_at) {
+            if let Some(reply) = check.reply {
+                d.agent_ops.typed(reply, self.run, at);
+            }
+        }
+        // Nothing below may hold the fence: it takes the registry.
+        drop(rights_held);
         // As `follow_status` does, with the prompt still held.
         match changed {
             Some(Some(AgentStatus::Ended)) => {
@@ -2776,6 +2968,7 @@ impl Terminal {
             return Err(SUBMIT_STUCK.into());
         }
         let id = self.id;
+        let guard = typing.guard.clone();
         let gated_mode = !matches!(d.cfg.input_mode, super::InputModeGate::Off);
         // The images in the composer right before the current file's paste (delivery, not
         // admission: input queued ahead of this reply may change the composer).
@@ -2828,10 +3021,33 @@ impl Terminal {
             if step != SubmitStep::Close && stop_after.is_some_and(|k| sent >= k) {
                 return Err(NOT_YET.into());
             }
-            let r = weak
-                .upgrade()
-                .ok_or_else(|| "terminal has exited".to_string())?
-                .write_if_ready(&dg, step, write, &base, gm.as_deref(), &at2);
+            // A message of the agent surface: its records resolved under the registry lock
+            // (nothing held here), checked under the rights fence in the write itself; again
+            // when a change landed in between. Never for the paste's close.
+            let mut moved = 0;
+            let r = loop {
+                let check = guard.as_ref().filter(|_| step != SubmitStep::Close);
+                let resolved = check.map(|g| {
+                    let reg = dg.reg.lock().unwrap();
+                    g.resolve(&dg.agent_ops.fence, &reg)
+                });
+                let r = weak
+                    .upgrade()
+                    .ok_or_else(|| "terminal has exited".to_string())?
+                    .write_if_ready(
+                        &dg,
+                        step,
+                        write,
+                        &base,
+                        gm.as_deref(),
+                        &at2,
+                        check.zip(resolved.as_ref()),
+                    );
+                match r {
+                    Err(e) if e == super::rights_fence::FENCE_MOVED && moved < 16 => moved += 1,
+                    r => break r,
+                }
+            };
             if let Ok(Ok(n)) = &r {
                 sent += n;
                 #[cfg(any(test, debug_assertions))]
@@ -3174,6 +3390,10 @@ impl Terminal {
             d.broadcast_about(reg, self.id, &self.spec(), f);
         }
         if closing {
+            // Its rights ended when the close was accepted; a Link given since is dropped
+            // with it (saved below).
+            let _fence = d.agent_ops.fence.change();
+            drop(super::rights::on_closed(reg, self.id));
             reg.terminals.remove(&self.id);
             d.touch_idle(reg);
             d.replies.closed(self.id);
@@ -3346,6 +3566,9 @@ impl Terminal {
             .fetch_add(self.prompt_epoch.load(Ordering::SeqCst), Ordering::SeqCst);
         let line = self.last_line.lock().unwrap().clone();
         *next.last_line.lock().unwrap() = line;
+        // Its rights (ADR-0023): the same Terminal, the same Links, under the lock that lists
+        // the replacement.
+        next.set_rights(self.rights());
         // The replacement resumes the session the agent linked: a `term.update` naming
         // another one is still refused before the new run reports. A report still waiting
         // was the old run's and stays behind.
@@ -3835,6 +4058,11 @@ impl Terminal {
 
     pub fn set_record(&self, spec: LaunchSpec, meta: Map<String, Value>) {
         let mut r = self.record.lock().unwrap();
+        if (r.spec.agent.as_deref(), r.spec.session_id.as_deref())
+            != (spec.agent.as_deref(), spec.session_id.as_deref())
+        {
+            r.session_gen += 1;
+        }
         r.spec = spec;
         r.meta = meta;
     }
@@ -3982,7 +4210,53 @@ impl Terminal {
     /// This Terminal's share of the `terminals` list budget.
     pub fn entry_bytes(&self) -> usize {
         let r = self.record.lock().unwrap();
-        entry_bytes(&r.spec, &r.meta)
+        entry_bytes(&r.spec, &r.meta) + super::rights::rights_bytes(&r.rights)
+    }
+
+    /// [`Terminal::entry_bytes`] with `rights` in place of its own.
+    pub fn entry_bytes_with_rights(&self, rights: &TerminalRights) -> usize {
+        let r = self.record.lock().unwrap();
+        entry_bytes(&r.spec, &r.meta) + super::rights::rights_bytes(rights)
+    }
+
+    /// Whether `key` is this run's secret (compared in constant time).
+    pub fn caller_key_is(&self, key: &str) -> bool {
+        let (a, b) = (self.caller_key.as_bytes(), key.as_bytes());
+        a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    }
+
+    /// The session leader's pid, while its process runs.
+    pub fn leader_pid(&self) -> Option<u32> {
+        self.pid.filter(|_| !self.is_exited())
+    }
+
+    /// The id of the session its leader started (Unix: the leader's pid), also after the
+    /// leader ended: the session lives on while any of its processes runs, and the kernel
+    /// does not hand out its id meanwhile (review F5).
+    pub fn session_leader(&self) -> Option<u32> {
+        self.pid
+    }
+
+    /// The Windows Job of this run's processes.
+    #[cfg(windows)]
+    pub fn job(&self) -> Option<&Arc<xshell_core::job::Job>> {
+        self.job.as_ref()
+    }
+
+    /// Which agent session of this run its spec names, as a generation (review F9).
+    pub fn session_gen(&self) -> u64 {
+        self.record.lock().unwrap().session_gen
+    }
+
+    /// Its rights (ADR-0023).
+    pub fn rights(&self) -> TerminalRights {
+        self.record.lock().unwrap().rights.clone()
+    }
+
+    /// Replace its rights. Only `super::rights` (under the registry lock), a restore and a
+    /// Relaunch's replacement call it.
+    pub fn set_rights(&self, rights: TerminalRights) {
+        self.record.lock().unwrap().rights = rights;
     }
 
     pub fn info(&self) -> TerminalInfo {
@@ -3994,6 +4268,7 @@ impl Terminal {
             (status, at, c.completion_attention.clone())
         };
         TerminalInfo {
+            rights: (!r.rights.is_empty()).then(|| r.rights.clone()),
             completion_attention,
             terminal: self.id,
             spec: r.spec.clone(),
@@ -4067,6 +4342,7 @@ impl Terminal {
                 .or_else(|| self.kept_leader.clone()),
             prompt_id_floor: self.prompt.lock().unwrap().persist_floor(),
             closing: r.close_intent,
+            rights: r.rights.clone(),
         }
     }
 }
@@ -4102,6 +4378,8 @@ fn without_process(d: &Arc<Daemon>, p: PersistedTerminal) -> Arc<Terminal> {
             pending: None,
             replacement: None,
             close_intent: false,
+            rights: p.rights,
+            session_gen: 0,
         }),
         io: Mutex::new(TermIo {
             master: None,
@@ -4115,6 +4393,7 @@ fn without_process(d: &Arc<Daemon>, p: PersistedTerminal) -> Arc<Terminal> {
         }),
         input: Mutex::new(None),
         pid: None,
+        caller_key: new_caller_key(),
         start_time: None,
         life: Mutex::new(Life {
             exited: Some(UNRESOLVED_EXIT),
@@ -4673,6 +4952,7 @@ mod status_tests {
             let t = unresolved(
                 &d,
                 PersistedTerminal {
+                    rights: Default::default(),
                     terminal: Uuid::new_v4(),
                     spec: spec.clone(),
                     meta: Map::new(),
@@ -4833,6 +5113,7 @@ mod status_tests {
         let t = unresolved(
             &d,
             PersistedTerminal {
+                rights: Default::default(),
                 terminal: Uuid::new_v4(),
                 spec: spec.clone(),
                 meta: Map::new(),
@@ -4874,6 +5155,7 @@ mod status_tests {
                 &AtomicUsize::new(0),
                 None,
                 &at,
+                None,
             );
             (r.map(|w| w.unwrap()), wrote)
         };
@@ -4903,6 +5185,106 @@ mod status_tests {
         assert_eq!(close(), refused, "needs you");
     }
 
+    /// Review F7: a message's Enter is recorded only when a byte of it was written, with the
+    /// status stamp read under the status lock it is stamped under.
+    #[test]
+    fn an_enter_is_recorded_only_when_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = super::super::role::tests::daemon(dir.path());
+        // The settle after a paste is not what this is about.
+        Arc::get_mut(&mut d)
+            .expect("not shared yet")
+            .cfg
+            .submit_settle = false;
+        let raw = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../core/tests/fixtures/prompts/claude-composer-idle.raw"),
+        )
+        .unwrap();
+        let spec = LaunchSpec {
+            agent: Some("claude".into()),
+            ..Default::default()
+        };
+        let t = unresolved(
+            &d,
+            PersistedTerminal {
+                rights: Default::default(),
+                terminal: Uuid::new_v4(),
+                spec: spec.clone(),
+                meta: Map::new(),
+                cols: 100,
+                rows: 30,
+                created_at_ms: 0,
+                leader: None,
+                prompt_id_floor: None,
+                closing: false,
+            },
+        );
+        t.life.lock().unwrap().exited = None;
+        t.status.lock().unwrap().tracker = Tracker::new(&spec);
+        let mut model = ScreenModel::new(100, 30);
+        model.feed(&raw);
+        model.feed(b"\x1b[?2004h");
+        *t.screen.lock().unwrap() = Some(Screen {
+            model,
+            agent: HookAgent::Claude,
+        });
+        d.reg.lock().unwrap().terminals.insert(t.id, t.clone());
+        let reply = Uuid::new_v4();
+        d.agent_ops.record_send(
+            reply,
+            super::super::rights_ops::SendRecord {
+                target: t.id,
+                run: t.run,
+                typed: None,
+                at: Instant::now(),
+            },
+        );
+        let check = WriteCheck {
+            target: t.id,
+            target_run: t.run,
+            sender: None,
+            answer: false,
+            reply: Some(reply),
+        };
+        let at = Attempt::new(
+            Basis {
+                run: t.run,
+                rev: 0,
+                written: 0,
+                epoch: t.prompt_epoch.load(Ordering::SeqCst),
+            },
+            Expect::of(Some("x"), 0, Some(xshell_core::chat::ChatAgent::Claude)),
+        );
+        let enter = |n: usize| {
+            let resolved = check.resolve(&d.agent_ops.fence, &d.reg.lock().unwrap());
+            t.write_if_ready(
+                &d,
+                SubmitStep::Enter,
+                &mut || Ok(n),
+                &AtomicUsize::new(0),
+                None,
+                &at,
+                Some((&check, &resolved)),
+            )
+        };
+        enter(0).unwrap().unwrap();
+        assert_eq!(
+            d.agent_ops.send_record(reply).unwrap().typed,
+            None,
+            "nothing written"
+        );
+        enter(1).unwrap().unwrap();
+        let (run, stamp) = d
+            .agent_ops
+            .send_record(reply)
+            .unwrap()
+            .typed
+            .expect("recorded");
+        assert_eq!(run, t.run);
+        assert_eq!(stamp, t.status.lock().unwrap().last_stamp());
+    }
+
     /// The reply queue's readiness from the Terminal's life, then its screen, prompt and
     /// status: exited is never (`ended`), relaunching later; a needs-you status, a prompt
     /// current or a prompt on the screen never (`needs-you`); no composer or no bracketed
@@ -4927,6 +5309,7 @@ mod status_tests {
             let t = unresolved(
                 &d,
                 PersistedTerminal {
+                    rights: Default::default(),
                     terminal: Uuid::new_v4(),
                     spec: spec.clone(),
                     meta: Map::new(),
@@ -5072,6 +5455,7 @@ mod status_tests {
         let t = unresolved(
             &d,
             PersistedTerminal {
+                rights: Default::default(),
                 terminal: Uuid::new_v4(),
                 spec: LaunchSpec {
                     agent: Some("claude".into()),
@@ -5124,6 +5508,7 @@ mod status_tests {
             }],
         };
         let p = PersistedTerminal {
+            rights: Default::default(),
             terminal: Uuid::new_v4(),
             spec: LaunchSpec {
                 agent: Some("claude".into()),
@@ -5210,6 +5595,7 @@ mod status_tests {
             PROMPT_OPTION_MAX_CHARS, PROMPT_TEXT_MAX_CHARS,
         };
         let bare = TerminalInfo {
+            rights: None,
             completion_attention: None,
             terminal: Uuid::new_v4(),
             spec: LaunchSpec::default(),
@@ -5286,6 +5672,7 @@ mod status_tests {
         let dir = tempfile::tempdir().unwrap();
         let d = super::super::role::tests::daemon(dir.path());
         let persisted = || PersistedTerminal {
+            rights: Default::default(),
             terminal: Uuid::new_v4(),
             spec: LaunchSpec {
                 agent: Some("codex".into()),
@@ -5343,6 +5730,7 @@ mod status_tests {
         let d = super::super::role::tests::daemon(dir.path());
         let id = Uuid::new_v4();
         let persisted = || PersistedTerminal {
+            rights: Default::default(),
             terminal: id,
             spec: LaunchSpec {
                 agent: Some("claude".into()),
@@ -5434,6 +5822,7 @@ mod status_tests {
         let t = unresolved(
             &d,
             PersistedTerminal {
+                rights: Default::default(),
                 terminal: Uuid::new_v4(),
                 spec: LaunchSpec::default(),
                 meta: Map::new(),

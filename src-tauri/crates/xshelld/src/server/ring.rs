@@ -1610,6 +1610,15 @@ impl Ring {
         Ok(())
     }
 
+    /// This Host's sign key as the Roster encodes it, when it has keys (none are made here).
+    pub fn sign_key_if_any(&self) -> Option<String> {
+        let k = self.keys(false).ok()??;
+        serde_json::to_value(k.sign_key())
+            .ok()?
+            .as_str()
+            .map(str::to_string)
+    }
+
     /// `ring.identity`: the public keys (made on first use), the name, and the membership.
     pub fn identity(&self) -> Result<Value, String> {
         let keys = self.keys(true)?.ok_or("no keys")?;
