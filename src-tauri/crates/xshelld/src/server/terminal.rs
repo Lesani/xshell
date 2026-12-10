@@ -1836,6 +1836,7 @@ impl Terminal {
                 }
                 #[cfg(not(windows))]
                 Ok(n) => {
+                    d.test_point(self.id, TestPoint::OutputRead { len: n });
                     // Counted until the screen took it: a reply's first write waits for it.
                     self.unfed.fetch_add(1, Ordering::SeqCst);
                     self.on_output(d, &buf[..n]);

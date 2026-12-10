@@ -691,6 +691,360 @@ fn busy_recognised_composer_types_at_once() {
     }
 }
 
+// ── Mid-turn replies on real screens (Lesani/xshell#169) ─────────────────────────────
+
+/// The recorded mid-turn screens of Claude Code 2.1.341 and Codex 0.175.0 (`*-midturn-*`).
+fn midturn(agent: &str, what: &str, size: &str) -> PathBuf {
+    let v = if agent == "codex" {
+        "codex-0.175.0"
+    } else {
+        "claude-2.1.341"
+    };
+    fixture(&format!("{v}-midturn-{what}-{size}"))
+}
+
+/// Every recorded mid-turn screen of `agent` at `size` whose composer is empty: what a reply
+/// may be typed into while the agent works.
+fn midturn_empty(agent: &str, size: &str) -> Vec<PathBuf> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/fixtures/prompts");
+    let mut out: Vec<PathBuf> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            let n = p.file_name().unwrap().to_string_lossy().into_owned();
+            n.starts_with(&format!("{agent}-"))
+                && n.contains("-midturn-")
+                && n.ends_with(&format!("-{size}.json"))
+        })
+        .filter(|p| {
+            let m: Value = serde_json::from_slice(&fs::read(p).unwrap()).unwrap();
+            m["composer"] == true && m["input"] == ""
+        })
+        .map(|p| p.with_extension("raw"))
+        .collect();
+    out.sort();
+    assert!(out.len() >= 5, "{agent} {size}: {out:?}");
+    out
+}
+
+/// The bytes of a reply's paste, without its Enter.
+fn paste_of(text: &str) -> Vec<u8> {
+    let mut v = typed(text);
+    v.pop();
+    v
+}
+
+/// Production settling on (A5: Enter waits until the composer shows the paste), and the
+/// length of every read of the agents' output recorded.
+fn env_reads(tweak: impl FnOnce(&mut Config)) -> (Env, Arc<Mutex<Vec<usize>>>) {
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let r = reads.clone();
+    let e = env_with(move |c| {
+        c.submit_settle = true;
+        c.test_hook = Some(TestHook(Arc::new(move |_, p| {
+            if let TestPoint::OutputRead { len } = p {
+                r.lock().unwrap().push(len);
+            }
+            false
+        })));
+        tweak(c);
+    });
+    (e, reads)
+}
+
+impl Term {
+    /// Show the recording `raw` as the agent's output reaches the Daemon: on a reset screen,
+    /// written in 16 KiB pieces (the Daemon's read buffer) 30 ms apart, bracketed paste on.
+    /// (The line runs in the fake's own shell: its variables must not be the fake's `n`.)
+    fn show_reads(&self, raw: &Path) {
+        self.run(&format!(
+            "printf '\\033c'; show_f='{}'; show_len=$(wc -c < \"$show_f\"); show_k=0; \
+             while [ $((show_k * 16384)) -lt \"$show_len\" ]; do \
+             dd if=\"$show_f\" bs=16384 skip=$show_k count=1 2>/dev/null; \
+             show_k=$((show_k + 1)); sleep 0.03; done; printf '\\033[?2004h'",
+            raw.display()
+        ));
+    }
+
+    /// The recorded `-pasted` screen `raw` showing `steer two` instead of `steer one`, as a
+    /// file of this Terminal. Claude Code moves the cursor between the words.
+    fn echo_two(&self, raw: &Path) -> PathBuf {
+        match self.agent {
+            "claude" => self.variant(raw, "steer\x1b[9Gone", "steer\x1b[9Gtwo"),
+            _ => self.variant(raw, "steer one", "steer two"),
+        }
+    }
+
+    /// The recording `raw` with `from` replaced by `to` (as long), as a file of this Terminal.
+    fn variant(&self, raw: &Path, from: &str, to: &str) -> PathBuf {
+        assert_eq!(from.len(), to.len());
+        let mut b = fs::read(raw).unwrap();
+        let mut hits = 0;
+        let mut i = 0;
+        while i + from.len() <= b.len() {
+            if &b[i..i + from.len()] == from.as_bytes() {
+                b[i..i + from.len()].copy_from_slice(to.as_bytes());
+                hits += 1;
+                i += from.len();
+            } else {
+                i += 1;
+            }
+        }
+        assert!(hits > 0, "{from:?} not in {}", raw.display());
+        let out = self.cwd.join(format!("variant.{hits}.{}.raw", to.len()));
+        fs::write(&out, b).unwrap();
+        out
+    }
+
+    /// Wait until the agent read exactly `want`.
+    fn wait_input(&self, want: &[u8]) {
+        let deadline = Instant::now() + T;
+        while self.input() != want {
+            assert!(
+                Instant::now() < deadline,
+                "read {:?}, not {:?}",
+                String::from_utf8_lossy(&self.input()),
+                String::from_utf8_lossy(want)
+            );
+            std::thread::sleep(ms(5));
+        }
+    }
+}
+
+/// The reads since the last call reached the Daemon at most 16 KiB each, and as many as
+/// `raw` needs at least (not the recorder's 64 KiB).
+fn check_reads(reads: &Mutex<Vec<usize>>, raw: &Path) {
+    let got = std::mem::take(&mut *reads.lock().unwrap());
+    let len = fs::metadata(raw).unwrap().len() as usize;
+    assert!(got.iter().all(|n| *n <= 16 * 1024), "{got:?}");
+    assert!(
+        got.len() >= len.div_ceil(16 * 1024),
+        "{}: {got:?}",
+        raw.display()
+    );
+    assert!(
+        got.iter().sum::<usize>() >= len,
+        "{}: {got:?}",
+        raw.display()
+    );
+}
+
+/// One reply typed mid-turn into the recorded screens: pasted into the composer, Enter once
+/// the composer shows it (`-pasted`), sent once the composer reads empty again (`-queued`:
+/// Claude Code's queue placeholder, Codex steering it in). Nothing waits for the turn.
+fn reply_mid_turn(e: &Env, m: &mut Client, t: &Term, size: &str, text: &str, want: &mut Vec<u8>) {
+    let p = send_submit(m, t, text);
+    assert_eq!(admission(m, &p), Ok(ReplyState::Queued));
+    let mut paste = want.clone();
+    paste.extend(paste_of(text));
+    t.wait_input(&paste);
+    // The composer shows the paste: then, and only then, Enter.
+    assert_eq!(text, "steer one", "the recorded echo");
+    t.show_reads(&midturn(t.agent, "pasted", size));
+    want.extend(typed(text));
+    t.wait_input(want);
+    t.show_reads(&midturn(t.agent, "queued", size));
+    expect_states(m, p.reply, &[ReplyState::Typing, ReplyState::Sent]);
+    assert_eq!(e.info(t).agent_status, Some(AgentStatus::Working));
+}
+
+/// Every recorded mid-turn screen with an empty composer takes a reply at once while the
+/// agent works, at a phone's sizes too: typed (paste, then Enter once the composer shows
+/// it), and sent while still Working, with production settling on and the screens reaching
+/// the Daemon in 16 KiB reads.
+#[test]
+fn mid_turn_real_screens_type_at_once() {
+    let (mut e, reads) = env_reads(|_| {});
+    let mut m = e.mobile();
+    for agent in ["claude", "codex"] {
+        for (size, cols, rows) in [("100x30", 100, 30), ("60x40", 60, 40), ("50x40", 50, 40)] {
+            let t = e.open_sized(agent, cols, rows);
+            e.status(&t, AgentStatus::Working);
+            for raw in midturn_empty(agent, size) {
+                reads.lock().unwrap().clear();
+                t.show_reads(&raw);
+                e.wait_ready(&t, Ok(()));
+                check_reads(&reads, &raw);
+            }
+            t.show_reads(&midturn(agent, "todos", size));
+            e.wait_ready(&t, Ok(()));
+            let mut want = Vec::new();
+            reply_mid_turn(&e, &mut m, &t, size, "steer one", &mut want);
+            t.expect_input(&want);
+        }
+    }
+}
+
+/// Two replies mid-turn: the second is typed once the agent took the first (its composer
+/// reads empty again), before any status change, in order, each once.
+#[test]
+fn second_reply_mid_turn_follows_once_the_agent_queued_the_first() {
+    let (mut e, _reads) = env_reads(|_| {});
+    let mut m = e.mobile();
+    for agent in ["claude", "codex"] {
+        let t = e.open_sized(agent, 60, 40);
+        e.status(&t, AgentStatus::Working);
+        t.show_reads(&midturn(agent, "todos", "60x40"));
+        e.wait_ready(&t, Ok(()));
+        let p1 = send_submit(&mut m, &t, "steer one");
+        let p2 = send_submit(&mut m, &t, "steer two");
+        assert_eq!(admission(&mut m, &p1), Ok(ReplyState::Queued));
+        assert_eq!(admission(&mut m, &p2), Ok(ReplyState::Queued));
+        t.wait_input(&paste_of("steer one"));
+        t.show_reads(&midturn(agent, "pasted", "60x40"));
+        let mut want = typed("steer one");
+        t.wait_input(&want);
+        t.show_reads(&midturn(agent, "queued", "60x40"));
+        // Taken: the second follows at once.
+        let mut paste = want.clone();
+        paste.extend(paste_of("steer two"));
+        t.wait_input(&paste);
+        t.show_reads(&t.echo_two(&midturn(agent, "pasted", "60x40")));
+        want.extend(typed("steer two"));
+        t.wait_input(&want);
+        t.show_reads(&midturn(agent, "queued-two", "60x40"));
+        expect_states(&mut m, p1.reply, &[ReplyState::Typing, ReplyState::Sent]);
+        expect_states(&mut m, p2.reply, &[ReplyState::Typing, ReplyState::Sent]);
+        t.expect_input(&want);
+        assert_eq!(e.info(&t).agent_status, Some(AgentStatus::Working));
+    }
+}
+
+/// While the first reply still shows in the composer after its Enter, the second waits:
+/// nothing typed, still queued, not returned by the idle rule while the agent works. Once
+/// the composer reads empty, it goes.
+#[test]
+fn second_reply_waits_while_the_first_is_still_in_the_composer() {
+    let (mut e, _reads) = env_reads(|_| {});
+    let mut m = e.mobile();
+    for agent in ["claude", "codex"] {
+        let t = e.open_sized(agent, 60, 40);
+        e.status(&t, AgentStatus::Working);
+        t.show_reads(&midturn(agent, "todos", "60x40"));
+        e.wait_ready(&t, Ok(()));
+        let p1 = send_submit(&mut m, &t, "steer one");
+        let p2 = send_submit(&mut m, &t, "steer two");
+        assert_eq!(admission(&mut m, &p1), Ok(ReplyState::Queued));
+        assert_eq!(admission(&mut m, &p2), Ok(ReplyState::Queued));
+        t.wait_input(&paste_of("steer one"));
+        let pasted = midturn(agent, "pasted", "60x40");
+        t.show_reads(&pasted);
+        let mut want = typed("steer one");
+        t.wait_input(&want);
+        // The agent keeps showing it: drawn again, and again.
+        for _ in 0..3 {
+            std::thread::sleep(ms(500));
+            t.show_reads(&pasted);
+        }
+        assert_eq!(status_of(&mut m, t.id, p2.reply), ReplyState::Queued);
+        assert_eq!(t.input(), want, "nothing of the second typed");
+        t.show_reads(&midturn(agent, "queued", "60x40"));
+        let mut paste = want.clone();
+        paste.extend(paste_of("steer two"));
+        t.wait_input(&paste);
+        t.show_reads(&t.echo_two(&pasted));
+        want.extend(typed("steer two"));
+        t.wait_input(&want);
+        t.show_reads(&midturn(agent, "queued-two", "60x40"));
+        assert_eq!(final_state(&mut m, t.id, p2.reply), ReplyState::Sent);
+        t.expect_input(&want);
+    }
+}
+
+/// A menu or picker opened mid-turn, with the rows #169 reads visible around it (Claude
+/// Code's background shell footer and subagent panel, Codex's queued message and `default`
+/// effort), holds the reply: nothing typed. Once it closes, the reply goes.
+#[test]
+fn a_menu_opened_mid_turn_holds_the_reply() {
+    let (mut e, _reads) = env_reads(|_| {});
+    let mut m = e.mobile();
+    for (agent, menus) in [
+        (
+            "claude",
+            &[
+                "slash-menu",
+                "bg-slash-menu",
+                "bg-at-picker",
+                "subagent-model-picker",
+            ][..],
+        ),
+        (
+            "codex",
+            &[
+                "slash-menu",
+                "queued-tab-slash-menu",
+                "queued-tab-at-picker",
+                "queued-tab-model-picker",
+            ][..],
+        ),
+    ] {
+        for size in ["60x40", "50x40"] {
+            let (cols, rows) = if size == "60x40" { (60, 40) } else { (50, 40) };
+            let t = e.open_sized(agent, cols, rows);
+            e.status(&t, AgentStatus::Working);
+            let mut want = Vec::new();
+            for menu in menus {
+                t.show_reads(&midturn(agent, menu, size));
+                e.wait_ready(&t, Err(REPLY_NOT_YET));
+                let p = send_submit(&mut m, &t, "steer one");
+                assert_eq!(admission(&mut m, &p), Ok(ReplyState::Queued), "{menu}");
+                std::thread::sleep(ms(800));
+                assert_eq!(
+                    t.input(),
+                    want,
+                    "{agent} {menu} {size}: typed into the menu"
+                );
+                assert_eq!(
+                    status_of(&mut m, t.id, p.reply),
+                    ReplyState::Queued,
+                    "{menu}"
+                );
+                // Closed: the composer is back.
+                t.show_reads(&midturn(agent, "todos", size));
+                let mut paste = want.clone();
+                paste.extend(paste_of("steer one"));
+                t.wait_input(&paste);
+                t.show_reads(&midturn(agent, "pasted", size));
+                want.extend(typed("steer one"));
+                t.wait_input(&want);
+                t.show_reads(&midturn(agent, "queued", size));
+                assert_eq!(
+                    final_state(&mut m, t.id, p.reply),
+                    ReplyState::Sent,
+                    "{menu}"
+                );
+            }
+        }
+    }
+}
+
+/// A Permission Prompt shown mid-turn returns the reply (`needs-you`) and nothing reaches
+/// the prompt.
+#[test]
+fn a_permission_prompt_mid_turn_returns_the_reply() {
+    let (mut e, _reads) = env_reads(|c| {
+        c.prompt_settle = ms(50);
+        c.prompt_grace = Duration::from_secs(1);
+    });
+    let mut m = e.mobile();
+    for agent in ["claude", "codex"] {
+        for (size, cols, rows) in [("100x30", 100, 30), ("60x40", 60, 40)] {
+            let t = e.open_sized(agent, cols, rows);
+            e.status(&t, AgentStatus::Working);
+            t.show_reads(&midturn(agent, "todos", size));
+            e.wait_ready(&t, Ok(()));
+            t.show_reads(&midturn(agent, "bash", size));
+            e.wait_ready(&t, Err(SUBMIT_NEEDS_YOU));
+            assert_eq!(
+                submit(&mut m, &t, "steer one"),
+                Err(SUBMIT_NEEDS_YOU.into()),
+                "{agent} {size}"
+            );
+            t.expect_input(b"");
+        }
+    }
+}
+
 #[test]
 fn submit_refused_while_needs_you() {
     let mut e = env();

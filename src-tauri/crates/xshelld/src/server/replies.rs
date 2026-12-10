@@ -23,7 +23,12 @@
 //! composer showed the reply after the paste, seen at any screen update, then empty, and is
 //! empty now; a redraw is never enough). Without that evidence the replies behind it wait
 //! until the idle rule or the wait bound returns them; the guard then goes with them, and a
-//! later reply needs an empty settled composer. The delivery is bound to that look
+//! later reply needs an empty settled composer. No rule waits for the agent's turn to end
+//! (Lesani/xshell#169): Claude Code and Codex draw their composer while they work, and a
+//! reply is typed into it at once; Enter then hands it to the agent's own queue (Claude Code
+//! queues it, `Press up to edit queued messages`; Codex steers it into the running turn, or
+//! queues it with Tab, `↳ <text>`). Whether the model reads it before the turn ends is the
+//! agent's. The delivery is bound to that look
 //! ([`Basis`]): its first write, with the agent's state held, needs the same run, reply
 //! revision and inputs written, else it writes nothing and the reply goes back to the head. Settling is a filter, not a guarantee: each write checks
 //! readiness again with the agent's state and the write fences held
@@ -352,7 +357,12 @@ impl Evidence {
 pub(crate) enum Consumed {
     /// Evidence the agent took the last reply: the composer was seen holding it after its
     /// paste, then empty (its [`Evidence`]), and a settled look of the same run reads it
-    /// empty at that revision or later. A screen revision, a redraw or a resize alone never
+    /// empty at that revision or later. *Taken* means handed to the agent's harness: after
+    /// Enter the recognised composer reads empty at any screen update, its placeholder too,
+    /// while the agent works and shows its queue (Claude Code's queued message and `Press up
+    /// to edit queued messages`, Codex's `↳` rows; `*-midturn-queued*` fixtures). It never
+    /// waits for the model to read it. A message the agent puts back into the composer (Up)
+    /// shows there again, and the next reply waits. A screen revision, a redraw or a resize alone never
     /// counts; neither does a composer that cannot be read (not recognised, clipped,
     /// ambiguous). Without the evidence the next reply waits, until the idle rule or the
     /// wait bound returns it; the guard then becomes [`Consumed::Fresh`].
