@@ -267,4 +267,57 @@ mod tests {
         assert_eq!(skip_of("From another xshell agent:hi", &s), 0);
         assert_eq!(skip_of("hi", &s), 0);
     }
+
+    /// A sender on another Host, or a local one not shown, is another agent; its sender line
+    /// in text is replaced; a shown one and the user stay as they are.
+    #[test]
+    fn remote_and_hidden_senders_read_as_another_agent() {
+        let shown_id = Uuid::new_v4();
+        let hidden_id = Uuid::new_v4();
+        let shown = Shown {
+            ids: [shown_id].into(),
+            id8: [shown_id.simple().to_string()[..8].to_string()].into(),
+        };
+        let term = |r: TerminalRef| ChatSender::Terminal {
+            terminal: r,
+            name: "n".into(),
+            agent: "claude".into(),
+            host_name: "other".into(),
+        };
+        let remote = TerminalRef {
+            host: Some("another-host-sign-key".into()),
+            ..TerminalRef::local(shown_id)
+        };
+        assert_eq!(shown.sender(&term(remote.clone())), ChatSender::OtherAgent);
+        assert_eq!(
+            shown.sender(&term(TerminalRef::local(hidden_id))),
+            ChatSender::OtherAgent
+        );
+        let local = term(TerminalRef::local(shown_id));
+        assert_eq!(shown.sender(&local), local);
+        let user = ChatSender::User {
+            host_name: "h".into(),
+        };
+        assert_eq!(shown.sender(&user), user);
+        // A remote sender's line: its id8 is not one shown here unless it collides; a hidden
+        // local one's line is replaced in an entry, and its sender projected.
+        let mut items = vec![ChatEntry {
+            id: "1:0".into(),
+            at_ms: None,
+            item: ChatItem::User {
+                text: format!("{}\nhi", term(TerminalRef::local(hidden_id)).line()),
+                truncated: false,
+                from: Some(term(TerminalRef::local(hidden_id))),
+            },
+        }];
+        shown.entries(&mut items);
+        assert_eq!(
+            items[0].item,
+            ChatItem::User {
+                text: "From another xshell agent:\nhi".into(),
+                truncated: false,
+                from: Some(ChatSender::OtherAgent),
+            }
+        );
+    }
 }

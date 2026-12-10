@@ -21,6 +21,7 @@
 #[cfg(unix)]
 pub mod adoption;
 mod agent;
+mod attribution;
 mod calls;
 #[cfg(any(unix, windows))]
 pub(crate) mod companion;
@@ -1018,8 +1019,12 @@ impl Server {
         let cfg_settings = (cfg.session_settings_max, cfg.session_settings_max_bytes);
         #[cfg(any(unix, windows))]
         let expiry_span = cfg.ring_expiry_span;
+        let attribution = attribution::Attribution::load(Some(
+            cfg.paths.state.with_file_name("attribution.json"),
+        ));
         let d = Arc::new(Daemon {
             agent_ops: Default::default(),
+            attribution,
             cfg,
             drops,
             reply_gate,

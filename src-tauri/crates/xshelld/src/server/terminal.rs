@@ -2656,9 +2656,10 @@ impl Terminal {
             entered_at = Some(c.last_stamp());
         }
         drop(c);
+        let mut typed = None;
         if let (Some((_, check)), Some(at)) = (&rights_held, entered_at) {
             if let Some(reply) = check.reply {
-                d.agent_ops.typed(reply, self.run, at);
+                typed = d.agent_ops.typed(reply, self.run, at);
             }
         }
         // Nothing below may hold the fence: it takes the registry.
@@ -2675,6 +2676,14 @@ impl Terminal {
         }
         drop(p);
         drop(g);
+        // A message typed for an agent: remembered by its session, time and keyed hash
+        // (`super::attribution`), off every lock.
+        if let Some(m) = typed {
+            let session = xshell_core::chat::stream_session(&self.spec()).map(str::to_string);
+            d.attribution.typed(self.id, session, m, now_ms());
+            // Its last line is read again: the message is its newest one.
+            d.last_lines.request(self.id);
+        }
         if changed.is_some() {
             super::agent::changed(d, self);
         }
@@ -3402,6 +3411,8 @@ impl Terminal {
             reg.terminals.remove(&self.id);
             d.touch_idle(reg);
             d.replies.closed(self.id);
+            // Who typed its messages goes with it (`super::attribution`).
+            d.attribution.forget(self.id);
         } else {
             d.replies.kick(self.id);
         }
@@ -5243,6 +5254,8 @@ mod status_tests {
                 run: t.run,
                 typed: None,
                 at: Instant::now(),
+                mark: None,
+                from: None,
             },
         );
         let check = WriteCheck {

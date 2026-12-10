@@ -25,6 +25,8 @@ pub(crate) struct Daemon {
     pub cfg: Config,
     /// The agent surface (ADR-0023): its limits, sent messages and waits.
     pub agent_ops: super::rights_ops::AgentOps,
+    /// Which user messages the Daemon typed for an agent (ADR-0023, M5).
+    pub attribution: super::attribution::Attribution,
     pub ctx: Arc<HostCtx>,
     pub reg: Mutex<Registry>,
     /// Set once by the first `exit`.
@@ -836,6 +838,8 @@ impl Daemon {
         warn_restored_duplicates(&reg);
         // A Link whose other end did not come back ends on both sides (saved below).
         super::rights::sweep_restored(&reg);
+        // Who typed the messages of Terminals that did not come back goes too.
+        self.attribution.retain(|t| reg.terminals.contains_key(t));
         if had > 0 || self.cfg.paths.state.exists() {
             self.persist(&reg);
         }

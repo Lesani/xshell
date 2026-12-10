@@ -1729,6 +1729,7 @@ pub(super) fn close_listed(
                 d.touch_idle(reg);
                 d.broadcast_terminals(reg);
                 d.replies.closed(terminal);
+                d.attribution.forget(terminal);
                 close_saved(terminal, r)
             }
         }

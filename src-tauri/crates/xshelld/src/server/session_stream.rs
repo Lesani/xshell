@@ -45,7 +45,7 @@ use uuid::Uuid;
 use xshell_core::chat::{self, Back, ChatAgent, SessionFile};
 use xshell_core::launch::LaunchSpec;
 use xshell_protocol::msg::{
-    encode_res, ChatEntry, ServerMsg, SessionPage, CHAT_PAGE_DEFAULT, CHAT_PAGE_MAX,
+    encode_res, ChatEntry, ChatItem, ServerMsg, SessionPage, CHAT_PAGE_DEFAULT, CHAT_PAGE_MAX,
     CHAT_PAGE_MAX_BYTES, NOT_SUBSCRIBED, NO_SESSION_STREAM, SESSION_CHANGED,
 };
 
@@ -453,13 +453,65 @@ fn within_budget(f: Arc<[u8]>) -> Option<Arc<[u8]>> {
     }
 }
 
+/// Who typed the user entries the Daemon typed (`super::attribution`), and for a Mobile the
+/// sender as it is shown it (`super::rights_mobile`). The marks are read off the registry
+/// lock ([`marked`]); this runs under it, on what is about to be published.
+fn shown(reg: &Registry, role: Role, items: &mut [ChatEntry]) {
+    if role == Role::Mobile {
+        super::rights_mobile::Shown::of(reg).entries(items);
+    }
+}
+
+/// `items` of Terminal `terminal`'s session `session`, with the Daemon's typed messages marked.
+fn marked(d: &Daemon, terminal: Uuid, session: Option<&str>, items: &mut [ChatEntry]) {
+    d.attribution.mark(terminal, session, items);
+}
+
+/// Drops the senders: a message that would not fit with them is sent without (each still
+/// begins with its sender line, so a Mobile never takes it for its own reply).
+fn without_senders(items: &mut [ChatEntry]) -> bool {
+    let mut any = false;
+    for e in items {
+        if let ChatItem::User { from, .. } = &mut e.item {
+            any |= from.take().is_some();
+        }
+    }
+    any
+}
+
+/// The append frame for `items`, within the per-message budget.
+fn fitted_append(
+    terminal: Uuid,
+    gen: u64,
+    reset: bool,
+    session: Option<String>,
+    mut items: Vec<ChatEntry>,
+    before: Option<u64>,
+) -> Option<Arc<[u8]>> {
+    let build = |items: Vec<ChatEntry>| {
+        append_frame(terminal, gen, reset, session.clone(), items, before)
+    };
+    match build(items.clone()) {
+        Some(f) if f.len() <= CHAT_PAGE_MAX_BYTES => Some(f),
+        _ if without_senders(&mut items) => build(items).and_then(within_budget),
+        f => f.and_then(within_budget),
+    }
+}
+
 /// Answer a subscribe or page request with `page`, within the per-message budget.
-fn reply_page(ob: &Outbox, id: Option<u64>, page: SessionPage) {
+fn reply_page(ob: &Outbox, id: Option<u64>, mut page: SessionPage) {
     let Some(id) = id else {
         return;
     };
-    let v = serde_json::to_value(page).unwrap_or(Value::Null);
-    let f = within_budget(Arc::from(encode_res(id, Ok(v))))
+    let encode = |page: &SessionPage| {
+        let v = serde_json::to_value(page).unwrap_or(Value::Null);
+        Arc::<[u8]>::from(encode_res(id, Ok(v)))
+    };
+    let mut f = encode(&page);
+    if f.len() > CHAT_PAGE_MAX_BYTES && without_senders(&mut page.items) {
+        f = encode(&page);
+    }
+    let f = within_budget(f)
         .unwrap_or_else(|| Arc::from(encode_res(id, Err("response too large".into()))));
     ob.push_control(f);
 }
@@ -608,7 +660,8 @@ impl Worker {
             if !self.subs.contains_key(&key) && held >= self.inner.max_subs {
                 return reply(ob, r.id, Err(TOO_MANY_SUBS.into()));
             }
-            let snap = self.snapshot(d, &spec, None, limit);
+            let mut snap = self.snapshot(d, &spec, None, limit);
+            marked(d, r.terminal, snap.key.session.as_deref(), &mut snap.items);
             d.test_point(r.terminal, TestPoint::SessionRead);
             let reg = d.reg.lock().unwrap();
             match check(&reg, d, r.conn, ob, r.role, &t, &snap.key) {
@@ -620,6 +673,7 @@ impl Worker {
                 Check::Changed => continue,
                 Check::Ok => {}
             }
+            shown(&reg, r.role, &mut snap.items);
             let page = SessionPage {
                 gen: snap.gen,
                 session: snap.key.session.clone(),
@@ -697,7 +751,8 @@ impl Worker {
             self.wake_self(r.terminal);
             return changed();
         }
-        let pg = chat::page(&mut f, sf.agent, gen, before, limit, back);
+        let mut pg = chat::page(&mut f, sf.agent, gen, before, limit, back);
+        marked(d, r.terminal, key.session.as_deref(), &mut pg.items);
         d.test_point(r.terminal, TestPoint::SessionRead);
         if !intact(&mut f, cursor, &mark) {
             self.wake_self(r.terminal);
@@ -712,6 +767,7 @@ impl Worker {
                 if let Some(sub) = self.subs.get_mut(&(r.conn, r.terminal)) {
                     sub.backs.set(pg.before, pg.back);
                 }
+                shown(&reg, r.role, &mut pg.items);
                 let page = SessionPage {
                     gen,
                     session: key.session,
@@ -865,7 +921,7 @@ impl Worker {
             return false;
         }
         let (gen, cursor, file_id, last) = (sub.gen, op.cursor, op.id, op.last.clone());
-        let fwd = chat::read_forward(
+        let mut fwd = chat::read_forward(
             &mut f,
             sf.agent,
             gen,
@@ -874,6 +930,7 @@ impl Worker {
             CHAT_PAGE_MAX as usize,
             last,
         );
+        marked(d, k.1, key.session.as_deref(), &mut fwd.items);
         if fwd.fork {
             // Rewound: what is shown may be an abandoned branch. Start over from the end.
             return self.reset(d, k, &ob, &t, &spec, Some(sf));
@@ -892,8 +949,8 @@ impl Worker {
             Check::Changed => return false,
         }
         if !fwd.items.is_empty() {
-            if let Some(fr) = append_frame(k.1, gen, false, key.session.clone(), fwd.items, None)
-                .and_then(within_budget)
+            shown(&reg, sub.role, &mut fwd.items);
+            if let Some(fr) = fitted_append(k.1, gen, false, key.session.clone(), fwd.items, None)
             {
                 ob.push_control(fr);
             }
@@ -927,7 +984,8 @@ impl Worker {
             return false;
         }
         let role = self.subs[&k].role;
-        let snap = self.snapshot(d, spec, cached, CHAT_PAGE_DEFAULT as usize);
+        let mut snap = self.snapshot(d, spec, cached, CHAT_PAGE_DEFAULT as usize);
+        marked(d, k.1, snap.key.session.as_deref(), &mut snap.items);
         d.test_point(k.1, TestPoint::SessionRead);
         let reg = d.reg.lock().unwrap();
         match check(&reg, d, k.0, ob, role, t, &snap.key) {
@@ -939,16 +997,15 @@ impl Worker {
             }
             Check::Changed => return false,
         }
-        if let Some(fr) = append_frame(
+        shown(&reg, role, &mut snap.items);
+        if let Some(fr) = fitted_append(
             k.1,
             snap.gen,
             true,
             snap.key.session.clone(),
             snap.items,
             snap.before,
-        )
-        .and_then(within_budget)
-        {
+        ) {
             ob.push_control(fr);
         }
         drop(reg);

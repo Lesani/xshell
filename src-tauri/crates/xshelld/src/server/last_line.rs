@@ -15,6 +15,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+use xshell_protocol::msg::{ChatItem, LastLineSender};
 use xshell_protocol::LaunchSpec;
 
 #[derive(Default)]
@@ -211,7 +212,24 @@ impl Inner {
             b.retain(|_, until| *until > now);
             !b.contains_key(&id)
         };
-        let (line, title) = xshell_core::last_line::last_line_and_title(&d.ctx, &spec, want_title);
+        let (at, title) =
+            xshell_core::last_line::last_line_at_and_title(&d.ctx, &spec, want_title);
+        // A user message the Daemon typed says who it came from (`super::attribution`).
+        let line = at.map(|a| {
+            let mut line = a.line;
+            if let Some(e) = a.entry {
+                let mut one = [e];
+                let session = xshell_core::chat::stream_session(&spec);
+                d.attribution.mark(id, session, &mut one);
+                if let ChatItem::User { from: Some(f), .. } = &one[0].item {
+                    line.sender = Some(LastLineSender {
+                        skip: super::rights_mobile::skip_of(&line.text, f),
+                        from: f.clone(),
+                    });
+                }
+            }
+            line
+        });
         d.test_point(id, TestPoint::LastLineRead);
         let reg = d.reg.lock().unwrap();
         if !d.is_current(&reg, &t) {
