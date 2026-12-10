@@ -99,3 +99,18 @@ it("Agent access: Control and Links icons, and the asks label in the needs-you s
   expect(b.querySelector(".project-terminal-state")?.textContent).toMatch(/^Needs you/);
   expect(b.querySelector("[data-testid=access-mark-control], [data-testid=access-mark-links]")).toBeNull();
 });
+it("a Terminal row opens the Agent access menu without the naming items, by right click and by the ContextMenu key", () => {
+  const openAccess = vi.fn();
+  render({ projectTerminals: [row("a")], onAgentAccess: openAccess, accessUnavailableOf: () => null });
+  const el = container.querySelector<HTMLButtonElement>('[data-terminal-tab="a"]')!;
+  expect(el.getAttribute("aria-haspopup")).toBe("menu");
+  act(() => { el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })); });
+  expect(container.querySelector("[role=menu]")?.textContent).toBe("Agent access…");
+  act(() => container.querySelector<HTMLButtonElement>("[data-testid=access-menu-item]")!.click());
+  expect(openAccess).toHaveBeenCalledWith("a"); expect(focus).not.toHaveBeenCalled();
+  expect(container.querySelector("[role=menu]")).toBeNull();
+  render({ projectTerminals: [row("a")], onAgentAccess: openAccess, accessUnavailableOf: () => "This Terminal is no longer available." });
+  act(() => { container.querySelector('[data-terminal-tab="a"]')!.dispatchEvent(new KeyboardEvent("keydown", { key: "ContextMenu", bubbles: true })); });
+  expect(container.querySelector<HTMLButtonElement>("[data-testid=access-menu-item]")!.disabled).toBe(true);
+  expect(container.querySelector("[data-testid=access-menu-unavailable]")?.textContent).toBe("This Terminal is no longer available.");
+});

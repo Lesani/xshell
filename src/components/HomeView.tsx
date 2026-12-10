@@ -20,6 +20,7 @@ import { registry } from "../hosts/registry";
 import { fmt } from "../hosts/strings";
 import { fmt as accessFmt } from "../rights/strings";
 import { AccessIcons } from "./AccessMarks";
+import { TabNameMenu } from "./TabNameMenu";
 
 interface HomeViewProps {
   projects: ProjectInfo[];
@@ -31,6 +32,9 @@ interface HomeViewProps {
   projectSessions: SessionInfo[];
   projectTerminals?: ProjectTerminal[];
   onFocusTerminal?: (tabId: string) => void;
+  // Agent access from a Terminal row's menu: why it is unavailable (null: available), and open it.
+  accessUnavailableOf?: (tabId: string) => string | null;
+  onAgentAccess?: (tabId: string) => void;
   // True when the project's session list came from the offline cache (amendment 24).
   projectSessionsStale?: boolean;
   openSessionIds: Set<string>;               // session keys (sessionKeyOf)
@@ -561,8 +565,13 @@ function filterSessions(sessions: SessionInfo[], query: string): SessionInfo[] {
   return sessions.filter(s => s.title.toLowerCase().includes(q) || s.project_name.toLowerCase().includes(q) || s.git_branch.toLowerCase().includes(q));
 }
 
-export function HomeView({ projectTerminals = [], onFocusTerminal, projects, activeCountByProject, selectedProject, projectIcons, recentSessions, projectSessions, projectSessionsStale, openSessionIds, sessionGroupName, loading, sessionsLoading, contextTreeEnabled, showSessionRowMetrics, showSessionRowMetricsCodex, showSessionRowMetricsOpencode, showProjectStatsChart, projectStatsView, onChangeProjectStatsView, onOpenSession, onOpenSessionBackground, onSelectProject, onNewChat, onAddProject, onRemoveProject, onEditProject, onSaveFolders }: HomeViewProps) {
+export function HomeView({ projectTerminals = [], onFocusTerminal, accessUnavailableOf, onAgentAccess, projects, activeCountByProject, selectedProject, projectIcons, recentSessions, projectSessions, projectSessionsStale, openSessionIds, sessionGroupName, loading, sessionsLoading, contextTreeEnabled, showSessionRowMetrics, showSessionRowMetricsCodex, showSessionRowMetricsOpencode, showProjectStatsChart, projectStatsView, onChangeProjectStatsView, onOpenSession, onOpenSessionBackground, onSelectProject, onNewChat, onAddProject, onRemoveProject, onEditProject, onSaveFolders }: HomeViewProps) {
   const [search, setSearch] = useState("");
+  // The Terminal row menu (Agent access); closes when its row leaves the list.
+  const [rowMenu, setRowMenu] = useState<{ tabId: string; anchor: HTMLElement; x: number; y: number } | null>(null);
+  const closeRowMenu = useCallback(() => setRowMenu(null), []);
+  const rowMenuTab = rowMenu && projectTerminals.some(r => r.tabId === rowMenu.tabId) ? rowMenu : null;
+  useEffect(() => { if (rowMenu && !rowMenuTab) setRowMenu(null); }, [rowMenu, rowMenuTab]);
   // Scroll-driven collapse of the stats strip in the project detail view. Same UX the old
   // preview cards had: scroll down → strip slides up out of view; pull back up at the very
   // top with enough delta (or click the chip) → strip restores. Pulling-up uses a deliberate
@@ -800,7 +809,16 @@ export function HomeView({ projectTerminals = [], onFocusTerminal, projects, act
               {terminalRows.map(row => {
                 const host = row.host ? registry.hostName(row.host) : fmt("picker.group.local");
                 const state = terminalStateLabel(row, host);
-                return <button key={row.tabId} className="project-terminal-row" data-terminal-tab={row.tabId}
+                const menu = onAgentAccess ? {
+                  "aria-haspopup": "menu" as const,
+                  onContextMenu: (e: React.MouseEvent<HTMLButtonElement>) => { e.preventDefault(); setTooltip(null); setRowMenu({ tabId: row.tabId, anchor: e.currentTarget, x: e.clientX, y: e.clientY }); },
+                  onKeyDown: (e: React.KeyboardEvent<HTMLButtonElement>) => {
+                    if (e.key !== "ContextMenu" && !(e.shiftKey && e.key === "F10")) return;
+                    e.preventDefault(); const rect = e.currentTarget.getBoundingClientRect();
+                    setRowMenu({ tabId: row.tabId, anchor: e.currentTarget, x: rect.left, y: rect.bottom });
+                  },
+                } : {};
+                return <button key={row.tabId} className="project-terminal-row" data-terminal-tab={row.tabId} {...menu}
                   aria-label={fmt("home.terminals.focusA11y", { title: row.title, host })} onClick={() => onFocusTerminal?.(row.tabId)}>
                   {row.kind === "shell" ? <TerminalIcon size={16} /> : <AgentIcon agent={row.agent} size={16} />}
                   <span className="project-terminal-text"><span className="project-terminal-title">{row.title}</span>
@@ -811,6 +829,8 @@ export function HomeView({ projectTerminals = [], onFocusTerminal, projects, act
                     : <span className="project-terminal-state">{state}</span>)}
                 </button>;
               })}
+              {rowMenuTab && onAgentAccess && <TabNameMenu anchor={rowMenuTab.anchor} x={rowMenuTab.x} y={rowMenuTab.y} naming={false} onClose={closeRowMenu}
+                access={{ unavailable: accessUnavailableOf?.(rowMenuTab.tabId) ?? null, onOpen: () => { closeRowMenu(); onAgentAccess(rowMenuTab.tabId); } }} />}
               {terminalRows.length === 0 && <div className="project-terminals-empty">{fmt(query ? "home.terminals.noMatches" : "home.terminals.empty", { search })}</div>}
             </section>
             <div className="section-header"><span className="section-header-label">{fmt("home.history.heading")}</span><span className="section-header-line" /></div>

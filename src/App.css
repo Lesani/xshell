@@ -2070,3 +2070,30 @@ input, textarea, [contenteditable="true"], .xterm, .xterm *, .selectable { user-
 /* ── Quit prompt ───────────────────────────────────────────────────────── */
 .quit-prompt-overlay { z-index: 3500; }
 .quit-prompt-remember { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 12px; color: var(--text-secondary); cursor: pointer; }
+
+/* Agent access (ADR-0023): the dialog, its Link target picker and nested confirmations. */
+.access-overlay { z-index: 3200; }
+.access-dialog { width: min(560px, calc(100vw - 32px)); }
+.access-section { padding: 10px 0; border-bottom: 1px solid var(--border-subtle); }
+.access-section:last-of-type { border-bottom: none; }
+.access-section h3 { margin: 0 0 4px; font-size: 12px; font-weight: 600; color: var(--text-primary); }
+.access-row, .access-request { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 8px 10px; margin-top: 6px; border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); background: var(--bg-elevated); }
+.access-request { flex-direction: column; align-items: stretch; gap: 4px; }
+.access-row-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+.access-row-title { font-size: 12px; font-weight: 500; color: var(--text-primary); overflow-wrap: anywhere; }
+.access-row-detail { font-size: 11px; color: var(--text-tertiary); overflow-wrap: anywhere; }
+.access-row-reason { font-size: 11px; color: var(--accent-coral); }
+.access-reason { white-space: pre-wrap; }
+.access-answer { display: inline-flex; align-items: center; gap: 8px; font-size: 11px; color: var(--text-secondary); }
+.access-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+.access-add { margin-top: 8px; }
+.access-empty, .access-note { margin: 6px 0 0; font-size: 11px; color: var(--text-muted); }
+.access-error { margin: 8px 0 0; font-size: 12px; color: var(--error); }
+.access-picker-overlay, .access-overlay > .settings-overlay { z-index: 3300; }
+.access-picker { width: min(480px, calc(100vw - 32px)); }
+.access-picker-search { margin-bottom: 8px; }
+.access-picker-group h3 { margin: 10px 0 4px; font-size: 10px; font-weight: 600; letter-spacing: 0.6px; text-transform: uppercase; color: var(--text-tertiary); }
+.access-picker-row { display: flex; align-items: center; gap: 10px; width: 100%; text-align: left; padding: 8px 10px; border: 0; border-bottom: 1px solid var(--border-subtle); background: transparent; color: var(--text-primary); font: inherit; cursor: pointer; }
+.access-picker-row:not(:disabled):hover, .access-picker-row:focus-visible { background: var(--bg-hover); outline: 1px solid var(--focus-ring); }
+.access-picker-row:disabled { cursor: not-allowed; }
+.access-picker-row:disabled .access-row-title, .access-picker-row:disabled svg { opacity: 0.5; }
