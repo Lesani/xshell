@@ -138,6 +138,9 @@ export interface LinkCandidate {
   agent: AgentId;
   project: string;
   disabled?: CandidateDisabled;
+  // The holder already has a Link to it (with or without Answer prompts). Add Link disables
+  // such a Terminal; a grant may still pick it, to add Answer prompts or leave the Link as is.
+  existing?: { answerPrompts: boolean };
 }
 
 export interface CandidateGroup { wire: HostId; hostName: string; candidates: LinkCandidate[] }
@@ -146,8 +149,9 @@ const ended = (info: TerminalInfo) => info.exitCode !== null || info.agentStatus
 
 // Every agent Terminal of every listed Host, grouped by Host with this computer first. Shells,
 // ended Terminals and the holder itself are left out; the rest is listed, disabled with a reason
-// where a Link cannot be added.
-export function linkCandidates(holder: AccessTerminal, tabs: readonly Tab[], snap: RegistrySnapshot): CandidateGroup[] {
+// where a Link cannot be added. `mode` "grant" (answering a request) keeps a Terminal the holder
+// is already linked to selectable, marked `existing`.
+export function linkCandidates(holder: AccessTerminal, tabs: readonly Tab[], snap: RegistrySnapshot, mode: "add" | "grant" = "add"): CandidateGroup[] {
   const rights = infoOf(snap, holder.wire, holder.terminal)?.rights;
   const wires = new Set<HostId>();
   for (const id of Object.keys(snap.live)) wires.add(resolveHostAlias(snap, id));
@@ -165,17 +169,18 @@ export function linkCandidates(holder: AccessTerminal, tabs: readonly Tab[], sna
       if (info.spec.shellMode === "raw" || ended(info) || (sameHost && info.terminal === holder.terminal)) continue;
       const ref: TerminalRef = sameHost || !hostKey ? { terminal: info.terminal } : { host: hostKey, terminal: info.terminal };
       const tab = tabFor(tabs, snap, wire, info.terminal);
-      const linked = !!rights?.links?.some(l => refIs(snap, holder.wire, l.target, wire, info.terminal));
+      const linkTo = rights?.links?.find(l => refIs(snap, holder.wire, l.target, wire, info.terminal));
       const disabled: CandidateDisabled | undefined = !usable ? "offline"
         : !hasAgentControl(snap, wire) ? "unsupported"
         : !sameHost ? "otherHost"
-        : linked ? "linked" : undefined;
+        : linkTo && mode === "add" ? "linked" : undefined;
       candidates.push({
         ref, wire, hostName, terminal: info.terminal,
         name: terminalName(tabs, snap, wire, info.terminal) ?? info.terminal.slice(0, 8),
         agent: agentOf(info, tab),
         project: tab?.projectName || metaString(info, "projectName") || basename(info.spec.cwd),
         ...(disabled ? { disabled } : {}),
+        ...(linkTo ? { existing: { answerPrompts: linkTo.answerPrompts } } : {}),
       });
     }
     if (candidates.length) groups.push({ wire, hostName, candidates });

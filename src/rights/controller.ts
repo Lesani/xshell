@@ -33,7 +33,7 @@ export type AccessConfirm =
   | { kind: "control" }
   | { kind: "link-answer"; holder: string; target: TerminalRef; inbound: boolean }
   | { kind: "grant-control"; request: string }
-  | { kind: "grant-link"; request: string; target: TerminalRef; answerPrompts: boolean; holderName: string; targetName: string };
+  | { kind: "grant-link"; request: string; target: TerminalRef; answerPrompts: boolean; holderName: string; targetName: string; existing?: { answerPrompts: boolean } };
 
 export interface AccessPending {
   terminal: string; // the Terminal the change was sent to (the holder of a Link change)
@@ -184,7 +184,7 @@ export class AgentAccessController {
 
   // Grant one of the dialog Terminal's requests: always confirmed first, with the exact target
   // (picked, or the named one found in the list) and the person's own Answer prompts choice.
-  requestGrant = (request: string, pick?: { target: TerminalRef; holderName: string; targetName: string; answerPrompts: boolean }) => {
+  requestGrant = (request: string, pick?: { target: TerminalRef; holderName: string; targetName: string; answerPrompts: boolean; existing?: { answerPrompts: boolean } }) => {
     const d = this.state.dialog;
     if (!d || d.pending) return;
     const req = infoOf(this.snapshot(), d.wire, d.terminal)?.rights?.requests?.find(q => q.id === request);
@@ -218,8 +218,13 @@ export class AgentAccessController {
     if (c.kind === "grant-control") return this.submit(d.terminal, { op: "grant", request: c.request });
     const holder = { host: d.host, wire: d.wire, terminal: d.terminal };
     const target = c.target;
-    const candidate = linkCandidates(holder, this.tabs(), snap).flatMap(g => g.candidates).find(x => refIs(snap, d.wire, target, x.wire, x.terminal));
+    const candidate = linkCandidates(holder, this.tabs(), snap, "grant").flatMap(g => g.candidates).find(x => refIs(snap, d.wire, target, x.wire, x.terminal));
     if (!candidate || candidate.disabled) { this.patch({ confirm: null, error: fmt("access.err.unknownTerminal") }); return; }
+    // The Link changed since the confirmation opened: show what the grant does now, send nothing.
+    if (candidate.existing?.answerPrompts !== c.existing?.answerPrompts) {
+      const { existing: _was, ...rest } = c;
+      this.patch({ confirm: { ...rest, ...(candidate.existing ? { existing: candidate.existing } : {}) } }); return;
+    }
     return this.submit(d.terminal, { op: "grant", request: c.request, target: candidate.ref, answerPrompts: c.answerPrompts });
   };
 

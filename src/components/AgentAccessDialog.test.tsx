@@ -142,6 +142,35 @@ describe("AgentAccessDialog", () => {
     expect(send).toHaveBeenCalledWith("host_term_rights", { host: "local", terminal: A, change: { op: "grant", request: R, target: { terminal: B }, answerPrompts: true } });
   });
 
+  it("a grant onto a Terminal it already has a Link to: selectable, and the confirmation says what the grant does", () => {
+    setRights(A, { links: [link(B)], requests: [{ id: R, right: { kind: "link", target: { terminal: B }, answerPrompts: true }, atMs: 1 }] });
+    // Granted straight from the request (no picker steering elsewhere).
+    expect(q("[data-testid=access-request-pick]")).toBeNull();
+    click(q("[data-testid=access-request-grant]"));
+    expect(q("[data-testid=access-confirm-grant]")?.textContent).toContain("Alpha already has a Link to Beta. Giving access leaves that Link as it is.");
+    click(q("[data-testid=access-confirm-grant-cancel]"));
+    click(q("[data-testid=access-request-answer]"));
+    click(q("[data-testid=access-request-grant]"));
+    expect(q("[data-testid=access-confirm-grant]")?.textContent).toContain("Alpha already has a Link to Beta. Giving access adds answering Permission Prompts");
+    click(q("[data-testid=access-confirm-grant-confirm]"));
+    expect(send).toHaveBeenCalledWith("host_term_rights", { host: "local", terminal: A, change: { op: "grant", request: R, target: { terminal: B }, answerPrompts: true } });
+  });
+
+  it("the grant picker keeps an already linked Terminal selectable; Add Link does not", () => {
+    setRights(A, { links: [link(B)], requests: [{ id: R, right: { kind: "link", targetHint: "the reviewer" }, atMs: 1 }] });
+    click(q("[data-testid=access-link-add]"));
+    expect((qa("[data-testid=access-picker-row]").find(r => r.dataset.terminal === B) as HTMLButtonElement).disabled).toBe(true);
+    click(q("[data-testid=access-picker-cancel]"));
+    click(q("[data-testid=access-request-pick]"));
+    const b = qa("[data-testid=access-picker-row]").find(r => r.dataset.terminal === B) as HTMLButtonElement;
+    expect(b.disabled).toBe(false);
+    expect(b.textContent).toContain("Already linked");
+    click(b);
+    expect(q("[data-testid=access-confirm-grant]")?.textContent).toContain("Giving access leaves that Link as it is.");
+    click(q("[data-testid=access-confirm-grant-confirm]"));
+    expect(send).toHaveBeenCalledWith("host_term_rights", { host: "local", terminal: A, change: { op: "grant", request: R, target: { terminal: B }, answerPrompts: false } });
+  });
+
   it("a hint request is granted only after a pick, and sends the picked target", () => {
     setRights(A, { requests: [{ id: R, right: { kind: "link", targetHint: "the codex one" }, atMs: 1 }] });
     expect(q("[data-testid=access-request-row]")?.textContent).toContain("Asks for a Link to “the codex one”");

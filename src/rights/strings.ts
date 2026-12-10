@@ -49,6 +49,8 @@ export const S = {
   "access.grant.confirm.title": "Give this Link?",
   "access.grant.confirm.body.link": "{holder} can message {target}, read its conversation and wait for it. Answering Permission Prompts is not included.",
   "access.grant.confirm.body.linkAnswer": "{holder} can message {target}, read its conversation and wait for it. {holder} can also approve actions in that Terminal, including running commands, without you seeing the Permission Prompt.",
+  "access.grant.confirm.body.existing": "{holder} already has a Link to {target}. Giving access leaves that Link as it is.", // not in the copy table (review finding 1)
+  "access.grant.confirm.body.existingAnswer": "{holder} already has a Link to {target}. Giving access adds answering Permission Prompts: {holder} can approve actions in that Terminal, including running commands, without you seeing the Permission Prompt.", // not in the copy table (review finding 1)
   "access.grant.confirm.ok": "Give Link",
   "access.picker.title.add": "Choose a Terminal for this Link",
   "access.picker.title.grant": "Choose a Terminal for this request",
@@ -57,6 +59,7 @@ export const S = {
   "access.picker.cancel": "Cancel", // not in the copy table
   "access.picker.disabled.otherHost": "Links to Terminals on another Host aren’t available yet.",
   "access.picker.disabled.linked": "This agent already has a Link to this Terminal.",
+  "access.picker.existing": "Already linked", // not in the copy table (review finding 1)
   "access.picker.disabled.offline": "This Host is offline.",
   "access.picker.disabled.unsupported": "Update xshell on this Host to add a Link.",
   "access.picker.unknownHost": "{id} · Unknown Host",

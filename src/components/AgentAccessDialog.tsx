@@ -26,6 +26,13 @@ function Switch({ checked, disabled, label, testId, onChange }: { checked: boole
 
 type Picker = { mode: "add" } | { mode: "grant"; request: string };
 
+// What a Link grant's confirmation says: a new Link, or what it does to the Link the holder
+// already has (it adds Answer prompts, or leaves the Link as it is).
+function grantBody(answerPrompts: boolean, existing: { answerPrompts: boolean } | undefined) {
+  if (!existing) return answerPrompts ? "access.grant.confirm.body.linkAnswer" : "access.grant.confirm.body.link";
+  return answerPrompts && !existing.answerPrompts ? "access.grant.confirm.body.existingAnswer" : "access.grant.confirm.body.existing";
+}
+
 export function AgentAccessDialog({ dialog, tab, tabs, snap, controller }: {
   dialog: AccessDialogState; tab: Tab; tabs: Tab[]; snap: RegistrySnapshot; controller: AgentAccessController;
 }) {
@@ -42,10 +49,12 @@ export function AgentAccessDialog({ dialog, tab, tabs, snap, controller }: {
   const busy = !!dialog.pending || !!unavailable;
   const holderName = tab.customTitle || tab.title;
   const groups = linkCandidates(holder, tabs, snap);
+  // A grant may pick a Terminal the holder already has a Link to (it can add Answer prompts).
+  const grantGroups = linkCandidates(holder, tabs, snap, "grant");
   const name = (ref: Parameters<typeof nameOfRef>[0]) => nameOfRef(ref, dialog.wire, tabs, snap);
   const by = (g: Parameters<typeof grantorLabel>[0]) => grantorLabel(g, dialog.wire, tabs, snap);
 
-  const grantLink = (req: RightRequest, c: LinkCandidate) => controller.requestGrant(req.id, { target: c.ref, holderName, targetName: c.name, answerPrompts: !!answerChoice[req.id] });
+  const grantLink = (req: RightRequest, c: LinkCandidate) => controller.requestGrant(req.id, { target: c.ref, holderName, targetName: c.name, answerPrompts: !!answerChoice[req.id], ...(c.existing ? { existing: c.existing } : {}) });
   const onPick = (c: LinkCandidate) => {
     const p = picker;
     setPicker(null);
@@ -61,7 +70,7 @@ export function AgentAccessDialog({ dialog, tab, tabs, snap, controller }: {
       ? { title: fmt("access.control.confirm.title"), body: fmt("access.control.confirm.body"), ok: fmt("access.control.confirm.ok"), testId: c.kind === "control" ? "access-confirm-control" : "access-confirm-grant" }
       : c.kind === "link-answer"
         ? { title: fmt("access.link.answer.confirm.title"), body: fmt("access.link.answer.confirm.body"), ok: fmt("access.link.answer.confirm.ok"), testId: "access-confirm-answer" }
-        : { title: fmt("access.grant.confirm.title"), body: fmt(c.answerPrompts ? "access.grant.confirm.body.linkAnswer" : "access.grant.confirm.body.link", { holder: c.holderName, target: c.targetName }), ok: fmt("access.grant.confirm.ok"), testId: "access-confirm-grant" };
+        : { title: fmt("access.grant.confirm.title"), body: fmt(grantBody(c.answerPrompts, c.existing), { holder: c.holderName, target: c.targetName }), ok: fmt("access.grant.confirm.ok"), testId: "access-confirm-grant" };
 
   return createPortal(<div className="settings-overlay access-overlay" onPointerDown={e => { if (e.target === e.currentTarget && !c && !picker) controller.dismiss(); }}>
     <div ref={panel} className="settings-panel access-dialog" role="dialog" aria-modal="true" aria-labelledby={`${id}-title`} data-testid="access-dialog" data-terminal={dialog.terminal}
@@ -136,7 +145,7 @@ export function AgentAccessDialog({ dialog, tab, tabs, snap, controller }: {
           <h3 id={`${id}-requests`}>{fmt("access.requests.heading")}</h3>
           {!rights.requests?.length && <p className="access-empty">{fmt("access.requests.empty")}</p>}
           {rights.requests?.map(req => {
-            const view = requestView(req, holder, groups, snap);
+            const view = requestView(req, holder, grantGroups, snap);
             const what = view.kind === "control" ? fmt("access.request.control")
               : view.kind === "link-hint" ? fmt("access.request.linkHint", { hint: view.hint })
               : fmt("access.request.link", { target: view.candidate?.name ?? (req.right.kind === "link" && req.right.target ? name(req.right.target) : "") });
@@ -172,7 +181,7 @@ export function AgentAccessDialog({ dialog, tab, tabs, snap, controller }: {
         <button className="btn btn-ghost" onClick={controller.dismiss}>{fmt("access.dialog.close")}</button>
       </div>
     </div>
-    {picker && <LinkTargetPicker mode={picker.mode} groups={groups} onPick={onPick} onCancel={() => setPicker(null)} />}
+    {picker && <LinkTargetPicker mode={picker.mode} groups={picker.mode === "grant" ? grantGroups : groups} onPick={onPick} onCancel={() => setPicker(null)} />}
     {confirm && <ConfirmDialog title={confirm.title} body={confirm.body} confirm={confirm.ok} testId={confirm.testId}
       onConfirm={() => { void controller.confirm(); }} onCancel={controller.cancelConfirm} />}
   </div>, document.body);

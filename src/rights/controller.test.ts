@@ -228,6 +228,21 @@ describe("one change at a time; the list is the only authority (D7)", () => {
       expect(refresh).not.toHaveBeenCalled();
     } finally { vi.useRealTimers(); }
   });
+  it("a grant onto an existing Link: the confirmation says what it does, and is shown again if the Link changed", async () => {
+    setRights(A, { links: [link(B)], requests: [linkRequest({ target: { terminal: B }, answerPrompts: true })] });
+    const holder = accessTerminalOf(tabs[0], snap)!;
+    const b = linkCandidates(holder, tabs, snap, "grant")[0].candidates.find(c => c.terminal === B)!;
+    expect(b.disabled).toBeUndefined();
+    expect(b.existing).toEqual({ answerPrompts: false });
+    expect(linkCandidates(holder, tabs, snap)[0].candidates.find(c => c.terminal === B)!.disabled).toBe("linked");
+    ctl.requestGrant(R, { target: b.ref, holderName: "A", targetName: "B", answerPrompts: true, existing: b.existing });
+    setRights(A, { links: [link(B, true)], requests: [linkRequest({ target: { terminal: B }, answerPrompts: true })] });
+    await ctl.confirm();
+    expect(send).not.toHaveBeenCalled();
+    expect(ctl.getSnapshot().dialog?.confirm).toMatchObject({ kind: "grant-link", existing: { answerPrompts: true } });
+    void ctl.confirm();
+    expect(lastCall()).toEqual(["host_term_rights", { host: "local", terminal: A, change: { op: "grant", request: R, target: { terminal: B }, answerPrompts: true } }]);
+  });
   it("a reply after the dialog closed changes nothing", async () => {
     ctl.change({ op: "decline", request: R });
     ctl.dismiss();

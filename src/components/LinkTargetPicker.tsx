@@ -39,6 +39,7 @@ export function LinkTargetPicker({ mode, groups, onPick, onCancel }: {
               <span className="access-row-title">{c.name}</span>
               <span className="access-row-detail">{[AGENTS[c.agent].label, c.project].filter(Boolean).join(" · ")}</span>
               {c.disabled && <span className="access-row-reason" id={`${id}-${c.terminal}-why`}>{fmt(`access.picker.disabled.${c.disabled}`)}</span>}
+              {!c.disabled && c.existing && <span className="access-row-detail" data-testid="access-picker-existing">{fmt("access.picker.existing")}</span>}
             </span>
           </button>)}
         </section>)}
