@@ -324,6 +324,11 @@ pub(crate) fn handle_from(
     {
         ob.want_sizes();
     }
+    let peer_pid = match ingress {
+        Ingress::LocalOrSsh | Ingress::Bridged => super::peer::peer_pid(&sock),
+        Ingress::InProcess => pid,
+        Ingress::Relay => None,
+    };
     {
         let mut reg = d.reg.lock().unwrap();
         if reg.closed {
@@ -337,6 +342,12 @@ pub(crate) fn handle_from(
             .iter()
             .any(|c| c == xshell_protocol::cap::DAEMON_UPDATE_MACHINE);
         let owner = is_owner(&d.cfg, role, pid, machine);
+        let ring_admin = role == Role::Desktop
+            && theirs
+                .capabilities
+                .iter()
+                .any(|c| c == xshell_protocol::cap::RING_ADMIN)
+            && super::ring_admin::eligible(&d, &reg, ingress, peer_pid, &sock);
         if owner {
             // The newest connection of the owning Desktop is the one told.
             for p in reg.conns.values_mut() {
@@ -359,6 +370,7 @@ pub(crate) fn handle_from(
                 machine,
                 desktop_path: None,
                 owner,
+                ring_admin,
             },
         );
         d.touch_idle(&mut reg);
@@ -398,11 +410,7 @@ pub(crate) fn handle_from(
         } else {
             None
         },
-        peer_pid: match ingress {
-            Ingress::LocalOrSsh | Ingress::Bridged => super::peer::peer_pid(&sock),
-            Ingress::InProcess => pid,
-            Ingress::Relay => None,
-        },
+        peer_pid,
     };
     // A clean EOF lets queued replies drain; a protocol error drops them.
     let mut clean = false;
@@ -458,6 +466,8 @@ pub(crate) fn handle_from(
     d.staging.drop_conn(id);
     super::desktop::drop_conn(&d, id);
     super::owner_update::drop_conn(&d, id);
+    // An agent's Ring operation asked of it ends without its answer.
+    super::ring_admin::closed(&d, id);
     // What a person attended on it is attended no longer: pushes for it go out again.
     d.push.drop_conn(id);
     if clean {
@@ -1481,6 +1491,20 @@ impl Conn {
             ClientMsg::TermRights { terminal, change } => {
                 // `role::check` refused it from a Mobile.
                 let reg = d.reg.lock().unwrap();
+                // Slice 6: a person's grant of a removal is answered once it is carried out.
+                if let Some(claim) = super::ring_admin::removal_grant(
+                    &d,
+                    &reg,
+                    self.role,
+                    self.ingress,
+                    self.peer_pid,
+                    terminal,
+                    &change,
+                ) {
+                    drop(reg);
+                    super::ring_admin::finish_grant(&d, claim, self.ob.clone(), id);
+                    return;
+                }
                 let r = match role::listed(&reg, self.role, &terminal).cloned() {
                     // A Terminal that is gone: the code the Desktop maps (slice 4).
                     Err(_) if !reg.terminals.contains_key(&terminal) => {
@@ -1513,6 +1537,16 @@ impl Conn {
                     .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string())),
                 };
                 drop(reg);
+                reply(&self.ob, id, r);
+            }
+            ClientMsg::DesktopRingAdminResult { op, outcome } => {
+                let r = super::ring_admin::result(&d, self.id, op, outcome).map(|()| Value::Null);
+                reply(&self.ob, id, r);
+            }
+            ClientMsg::DesktopRingAdminCheck { op } => {
+                let r = super::ring_admin::check(&d, self.id, op)
+                    .map(|()| Value::Null)
+                    .map_err(|e| e.wire());
                 reply(&self.ob, id, r);
             }
             ClientMsg::DesktopOrigin { pid } => {

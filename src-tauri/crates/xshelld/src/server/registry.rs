@@ -151,6 +151,10 @@ pub(crate) struct Peer {
     /// a Desktop connection from process `GuiBound::parent_pid` whose hello lists
     /// `daemon.update-machine`. Only it is told `desktop.update*`; the newest one wins.
     pub owner: bool,
+    /// Slice 6: this machine's own Desktop on the local socket, whose hello lists
+    /// `ring.admin`: it may be asked to carry out an agent's Ring operation
+    /// ([`super::ring_admin::eligible`]).
+    pub ring_admin: bool,
 }
 
 #[derive(Default)]

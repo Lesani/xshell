@@ -62,6 +62,8 @@ enum Kind {
     Send,
     Open,
     Request,
+    RingApprove,
+    RingUpdate,
 }
 
 impl Kind {
@@ -71,6 +73,14 @@ impl Kind {
             Kind::Send => (SENDS_PER_MINUTE as usize, Duration::from_secs(60)),
             Kind::Open => (OPENS_PER_MINUTE as usize, Duration::from_secs(60)),
             Kind::Request => (REQUESTS_PER_HOUR as usize, Duration::from_secs(3600)),
+            Kind::RingApprove => (
+                xshell_protocol::ring_admin::APPROVES_PER_10_MIN as usize,
+                Duration::from_secs(600),
+            ),
+            Kind::RingUpdate => (
+                xshell_protocol::ring_admin::UPDATES_PER_HOUR as usize,
+                Duration::from_secs(3600),
+            ),
         }
     }
 }
@@ -97,6 +107,8 @@ pub(crate) struct AgentOps {
     pub fence: super::rights_fence::Fence,
     /// The open surface connections, closed at shutdown (review F10).
     surfaces: Mutex<HashMap<ConnId, Arc<Outbox>>>,
+    /// Agents' Ring operations (slice 6).
+    pub ring_admin: super::ring_admin::RingAdmin,
 }
 
 impl Default for AgentOps {
@@ -111,6 +123,7 @@ impl Default for AgentOps {
             waits: Default::default(),
             fence: Default::default(),
             surfaces: Mutex::new(HashMap::new()),
+            ring_admin: Default::default(),
         }
     }
 }
@@ -449,6 +462,12 @@ fn need(op: &AgentOp) -> Need {
         | AgentOp::LinkAdd { .. } => Need::Powerful,
         AgentOp::Send { .. } | AgentOp::Read { .. } | AgentOp::Wait { .. } => Need::Use,
         AgentOp::Answer { .. } => Need::Answer,
+        AgentOp::RingStatus
+        | AgentOp::RingApprove { .. }
+        | AgentOp::RingRemove { .. }
+        | AgentOp::RingUpdate { .. } => Need::Powerful,
+        // The Terminal that asked, or the user (checked in the operation).
+        AgentOp::RingRemoval { .. } => Need::Any,
     }
 }
 
@@ -638,6 +657,18 @@ impl Ops<'_> {
                 answer_prompts,
             } => self.link_add(holder, &target, answer_prompts),
             AgentOp::LinkRemove { holder, target } => self.link_remove(holder, &target),
+            AgentOp::RingStatus => self.ring_status(),
+            AgentOp::RingApprove { code, expect } => self.ring_approve(code, expect),
+            AgentOp::RingRemove { member, reason } => self.ring_remove(member, reason),
+            AgentOp::RingRemoval { removal, timeout_s } => super::ring_admin::wait_removal(
+                self.d,
+                self.caller,
+                removal,
+                timeout_s,
+                self.cancel,
+            )
+            .and_then(super::ring_admin::value),
+            AgentOp::RingUpdate { members, all } => self.ring_update(members, all),
         }
     }
 
@@ -749,6 +780,13 @@ impl Ops<'_> {
         let mut mine = me.rights();
         mine.prune(now_ms());
         let right = match right {
+            // R3: a removal is asked with ring-remove, never as a generic request.
+            RequestedRight::RingRemove { .. } => {
+                return Err(err(
+                    ErrorCode::BadRequest,
+                    "a removal is asked with ring-remove, not request",
+                ))
+            }
             RequestedRight::Control => {
                 if mine.control {
                     return Err(err(ErrorCode::AlreadyHeld, "this Terminal holds Control"));
@@ -1641,6 +1679,210 @@ fn check_allowed_params(agent: &str, params: &[String]) -> Result<(), AgentError
         }
     }
     Ok(())
+}
+
+// ── Ring administration (slice 6) ───────────────────────────────────────
+
+impl Ops<'_> {
+    /// R5: the user (no Terminal identity) approves and updates only where the caller's
+    /// process was verified outside every Terminal (Linux, Windows).
+    fn user_provenance(&self) -> Result<(), AgentError> {
+        if self.caller.is_user() && !rights_caller::OBSERVES {
+            return Err(err(
+                ErrorCode::CallerUnverified,
+                "on this computer the Daemon cannot tell who calls; use the xshell app",
+            ));
+        }
+        Ok(())
+    }
+
+    fn ring_status(&mut self) -> Result<Value, AgentError> {
+        let cancel = self.cancel;
+        let wait = self.d.cfg.ring_admin_wait.status;
+        match super::ring_admin::ask(
+            self.d,
+            &xshell_protocol::ring_admin::RingAdminRequest::Status,
+            wait,
+            cancel,
+            &|_| {},
+        )? {
+            xshell_protocol::ring_admin::RingAdminOutcome::Status { status } => {
+                super::ring_admin::value(*status)
+            }
+            xshell_protocol::ring_admin::RingAdminOutcome::Refused { code, detail } => {
+                Err(super::ring_admin::refused(&code, detail))
+            }
+            _ => Err(err(
+                ErrorCode::Failed,
+                "the xshell app answered something else",
+            )),
+        }
+    }
+
+    fn ring_approve(
+        &mut self,
+        code: xshell_protocol::ring_admin::DeviceCodeWords,
+        expect: Option<xshell_protocol::ring_admin::PairExpect>,
+    ) -> Result<Value, AgentError> {
+        self.user_provenance()?;
+        // A local parse error, never counted and never quoting the input (R6).
+        if code.is_empty()
+            || xshell_protocol::ring::device_code::DeviceCode::parse(code.expose()).is_err()
+        {
+            return Err(err(
+                ErrorCode::BadCode,
+                "a Device Code is the eight words xshelld pair or the xshell app shows",
+            ));
+        }
+        let who = self.me().map(|t| t.id);
+        let ra = &self.d.agent_ops.ring_admin;
+        let _slot = ra.admit_approve(who)?;
+        if !super::ring_admin::has_desktop(self.d) {
+            return Err(err(
+                ErrorCode::NoDesktop,
+                "no xshell app runs on this Host; run this on a Host where the xshell app runs",
+            ));
+        }
+        // Counted at dispatch (R7).
+        if let Some(w) = who {
+            self.d.agent_ops.hit(w, Kind::RingApprove)?;
+        }
+        let req = xshell_protocol::ring_admin::RingAdminRequest::Approve { code, expect };
+        let r = super::ring_admin::ask(
+            self.d,
+            &req,
+            self.d.cfg.ring_admin_wait.approve,
+            self.cancel,
+            &|_| {},
+        );
+        drop(req);
+        match r? {
+            xshell_protocol::ring_admin::RingAdminOutcome::Approved(a) => {
+                super::ring_admin::value(a)
+            }
+            xshell_protocol::ring_admin::RingAdminOutcome::Refused { code, detail } => {
+                if code == "code_refused" {
+                    ra.approve_failed(who);
+                }
+                Err(super::ring_admin::refused(&code, detail))
+            }
+            _ => Err(err(
+                ErrorCode::Failed,
+                "the xshell app answered something else",
+            )),
+        }
+    }
+
+    fn ring_remove(&mut self, member: String, reason: Option<String>) -> Result<Value, AgentError> {
+        // R5: a removal always needs a person at a Desktop.
+        let Some(me) = self.me().cloned() else {
+            return Err(err(
+                ErrorCode::PersonOnly,
+                "remove it in the xshell app: Settings → Ring",
+            ));
+        };
+        let member = member.trim().to_string();
+        if member.is_empty() || member.len() > 128 {
+            return Err(err(
+                ErrorCode::BadRequest,
+                "name the member by its key (see ring-status)",
+            ));
+        }
+        let reason = super::ring_admin::reason(reason)?;
+        if super::ring_admin::pending_of(self.d, me.id) {
+            return Err(err(
+                ErrorCode::LimitReached,
+                "this Terminal already has a removal waiting for a person",
+            ));
+        }
+        {
+            let mut mine = me.rights();
+            mine.prune(now_ms());
+            if mine.requests.len() >= REQUESTS_MAX {
+                return Err(err(
+                    ErrorCode::LimitReached,
+                    format!("at most {REQUESTS_MAX} requests wait at once"),
+                ));
+            }
+        }
+        let status = match super::ring_admin::ask(
+            self.d,
+            &xshell_protocol::ring_admin::RingAdminRequest::Status,
+            self.d.cfg.ring_admin_wait.status,
+            self.cancel,
+            &|_| {},
+        )? {
+            xshell_protocol::ring_admin::RingAdminOutcome::Status { status } => *status,
+            xshell_protocol::ring_admin::RingAdminOutcome::Refused { code, detail } => {
+                return Err(super::ring_admin::refused(&code, detail))
+            }
+            _ => {
+                return Err(err(
+                    ErrorCode::Failed,
+                    "the xshell app answered something else",
+                ))
+            }
+        };
+        let resolved = super::ring_admin::resolve(&status, &member)?;
+        self.d.agent_ops.hit(me.id, Kind::Request)?;
+        let reg = self.d.reg.lock().unwrap();
+        let (t, run) = match current_caller(&reg, self.caller)? {
+            Caller::Terminal { t, run } => (t, run),
+            Caller::User { .. } => unreachable!("a Terminal caller stays one"),
+        };
+        authorize(
+            &Caller::Terminal { t: t.clone(), run },
+            Need::Powerful,
+            None,
+        )?;
+        let state = super::ring_admin::request_removal(self.d, &reg, &t, run, resolved, reason)?;
+        drop(reg);
+        super::ring_admin::value(state)
+    }
+
+    fn ring_update(&mut self, members: Vec<String>, all: bool) -> Result<Value, AgentError> {
+        self.user_provenance()?;
+        if all == !members.is_empty() {
+            return Err(err(
+                ErrorCode::BadRequest,
+                "name the members to update, or all, not both",
+            ));
+        }
+        if members.len() > 64 || members.iter().any(|m| m.trim().is_empty() || m.len() > 128) {
+            return Err(err(
+                ErrorCode::BadRequest,
+                "name members by their keys (see ring-status)",
+            ));
+        }
+        if !super::ring_admin::has_desktop(self.d) {
+            return Err(err(
+                ErrorCode::NoDesktop,
+                "no xshell app runs on this Host; run this on a Host where the xshell app runs",
+            ));
+        }
+        if let Some(t) = self.me() {
+            self.d.agent_ops.hit(t.id, Kind::RingUpdate)?;
+        }
+        let members = members.into_iter().map(|m| m.trim().to_string()).collect();
+        match super::ring_admin::ask(
+            self.d,
+            &xshell_protocol::ring_admin::RingAdminRequest::Update { members, all },
+            self.d.cfg.ring_admin_wait.update,
+            self.cancel,
+            &|_| {},
+        )? {
+            xshell_protocol::ring_admin::RingAdminOutcome::Updates(u) => {
+                super::ring_admin::value(u)
+            }
+            xshell_protocol::ring_admin::RingAdminOutcome::Refused { code, detail } => {
+                Err(super::ring_admin::refused(&code, detail))
+            }
+            _ => Err(err(
+                ErrorCode::Failed,
+                "the xshell app answered something else",
+            )),
+        }
+    }
 }
 
 #[cfg(test)]

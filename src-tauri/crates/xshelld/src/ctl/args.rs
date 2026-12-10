@@ -53,6 +53,7 @@ exit codes: 0 done; 1 refused (the code is in the output); 2 wrong command line;
 
 /// What the command line asks for.
 #[derive(Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Parsed {
     Help,
     Run {
