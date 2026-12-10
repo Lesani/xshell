@@ -1,0 +1,23 @@
+{
+  "agent": "codex",
+  "version": "0.175.0",
+  "cols": 100,
+  "rows": 30,
+  "synthetic": false,
+  "source": "recorded 2026-12-10 on Linux with record.py: codex-cli 0.175.0 started as the Daemon starts it (TERM=xterm-256color, the Daemon's tui.notification* flags, notify=[\"true\"], check_for_update_on_startup=false, -m gpt-6-luna, -s read-only -a on-request), in a throwaway project under /tmp; a turn that makes a two-step todo list and runs `./busy.sh 3 > out.txt` (a Permission Prompt); cut `midturn-bash` (t=37.5 s, 26799 bytes) of codex-0.175.0-midturn-B-100x30.chunks.jsonl. Codex offered two options here (a command writing two files)",
+  "expect": {
+    "textContains": [
+      "Would you like to run the following command?"
+    ],
+    "options": [
+      "Yes, proceed",
+      "No, and tell Codex what to do differently"
+    ]
+  },
+  "composer": false,
+  "recognisedBefore169": false,
+  "images": null,
+  "input": "",
+  "chunks": "codex-0.175.0-midturn-B-100x30.chunks.jsonl",
+  "offset": 26799
+}

@@ -1,0 +1,15 @@
+{
+  "agent": "claude",
+  "version": "2.1.341",
+  "cols": 100,
+  "rows": 30,
+  "synthetic": false,
+  "source": "recorded 2026-12-10 on Linux with record.py: Claude Code 2.1.341 started as the Daemon starts it (TERM=xterm-256color, CLAUDE_CODE_NO_FLICKER=1, CLAUDE_CODE_FORCE_SYNC_OUTPUT=1, TZ=UTC, --model haiku, --setting-sources project,local, --dangerously-skip-permissions), in a throwaway project under /tmp; a turn that makes a three-step todo list and runs `./busy.sh 20` per step; mid-turn `steer one` pasted (bracketed) then Enter, `steer two` likewise, `/` typed and erased, then ctrl+b; cut `midturn-bg` (t=48.8 s, 57612 bytes) of claude-2.1.341-midturn-A-100x30.chunks.jsonl. ctrl+b mid-turn: right-aligned `command moved to the background` above the box and the footer parts `1 shell`, `↓ to manage` (cut with `…` when narrow)",
+  "expect": null,
+  "composer": true,
+  "recognisedBefore169": false,
+  "images": 0,
+  "input": "",
+  "chunks": "claude-2.1.341-midturn-A-100x30.chunks.jsonl",
+  "offset": 57612
+}

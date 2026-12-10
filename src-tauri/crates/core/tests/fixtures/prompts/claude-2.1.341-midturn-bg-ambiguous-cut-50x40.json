@@ -1,0 +1,15 @@
+{
+  "agent": "claude",
+  "version": "2.1.341",
+  "cols": 50,
+  "rows": 40,
+  "synthetic": false,
+  "source": "recorded 2026-12-10 on Linux with record.py: Claude Code 2.1.341 started as the Daemon starts it (TERM=xterm-256color, CLAUDE_CODE_NO_FLICKER=1, CLAUDE_CODE_FORCE_SYNC_OUTPUT=1, TZ=UTC, DISABLE_AUTOUPDATER=1, --model haiku, --setting-sources project,local, --dangerously-skip-permissions), in a throwaway project under /tmp; a turn that makes a three-step todo list and runs `./busy.sh 20` per step; ctrl+b 14 s in (the shell moved to the background); then mid-turn `/` typed (the slash menu) and erased, `@` typed (the file picker) and erased, `/model` typed then Enter (the model picker), then Esc; cut `end` (t=61.9 s, 66986 bytes) of claude-2.1.341-midturn-N-50x40.chunks.jsonl. refused on purpose: the footer `⏵⏵ bypass permissions on · 1 monitor · esc to…` is cut where `esc to` could start a dialog's `esc to cancel`; a reply waits until the row changes",
+  "expect": null,
+  "composer": false,
+  "recognisedBefore169": false,
+  "images": null,
+  "input": "",
+  "chunks": "claude-2.1.341-midturn-N-50x40.chunks.jsonl",
+  "offset": 66986
+}
