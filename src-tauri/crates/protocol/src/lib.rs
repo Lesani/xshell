@@ -17,6 +17,7 @@ pub mod negotiate;
 pub mod pairing_access;
 #[cfg(feature = "ring")]
 pub mod ring;
+pub mod ring_admin;
 pub mod startup_params;
 pub mod terminal_input;
 pub mod terminal_meta;
@@ -72,6 +73,7 @@ pub const CAPABILITIES: &[&str] = &[
     #[cfg(unix)]
     cap::TERM_SUBMIT_FILES,
     cap::AGENT_CONTROL,
+    cap::RING_ADMIN,
 ];
 
 /// The names in [`CAPABILITIES`], so peers gate on a constant instead of a string literal.
@@ -233,6 +235,11 @@ pub mod cap {
     /// Listed in the hello of an agent-surface client (`xshelld ctl`, `xshelld mcp`), never
     /// in a Daemon's: the connection carries `agent.op` only, and is sent nothing else.
     pub const AGENT_SURFACE: &str = "agent.surface";
+    /// Ring administration by agents (slice 6, #178): a Daemon that lists it serves the
+    /// `ring-*` operations of the agent surface and asks a local Desktop that lists it
+    /// (`desktop.ring-admin`, [`crate::ring_admin`]); such a Desktop answers
+    /// (`desktop.ring-admin-result`).
+    pub const RING_ADMIN: &str = "ring.admin";
     /// The file-transfer `call` methods: `file_stat`, `file_read`, `make_dir` and
     /// `upload_begin`/`upload_chunk`/`upload_commit`/`upload_abort` (Desktop only).
     pub const FILE_TRANSFER: &str = "file.transfer";
@@ -263,6 +270,12 @@ pub const DESKTOP_OWNED_UPGRADE_REFUSED: &str =
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ring_admin_cap_listed() {
+        assert!(CAPABILITIES.contains(&cap::RING_ADMIN));
+        assert_eq!(cap::RING_ADMIN, "ring.admin");
+    }
 
     #[test]
     fn capabilities_include_term_open_url() {

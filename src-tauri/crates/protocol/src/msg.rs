@@ -486,6 +486,21 @@ pub enum ClientMsg {
     /// `agent.control`.
     #[serde(rename = "desktop.origin")]
     DesktopOrigin { pid: u32 },
+    /// A Desktop's answer to `desktop.ring-admin-nonce` or `desktop.ring-admin` for
+    /// operation `op` (slice 6): accepted only from the connection that was asked, for that
+    /// op, of the kind expected, once. Answered `null`.
+    #[serde(rename = "desktop.ring-admin-result")]
+    DesktopRingAdminResult {
+        op: Uuid,
+        outcome: crate::ring_admin::RingAdminOutcome,
+    },
+    /// Right before it publishes the Roster that removes a device for operation `op` (and
+    /// before every retry after a conflict), the Desktop asks the Daemon whether the removal
+    /// still stands (R3): the person's grant, the requester's run and Control, the deadline.
+    /// Answered `null`, or `<code>: <message>` (`expired`, `caller_stale_run`, `no_right`,
+    /// `not_found`); the Desktop then publishes nothing.
+    #[serde(rename = "desktop.ring-admin-check")]
+    DesktopRingAdminCheck { op: Uuid },
 }
 
 /// Where a Chat View reply is ([`ClientMsg::TermSubmit`]), tagged `state`.
@@ -1290,6 +1305,8 @@ const CLIENT_TYPES: &[&str] = &[
     "agent.op",
     "term.rights",
     "desktop.origin",
+    "desktop.ring-admin-result",
+    "desktop.ring-admin-check",
 ];
 
 /// The longest `firstMessage` a `term.open` may carry, in bytes of UTF-8.
@@ -1485,6 +1502,20 @@ pub enum ServerMsg {
         #[serde(flatten)]
         state: ReplyState,
     },
+    /// Ring administration by an agent (slice 6, [`crate::ring_admin`]), step one: the
+    /// Daemon asks its local Desktop (capability `ring.admin`) for a fresh nonce for
+    /// operation `op`. Answered with `desktop.ring-admin-result` `{kind:"nonce"}`.
+    #[serde(rename = "desktop.ring-admin-nonce")]
+    DesktopRingAdminNonce { op: Uuid },
+    /// Step two: the request, signed with the Daemon's Ring device key over that nonce
+    /// (R1). Answered with `desktop.ring-admin-result` carrying the outcome. Sent only on
+    /// the local socket, never over the Relay or SSH.
+    #[serde(rename = "desktop.ring-admin")]
+    DesktopRingAdmin {
+        op: Uuid,
+        request: crate::ring_admin::RingAdminRequest,
+        auth: crate::ring_admin::RingAdminAuth,
+    },
 }
 
 const SERVER_TYPES: &[&str] = &[
@@ -1501,6 +1532,8 @@ const SERVER_TYPES: &[&str] = &[
     "desktop.update",
     "desktop.update-commit",
     "term.submit-state",
+    "desktop.ring-admin-nonce",
+    "desktop.ring-admin",
 ];
 
 /// `{"t":"res","id":7,"ok":<any>}` or `{"t":"res","id":7,"err":"…"}`.

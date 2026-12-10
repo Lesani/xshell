@@ -137,6 +137,18 @@ pub enum RequestedRight {
         answer_prompts: bool,
     },
     Control,
+    /// Remove a device from the Ring (slice 6): asked by a Control Terminal's `ring-remove`,
+    /// given only by a person at a Desktop (or a Mobile, later), for this exact device and
+    /// enrollment, until `expiresAtMs`. Never kept across a Daemon restart.
+    #[serde(rename_all = "camelCase")]
+    RingRemove {
+        member: crate::ring_admin::RemovalMember,
+        enrollment: String,
+        ring: String,
+        expires_at_ms: u64,
+        /// The removal's id (`ring-removal`).
+        removal: Uuid,
+    },
 }
 
 /// A pending request of this Terminal, waiting for a person to grant or decline it. It does
@@ -429,6 +441,38 @@ pub enum AgentOp {
         holder: Option<TerminalArg>,
         target: TerminalArg,
     },
+    /// The Ring as the Desktop on this Host sees it (slice 6):
+    /// [`crate::ring_admin::RingStatusView`].
+    RingStatus,
+    /// Approve a Device Code (words from the user): [`crate::ring_admin::Approved`]. The
+    /// words never appear in `Debug` output.
+    RingApprove {
+        code: crate::ring_admin::DeviceCodeWords,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect: Option<crate::ring_admin::PairExpect>,
+    },
+    /// Ask a person to remove a device (`member`: a member's sign key, or a computer's
+    /// Daemon key): [`crate::ring_admin::RemovalState`], `pending`.
+    RingRemove {
+        member: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Wait for a removal this Terminal asked for: [`crate::ring_admin::RemovalState`].
+    #[serde(rename_all = "camelCase")]
+    RingRemoval {
+        removal: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_s: Option<u64>,
+    },
+    /// Update the Daemons of `members`, or of every Host (`all`); exactly one of them:
+    /// [`crate::ring_admin::Updates`].
+    RingUpdate {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        members: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        all: bool,
+    },
 }
 
 impl AgentOp {
@@ -453,6 +497,11 @@ impl AgentOp {
             AgentOp::Answer { .. } => "answer",
             AgentOp::LinkAdd { .. } => "link-add",
             AgentOp::LinkRemove { .. } => "link-remove",
+            AgentOp::RingStatus => "ring-status",
+            AgentOp::RingApprove { .. } => "ring-approve",
+            AgentOp::RingRemove { .. } => "ring-remove",
+            AgentOp::RingRemoval { .. } => "ring-removal",
+            AgentOp::RingUpdate { .. } => "ring-update",
         }
     }
 }
@@ -809,6 +858,21 @@ error_codes! {
     BadOption => "bad_option",
     SaveFailed => "save_failed",
     Failed => "failed",
+    NoDesktop => "no_desktop",
+    DesktopBusy => "desktop_busy",
+    NotInRing => "not_in_ring",
+    RelayOffline => "relay_offline",
+    RelayBusy => "relay_busy",
+    Uncertain => "uncertain",
+    Conflict => "conflict",
+    BadCode => "bad_code",
+    CodeRefused => "code_refused",
+    WrongKind => "wrong_kind",
+    WouldReplace => "would_replace",
+    UnknownMember => "unknown_member",
+    OwnHost => "own_host",
+    MemberChanged => "member_changed",
+    Expired => "expired",
 }
 
 impl fmt::Display for ErrorCode {

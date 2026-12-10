@@ -621,6 +621,19 @@ pub const REMOVE_UNCERTAIN: &str =
 /// A v2 membership change (removal, phone enrollment) waited for another one in progress
 /// (an adoption, another phone, a removal) and gave up: nothing was sent.
 pub const MEMBERSHIP_BUSY: &str = "busy: another change to your devices is in progress; try again";
+/// An agent's removal: the device is no longer in the enrollment the person approved.
+pub const REMOVE_MEMBER_CHANGED: &str = "member_changed";
+/// An agent's removal of this computer's own enrollment.
+pub const REMOVE_OWN_HOST: &str =
+    "own_host: this computer can't be removed by an agent; remove it in Settings → Ring";
+
+/// The checks an agent's removal runs around each publication attempt (slice 6, R3).
+pub(crate) struct RemovalGuard<'a> {
+    /// On the effective head, under the commit lock (this app's key given).
+    pub identity: &'a dyn Fn(&RosterChain, &SignKey) -> Result<(), String>,
+    /// Right before publishing.
+    pub confirm: &'a dyn Fn() -> Result<(), String>,
+}
 
 /// [`DesktopRing::set_relay_url`] on an enrolled format-v2 Ring: the Relay is part of the
 /// Ring's identity there.
@@ -3479,11 +3492,74 @@ impl DesktopRing {
         self.remove_member_reserved(key)
     }
 
+    /// An agent's removal (slice 6, R3): the enrollment unit `enrollment` of Ring `ring`
+    /// that holds `key`, only while it still does. Checked under the commit lock on the
+    /// effective head before the candidate is built, again on every retry after a conflict
+    /// (the same key under another enrollment is [`REMOVE_MEMBER_CHANGED`]); this computer's
+    /// own unit is [`REMOVE_OWN_HOST`]. `confirm` asks the Daemon right before each
+    /// publication whether the removal still stands (the person's grant, the requester's run
+    /// and Control, the deadline); its refusal publishes nothing. A format-v1 Ring is
+    /// refused. Otherwise the errors of [`DesktopRing::remove_member`].
+    pub fn remove_member_in(
+        &self,
+        key: &SignKey,
+        enrollment: &str,
+        ring: &RingId,
+        confirm: &dyn Fn() -> Result<(), String>,
+    ) -> Result<RosterChain, String> {
+        let v2 = self
+            .lock()
+            .state
+            .as_ref()
+            .is_some_and(|s| s.chain.head().roster().v == 2);
+        if !v2 {
+            return Err("failed: this Ring's format does not support removal by an agent".into());
+        }
+        let _reservation = self
+            .reserve_membership_mutation(Instant::now() + self.cfg.pair_publish_wait)
+            .ok_or(MEMBERSHIP_BUSY)?;
+        let identity = |effective: &RosterChain, own: &SignKey| -> Result<(), String> {
+            if effective.ring_id() != ring {
+                return Err(format!("{REMOVE_MEMBER_CHANGED}: the Ring changed"));
+            }
+            let membership = effective
+                .head()
+                .roster()
+                .membership()
+                .map_err(|e| format!("failed: {e}"))?;
+            let unit = membership
+                .unit_for(key)
+                .filter(|u| u.id == enrollment)
+                .ok_or_else(|| {
+                    format!("{REMOVE_MEMBER_CHANGED}: the device is no longer that enrollment")
+                })?;
+            if unit.members.contains(own) {
+                return Err(REMOVE_OWN_HOST.to_string());
+            }
+            Ok(())
+        };
+        self.remove_member_guarded(
+            key,
+            Some(&RemovalGuard {
+                identity: &identity,
+                confirm,
+            }),
+        )
+    }
+
     /// [`DesktopRing::remove_member_v2`] for a caller that already holds the membership
     /// mutation reservation (an approval replacing a standalone Daemon unit).
     pub(in crate::ring) fn remove_member_reserved(
         &self,
         key: &SignKey,
+    ) -> Result<RosterChain, String> {
+        self.remove_member_guarded(key, None)
+    }
+
+    fn remove_member_guarded(
+        &self,
+        key: &SignKey,
+        guard: Option<&RemovalGuard<'_>>,
     ) -> Result<RosterChain, String> {
         // Removing this computer's own unit: the Relay's removed close that follows is
         // expected; the self-removal sets the membership aside (without a notice).
@@ -3506,6 +3582,9 @@ impl DesktopRing {
                 let _c = self.lock_commit();
                 let s = self.pairing_state()?;
                 let effective = self.adoption_effective_chain()?.ok_or(PAIR_NOT_ENABLED)?;
+                if let Some(g) = guard {
+                    (g.identity)(&effective, &s.keys.sign_key())?;
+                }
                 let Some((candidate, unit_keys)) =
                     removal_candidate(&effective, &s.keys, key, now())?
                 else {
@@ -3522,6 +3601,9 @@ impl DesktopRing {
                 (candidate, unit_keys, effective, connector, epoch)
             };
             self.adoption_test_point(AdoptionTestPoint::RemoveBeforePublish);
+            if let Some(g) = guard {
+                (g.confirm)()?;
+            }
             let deadline = Instant::now() + self.cfg.pair_publish_wait;
             match connector.publish_fenced_until(&candidate, deadline, None) {
                 Ok(()) => {

@@ -49,6 +49,10 @@ pub trait LinkEvents: Send + Sync {
     /// hands it an owner update. Not yet checked: the receiver acts on it only on its Local
     /// Host link.
     fn owner_update(&self, _push: OwnerPush) {}
+    /// `desktop.ring-admin-nonce` / `desktop.ring-admin` (slice 6): the Daemon asks for a
+    /// Ring operation of an agent. Not yet checked: the receiver acts on it only on its
+    /// Local Host link, after verifying the request's signature.
+    fn ring_admin(&self, _push: RingAdminPush) {}
     /// Exactly once, when the stream ends or breaks.
     fn closed(&self, why: String);
 }
@@ -64,6 +68,19 @@ pub enum OwnerPush {
     },
     /// Install what `op` prepared.
     Commit { op: Uuid },
+}
+
+/// A Ring-administration push from the Daemon (slice 6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RingAdminPush {
+    /// Issue a nonce for operation `op`.
+    Nonce { op: Uuid },
+    /// Carry out `request` (signed with `auth`).
+    Request {
+        op: Uuid,
+        request: xshell_protocol::ring_admin::RingAdminRequest,
+        auth: xshell_protocol::ring_admin::RingAdminAuth,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -191,6 +208,8 @@ fn what(msg: &ClientMsg) -> &'static str {
         ClientMsg::AgentOp { .. } => "agent.op",
         ClientMsg::TermRights { .. } => "term.rights",
         ClientMsg::DesktopOrigin { .. } => "desktop.origin",
+        ClientMsg::DesktopRingAdminResult { .. } => "desktop.ring-admin-result",
+        ClientMsg::DesktopRingAdminCheck { .. } => "desktop.ring-admin-check",
     }
 }
 
@@ -623,6 +642,12 @@ impl Link {
                 Ok(ServerMsg::SessionAppend { .. }) => {}
                 // Sent to Mobiles only: a Desktop polls `term.submit-status`.
                 Ok(ServerMsg::TermSubmitState { .. }) => {}
+                Ok(ServerMsg::DesktopRingAdminNonce { op }) => {
+                    ev.ring_admin(RingAdminPush::Nonce { op })
+                }
+                Ok(ServerMsg::DesktopRingAdmin { op, request, auth }) => {
+                    ev.ring_admin(RingAdminPush::Request { op, request, auth })
+                }
                 // A newer Daemon's message type: additive, skip it.
                 Err(DecodeError::UnknownType { .. }) => {}
                 Err(e) => return Err(format!("protocol error: {e}")),
