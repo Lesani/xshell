@@ -263,9 +263,9 @@ fn daemon_to_desktop_refused_by_initiator() {
             Ok(_) => panic!("a daemon's pair opened a session to a Desktop"),
         }
     }
-    // A barrier: a Mobile's session to the Desktop passes the same route afterwards.
-    let m = side(&r, &ring, &ring.mobile, false);
-    let mut s = m.sessions.open(&ring.desktop.sign_key()).unwrap();
+    // A barrier: a Mobile's session to the Desktop passes the same route afterwards (the
+    // Mobile already connected: a second connection under its key would replace it).
+    let mut s = mobile.sessions.open(&ring.desktop.sign_key()).unwrap();
     echo_round(&mut s, b"barrier");
     assert_eq!(*hs1s.lock().unwrap(), 1, "only the barrier's first message");
     assert_eq!(desk.accepted.lock().unwrap().len(), 1);
