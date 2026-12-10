@@ -25,6 +25,10 @@ pub(crate) struct Daemon {
     pub cfg: Config,
     /// The agent surface (ADR-0023): its limits, sent messages and waits.
     pub agent_ops: super::rights_ops::AgentOps,
+    /// This Host's links to other Hosts' Daemons (ADR-0023 Peers): one per Host.
+    pub peers: Arc<super::peer_dial::Peers>,
+    /// The workers serving Peer connections, counted per Host and in all.
+    pub peer_budget: super::peer_serve::Budget,
     pub ctx: Arc<HostCtx>,
     pub reg: Mutex<Registry>,
     /// Set once by the first `exit`.
@@ -301,6 +305,8 @@ impl Daemon {
             let f = match p.role {
                 Role::Desktop => &full,
                 Role::Mobile => &mobile,
+                // Never registered; and a Peer is told about no Terminal.
+                Role::Peer => continue,
             };
             if let Some(f) = f {
                 p.ob.push_terminals(f.clone());
@@ -964,6 +970,8 @@ impl Daemon {
             // The writer took the last frame; give it and a Relay session a moment.
             std::thread::sleep(Duration::from_millis(100));
         }
+        // This Host's links to other Hosts end first: nothing more is forwarded.
+        self.peers.stop();
         // The goodbye runs alongside ending the Terminals and is over before the lock is
         // released, so an upgraded successor connects only after it.
         let me = self.clone();

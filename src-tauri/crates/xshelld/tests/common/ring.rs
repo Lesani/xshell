@@ -5,7 +5,9 @@ use super::*;
 use std::sync::Arc;
 use xshell_protocol::ring::noise::Version;
 use xshell_protocol::ring::relay::contract;
-use xshell_protocol::ring::relay::sessions::{SessionEvents, Sessions, SessionsConfig};
+use xshell_protocol::ring::relay::sessions::{
+    SessionEvents, SessionStream, Sessions, SessionsConfig,
+};
 use xshell_protocol::ring::relay::test_relay::{TestRelay, TestRelayOptions};
 use xshell_protocol::ring::relay::{Connector, ConnectorConfig, LinkState, RingTimeouts};
 use xshell_protocol::ring::{
@@ -140,6 +142,34 @@ impl Peer {
         c.hello(range(1, 1));
         c
     }
+}
+
+/// Another Daemon's client over a session `sessions` opens to `daemon`, as a Peer, after a
+/// hello listing `caps` (a Peer is sent no `terminals`). Also the session, to see how it
+/// ends.
+pub fn peer_client(
+    sessions: &Sessions,
+    daemon: &SignKey,
+    caps: &[&str],
+) -> (Client, SessionStream) {
+    let s = sessions
+        .open(daemon)
+        .expect("a daemon's session to a daemon opens");
+    let mut c = Client::from_io(s.try_clone(), s.try_clone());
+    c.send(
+        &ClientMsg::Hello(xshell_protocol::msg::Hello {
+            protocol: range(1, 1),
+            version: "test".into(),
+            capabilities: caps.iter().map(|c| c.to_string()).collect(),
+            build: None,
+            desktop: None,
+        }),
+        None,
+    );
+    c.expect_msg("hello", |m| {
+        matches!(m, xshell_protocol::msg::ServerMsg::Hello(_))
+    });
+    (c, s)
 }
 
 /// A Desktop's keys and chain, with the Daemon in version 2.

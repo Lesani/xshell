@@ -20,7 +20,7 @@ use xshell_hostlink::ring::{
     DesktopRing, DesktopRingConfig, LocalIdentity, PairingEvent, PairingFlow, PairingObserver,
     RingObserver, RingView,
 };
-use xshell_protocol::msg::ClientMsg;
+use xshell_protocol::msg::{ClientMsg, ServerMsg};
 use xshell_protocol::ring::noise::{Header, Initiator, Kind};
 use xshell_protocol::ring::pairing::PairingOffer;
 use xshell_protocol::ring::relay::contract;
@@ -251,24 +251,35 @@ fn desktop_role_session_is_desktop() {
 }
 
 #[test]
-fn daemon_role_peer_refused() {
+fn daemon_role_session_is_a_peer() {
     let mut s = setup();
     let other = contract::keys();
     let next = s.ring.add(&other, RingRole::Daemon);
     let (c, _) = contract::connect(&s.r.target(), &s.ring.chain, s.ring.desk.clone());
     c.publish_roster(&next).ok();
     let peer = Peer::new(&s.r, &s.ring.chain, &other);
-    // A Daemon takes another Daemon's session (ADR-0023, slice 5) and maps it to `Daemon`;
-    // until it serves Peers, the bridge closes it at once, inside the encryption.
-    let session = peer
-        .sessions
-        .open(&s.daemon)
-        .expect("a daemon's session to a daemon is answered");
+    // A Daemon takes another Daemon's session (ADR-0023) and serves it as a Peer: its
+    // hello must list `agent.peer`, and it is sent no `terminals`.
+    let (mut c, session) = peer_client(&peer.sessions, &s.daemon, &["agent.peer"]);
     assert_eq!(session.role(), RingRole::Daemon);
-    // The first message confirms it on the Daemon, which then closes it.
-    let _ = session.try_clone().write_all(b"\0");
+    let e = c
+        .request(&ClientMsg::PeerOp {
+            caller: None,
+            write: None,
+            op: xshell_protocol::agent_control::AgentOp::Whoami,
+        })
+        .unwrap_err();
+    assert!(e.starts_with("unsupported: "), "{e}");
+    // Without `agent.peer` (a Daemon that does not speak the Peer protocol): refused and
+    // closed, inside the encryption.
+    let (mut c, session) = peer_client(&peer.sessions, &s.daemon, &["call", "term"]);
+    let m = c.expect_msg("error", |m| matches!(m, ServerMsg::Error { .. }));
+    assert!(
+        matches!(&m, ServerMsg::Error { code, .. } if code == "needs_update"),
+        "{m:?}"
+    );
+    c.expect_eof();
     assert!(session.wait_closed(Duration::from_secs(10)));
-    assert_eq!(session.ended().as_deref(), Some("forbidden"));
     assert!(!session.is_killed());
 }
 
@@ -657,7 +668,6 @@ fn mobile_signed_roster_is_refused_by_every_device() {
 /// it is told the size it took.
 #[test]
 fn mobile_terminal_view_over_relay() {
-    use xshell_protocol::msg::ServerMsg;
     let s = setup();
     let project = s.h.project("p");
     std::fs::write(

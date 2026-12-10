@@ -88,7 +88,7 @@ pub(super) fn offered(cfg: &super::Config, c: &str) -> bool {
     !off && !cfg.hide_capabilities.iter().any(|h| h == c)
 }
 
-fn push_error(ob: &Outbox, code: &str, message: String) {
+pub(crate) fn push_error(ob: &Outbox, code: &str, message: String) {
     if let Some(f) = frame(&ServerMsg::Error {
         code: code.into(),
         message,
@@ -180,6 +180,16 @@ pub(crate) fn handle_from(
     if (ingress == Ingress::Relay) != peer.is_some() {
         return;
     }
+    // A Peer is another Daemon's Relay session, authenticated against the trusted head
+    // (ADR-0023, E8): no other transport may claim it.
+    if role == Role::Peer
+        && (ingress != Ingress::Relay
+            || !peer
+                .as_ref()
+                .is_some_and(|m| m.role == xshell_protocol::ring::Role::Daemon))
+    {
+        return;
+    }
     let (wsock, asock) = match (sock.try_clone(), sock.try_clone()) {
         (Ok(w), Ok(a)) => (w, a),
         _ => return,
@@ -238,7 +248,13 @@ pub(crate) fn handle_from(
 
     let mut reader = BufReader::new(&sock);
     let _ = sock.set_read_timeout(Some(d.cfg.hello_timeout));
-    let theirs = match read_frame(&mut reader, MAX_FRAME_LEN) {
+    // A Peer's frames are capped from the first one (E9).
+    let max = if role == Role::Peer {
+        xshell_protocol::peer::PEER_FRAME_MAX as u32
+    } else {
+        MAX_FRAME_LEN
+    };
+    let theirs = match read_frame(&mut reader, max) {
         Ok(Some(Frame::Json(j))) => match decode_inbound(&j) {
             Ok(Inbound {
                 msg: ClientMsg::Hello(h),
@@ -263,6 +279,45 @@ pub(crate) fn handle_from(
         return;
     }
     let _ = sock.set_read_timeout(None);
+    // A Peer (ADR-0023), decided by the authenticated session before any capability is
+    // looked at (E8): served on its own, never registered, sent no `terminals` and no
+    // broadcast. It must speak the Peer protocol.
+    if role == Role::Peer {
+        let Some(member) = peer else {
+            ob.close();
+            return;
+        };
+        let speaks = theirs
+            .capabilities
+            .iter()
+            .any(|c| c == xshell_protocol::cap::AGENT_PEER);
+        if !speaks || !offered(&d.cfg, xshell_protocol::cap::AGENT_PEER) {
+            let why = if speaks {
+                "this Host does not serve Peers"
+            } else {
+                "a Peer connection must list agent.peer; the calling Host needs an update"
+            };
+            push_error(&ob, "needs_update", format!("needs_update: {why}"));
+            ob.close();
+            return;
+        }
+        if d.reg.lock().unwrap().closed {
+            push_error(&ob, "shutting_down", "xshelld is exiting".into());
+            ob.close();
+            return;
+        }
+        let poll = d.cfg.peer_idle_responder.min(Duration::from_secs(1));
+        let _ = sock.set_read_timeout(Some(poll.max(Duration::from_millis(10))));
+        super::peer_serve::PeerServe {
+            d: d.clone(),
+            ob: ob.clone(),
+            conn: id,
+            member,
+        }
+        .serve(&mut reader);
+        ob.close();
+        return;
+    }
     // Through the SSH bridge, whatever its executable is called: the bridge says so in the
     // hello it relays (review F6).
     let through_bridge = theirs
@@ -1488,20 +1543,25 @@ impl Conn {
                 drop(reg);
                 reply(&self.ob, id, r);
             }
-            // Daemons meet as Peers (slice 5, Part B): not served yet. `peer.*` only ever on a
-            // Peer connection.
+            // Daemons meet as Peers (ADR-0023): `peer.*` only ever on a Peer connection, which
+            // never reaches this dispatcher (`peer_serve`).
             ClientMsg::PeerOp { .. }
             | ClientMsg::PeerForget { .. }
-            | ClientMsg::PeerLinks { .. }
-            | ClientMsg::RingControl { .. } => reply(
+            | ClientMsg::PeerLinks { .. } => reply(
                 &self.ob,
                 id,
                 Err(xshell_protocol::agent_control::AgentError::new(
                     xshell_protocol::agent_control::ErrorCode::Unsupported,
-                    "Peers are not served by this xshelld yet",
+                    "peer requests are carried only by a Peer connection",
                 )
                 .wire()),
             ),
+            // Control across Hosts, a person's at a computer Desktop (`role::check` refused it
+            // from a Mobile and a Peer).
+            ClientMsg::RingControl { change } => {
+                let r = super::peer_ops::ring_control(&d, change);
+                reply(&self.ob, id, r.map_err(|e| e.wire()));
+            }
             ClientMsg::DaemonUpgrade => {
                 // Before the lock: whether the Ring is connected (a trial build must be
                 // again, C2).

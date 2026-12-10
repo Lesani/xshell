@@ -36,6 +36,9 @@ mod drops;
 mod last_line;
 mod orphans;
 mod peer;
+mod peer_dial;
+mod peer_ops;
+mod peer_serve;
 #[cfg(any(unix, windows))]
 pub(crate) mod standalone_journal;
 pub use orphans::Cleanup;
@@ -273,6 +276,26 @@ pub struct Config {
     /// Test hook: capabilities left out of `hello`, as an older Daemon would.
     #[doc(hidden)]
     pub hide_capabilities: Vec<String>,
+    /// ADR-0023 Peers: a Peer connection with nothing in flight and nothing received for this
+    /// long is closed ([`xshell_protocol::peer::PEER_IDLE_RESPONDER`]; tests shorten it).
+    pub peer_idle_responder: Duration,
+    /// This Host closes its own link to another Host after this long with nothing in flight
+    /// ([`xshell_protocol::peer::PEER_IDLE_INITIATOR`]; tests shorten it).
+    pub peer_idle_initiator: Duration,
+    /// After a failed dial, another Host is answered from the failure for this long
+    /// ([`xshell_protocol::peer::PEER_DIAL_BACKOFF`]).
+    pub peer_dial_backoff: Duration,
+    /// Requests one Peer connection may have in flight
+    /// ([`xshell_protocol::peer::PEER_INFLIGHT_MAX`]).
+    pub peer_inflight: usize,
+    /// Workers one Peer Host may hold at once, over all its sessions (a replacement session
+    /// included, while the workers of the one it replaced still end).
+    pub peer_host_workers: usize,
+    /// Workers all Peers together may hold at once.
+    pub peer_workers: usize,
+    /// Requests per minute this Host takes from one Peer Host
+    /// ([`xshell_protocol::peer::PEER_OPS_PER_MINUTE`]).
+    pub peer_ops_per_minute: u32,
     /// A stage (`daemon.stage-*`) that gets nothing for this long is removed.
     pub stage_idle: Duration,
     /// The release server `daemon.update-latest` asks: `XSHELL_GET_URL` when set and not
@@ -461,6 +484,11 @@ pub enum TestPoint {
     /// The input thread is about to check whether a reply's file shows attached in the
     /// agent's composer (after its paste; again every 10 ms until it does; no lock held).
     SubmitAttach,
+    /// A Peer connection's worker is about to serve a request (no lock held, may block).
+    /// Returning `true` makes the worker, instead, wait for the session's end as a long
+    /// operation would (at most 30 s), then answer `failed: cancelled` if it ended: what a
+    /// test of the cut (E9) needs before the rights engine serves anything that long.
+    PeerWorker,
     /// A Terminal's PTY is open and its input thread will get a descriptor for replies'
     /// non-blocking writes (registry locked: do not block). Returning `true` leaves it
     /// without one.
@@ -788,6 +816,13 @@ impl Config {
             drop_grace: Duration::from_secs(10 * 60),
             submit_attach_timeout: Duration::from_secs(10),
             hide_capabilities: Vec::new(),
+            peer_idle_responder: xshell_protocol::peer::PEER_IDLE_RESPONDER,
+            peer_idle_initiator: xshell_protocol::peer::PEER_IDLE_INITIATOR,
+            peer_dial_backoff: xshell_protocol::peer::PEER_DIAL_BACKOFF,
+            peer_inflight: xshell_protocol::peer::PEER_INFLIGHT_MAX,
+            peer_host_workers: xshell_protocol::peer::PEER_INFLIGHT_MAX,
+            peer_workers: 4 * xshell_protocol::peer::PEER_INFLIGHT_MAX,
+            peer_ops_per_minute: xshell_protocol::peer::PEER_OPS_PER_MINUTE,
             stage_idle: Duration::from_secs(120),
             get_base: std::env::var(crate::GET_URL_ENV)
                 .ok()
@@ -991,9 +1026,16 @@ impl Server {
                 hooks: cfg.push_hooks.clone(),
             },
         ));
+        let peers = Arc::new(peer_dial::Peers::default());
         {
             let p = push.clone();
-            ring.set_on_head(Arc::new(move |epoch, c| p.on_head(epoch, c)));
+            let on_head = peers.clone();
+            ring.set_on_head(Arc::new(move |epoch, c| {
+                p.on_head(epoch, c);
+                on_head.on_membership(Some(epoch), c);
+            }));
+            let on_members = peers.clone();
+            ring.set_on_members(Arc::new(move |c| on_members.on_membership(None, c)));
         }
         let last_lines = last_line::LastLines::new(cfg.last_line_retry);
         let prompts = prompts::Prompts::new(cfg.prompt_settle, cfg.prompt_recheck);
@@ -1015,6 +1057,8 @@ impl Server {
         let expiry_span = cfg.ring_expiry_span;
         let d = Arc::new(Daemon {
             agent_ops: Default::default(),
+            peers,
+            peer_budget: Default::default(),
             cfg,
             drops,
             reply_gate,
@@ -1062,6 +1106,7 @@ impl Server {
         // Sessions through the Relay are served by this Daemon.
         d.ring.hub().bind(Arc::downgrade(&d));
         d.push.bind(Arc::downgrade(&d));
+        d.peers.bind(Arc::downgrade(&d));
         d.last_lines.bind(Arc::downgrade(&d));
         d.prompts.bind(Arc::downgrade(&d));
         d.replies.bind(Arc::downgrade(&d));
@@ -1290,6 +1335,70 @@ impl ServerHandle {
     #[doc(hidden)]
     pub fn connections(&self) -> usize {
         self.d.reg.lock().unwrap().conns.len()
+    }
+
+    /// Test hook: the workers serving Peer requests right now, over all Peer connections.
+    #[doc(hidden)]
+    pub fn peer_workers(&self) -> usize {
+        self.d.peer_budget.workers()
+    }
+
+    /// Test hook: the Peer connections served right now.
+    #[doc(hidden)]
+    pub fn peer_connections(&self) -> usize {
+        self.d.peer_budget.connections()
+    }
+
+    /// Test hook: an agent operation this Host forwards to the Daemon `host` (its sign key)
+    /// over its Peer link, as the rights engine will: `peer.op` for `caller`.
+    #[doc(hidden)]
+    pub fn peer_call(
+        &self,
+        host: &str,
+        caller: Option<xshell_protocol::peer::PeerCaller>,
+        op: xshell_protocol::agent_control::AgentOp,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, xshell_protocol::agent_control::AgentError> {
+        let host = xshell_protocol::ring::SignKey::parse(host).map_err(|e| {
+            xshell_protocol::agent_control::AgentError::new(
+                xshell_protocol::agent_control::ErrorCode::BadRequest,
+                e.to_string(),
+            )
+        })?;
+        let cancel = AtomicBool::new(false);
+        self.d.peers.call(
+            &host,
+            xshell_protocol::msg::ClientMsg::PeerOp {
+                caller,
+                write: None,
+                op,
+            },
+            timeout,
+            &cancel,
+        )
+    }
+
+    /// Test hook: how many dials this Host started to other Hosts so far.
+    #[doc(hidden)]
+    pub fn peer_dials(&self) -> u64 {
+        self.d.peers.dials()
+    }
+
+    /// Test hook: whether the Relay reports the Daemon `host` (its sign key), an effective
+    /// member of this Host's Ring, online.
+    #[doc(hidden)]
+    pub fn peer_online(&self, host: &str) -> bool {
+        self.d
+            .peers
+            .hosts()
+            .iter()
+            .any(|h| h.online && h.key.to_b64() == host)
+    }
+
+    /// Test hook: the Hosts this Host holds a live Peer link to.
+    #[doc(hidden)]
+    pub fn peer_links(&self) -> usize {
+        self.d.peers.live()
     }
 
     /// Test hook: a connection served in this process with `role`, as a transport other than

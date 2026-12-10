@@ -724,12 +724,10 @@ mod tests {
         )
         .unwrap();
         let chain = RosterChain::from_chain(vec![genesis]).unwrap();
-        let sessions = super::super::Sessions::new(
-            xshell_protocol::ring::relay::sessions::SessionsConfig::new(Arc::new(
-                DeviceKeys::generate().unwrap(),
-            )),
-            None,
-        );
+        let cfg = xshell_protocol::ring::relay::sessions::SessionsConfig::new(Arc::new(
+            DeviceKeys::generate().unwrap(),
+        ));
+        let sessions = super::super::SessionPair::new(cfg.clone(), Arc::new(|_| {}), cfg);
         std::thread::scope(|scope| {
             let callback =
                 scope.spawn(|| handle.d.ring.persist.keep_newer(&chain, None, &sessions));

@@ -63,22 +63,29 @@ fn v2_and_v1_initiators_reach_a_release_a_daemon_over_workerd() {
     assert!(d.call("list_claude_projects", json!({})).is_ok());
     assert!(c.call("list_claude_projects", json!({})).is_ok());
 
-    // A Daemon-role member opening v2 (ADR-0023, slice 5): the handshake succeeds and maps
-    // it to `Daemon`; until the Daemon serves Peers, its bridge closes the session at once,
-    // inside the encryption.
+    // A Daemon-role member opening v2 (ADR-0023, slice 5): the handshake succeeds, maps it
+    // to `Daemon`, and the Daemon serves it as a Peer.
     let peer = Peer::on(
         &relay.target(),
         &ring.chain,
         &other_daemon,
         Some(Version::V2),
     );
-    let session = peer
-        .sessions
-        .open(&daemon)
-        .expect("a daemon's v2 session to a daemon is answered");
+    let (mut p, session) = peer_client(&peer.sessions, &daemon, &["agent.peer"]);
     assert_eq!(session.version(), Version::V2);
     assert_eq!(session.role(), RingRole::Daemon);
-    let _ = std::io::Write::write_all(&mut session.try_clone(), b"\0");
-    assert!(session.wait_closed(std::time::Duration::from_secs(10)));
-    assert_eq!(session.ended().as_deref(), Some("forbidden"));
+    let e = p
+        .request(&xshell_protocol::msg::ClientMsg::PeerOp {
+            caller: None,
+            write: None,
+            op: xshell_protocol::agent_control::AgentOp::Whoami,
+        })
+        .unwrap_err();
+    assert!(e.starts_with("unsupported: "), "{e}");
+    // A Peer may not `call`.
+    let e = p.call("list_dir", json!({ "path": cwd })).unwrap_err();
+    assert!(
+        e.starts_with("unsupported: forbidden for peer: call"),
+        "{e}"
+    );
 }
