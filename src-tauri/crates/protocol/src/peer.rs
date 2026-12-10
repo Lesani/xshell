@@ -22,6 +22,9 @@ use uuid::Uuid;
 /// The largest `peer.*` frame G reads, in bytes of the frame (checked before it is
 /// allocated).
 pub const PEER_FRAME_MAX: usize = 256 * 1024;
+/// The largest first frame (the hello) either side of a Peer connection reads, in bytes of
+/// the frame: a hello is small, and nothing larger is buffered before the protocol is agreed.
+pub const PEER_HELLO_MAX: usize = 16 * 1024;
 /// Requests one Peer connection may have in flight on G; more are refused `limit_reached`.
 pub const PEER_INFLIGHT_MAX: usize = 32;
 /// Operations per minute G takes from one Peer Host (over all its sessions).

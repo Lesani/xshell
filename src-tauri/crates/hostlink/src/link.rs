@@ -14,12 +14,13 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 use xshell_protocol::correlate::Correlator;
-use xshell_protocol::frame::{Frame, FrameDecoder};
+use xshell_protocol::frame::{read_frame, Frame, FrameDecoder};
 use xshell_protocol::msg::{
     decode_server, encode_msg, ClientMsg, DecodeError, Hello, ProtocolRange, ServerMsg,
     TerminalInfo,
 };
 use xshell_protocol::negotiate::negotiate;
+use xshell_protocol::peer::{PEER_FRAME_MAX, PEER_HELLO_MAX};
 use xshell_protocol::CAPABILITIES;
 
 pub type Waiter = Box<dyn FnOnce(Result<Value, HostError>) + Send>;
@@ -257,9 +258,18 @@ impl Link {
     /// returns as soon as the protocol versions are negotiated. Nothing may come before the
     /// hello (no shell noise). The caller checks the returned hello's capabilities.
     ///
-    /// `cut`, if given, interrupts the stream: [`Link::close`] (and any other shutdown, the
-    /// stream's own end included) calls it once, so the reader returns, every pending request
-    /// fails at once and [`LinkEvents::closed`] follows.
+    /// `cut` interrupts the stream: [`Link::close`] (and any other shutdown, the stream's own
+    /// end included, and every failure of this call) calls it once, so the reader returns,
+    /// every pending request fails at once and [`LinkEvents::closed`] follows. It is
+    /// mandatory: a Peer session must never outlive its link (its slot would refuse later
+    /// dials).
+    ///
+    /// What it reads is narrower than a Desktop link: the first frame is read with a limit of
+    /// [`PEER_HELLO_MAX`] and must be the hello; every later frame with a limit of
+    /// [`PEER_FRAME_MAX`], and only a response or a terminal `error` is accepted (the error
+    /// fails every waiting call and ends the link). Anything else (terminal output, a
+    /// Desktop push, a message type this build does not know) is a protocol error that ends
+    /// the link; nothing reaches [`LinkEvents`] but [`LinkEvents::closed`].
     #[allow(clippy::too_many_arguments)]
     pub fn establish_bare(
         io: LinkIo,
@@ -269,7 +279,7 @@ impl Link {
         ev: Arc<dyn LinkEvents>,
         hello_timeout: Duration,
         limits: LinkLimits,
-        cut: Option<Cut>,
+        cut: Cut,
     ) -> Result<(Arc<Link>, Hello), LinkError> {
         let hello = Hello {
             protocol: ours,
@@ -278,7 +288,7 @@ impl Link {
             build: None,
             desktop: None,
         };
-        Self::establish_inner(io, hello, ev, hello_timeout, limits, true, cut)
+        Self::establish_inner(io, hello, ev, hello_timeout, limits, true, Some(cut))
             .map(|(link, hello, _)| (link, hello))
     }
 
@@ -310,33 +320,28 @@ impl Link {
             remote_error: Mutex::new(None),
             cut: Mutex::new(cut),
         });
+        // Every failure from here on closes the link, which runs the cut.
+        let fail = |e: String| {
+            link.close();
+            LinkError::Failed(e)
+        };
         let hello = ClientMsg::Hello(hello);
-        let frame = encode_msg(&hello, None).map_err(|e| LinkError::Failed(e.to_string()))?;
-        link.enqueue(frame)
-            .map_err(|e| LinkError::Failed(e.message))?;
+        let frame = encode_msg(&hello, None).map_err(|e| fail(e.to_string()))?;
+        link.enqueue(frame).map_err(|e| fail(e.message))?;
 
         let lw = link.clone();
         let mut write = io.write;
-        let spawned = std::thread::Builder::new()
-            .name("link-writer".into())
-            .spawn(move || lw.writer_loop(&mut write));
-        if let Err(e) = spawned {
-            return Err(LinkError::Failed(e.to_string()));
-        }
+        spawn("link-writer", move || lw.writer_loop(&mut write)).map_err(fail)?;
         let lr = link.clone();
         let (tx, rx) = mpsc::channel::<Handshake>();
         let mut read = io.read;
-        let spawned = std::thread::Builder::new()
-            .name("link-reader".into())
-            .spawn(move || lr.reader_loop(&mut read, ours, bare, ev, tx));
-        if let Err(e) = spawned {
-            link.close();
-            return Err(LinkError::Failed(e.to_string()));
-        }
+        spawn("link-reader", move || {
+            lr.reader_loop(&mut read, ours, bare, ev, tx)
+        })
+        .map_err(fail)?;
+        // Without the reaper no request would ever time out: an error, not silence.
         let lp = link.clone();
-        let _ = std::thread::Builder::new()
-            .name("link-reaper".into())
-            .spawn(move || lp.reaper_loop());
+        spawn("link-reaper", move || lp.reaper_loop()).map_err(fail)?;
 
         match rx.recv_timeout(hello_timeout) {
             Ok(Ok((h, noise))) => Ok((link, h, noise)),
@@ -541,7 +546,12 @@ impl Link {
         handshake: mpsc::Sender<Handshake>,
     ) {
         let mut handshake = Some(handshake);
-        let why = match self.read_all(r, ours, bare, &*ev, &mut handshake) {
+        let read = if bare {
+            self.read_bare(r, ours, &mut handshake)
+        } else {
+            self.read_all(r, ours, &*ev, &mut handshake)
+        };
+        let why = match read {
             Ok(()) => "connection lost".to_string(),
             Err(e) => e,
         };
@@ -566,7 +576,6 @@ impl Link {
         &self,
         r: &mut dyn Read,
         ours: ProtocolRange,
-        bare: bool,
         ev: &dyn LinkEvents,
         handshake: &mut Option<mpsc::Sender<Handshake>>,
     ) -> Result<(), String> {
@@ -594,9 +603,6 @@ impl Link {
             }
             scan.extend_from_slice(&buf[..n]);
         };
-        if bare && start > 0 {
-            return Err("protocol error: expected hello".into());
-        }
         let noise = (start > 0).then(|| String::from_utf8_lossy(&scan[..start]).into_owned());
         let mut dec = FrameDecoder::new();
         dec.feed(&scan[start..]);
@@ -627,12 +633,6 @@ impl Link {
                             }
                             return Err(message);
                         }
-                        // A bare link waits for nothing after the hello.
-                        if bare {
-                            if let Some(tx) = handshake.take() {
-                                let _ = tx.send(Ok((h.clone(), None)));
-                            }
-                        }
                         hello = Some(h);
                     }
                     Some(ref h) => {
@@ -655,6 +655,66 @@ impl Link {
                 return Ok(());
             }
             dec.feed(&buf[..n]);
+        }
+    }
+
+    /// A bare link's reader ([`Link::establish_bare`]): `Ok` on EOF, `Err(reason)` on a
+    /// broken stream, a protocol error, or the other side's terminal `error`.
+    fn read_bare(
+        &self,
+        r: &mut dyn Read,
+        ours: ProtocolRange,
+        handshake: &mut Option<mpsc::Sender<Handshake>>,
+    ) -> Result<(), String> {
+        let mut r = r;
+        let next = |r: &mut &mut dyn Read, max: usize| match read_frame(r, max as u32) {
+            Ok(f) => Ok(f),
+            Err(e) => Err(format!("protocol error: {e}")),
+        };
+        let h = match next(&mut r, PEER_HELLO_MAX)? {
+            None => return Err("connection closed before the handshake".into()),
+            Some(Frame::Json(j)) => match decode_server(&j) {
+                Ok(ServerMsg::Hello(h)) => h,
+                _ => return Err("protocol error: expected hello".into()),
+            },
+            Some(_) => return Err("protocol error: expected hello".into()),
+        };
+        if negotiate(ours, h.protocol).is_err() {
+            let message = crate::version::incompatible_message(ours, &h);
+            if let Some(tx) = handshake.take() {
+                let _ = tx.send(Err(LinkError::Incompatible {
+                    hello: Box::new(h),
+                    message: message.clone(),
+                }));
+            }
+            return Err(message);
+        }
+        // A bare link waits for nothing after the hello.
+        if let Some(tx) = handshake.take() {
+            let _ = tx.send(Ok((h, None)));
+        }
+        loop {
+            let Some(f) = next(&mut r, PEER_FRAME_MAX)? else {
+                return Ok(());
+            };
+            let Frame::Json(j) = f else {
+                return Err("protocol error: a Peer sent terminal output".into());
+            };
+            match decode_server(&j) {
+                Ok(ServerMsg::Res(res)) => self.complete(res.id, res.outcome.into_result()),
+                // Terminal: every waiting call fails with it, and the link ends.
+                Ok(ServerMsg::Error { message, .. }) => {
+                    *self.remote_error.lock().unwrap() = Some(message.clone());
+                    return Err(message);
+                }
+                Ok(other) => {
+                    return Err(format!(
+                        "protocol error: a Peer sent {}",
+                        server_type(&other)
+                    ))
+                }
+                Err(e) => return Err(format!("protocol error: {e}")),
+            }
         }
     }
 
@@ -701,6 +761,32 @@ impl Link {
         }
         Ok(())
     }
+}
+
+/// A server message's type, for an error.
+fn server_type(m: &ServerMsg) -> String {
+    serde_json::to_value(m)
+        .ok()
+        .and_then(|v| v.get("t").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_else(|| "an unexpected message".into())
+}
+
+/// Starts a link thread. Tests can make the start of a named thread fail.
+fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> Result<(), String> {
+    #[cfg(test)]
+    if FAIL_SPAWN.with(|n| n.borrow().as_deref() == Some(name)) {
+        return Err(format!("cannot start {name}"));
+    }
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(f)
+        .map(drop)
+        .map_err(|e| format!("cannot start {name}: {e}"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_SPAWN: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 fn read_some(r: &mut dyn Read, buf: &mut [u8]) -> Result<usize, String> {
@@ -1274,7 +1360,7 @@ mod tests {
             rec.clone(),
             T5,
             LinkLimits::default(),
-            cut,
+            cut.unwrap_or_else(|| Box::new(|_| {})),
         )
     }
 
@@ -1305,6 +1391,12 @@ mod tests {
         let (io, mut peer) = pair();
         peer.write(b"Welcome!\n");
         peer.write(&hello_frame(1, 1, "1.6.0"));
+        // Read as a frame header: far past the hello limit.
+        let e = bare(io, &Rec::new(), None).unwrap_err();
+        assert!(e.to_string().contains("protocol error"), "{e}");
+        // A first frame that is not the hello.
+        let (io, mut peer) = pair();
+        peer.write(&msg_frame(&ServerMsg::Terminals { list: vec![] }));
         let e = bare(io, &Rec::new(), None).unwrap_err();
         assert!(e.to_string().contains("expected hello"), "{e}");
     }
@@ -1328,7 +1420,7 @@ mod tests {
             Rec::new(),
             Duration::from_millis(200),
             LinkLimits::default(),
-            Some(Box::new(move |_| c.store(true, Ordering::SeqCst))),
+            Box::new(move |_| c.store(true, Ordering::SeqCst)),
         );
         assert!(matches!(e, Err(LinkError::Failed(_))));
         assert!(
@@ -1352,10 +1444,122 @@ mod tests {
             code: "needs_update".into(),
             message: "needs_update: a Peer needs agent.peer".into(),
         }));
-        drop(peer);
+        // The other side keeps its end open: the error alone ends the link (P4).
         let e = r.recv_timeout(T5).unwrap().unwrap_err();
         assert_eq!(e.code, HostErrorCode::Offline);
         assert!(e.message.contains("a Peer needs agent.peer"), "{e:?}");
+        assert!(link.is_closed());
+        drop(peer);
+    }
+
+    /// A cut that counts its calls.
+    fn counted() -> (Arc<std::sync::atomic::AtomicUsize>, Option<Cut>) {
+        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = n.clone();
+        (
+            n,
+            Some(Box::new(move |_: &str| {
+                c.fetch_add(1, Ordering::SeqCst);
+            })),
+        )
+    }
+
+    /// Review P3: every early failure of a bare link runs its cut (once), so the session
+    /// under it never outlives it; a reaper that cannot start is a failure, not silence.
+    #[test]
+    fn bare_setup_failures_run_the_cut() {
+        // The hello cannot be queued.
+        let (io, _peer) = pair();
+        let (n, cut) = counted();
+        let e = Link::establish_bare(
+            io,
+            R11,
+            "1.5.0",
+            vec![],
+            Rec::new(),
+            T5,
+            LinkLimits {
+                queue_bytes: 1,
+                ..LinkLimits::default()
+            },
+            cut.unwrap(),
+        );
+        assert!(matches!(e, Err(LinkError::Failed(_))), "{e:?}");
+        assert_eq!(n.load(Ordering::SeqCst), 1);
+        // A thread cannot start.
+        for name in ["link-writer", "link-reader", "link-reaper"] {
+            let (io, mut peer) = pair();
+            peer.write(&hello_frame(1, 1, "1.6.0"));
+            let (n, cut) = counted();
+            FAIL_SPAWN.with(|f| *f.borrow_mut() = Some(name.into()));
+            let e = bare(io, &Rec::new(), cut);
+            FAIL_SPAWN.with(|f| *f.borrow_mut() = None);
+            match e {
+                Err(LinkError::Failed(m)) => assert!(m.contains(name), "{m}"),
+                other => panic!("{name}: {other:?}"),
+            }
+            assert_eq!(n.load(Ordering::SeqCst), 1, "{name}");
+        }
+    }
+
+    /// A frame header announcing `len` bytes (and nothing after it).
+    fn announce(len: usize) -> Vec<u8> {
+        (len as u32).to_be_bytes().to_vec()
+    }
+
+    /// Review P4: the first frame is read with the small hello limit: a huge announced
+    /// frame fails at once, without waiting for (or buffering) its bytes.
+    #[test]
+    fn bare_reads_the_hello_with_a_small_limit() {
+        let (io, mut peer) = pair();
+        peer.write(&announce(xshell_protocol::peer::PEER_HELLO_MAX + 1));
+        let start = Instant::now();
+        let e = bare(io, &Rec::new(), None).unwrap_err();
+        assert!(e.to_string().contains("protocol error"), "{e}");
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    /// Review P4: after the hello, a frame past the Peer limit, terminal output or a
+    /// Desktop push ends the link: every waiting call fails, nothing reaches the events
+    /// but the close.
+    #[test]
+    fn bare_accepts_only_responses_and_errors_after_the_hello() {
+        let pushes: Vec<Vec<u8>> = vec![
+            announce(xshell_protocol::peer::PEER_FRAME_MAX + 1),
+            {
+                let mut out = Vec::new();
+                xshell_protocol::frame::encode_output(&Uuid::nil(), b"shell bytes", &mut out)
+                    .unwrap();
+                out
+            },
+            msg_frame(&ServerMsg::Terminals { list: vec![] }),
+            msg_frame(&ServerMsg::DesktopRestart {
+                channel: Some("dev".into()),
+            }),
+        ];
+        for push in pushes {
+            let (io, mut peer) = pair();
+            peer.write(&hello_frame(1, 1, "1.6.0"));
+            let rec = Rec::new();
+            let (link, _) = bare(io, &rec, None).unwrap();
+            let (w, r) = slot();
+            link.request(ClientMsg::PeerLinks { holders: vec![] }, T5, w)
+                .unwrap();
+            peer.expect("peer.links");
+            peer.write(&push);
+            let e = r.recv_timeout(T5).unwrap().unwrap_err();
+            assert!(e.message.contains("protocol error"), "{e:?}");
+            rec.wait_for(|e| e.iter().any(|e| matches!(e, Ev::Closed(_))));
+            assert!(
+                rec.evs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|e| matches!(e, Ev::Closed(_))),
+                "only the close reaches the events"
+            );
+            assert!(link.is_closed());
+        }
     }
 
     /// E9: closing a bare link cuts its stream, so the reader returns at once although the
