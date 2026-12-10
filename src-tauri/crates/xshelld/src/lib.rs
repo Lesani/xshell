@@ -3,15 +3,18 @@
 //! pipe. On Windows only xshell starts it (`serve --gui-bound`, ADR-0005); Persistent
 //! `serve` is Unix only; Windows `connect` attaches to the existing GUI-bound Daemon.
 
+pub mod agent_client;
 pub mod build_id;
 pub mod cli;
 pub mod connect;
 pub mod console_mode;
+pub mod ctl;
 pub mod env;
 pub mod job_exec;
 mod latest;
 pub mod log;
 pub mod maintenance;
+pub mod mcp;
 pub mod pair;
 pub mod paths;
 pub mod server;
@@ -22,6 +25,16 @@ pub mod upgrade;
 
 use cli::Command;
 use std::path::PathBuf;
+
+/// The Daemon socket of this user, from the environment (`XSHELLD_HOME`, `XSHELLD_SOCKET`).
+fn local_socket() -> Option<PathBuf> {
+    let home = std::env::var_os("XSHELLD_HOME")
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir);
+    let xdg = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let sock = std::env::var_os("XSHELLD_SOCKET").map(PathBuf::from);
+    home.map(|h| paths::resolve(&h, xdg.as_deref(), sock.as_deref()).socket)
+}
 
 /// Where `daemon.update-latest` asks for the latest release (overridden by `XSHELL_GET_URL`).
 pub const GET_BASE_DEFAULT: &str = "https://get.xshell.sh";
@@ -126,6 +139,8 @@ pub fn main_entry() -> i32 {
             let default = home.map(|h| paths::resolve(&h, xdg.as_deref(), sock.as_deref()).socket);
             return xshell_core::open_url::open_url_cli(&args, &|k| std::env::var_os(k), default);
         }
+        Command::Ctl(args) => return ctl::ctl_cli(&args, local_socket()),
+        Command::Mcp(args) => return mcp::mcp_cli(&args, local_socket()),
         Command::JobExec { job, program, args } => return job_exec::run(&job, &program, &args),
         Command::ConsoleMode { pid, reader } => return console_mode::run(pid, reader),
         Command::CompanionRegistration(o) => {
