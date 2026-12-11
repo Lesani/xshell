@@ -37,8 +37,11 @@ pub(crate) type Done = Box<dyn FnOnce(Result<Value, String>) + Send>;
 /// Checked under the registry lock when the Relaunch is accepted and again right before the
 /// old process is signalled (ADR-0023, review F3: a Relaunch an agent asked for still needs
 /// its right when it takes effect). `Err` refuses it, with the process untouched.
+/// The right a Relaunch was asked with, checked again under the registry lock.
+pub(crate) type RecheckFn = Arc<dyn Fn(&Registry) -> Result<(), String> + Send + Sync>;
+
 pub(crate) struct Recheck {
-    pub check: Arc<dyn Fn(&Registry) -> Result<(), String> + Send + Sync>,
+    pub check: RecheckFn,
     /// A Peer caller's session (review of B2, finding 1): entered from the recheck to the
     /// signal, so a cut session never signals the old process.
     pub session: Option<super::peer_serve::PeerSession>,
