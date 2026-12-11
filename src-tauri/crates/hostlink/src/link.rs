@@ -61,6 +61,10 @@ pub trait LinkEvents: Send + Sync {
     /// hands it an owner update. Not yet checked: the receiver acts on it only on its Local
     /// Host link.
     fn owner_update(&self, _push: OwnerPush) {}
+    /// `desktop.ring-admin-nonce` / `desktop.ring-admin` (slice 6): the Daemon asks for a
+    /// Ring operation of an agent. Not yet checked: the receiver acts on it only on its
+    /// Local Host link, after verifying the request's signature.
+    fn ring_admin(&self, _push: RingAdminPush) {}
     /// Exactly once, when the stream ends or breaks.
     fn closed(&self, why: String);
 }
@@ -76,6 +80,19 @@ pub enum OwnerPush {
     },
     /// Install what `op` prepared.
     Commit { op: Uuid },
+}
+
+/// A Ring-administration push from the Daemon (slice 6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RingAdminPush {
+    /// Issue a nonce for operation `op`.
+    Nonce { op: Uuid },
+    /// Carry out `request` (signed with `auth`).
+    Request {
+        op: Uuid,
+        request: xshell_protocol::ring_admin::RingAdminRequest,
+        auth: xshell_protocol::ring_admin::RingAdminAuth,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -218,6 +235,9 @@ fn what(msg: &ClientMsg) -> &'static str {
         ClientMsg::PeerLinks { .. } => "peer.links",
         ClientMsg::RingControl { .. } => "ring.control",
         ClientMsg::TermRightsRead { .. } => "term.rights.read",
+        ClientMsg::DesktopOrigin { .. } => "desktop.origin",
+        ClientMsg::DesktopRingAdminResult { .. } => "desktop.ring-admin-result",
+        ClientMsg::DesktopRingAdminCheck { .. } => "desktop.ring-admin-check",
     }
 }
 
@@ -787,7 +807,7 @@ impl Link {
         match f {
             Frame::Output { terminal, data } => ev.output(terminal, &data),
             Frame::Unknown { .. } => {}
-            Frame::Json(j) => match decode_server(&j) {
+            Frame::Json(j) => match decode_wiping(j) {
                 Ok(ServerMsg::Res(r)) => self.complete(r.id, r.outcome.into_result()),
                 Ok(ServerMsg::Terminals { list }) => ev.terminals(list),
                 Ok(ServerMsg::TermExit { terminal, code }) => ev.term_exit(terminal, code),
@@ -819,6 +839,12 @@ impl Link {
                 Ok(ServerMsg::SessionAppend { .. }) => {}
                 // Sent to Mobiles only: a Desktop polls `term.submit-status`.
                 Ok(ServerMsg::TermSubmitState { .. }) => {}
+                Ok(ServerMsg::DesktopRingAdminNonce { op }) => {
+                    ev.ring_admin(RingAdminPush::Nonce { op })
+                }
+                Ok(ServerMsg::DesktopRingAdmin { op, request, auth }) => {
+                    ev.ring_admin(RingAdminPush::Request { op, request, auth })
+                }
                 // A newer Daemon's message type: additive, skip it.
                 Err(DecodeError::UnknownType { .. }) => {}
                 Err(e) => return Err(format!("protocol error: {e}")),
@@ -852,6 +878,18 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> Result<(), String> {
 #[cfg(test)]
 thread_local! {
     static FAIL_SPAWN: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Decode a frame; the frame's copy of Device Code words goes once decoded (R6, Sol F6).
+fn decode_wiping(mut j: Vec<u8>) -> Result<ServerMsg, DecodeError> {
+    let m = decode_server(&j);
+    if matches!(
+        m,
+        Ok(ServerMsg::DesktopRingAdmin { .. }) | Err(DecodeError::Invalid { .. })
+    ) {
+        xshell_protocol::ring_admin::wipe(&mut j);
+    }
+    m
 }
 
 fn read_some(r: &mut dyn Read, buf: &mut [u8]) -> Result<usize, String> {

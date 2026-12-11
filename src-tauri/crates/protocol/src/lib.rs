@@ -18,6 +18,7 @@ pub mod pairing_access;
 pub mod peer;
 #[cfg(feature = "ring")]
 pub mod ring;
+pub mod ring_admin;
 pub mod startup_params;
 pub mod terminal_input;
 pub mod terminal_meta;
@@ -75,6 +76,8 @@ pub const CAPABILITIES: &[&str] = &[
     cap::AGENT_CONTROL,
     cap::AGENT_PEER,
     cap::TERM_RIGHTS_READ,
+    cap::RING_ADMIN,
+    cap::TERM_RIGHTS_MOBILE,
 ];
 
 /// The names in [`CAPABILITIES`], so peers gate on a constant instead of a string literal.
@@ -233,6 +236,13 @@ pub mod cap {
     /// local socket, rights per Terminal (`TerminalInfo.rights`) and a Desktop's
     /// `term.rights`.
     pub const AGENT_CONTROL: &str = "agent.control";
+    /// A Mobile may change rights with `term.rights` (ADR-0023, xshell-mobile#4): every
+    /// `change` a Desktop may send, on the Terminals it is shown. The Daemon records the
+    /// grantor as `{"kind":"mobile"}`; the biometric confirmation is the app's alone.
+    pub const TERM_RIGHTS_MOBILE: &str = "term.rights.mobile";
+    /// Listed in a Mobile's hello: the app reads the push status `asks-access`, so its
+    /// `push.register` may turn on `triggers.asksAccess`. Never in a Daemon's hello.
+    pub const PUSH_ASKS_ACCESS: &str = "push.asks-access";
     /// Listed in the hello of an agent-surface client (`xshelld ctl`, `xshelld mcp`), never
     /// in a Daemon's: the connection carries `agent.op` only, and is sent nothing else.
     pub const AGENT_SURFACE: &str = "agent.surface";
@@ -245,6 +255,11 @@ pub mod cap {
     /// its registry lock (slice 5, for a person's client to verify its writes): a Desktop
     /// for any Terminal, a Mobile for the Terminals it sees (without requests).
     pub const TERM_RIGHTS_READ: &str = "term.rights.read";
+    /// Ring administration by agents (slice 6, #178): a Daemon that lists it serves the
+    /// `ring-*` operations of the agent surface and asks a local Desktop that lists it
+    /// (`desktop.ring-admin`, [`crate::ring_admin`]); such a Desktop answers
+    /// (`desktop.ring-admin-result`).
+    pub const RING_ADMIN: &str = "ring.admin";
     /// The file-transfer `call` methods: `file_stat`, `file_read`, `make_dir` and
     /// `upload_begin`/`upload_chunk`/`upload_commit`/`upload_abort` (Desktop only).
     pub const FILE_TRANSFER: &str = "file.transfer";
@@ -275,6 +290,12 @@ pub const DESKTOP_OWNED_UPGRADE_REFUSED: &str =
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ring_admin_cap_listed() {
+        assert!(CAPABILITIES.contains(&cap::RING_ADMIN));
+        assert_eq!(cap::RING_ADMIN, "ring.admin");
+    }
 
     #[test]
     fn capabilities_include_term_open_url() {

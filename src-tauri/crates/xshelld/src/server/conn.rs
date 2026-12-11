@@ -83,6 +83,10 @@ pub(super) fn offered(cfg: &super::Config, c: &str) -> bool {
         "term.submit-files" => !cfg.submit || !cfg.submit_files,
         // A Mobile rename is a custom-name update: never without the base capability.
         "term.custom-title.mobile" => !offered(cfg, xshell_protocol::cap::TERM_CUSTOM_TITLE),
+        // A Mobile's rights change is a rights change: never without the base capability.
+        xshell_protocol::cap::TERM_RIGHTS_MOBILE => {
+            !offered(cfg, xshell_protocol::cap::AGENT_CONTROL)
+        }
         _ => false,
     };
     !off && !cfg.hide_capabilities.iter().any(|h| h == c)
@@ -128,6 +132,14 @@ struct Conn {
     carry: HashMap<Uuid, InputCarry>,
     /// The peer process of a local, unbridged connection (pid, uid), read at accept.
     cred: Option<super::desktop::Cred>,
+    /// The process at the other end of a local connection, direct or bridged (for an
+    /// in-process one, the pid its transport reported): who [`super::rights_person`] checks.
+    peer_pid: Option<u32>,
+    /// A Mobile whose hello lists `push.asks-access`: its app reads that push status.
+    reads_asks_access: bool,
+    /// A Mobile that negotiated `term.rights.mobile` (offered here, listed in its hello):
+    /// only then may it change rights.
+    rights_mobile: bool,
 }
 
 pub(crate) fn handle(
@@ -377,6 +389,11 @@ pub(crate) fn handle_from(
     {
         ob.want_sizes();
     }
+    let peer_pid = match ingress {
+        Ingress::LocalOrSsh | Ingress::Bridged => super::peer::peer_pid(&sock),
+        Ingress::InProcess => pid,
+        Ingress::Relay => None,
+    };
     {
         let mut reg = d.reg.lock().unwrap();
         if reg.closed {
@@ -390,6 +407,12 @@ pub(crate) fn handle_from(
             .iter()
             .any(|c| c == xshell_protocol::cap::DAEMON_UPDATE_MACHINE);
         let owner = is_owner(&d.cfg, role, pid, machine);
+        let ring_admin = role == Role::Desktop
+            && theirs
+                .capabilities
+                .iter()
+                .any(|c| c == xshell_protocol::cap::RING_ADMIN)
+            && super::ring_admin::eligible(&d, &reg, ingress, peer_pid, &sock);
         if owner {
             // The newest connection of the owning Desktop is the one told.
             for p in reg.conns.values_mut() {
@@ -412,6 +435,7 @@ pub(crate) fn handle_from(
                 machine,
                 desktop_path: None,
                 owner,
+                ring_admin,
             },
         );
         d.touch_idle(&mut reg);
@@ -436,11 +460,26 @@ pub(crate) fn handle_from(
             }
         }
     }
+    // Only an app that says it reads `asks-access` may turn it on, in its `push.register`
+    // (M7); a hello alone changes no registration.
+    let reads_asks_access = role == Role::Mobile
+        && theirs
+            .capabilities
+            .iter()
+            .any(|c| c == xshell_protocol::cap::PUSH_ASKS_ACCESS);
+    let rights_mobile = role == Role::Mobile
+        && offered(&d.cfg, xshell_protocol::cap::TERM_RIGHTS_MOBILE)
+        && theirs
+            .capabilities
+            .iter()
+            .any(|c| c == xshell_protocol::cap::TERM_RIGHTS_MOBILE);
     let mut c = Conn {
         d: d.clone(),
         id,
         role,
         peer,
+        reads_asks_access,
+        rights_mobile,
         ingress,
         ob: ob.clone(),
         touched: HashSet::new(),
@@ -451,6 +490,7 @@ pub(crate) fn handle_from(
         } else {
             None
         },
+        peer_pid,
     };
     // A clean EOF lets queued replies drain; a protocol error drops them.
     let mut clean = false;
@@ -506,6 +546,8 @@ pub(crate) fn handle_from(
     d.staging.drop_conn(id);
     super::desktop::drop_conn(&d, id);
     super::owner_update::drop_conn(&d, id);
+    // An agent's Ring operation asked of it ends without its answer.
+    super::ring_admin::closed(&d, id);
     // What a person attended on it is attended no longer: pushes for it go out again.
     d.push.drop_conn(id);
     if clean {
@@ -1310,7 +1352,9 @@ impl Conn {
                 triggers,
             } => {
                 let peer = self.peer.as_ref().filter(|_| self.role == Role::Mobile);
-                let r = d.push.register(peer, &blob, &seal_key, triggers);
+                let r = d
+                    .push
+                    .register(peer, &blob, &seal_key, triggers, self.reads_asks_access);
                 reply(&self.ob, id, r)
             }
             // Answered by the session-stream worker.
@@ -1526,9 +1570,43 @@ impl Conn {
                 )
                 .wire()),
             ),
+            // A Mobile's: judged and projected on its own (`rights_mobile`), only when
+            // negotiated on this connection. A Mobile is a Ring member authenticated over the
+            // Relay (in process: tests), a person's device: the Terminal-origin guard of
+            // `rights_person` (R2) is for local connections and does not apply to it. No
+            // local connection is ever a Mobile; one would be refused here. A Mobile never
+            // grants a Ring removal (`rights_mobile::term_rights`).
+            ClientMsg::TermRights { terminal, change } if self.role == Role::Mobile => reply(
+                &self.ob,
+                id,
+                if !matches!(self.ingress, Ingress::Relay | Ingress::InProcess) {
+                    Err(xshell_protocol::agent_control::AgentError::new(
+                        xshell_protocol::agent_control::ErrorCode::PersonOnly,
+                        "a Mobile changes rights over the Relay only",
+                    )
+                    .wire())
+                } else if self.rights_mobile {
+                    super::rights_mobile::term_rights(&d, terminal, change)
+                } else {
+                    Err("term.rights unsupported: term.rights.mobile was not negotiated".into())
+                },
+            ),
             ClientMsg::TermRights { terminal, change } => {
-                // `role::check` refused it from a Mobile.
                 let reg = d.reg.lock().unwrap();
+                // Slice 6: a person's grant of a removal is answered once it is carried out.
+                if let Some(claim) = super::ring_admin::removal_grant(
+                    &d,
+                    &reg,
+                    self.role,
+                    self.ingress,
+                    self.peer_pid,
+                    terminal,
+                    &change,
+                ) {
+                    drop(reg);
+                    super::ring_admin::finish_grant(&d, claim, self.ob.clone(), id);
+                    return;
+                }
                 let r = match role::listed(&reg, self.role, &terminal).cloned() {
                     // A Terminal that is gone: the code the Desktop maps (slice 4).
                     Err(_) if !reg.terminals.contains_key(&terminal) => {
@@ -1539,14 +1617,25 @@ impl Conn {
                         .wire())
                     }
                     Err(e) => Err(e),
-                    Ok(t) => super::rights::change(
+                    // R2: a change only a person may make, from a connection a person can be at.
+                    Ok(t) => super::rights_person::check_change(
                         &d,
                         &reg,
-                        &xshell_protocol::agent_control::Grantor::Desktop,
-                        &t,
-                        change,
+                        self.ingress,
+                        self.peer_pid,
+                        &change,
                     )
-                    .map_err(String::from)
+                    .map_err(|e| e.wire())
+                    .and_then(|()| {
+                        super::rights::change(
+                            &d,
+                            &reg,
+                            &xshell_protocol::agent_control::Grantor::Desktop,
+                            &t,
+                            change,
+                        )
+                        .map_err(String::from)
+                    })
                     .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string())),
                 };
                 drop(reg);
@@ -1592,9 +1681,35 @@ impl Conn {
             }
             // Control across Hosts, a person's at a computer Desktop (`role::check` refused it
             // from a Mobile and a Peer).
+            // Turning Control on is a person's (R2), like `control on` on this Host.
             ClientMsg::RingControl { change } => {
-                let r = super::peer_ops::ring_control(&d, change);
+                let person = match change {
+                    xshell_protocol::peer::ControlChange::Set { .. } => {
+                        let reg = d.reg.lock().unwrap();
+                        super::rights_person::check(&d, &reg, self.ingress, self.peer_pid)
+                    }
+                    _ => Ok(()),
+                };
+                let r = person.and_then(|()| super::peer_ops::ring_control(&d, change));
                 reply(&self.ob, id, r.map_err(|e| e.wire()));
+            }
+            ClientMsg::DesktopRingAdminResult { op, outcome } => {
+                let r = super::ring_admin::result(&d, self.id, op, outcome).map(|()| Value::Null);
+                reply(&self.ob, id, r);
+            }
+            ClientMsg::DesktopRingAdminCheck { op } => {
+                let r = super::ring_admin::check(&d, self.id, op)
+                    .map(|lease| json!({ "leaseMs": lease }))
+                    .map_err(|e| e.wire());
+                reply(&self.ob, id, r);
+            }
+            ClientMsg::DesktopOrigin { pid } => {
+                let reg = d.reg.lock().unwrap();
+                let r = super::rights_person::origin(&d, &reg, self.ingress, self.peer_pid, pid)
+                    .map(|inside| json!({ "inTerminal": inside }))
+                    .map_err(|e| e.wire());
+                drop(reg);
+                reply(&self.ob, id, r);
             }
             ClientMsg::DaemonUpgrade => {
                 // Before the lock: whether the Ring is connected (a trial build must be
@@ -1826,6 +1941,7 @@ pub(super) fn close_listed(
                 d.touch_idle(reg);
                 d.broadcast_terminals(reg);
                 d.replies.closed(terminal);
+                d.attribution.forget(terminal);
                 close_saved(terminal, r)
             }
         }

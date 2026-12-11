@@ -192,6 +192,9 @@ pub(crate) fn page(
     };
     let pg = chat::page(&mut f, sf.agent, t.run, upper, limit, back);
     page.entries = pg.items;
+    // The messages the Daemon typed carry their sender (`super::attribution`).
+    d.attribution
+        .mark(t.id, Some(&sf), Some((dev, ino)), &mut page.entries);
     let gen = t.session_gen();
     page.before = match pg.before {
         Some(off) => {

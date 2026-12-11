@@ -279,6 +279,7 @@ describe("error mapping", () => {
     ["remote_unsupported", "You can’t change Links between Hosts yet."],
     ["exited", "The agent has exited."],
     ["person_only", "Only a person can make this change."],
+    ["main_window_only", "On this Mac, only the main xshell window can make this change."],
     ["timeout", "Couldn’t confirm the change. Check Agent access before trying again."],
     ["indeterminate", "Couldn’t confirm the change. Check Agent access before trying again."],
     ["update-needed", "Check for xshell updates on Desktop and the Terminal’s Host."],
@@ -289,6 +290,12 @@ describe("error mapping", () => {
     expect(accessError({ code: "not_found", message: "" }, { op: "link-remove", target: { terminal: B } })).toBeNull();
     expect(accessError({ code: "remote", message: "self_target: no" }, add)).toBe("A Terminal can’t have a Link to itself.");
     expect(accessError({ code: "remote", message: "something odd" }, add)).toBe("Couldn’t change Agent access: something odd");
+  });
+  it("a Ring removal's grant maps the Daemon's text by its code (slice 6)", () => {
+    const grant = { op: "grant" as const, request: R };
+    expect(accessError({ code: "remote", message: "uncertain: the xshell app did not answer" }, grant, true)).toBe("Couldn’t confirm removal. Check Settings → Ring.");
+    expect(accessError({ code: "remote", message: "relay_offline: no Relay" }, grant, true)).toBe("Couldn’t reach the Relay.");
+    expect(accessError({ code: "remote", message: "own_host: this computer can't be removed" }, grant, true)).toBe("Couldn’t remove the device: this computer can't be removed");
   });
   it("is shown on the dialog and ends pending", async () => {
     ctl.change(add);

@@ -11,6 +11,7 @@ import { lookupProjectValue, keyOf, keyOfTab, lookupKey, sessionKeyOf, type Proj
 import { X, Minus, Square, X as XIcon, Plus, ChevronDown, ChevronLeft, ChevronRight, Terminal as TerminalIcon, Command, Settings, Bot } from "lucide-react";
 import { accessMarks, accessUnavailable } from "../rights/model";
 import { AccessIcons, accessLines } from "./AccessMarks";
+import { fmt as accessFmt } from "../rights/strings";
 import { ShellIcon } from "./ShellIcon";
 import { AGENT_IDS, AGENTS, AgentIcon, type AgentId } from "../agents";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -23,7 +24,7 @@ import { fmt } from "../hosts/strings";
 import { agentStatusOf, agentStatusTooltip } from "../tabs/agentStatus";
 import { daemonHost } from "../hosts/localHost";
 import { localAgentStatus, useLocalAgentStatuses } from "../tabs/localAgentStatus";
-import { attentionKey, attentionRing, type CompletionSeen } from "../tabs/attention";
+import { attentionKey, attentionRing, ringRemoveAsks, type CompletionSeen } from "../tabs/attention";
 import { collectLeafIds } from "../layout";
 import { Layers } from "lucide-react";
 import { useDragReorder } from "../hooks/useDragReorder";
@@ -418,7 +419,7 @@ export function TabBar({ onAgentAccess, modalOpen = false, onSaveInProcessTitle,
             const marks = accessMarks(info?.rights);
             const ring = attentionRing(agentStatus, info, completionSeen[attentionKey(tab)], observed, viewingIds.has(tab.id), isClosing, marks.asks);
             const statusHost = tab.host ? hostNameOf(tab.host) : liveHost ? fmt("picker.group.local") : "";
-            const tooltipText = [agentStatus ? `${permsTooltip}\n${agentStatusTooltip(agentStatus, statusHost)}` : permsTooltip, ...accessLines(marks)].join("\n");
+            const tooltipText = [agentStatus ? `${permsTooltip}\n${agentStatusTooltip(agentStatus, statusHost)}` : permsTooltip, ...accessLines(marks), ...(ringRemoveAsks(info?.rights) ? [accessFmt("tabs.attention.ringRemove")] : [])].join("\n");
             return (
               <div key={tab.id} role="button" tabIndex={0} aria-label={tooltipText} aria-haspopup={tab.type === "terminal" ? "menu" : undefined}
                 onContextMenu={e => {

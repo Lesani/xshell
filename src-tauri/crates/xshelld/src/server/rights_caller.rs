@@ -213,7 +213,18 @@ pub(crate) enum Seen {
 }
 
 /// Whether this platform reads process membership (macOS does not, xshell#145).
-const OBSERVES: bool = cfg!(any(target_os = "linux", windows));
+pub(crate) const OBSERVES: bool = cfg!(any(target_os = "linux", windows));
+
+/// Where process `pid` runs, as far as this platform can tell: on one that reads no process
+/// membership (macOS) every process is [`Seen::Unknown`], never a verified non-member
+/// (slice 6, R2).
+pub(crate) fn seen(reg: &Registry, pid: u32) -> Seen {
+    if OBSERVES {
+        observe(reg, pid)
+    } else {
+        Seen::Unknown
+    }
+}
 
 /// The listed Terminal process `pid` belongs to (Linux): its session is a Terminal's (the
 /// leader started it with `setsid`; the session lives on, and its id stays reserved, while

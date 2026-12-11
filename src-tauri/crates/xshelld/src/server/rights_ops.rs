@@ -24,11 +24,11 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 use xshell_core::launch::LaunchSpec;
 use xshell_protocol::agent_control::{
-    AgentError, AgentOp, Answered, CallerClaim, CallerKind, Closed, ErrorCode, Grantor, LinkView,
-    Named, Opened, ProjectEntry, ReadPage, Relaunched, RequestedRight, RightRequest, RightsChange,
-    SendState, Sent, TerminalArg, TerminalEntry, TerminalRef, Whoami, OPENS_PER_MINUTE,
-    OPS_PER_MINUTE, REASON_MAX_CHARS, REQUESTS_MAX, REQUESTS_PER_HOUR, SENDER_NAME_MAX_CHARS,
-    SENDS_PER_MINUTE, SEND_HEADER_RESERVE, TARGET_HINT_MAX_CHARS,
+    AgentError, AgentOp, Answered, CallerClaim, CallerKind, ChatSender, Closed, ErrorCode, Grantor,
+    LinkView, Named, Opened, ProjectEntry, ReadPage, Relaunched, RequestedRight, RightRequest,
+    RightsChange, SendState, Sent, TerminalArg, TerminalEntry, TerminalRef, Whoami,
+    OPENS_PER_MINUTE, OPS_PER_MINUTE, REASON_MAX_CHARS, REQUESTS_MAX, REQUESTS_PER_HOUR,
+    SENDER_NAME_MAX_CHARS, SENDS_PER_MINUTE, SEND_HEADER_RESERVE, TARGET_HINT_MAX_CHARS,
 };
 use xshell_protocol::frame::{Frame, FrameDecoder, MAX_FRAME_LEN};
 use xshell_protocol::msg::{
@@ -62,6 +62,8 @@ enum Kind {
     Send,
     Open,
     Request,
+    RingApprove,
+    RingUpdate,
 }
 
 impl Kind {
@@ -71,6 +73,14 @@ impl Kind {
             Kind::Send => (SENDS_PER_MINUTE as usize, Duration::from_secs(60)),
             Kind::Open => (OPENS_PER_MINUTE as usize, Duration::from_secs(60)),
             Kind::Request => (REQUESTS_PER_HOUR as usize, Duration::from_secs(3600)),
+            Kind::RingApprove => (
+                xshell_protocol::ring_admin::APPROVES_PER_10_MIN as usize,
+                Duration::from_secs(600),
+            ),
+            Kind::RingUpdate => (
+                xshell_protocol::ring_admin::UPDATES_PER_HOUR as usize,
+                Duration::from_secs(3600),
+            ),
         }
     }
 }
@@ -84,6 +94,10 @@ pub(crate) struct SendRecord {
     /// Once its Enter was written: the target's run and its `statusAtMs` right after.
     pub typed: Option<(u64, u64)>,
     pub at: Instant,
+    /// What it is remembered by once typed (`super::attribution`); taken at its Enter.
+    pub mark: Option<super::attribution::Typed>,
+    /// Its sender, for `term.submit-state` (projected for each Mobile there).
+    pub from: Option<xshell_protocol::agent_control::ChatSender>,
 }
 
 /// The agent surface's state in the Daemon.
@@ -97,6 +111,8 @@ pub(crate) struct AgentOps {
     pub fence: super::rights_fence::Fence,
     /// The open surface connections, closed at shutdown (review F10).
     surfaces: Mutex<HashMap<ConnId, Arc<Outbox>>>,
+    /// Agents' Ring operations (slice 6).
+    pub ring_admin: super::ring_admin::RingAdmin,
 }
 
 impl Default for AgentOps {
@@ -111,6 +127,7 @@ impl Default for AgentOps {
             waits: Default::default(),
             fence: Default::default(),
             surfaces: Mutex::new(HashMap::new()),
+            ring_admin: Default::default(),
         }
     }
 }
@@ -209,12 +226,24 @@ impl AgentOps {
     }
 
     /// Message `reply`'s Enter was written to the target's run `run`; every status after it
-    /// is stamped above `at_ms` (called under the target's status lock).
-    pub fn typed(&self, reply: Uuid, run: u64, at_ms: u64) {
-        if let Some(r) = self.sends.lock().unwrap().get_mut(&reply) {
+    /// is stamped above `at_ms` (called under the target's status lock). What it is
+    /// remembered by, the first time, for the caller to record without locks held.
+    pub fn typed(&self, reply: Uuid, run: u64, at_ms: u64) -> Option<super::attribution::Typed> {
+        let mark = self.sends.lock().unwrap().get_mut(&reply).and_then(|r| {
             r.typed.get_or_insert((run, at_ms));
-        }
+            r.mark.take()
+        });
         self.waits.notify();
+        mark
+    }
+
+    /// The sender of message `reply`, if it is one of the surface's.
+    pub fn sender_of(&self, reply: Uuid) -> Option<xshell_protocol::agent_control::ChatSender> {
+        self.sends
+            .lock()
+            .unwrap()
+            .get(&reply)
+            .and_then(|r| r.from.clone())
     }
 }
 
@@ -295,13 +324,28 @@ impl Surface {
             idle = Instant::now();
             frames.feed(&buf[..n]);
             loop {
-                let j = match frames.next_frame() {
+                let mut j = match frames.next_frame() {
                     Ok(Some(Frame::Json(j))) => j,
                     Ok(Some(Frame::Unknown { .. })) => continue,
                     Ok(None) => break,
                     Ok(Some(Frame::Output { .. })) | Err(_) => break 'conn,
                 };
-                match decode_inbound(&j) {
+                let decoded = decode_inbound(&j);
+                // Device Code words: the wire copies go once decoded (R6, Sol F6).
+                if matches!(
+                    &decoded,
+                    Ok(Inbound {
+                        msg: ClientMsg::AgentOp {
+                            op: AgentOp::RingApprove { .. },
+                            ..
+                        },
+                        ..
+                    }) | Err(xshell_protocol::msg::DecodeError::Invalid { .. })
+                ) {
+                    xshell_protocol::ring_admin::wipe(&mut j);
+                    xshell_protocol::ring_admin::wipe(&mut buf[..n]);
+                }
+                match decoded {
                     Ok(Inbound {
                         id,
                         msg: ClientMsg::AgentOp { caller, op },
@@ -441,6 +485,36 @@ enum Need {
     Answer,
 }
 
+/// Operations only a person may carry out from the command line (R2): granting a request,
+/// Control on, Answer prompts on, answering a Permission Prompt as the user, and approving or
+/// updating Ring members (R5; a removal is refused to the user outright).
+fn person_only_op(op: &AgentOp) -> bool {
+    match op {
+        AgentOp::Grant { .. }
+        | AgentOp::Answer { .. }
+        | AgentOp::RingApprove { .. }
+        | AgentOp::RingUpdate { .. } => true,
+        AgentOp::Control { on, .. } => *on,
+        AgentOp::LinkAdd { answer_prompts, .. } => *answer_prompts,
+        _ => false,
+    }
+}
+
+/// R2/R5: the user (a caller without a Terminal claim) carries out a person-only operation
+/// only where its process was verified outside every Terminal (`observes`: Linux, Windows).
+/// Where no process is inspected (macOS) such a caller could be a Terminal's process that
+/// left its claim out: `caller_unverified`, never taken for the user.
+fn person_provenance(caller: &Caller, op: &AgentOp, observes: bool) -> Result<(), AgentError> {
+    if caller.is_user() && !observes && person_only_op(op) {
+        return Err(err(
+            ErrorCode::CallerUnverified,
+            "on this computer the Daemon cannot check that the caller runs outside every \
+             Terminal; make this change in the xshell app",
+        ));
+    }
+    Ok(())
+}
+
 fn need(op: &AgentOp) -> Need {
     match op {
         AgentOp::Whoami | AgentOp::Rights { .. } | AgentOp::Request { .. } => Need::Any,
@@ -455,6 +529,12 @@ fn need(op: &AgentOp) -> Need {
         | AgentOp::LinkAdd { .. } => Need::Powerful,
         AgentOp::Send { .. } | AgentOp::Read { .. } | AgentOp::Wait { .. } => Need::Use,
         AgentOp::Answer { .. } => Need::Answer,
+        AgentOp::RingStatus
+        | AgentOp::RingApprove { .. }
+        | AgentOp::RingRemove { .. }
+        | AgentOp::RingUpdate { .. } => Need::Powerful,
+        // The Terminal that asked, or the user (checked in the operation).
+        AgentOp::RingRemoval { .. } => Need::Any,
     }
 }
 
@@ -583,6 +663,7 @@ impl Ops<'_> {
         if matches!(need, Need::User | Need::Powerful) {
             authorize(self.caller, need, None)?;
         }
+        person_provenance(self.caller, &op, rights_caller::OBSERVES)?;
         match op {
             AgentOp::Whoami => to_value(self.whoami()),
             AgentOp::Rights { of } => self.rights(of),
@@ -707,6 +788,18 @@ impl Ops<'_> {
                 answer_prompts,
             } => self.link_add(holder, &target, answer_prompts),
             AgentOp::LinkRemove { holder, target } => self.link_remove(holder, &target),
+            AgentOp::RingStatus => self.ring_status(),
+            AgentOp::RingApprove { code, expect } => self.ring_approve(code, expect),
+            AgentOp::RingRemove { member, reason } => self.ring_remove(member, reason),
+            AgentOp::RingRemoval { removal, timeout_s } => super::ring_admin::wait_removal(
+                self.d,
+                self.caller,
+                removal,
+                timeout_s,
+                self.cancel,
+            )
+            .and_then(super::ring_admin::value),
+            AgentOp::RingUpdate { members, all } => self.ring_update(members, all),
         }
     }
 
@@ -839,6 +932,19 @@ impl Ops<'_> {
         let mut mine = me.rights();
         mine.prune(now_ms());
         let right = match right {
+            // R3: a removal is asked with ring-remove, never as a generic request.
+            RequestedRight::RingRemove { .. } => {
+                return Err(err(
+                    ErrorCode::BadRequest,
+                    "a removal is asked with ring-remove, not request",
+                ))
+            }
+            RequestedRight::Other { kind } => {
+                return Err(err(
+                    ErrorCode::BadRequest,
+                    format!("unknown right kind {kind:?}: ask for link or control"),
+                ))
+            }
             RequestedRight::Control => {
                 if mine.control {
                     return Err(err(ErrorCode::AlreadyHeld, "this Terminal holds Control"));
@@ -925,6 +1031,9 @@ impl Ops<'_> {
         });
         rights::apply(self.d, &reg, vec![(me.clone(), next)])?;
         crate::log!("INFO", "terminal {} asks for a right (request {id})", me.id);
+        // A Mobile that asked to be told may be pushed (`asks-access`); a Terminal it is not
+        // shown never pushes (checked when it goes out).
+        self.d.push.notify_access(me.id, me.run, id);
         to_value(xshell_protocol::agent_control::Requested {
             request: id,
             pending: true,
@@ -1046,15 +1155,16 @@ impl Ops<'_> {
             .collect())
     }
 
-    /// The first line of a message or first message from this caller.
-    fn header(&self) -> String {
-        let host = super::ring::host_name();
+    /// Who this caller is as the sender of a message.
+    fn sender(&self) -> ChatSender {
         match self.caller {
-            Caller::User { .. } => format!("From the user (xshelld ctl, {host}):"),
-            // Another Host's Terminal: the Host's name from this Host's verified Roster, the
-            // rest as that Host says, cleaned.
-            // The Host part is always the session's (its Roster name and verified key's short
-            // form, review of B2, finding 8); the Terminal's name is as that Host gives it.
+            Caller::User { .. } => ChatSender::User {
+                host_name: super::ring::host_name(),
+            },
+            Caller::Terminal { t, .. } => terminal_sender(t, super::ring::host_name()),
+            // Another Host's Terminal (slice 5): the Host part is always the session's (its
+            // Roster name and verified key's short form, review of B2, finding 8); the
+            // Terminal's name and agent are as that Host gives them, cleaned.
             Caller::Peer {
                 host,
                 host_name,
@@ -1062,38 +1172,33 @@ impl Ops<'_> {
                 name,
                 agent,
                 ..
-            } => {
-                let name = name
+            } => ChatSender::Terminal {
+                terminal: TerminalRef {
+                    host: Some(host.clone()),
+                    terminal: *terminal,
+                },
+                name: name
                     .as_deref()
                     .map(super::peer_ops::clean_name)
                     .filter(|n| !n.trim().is_empty())
-                    .unwrap_or_else(|| "unnamed".into());
-                let agent = agent
+                    .unwrap_or_else(|| "unnamed".into()),
+                agent: agent
                     .as_deref()
                     .filter(|a| AGENTS.contains(a))
-                    .unwrap_or("agent");
-                let id8 = &terminal.simple().to_string()[..8];
-                format!(
-                    "From xshell Terminal \"{name}\" ({agent}, {} [{}], {id8}):",
+                    .unwrap_or("agent")
+                    .to_string(),
+                host_name: format!(
+                    "{} [{}]",
                     super::peer_ops::clean_name(host_name),
                     super::peer_rights::key8(host)
-                )
-            }
-            Caller::Terminal { t, .. } => {
-                let info = t.info();
-                let name = tab_name(&info.meta)
-                    .and_then(|n| xshell_protocol::terminal_meta::normalize_custom_title(&n).ok())
-                    .unwrap_or_else(|| "unnamed".into());
-                let name: String = name
-                    .chars()
-                    .filter(|c| *c != '"' && !c.is_control())
-                    .take(SENDER_NAME_MAX_CHARS)
-                    .collect();
-                let agent = info.spec.agent.clone().unwrap_or_else(|| "agent".into());
-                let id8 = &t.id.simple().to_string()[..8];
-                format!("From xshell Terminal \"{name}\" ({agent}, {host}, {id8}):")
-            }
+                ),
+            },
         }
+    }
+
+    /// The first line of a message or first message from this caller.
+    fn header(&self) -> String {
+        self.sender().line()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1410,7 +1515,15 @@ impl Ops<'_> {
         if let Some(me) = me {
             self.d.agent_ops.hit(me, Kind::Send)?;
         }
-        let full = format!("{}\n{text}", self.header());
+        let from = self.sender();
+        let full = format!("{}\n{text}", from.line());
+        let spec = t.spec();
+        let mark = self.d.attribution.typed_as(
+            &full,
+            from.clone(),
+            xshell_core::chat::stream_session(&spec).map(str::to_string),
+            xshell_core::chat::session_file_within(&self.d.ctx, &spec, 100_000),
+        );
         let reply = Uuid::new_v4();
         let run = t.run;
         let check = super::rights_fence::WriteCheck {
@@ -1427,6 +1540,8 @@ impl Ops<'_> {
                 run,
                 typed: None,
                 at: Instant::now(),
+                mark: Some(mark),
+                from: Some(from),
             },
         );
         let status_at_ms = t.info().status_at_ms;
@@ -1527,6 +1642,21 @@ impl Ops<'_> {
         }
         let limit = (limit.map_or(READ_DEFAULT, |l| l as usize)).clamp(1, CHAT_PAGE_MAX as usize);
         super::rights_read::page(self.d, &t, &info.spec, limit, before, &mut page)?;
+        // A sender this caller may not see is "another agent" (its sender line, which the
+        // text keeps, says only what the Daemon typed).
+        let reg = self.d.reg.lock().unwrap();
+        let seen: std::collections::HashSet<Uuid> =
+            visible(&reg, self.caller).map(|t| t.id).collect();
+        drop(reg);
+        for e in &mut page.entries {
+            if let xshell_protocol::msg::ChatItem::User { from: Some(f), .. } = &mut e.item {
+                if matches!(f, ChatSender::Terminal { terminal, .. }
+                    if !terminal.is_local() || !seen.contains(&terminal.terminal))
+                {
+                    *f = ChatSender::OtherAgent;
+                }
+            }
+        }
         to_value(page)
     }
 
@@ -1693,6 +1823,12 @@ pub(crate) fn serve_peer_op(
     match op {
         AgentOp::Whoami => unsupported("whoami"),
         AgentOp::Request { .. } => unsupported("request"),
+        // Ring administration is the caller's own Host's, through its xshell app.
+        AgentOp::RingStatus
+        | AgentOp::RingApprove { .. }
+        | AgentOp::RingRemove { .. }
+        | AgentOp::RingRemoval { .. }
+        | AgentOp::RingUpdate { .. } => unsupported("ring administration"),
         AgentOp::Grant { .. } | AgentOp::Decline { .. } | AgentOp::Control { .. } => Err(err(
             ErrorCode::PersonOnly,
             "only a person gives this right (the Desktop, or xshelld ctl on this Host)",
@@ -2013,6 +2149,26 @@ fn current(reg: &Registry, t: &Arc<Terminal>) -> Result<Arc<Terminal>, AgentErro
 
 /// The Terminals `caller` sees (registry locked): all for the user and Control; else itself
 /// and its Links' targets.
+/// Terminal `t` as the sender of a message typed now, on Host `host_name`.
+pub(crate) fn terminal_sender(t: &Terminal, host_name: String) -> ChatSender {
+    let info = t.info();
+    let name = tab_name(&info.meta)
+        .and_then(|n| xshell_protocol::terminal_meta::normalize_custom_title(&n).ok())
+        .unwrap_or_else(|| "unnamed".into());
+    let name: String = name
+        .chars()
+        .filter(|c| *c != '"' && !c.is_control())
+        .take(SENDER_NAME_MAX_CHARS)
+        .collect();
+    let agent = info.spec.agent.clone().unwrap_or_else(|| "agent".into());
+    ChatSender::Terminal {
+        terminal: TerminalRef::local(t.id),
+        name,
+        agent,
+        host_name,
+    }
+}
+
 fn visible<'a>(reg: &'a Registry, caller: &Caller) -> impl Iterator<Item = &'a Arc<Terminal>> {
     let me = caller.terminal().map(|t| t.id);
     let holder = me.map(TerminalRef::local).or_else(|| caller.peer_ref());
@@ -2126,6 +2282,202 @@ fn check_allowed_params(agent: &str, params: &[String]) -> Result<(), AgentError
     Ok(())
 }
 
+// ── Ring administration (slice 6) ───────────────────────────────────────
+
+impl Ops<'_> {
+    fn ring_status(&mut self) -> Result<Value, AgentError> {
+        let cancel = self.cancel;
+        let wait = self.d.cfg.ring_admin_wait.status;
+        match super::ring_admin::ask(
+            self.d,
+            &xshell_protocol::ring_admin::RingAdminRequest::Status,
+            wait,
+            cancel,
+            &|_| Ok(()),
+        )? {
+            xshell_protocol::ring_admin::RingAdminOutcome::Status { status } => {
+                super::ring_admin::value(*status)
+            }
+            xshell_protocol::ring_admin::RingAdminOutcome::Refused { code, .. } => {
+                Err(super::ring_admin::refused(&code))
+            }
+            _ => Err(err(
+                ErrorCode::Failed,
+                "the xshell app answered something else",
+            )),
+        }
+    }
+
+    fn ring_approve(
+        &mut self,
+        code: xshell_protocol::ring_admin::DeviceCodeWords,
+        expect: Option<xshell_protocol::ring_admin::PairExpect>,
+    ) -> Result<Value, AgentError> {
+        // A local parse error, never counted and never quoting the input (R6).
+        if code.is_empty()
+            || xshell_protocol::ring::device_code::DeviceCode::parse(code.expose()).is_err()
+        {
+            return Err(err(
+                ErrorCode::BadCode,
+                "a Device Code is the eight words xshelld pair or the xshell app shows",
+            ));
+        }
+        let who = self.me().map(|t| t.id);
+        let ra = &self.d.agent_ops.ring_admin;
+        let _slot = ra.admit_approve(who)?;
+        if !super::ring_admin::has_desktop(self.d) {
+            return Err(err(
+                ErrorCode::NoDesktop,
+                "no xshell app runs on this Host; run this on a Host where the xshell app runs",
+            ));
+        }
+        let req = xshell_protocol::ring_admin::RingAdminRequest::Approve { code, expect };
+        // Counted at dispatch (R7, Sol F5): when the signed request goes to a Desktop that
+        // gave a nonce, once, however many Desktops are tried.
+        let charged = std::cell::Cell::new(false);
+        let r = super::ring_admin::ask(
+            self.d,
+            &req,
+            self.d.cfg.ring_admin_wait.approve,
+            self.cancel,
+            &|_| {
+                if let (Some(w), false) = (who, charged.replace(true)) {
+                    self.d.agent_ops.hit(w, Kind::RingApprove)?;
+                }
+                Ok(())
+            },
+        );
+        drop(req);
+        match r? {
+            xshell_protocol::ring_admin::RingAdminOutcome::Approved(a) => {
+                super::ring_admin::value(a)
+            }
+            xshell_protocol::ring_admin::RingAdminOutcome::Refused { code, .. } => {
+                if code == "code_refused" {
+                    ra.approve_failed(who);
+                }
+                Err(super::ring_admin::refused(&code))
+            }
+            _ => Err(err(
+                ErrorCode::Failed,
+                "the xshell app answered something else",
+            )),
+        }
+    }
+
+    fn ring_remove(&mut self, member: String, reason: Option<String>) -> Result<Value, AgentError> {
+        // R5: a removal always needs a person at a Desktop.
+        let Some(me) = self.me().cloned() else {
+            return Err(err(
+                ErrorCode::PersonOnly,
+                "remove it in the xshell app: Settings → Ring",
+            ));
+        };
+        let member = member.trim().to_string();
+        if member.is_empty() || member.len() > 128 {
+            return Err(err(
+                ErrorCode::BadRequest,
+                "name the member by its key (see ring-status)",
+            ));
+        }
+        let reason = super::ring_admin::reason(reason)?;
+        if super::ring_admin::pending_of(self.d, me.id) {
+            return Err(err(
+                ErrorCode::LimitReached,
+                "this Terminal already has a removal waiting for a person",
+            ));
+        }
+        {
+            let mut mine = me.rights();
+            mine.prune(now_ms());
+            if mine.requests.len() >= REQUESTS_MAX {
+                return Err(err(
+                    ErrorCode::LimitReached,
+                    format!("at most {REQUESTS_MAX} requests wait at once"),
+                ));
+            }
+        }
+        let status = match super::ring_admin::ask(
+            self.d,
+            &xshell_protocol::ring_admin::RingAdminRequest::Status,
+            self.d.cfg.ring_admin_wait.status,
+            self.cancel,
+            &|_| Ok(()),
+        )? {
+            xshell_protocol::ring_admin::RingAdminOutcome::Status { status } => *status,
+            xshell_protocol::ring_admin::RingAdminOutcome::Refused { code, .. } => {
+                return Err(super::ring_admin::refused(&code))
+            }
+            _ => {
+                return Err(err(
+                    ErrorCode::Failed,
+                    "the xshell app answered something else",
+                ))
+            }
+        };
+        let resolved = super::ring_admin::resolve(&status, &member)?;
+        self.d.agent_ops.hit(me.id, Kind::Request)?;
+        let reg = self.d.reg.lock().unwrap();
+        let (t, run) = match current_caller(&reg, self.caller)? {
+            Caller::Terminal { t, run } => (t, run),
+            Caller::User { .. } | Caller::Peer { .. } => {
+                unreachable!("a Terminal caller stays one")
+            }
+        };
+        authorize(
+            &Caller::Terminal { t: t.clone(), run },
+            Need::Powerful,
+            None,
+        )?;
+        let state = super::ring_admin::request_removal(self.d, &reg, &t, run, resolved, reason)?;
+        drop(reg);
+        super::ring_admin::value(state)
+    }
+
+    fn ring_update(&mut self, members: Vec<String>, all: bool) -> Result<Value, AgentError> {
+        if all == !members.is_empty() {
+            return Err(err(
+                ErrorCode::BadRequest,
+                "name the members to update, or all, not both",
+            ));
+        }
+        if members.len() > 64 || members.iter().any(|m| m.trim().is_empty() || m.len() > 128) {
+            return Err(err(
+                ErrorCode::BadRequest,
+                "name members by their keys (see ring-status)",
+            ));
+        }
+        if !super::ring_admin::has_desktop(self.d) {
+            return Err(err(
+                ErrorCode::NoDesktop,
+                "no xshell app runs on this Host; run this on a Host where the xshell app runs",
+            ));
+        }
+        if let Some(t) = self.me() {
+            self.d.agent_ops.hit(t.id, Kind::RingUpdate)?;
+        }
+        let members = members.into_iter().map(|m| m.trim().to_string()).collect();
+        match super::ring_admin::ask(
+            self.d,
+            &xshell_protocol::ring_admin::RingAdminRequest::Update { members, all },
+            self.d.cfg.ring_admin_wait.update,
+            self.cancel,
+            &|_| Ok(()),
+        )? {
+            xshell_protocol::ring_admin::RingAdminOutcome::Updates(u) => {
+                super::ring_admin::value(u)
+            }
+            xshell_protocol::ring_admin::RingAdminOutcome::Refused { code, .. } => {
+                Err(super::ring_admin::refused(&code))
+            }
+            _ => Err(err(
+                ErrorCode::Failed,
+                "the xshell app answered something else",
+            )),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2145,6 +2497,72 @@ mod tests {
         assert!(!ok("codex", &["-c sandbox_mode=danger-full-access"]));
         assert!(!ok("antigravity", &["--model x"]));
         assert!(!ok("claude", &["--model a --settings b"]));
+    }
+
+    /// Sol F1 (R2): where no process is inspected (macOS), a caller without a Terminal claim
+    /// is `caller_unverified` for every person-only operation, never taken for the user.
+    #[test]
+    fn unverified_user_makes_no_person_only_change() {
+        let user = Caller::User { pid: Some(42) };
+        let t = || TerminalArg::new("t");
+        let person_only = [
+            AgentOp::Grant {
+                terminal: t(),
+                request: Uuid::nil(),
+                target: None,
+                answer_prompts: false,
+            },
+            AgentOp::Control {
+                terminal: t(),
+                on: true,
+            },
+            AgentOp::LinkAdd {
+                holder: None,
+                target: t(),
+                answer_prompts: true,
+            },
+            AgentOp::Answer {
+                target: t(),
+                prompt: 1,
+                option: 1,
+            },
+            AgentOp::RingApprove {
+                code: xshell_protocol::ring_admin::DeviceCodeWords::new("a b".into()),
+                expect: None,
+            },
+            AgentOp::RingUpdate {
+                members: vec![],
+                all: true,
+            },
+        ];
+        for op in &person_only {
+            let e = person_provenance(&user, op, false).unwrap_err();
+            assert_eq!(e.code, ErrorCode::CallerUnverified, "{}", op.name());
+            // Where the process is checked (Linux, Windows) the user may.
+            assert!(person_provenance(&user, op, true).is_ok(), "{}", op.name());
+        }
+        for op in [
+            AgentOp::Control {
+                terminal: t(),
+                on: false,
+            },
+            AgentOp::Decline {
+                terminal: t(),
+                request: Uuid::nil(),
+            },
+            AgentOp::LinkAdd {
+                holder: None,
+                target: t(),
+                answer_prompts: false,
+            },
+            AgentOp::RingStatus,
+        ] {
+            assert!(
+                person_provenance(&user, &op, false).is_ok(),
+                "{}",
+                op.name()
+            );
+        }
     }
 
     #[test]
@@ -2178,6 +2596,8 @@ mod tests {
                     run: 1,
                     typed: None,
                     at: Instant::now(),
+                    mark: None,
+                    from: None,
                 },
             );
         }

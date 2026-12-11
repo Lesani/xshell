@@ -1506,6 +1506,23 @@ impl Ring {
         }
     }
 
+    /// Signs `msg` for a Ring-administration request to the local Desktop (slice 6, R1):
+    /// this Host's Ring device sign key, the signature, and the trusted Ring's id. `Err`
+    /// while this Host is in no Ring or has no keys.
+    pub fn sign_ring_admin(
+        &self,
+        msg: &dyn Fn(&str) -> Vec<u8>,
+    ) -> Result<(String, String, String), String> {
+        let chain = self.trusted_chain().ok_or("this Host is in no Ring")?;
+        let keys = self.keys(false)?.ok_or("this Host has no Ring keys")?;
+        let ring = chain.ring_id().to_string();
+        let mut bytes = msg(&ring);
+        let sig = xshell_protocol::ring::Signer::sign(&*keys, &bytes).map_err(|e| e.to_string());
+        xshell_protocol::ring_admin::wipe(&mut bytes);
+        let sig = xshell_protocol::ring::Signature::from_bytes(sig?);
+        Ok((keys.sign_key().to_string(), sig.to_string(), ring))
+    }
+
     pub fn trusted_chain(&self) -> Option<RosterChain> {
         self.persist
             .chain

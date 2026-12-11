@@ -5,6 +5,7 @@
 
 pub mod administration;
 pub mod adoption;
+pub mod agent_admin;
 pub mod broker;
 pub(crate) mod broker_ipc;
 pub mod companion_ipc;

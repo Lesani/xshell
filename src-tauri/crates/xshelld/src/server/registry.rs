@@ -29,6 +29,12 @@ pub(crate) struct Daemon {
     pub peers: Arc<super::peer_dial::Peers>,
     /// The workers serving Peer connections, counted per Host and in all.
     pub peer_budget: super::peer_serve::Budget,
+    /// Which user messages the Daemon typed for an agent (ADR-0023, M5).
+    pub attribution: super::attribution::Attribution,
+    /// The `terminals` list every connected Mobile was sent last (under the registry
+    /// lock); `None` while none is connected. An edit a Mobile cannot see (a hidden
+    /// Terminal's rights) sends it nothing.
+    pub mobile_list: Mutex<Option<Arc<[u8]>>>,
     pub ctx: Arc<HostCtx>,
     pub reg: Mutex<Registry>,
     /// Set once by the first `exit`.
@@ -155,6 +161,10 @@ pub(crate) struct Peer {
     /// a Desktop connection from process `GuiBound::parent_pid` whose hello lists
     /// `daemon.update-machine`. Only it is told `desktop.update*`; the newest one wins.
     pub owner: bool,
+    /// Slice 6: this machine's own Desktop on the local socket, whose hello lists
+    /// `ring.admin`: it may be asked to carry out an agent's Ring operation
+    /// ([`super::ring_admin::eligible`]).
+    pub ring_admin: bool,
 }
 
 #[derive(Default)]
@@ -278,6 +288,13 @@ impl Daemon {
     pub fn terminals_frame(&self, reg: &Registry, role: Role) -> Option<Arc<[u8]>> {
         let mut list = self.list(reg);
         list.retain(|i| role::sees(role, &i.spec));
+        if role == Role::Mobile {
+            let shown = super::rights_mobile::Shown::of(reg);
+            list.iter_mut().for_each(|i| shown.info(i));
+            let f = frame(&ServerMsg::Terminals { list });
+            *self.mobile_list.lock().unwrap() = f.clone();
+            return f;
+        }
         frame(&ServerMsg::Terminals { list })
     }
 
@@ -289,6 +306,9 @@ impl Daemon {
         let (desk, mob) = reg.conns.values().fold((false, false), |(d, m), p| {
             (d || p.role == Role::Desktop, m || p.role == Role::Mobile)
         });
+        if !mob {
+            *self.mobile_list.lock().unwrap() = None;
+        }
         if !desk && !mob {
             return;
         }
@@ -296,14 +316,28 @@ impl Daemon {
         // Only the entries a Mobile sees are copied, and only when a Mobile is connected.
         let mobile = mob
             .then(|| {
+                let shown = super::rights_mobile::Shown::of(reg);
                 let list = list
                     .iter()
                     .filter(|i| role::sees(Role::Mobile, &i.spec))
-                    .cloned()
+                    .map(|i| {
+                        let mut i = i.clone();
+                        shown.info(&mut i);
+                        i
+                    })
                     .collect();
                 frame(&ServerMsg::Terminals { list })
             })
-            .flatten();
+            .flatten()
+            // The same list as the one every Mobile has: nothing to send.
+            .filter(|f| {
+                let mut last = self.mobile_list.lock().unwrap();
+                if last.as_deref() == Some(&f[..]) {
+                    return false;
+                }
+                *last = Some(f.clone());
+                true
+            });
         let full = desk
             .then(|| frame(&ServerMsg::Terminals { list }))
             .flatten();
@@ -838,6 +872,8 @@ impl Daemon {
         super::peer_rights::restore(self, &mut reg);
         // A Link whose other end did not come back ends on both sides (saved below).
         super::rights::sweep_restored(&reg);
+        // Who typed the messages of Terminals that did not come back goes too.
+        self.attribution.retain(|t| reg.terminals.contains_key(t));
         if had > 0 || self.cfg.paths.state.exists() {
             self.persist(&reg);
         }

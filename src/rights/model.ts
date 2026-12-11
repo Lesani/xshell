@@ -10,6 +10,9 @@ import { keyOfTab, lookupKey } from "../hosts/projectKey";
 import { fmt as hostsFmt } from "../hosts/strings";
 import { AGENT_CONTROL_CAPABILITY, AGENT_PEER_CAPABILITY, TERM_RIGHTS_READ_CAPABILITY, type CrossView, type HostControl, type RemoteControl } from "../hosts/rights";
 import type { Grantor, HostId, InboundLink, RightRequest, TerminalInfo, TerminalRef, TerminalRights } from "../hosts/types";
+import { fmtc } from "../ring/copy";
+import { kindKey } from "../ring/members";
+import type { MemberView } from "../ring/types";
 import { fmt } from "./strings";
 
 export interface AccessMarks { control: boolean; links: number; asks: number }
@@ -342,15 +345,39 @@ export function hostNameOfKey(snap: RegistrySnapshot, key: string, fallback: str
 
 export type RequestView =
   | { kind: "control" }
+  // Remove a device from the Ring. `role` is the device's label as Settings → Ring shows it.
+  | { kind: "ring-remove"; device: string; role: string; shortKey: string; expiresAtMs: number; expired: boolean; removal: string }
+  // A kind this Desktop does not know: shown as such, never granted.
+  | { kind: "unknown" }
   // The request names a target: found and available, or (`unavailable`) found but disabled,
   // or `missing` (not in any list). Only a found, available target is granted without a pick.
   | { kind: "link-named"; candidate: LinkCandidate | null; missing: boolean; unavailable?: CandidateDisabled; asksAnswer: boolean }
   // Only words: the person must pick the target.
   | { kind: "link-hint"; hint: string; asksAnswer: boolean };
 
-export function requestView(req: RightRequest, holder: AccessTerminal, groups: CandidateGroup[], snap: RegistrySnapshot): RequestView {
+// A device's label for its Ring role, the same words as Settings → Ring.
+export function ringRoleLabel(member: { role: string; kind: string }): string {
+  return fmtc(kindKey({ role: member.role, kind: member.kind || null } as Pick<MemberView, "kind" | "role">));
+}
+
+export const ringRemoveExpired = (expiresAtMs: number, now: number): boolean => now >= expiresAtMs;
+
+// The time left until `expiresAtMs`, as m:ss (rounded up, never below 0:00).
+export function timeLeft(expiresAtMs: number, now: number): string {
+  const s = Math.max(0, Math.ceil((expiresAtMs - now) / 1000));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+
+export function ringRemoveView(right: Extract<RightRequest["right"], { kind: "ring-remove" }>, now: number): Extract<RequestView, { kind: "ring-remove" }> {
+  return { kind: "ring-remove", device: right.member.name, role: ringRoleLabel(right.member), shortKey: right.member.key.slice(0, 8),
+    expiresAtMs: right.expiresAtMs, expired: ringRemoveExpired(right.expiresAtMs, now), removal: right.removal };
+}
+
+export function requestView(req: RightRequest, holder: AccessTerminal, groups: CandidateGroup[], snap: RegistrySnapshot, now = Date.now()): RequestView {
   const right = req.right;
-  if (right.kind !== "link") return { kind: "control" };
+  if (right.kind === "control") return { kind: "control" };
+  if (right.kind === "ring-remove") return ringRemoveView(right, now);
+  if (right.kind !== "link") return { kind: "unknown" };
   const asksAnswer = !!right.answerPrompts;
   if (right.target) {
     const target = right.target;

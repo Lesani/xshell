@@ -187,7 +187,14 @@ export interface RemovedLink {
 
 export type RequestedRight =
   | { kind: "link"; target?: TerminalRef; targetHint?: string; answerPrompts?: boolean }
-  | { kind: "control" };
+  | { kind: "control" }
+  // An agent with Control asks to remove a device from the Ring. Only a person may approve it,
+  // once, before `expiresAtMs` (10 minutes after asking). `removal` identifies the removal.
+  | { kind: "ring-remove"; member: RingRemoveMember; enrollment: string; ring: string; expiresAtMs: number; removal: string };
+
+// The device a `ring-remove` request names, as the Ring Roster had it when the agent asked.
+// `role`: "desktop" | "daemon" | "mobile"; `kind`: "computer" | "daemon" | "mobile".
+export interface RingRemoveMember { key: string; name: string; role: string; kind: string }
 
 // A pending request of this Terminal, waiting for a person to grant or decline it.
 export interface RightRequest {
@@ -204,6 +211,13 @@ export interface AnsweredRequest {
   state: "given" | "declined" | "expired";
   atMs: number;
   answeredAtMs: number;
+  // What came of a given request carried out afterwards (a Ring removal); absent while it runs.
+  outcome?: AnsweredOutcome;
+}
+
+export interface AnsweredOutcome {
+  state: "removed" | "failed" | "uncertain";
+  code?: string;
 }
 
 export interface TerminalRights {

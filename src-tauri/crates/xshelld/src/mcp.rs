@@ -419,7 +419,7 @@ mod tests {
             .as_array()
             .unwrap()
             .clone();
-        assert_eq!(list.len(), 15);
+        assert_eq!(list.len(), 20);
         for t in &list {
             let name = t["name"].as_str().unwrap();
             assert!(name.starts_with("xshell_"), "{name}");
@@ -460,6 +460,39 @@ mod tests {
             assert!(d(n).contains("xshell_request"), "{n}");
         }
         assert!(INSTRUCTIONS.contains("xshell_request"));
+        // R6: the words are single use, expire and are not to be repeated.
+        let a = d("xshell_ring_approve");
+        assert!(a.contains("single use") && a.contains("expire") && a.contains("Never repeat"));
+        assert!(d("xshell_ring_remove").contains("Desktop approval within ten minutes"));
+    }
+
+    /// R6: the words never come back in an MCP result, whatever the Daemon answers.
+    #[test]
+    fn ring_approve_never_echoes_the_words() {
+        let words = "abacus abdomen abide ability able abrasion abreast zzzz";
+        for code in [
+            ErrorCode::BadCode,
+            ErrorCode::CodeRefused,
+            ErrorCode::WrongKind,
+            ErrorCode::RelayBusy,
+            ErrorCode::RateLimited,
+        ] {
+            let (lines, _) = serve(
+                &call(1, "xshell_ring_approve", json!({"code": words})),
+                move |_| Err(CallError::Refused(AgentError::new(code, "refused"))),
+            );
+            let all = lines.iter().map(|l| l.to_string()).collect::<String>();
+            assert!(!all.contains("abacus") && !all.contains("zzzz"), "{all}");
+        }
+        for bad in [
+            json!({"code": 7}),
+            json!({"code": words, "expect": "phone"}),
+            json!({}),
+        ] {
+            let (lines, _) = serve(&call(1, "xshell_ring_approve", bad), |_| Ok(json!({})));
+            let all = lines.iter().map(|l| l.to_string()).collect::<String>();
+            assert!(!all.contains("abacus"), "{all}");
+        }
     }
 
     #[test]
@@ -933,7 +966,13 @@ mod tests {
             let words: Vec<OsString> = t.ctl.split(' ').map(OsString::from).collect();
             // Quoted words of the example lines are single-quoted in the table.
             let words = requote(&words);
-            let Parsed::Run { op, .. } = parse(&words, &mut std::io::empty())
+            // The ctl reads a Device Code from standard input only.
+            let stdin = if t.name == "xshell_ring_approve" {
+                "abacus abdomen abide ability able abrasion abreast abroad\n"
+            } else {
+                ""
+            };
+            let Parsed::Run { op, .. } = parse(&words, &mut stdin.as_bytes())
                 .unwrap_or_else(|e| panic!("{}: ctl {} -> {e}", t.name, t.ctl))
             else {
                 panic!()
@@ -943,7 +982,7 @@ mod tests {
             assert_eq!(t.name, format!("xshell_{}", op.name().replace('-', "_")));
         }
         // Every operation a person does not own has a tool.
-        assert_eq!(tools::TOOLS.len(), 15);
+        assert_eq!(tools::TOOLS.len(), 20);
     }
 
     /// Re-join words between single quotes.

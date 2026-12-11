@@ -234,24 +234,6 @@ fn only_agent_terminals_hold_rights() {
 }
 
 #[test]
-fn a_mobile_cannot_change_rights() {
-    let mut e = env();
-    let (a, b) = (e.claude(), e.claude());
-    let mut mob = Client::in_process(&e.srv, Role::Mobile);
-    let err = mob
-        .request(&ClientMsg::TermRights {
-            terminal: a,
-            change: RightsChange::LinkAdd {
-                target: local(b),
-                answer_prompts: false,
-            },
-        })
-        .unwrap_err();
-    assert!(err.contains("forbidden for mobile"), "{err}");
-    assert!(e.listed(a, |_| true).is_empty());
-}
-
-#[test]
 fn closing_either_end_ends_the_link() {
     let mut e = env();
     let (a, b, c) = (e.claude(), e.claude(), e.claude());
@@ -454,6 +436,7 @@ fn a_restore_ends_overdue_requests_and_bounds_the_history() {
         state: RequestState::Declined,
         at_ms: 1,
         answered_at_ms,
+        outcome: None,
     };
     save_atomic(
         &h.paths().state,
@@ -989,4 +972,156 @@ fn the_bridge_refuses_the_agent_surface_under_any_name() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
     assert!(!status.success());
+}
+
+// ── Slice 6, R2: person-only changes need a connection a person can be at ──
+
+/// A Desktop-role connection on the local route whose process runs inside a Terminal is an
+/// agent speaking the Desktop protocol: Control on, Answer prompts on and every grant are
+/// refused `person_only` and change nothing; other changes and the same changes from a
+/// process outside every Terminal go through. `desktop.origin` tells the broker where a
+/// process runs, and is itself refused to a connection from inside a Terminal.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_desktop_connection_from_inside_a_terminal_cannot_make_person_only_changes() {
+    let mut e = env();
+    let (a, b) = (e.claude(), e.claude());
+    let pid = e
+        .desk
+        .terminals_where(|l| l.iter().any(|i| i.terminal == a && i.pid.is_some()))
+        .into_iter()
+        .find(|i| i.terminal == a)
+        .unwrap()
+        .pid
+        .unwrap();
+    // A Link without Answer prompts, given by a person, so the Answer change has one to act on.
+    e.link(a, b, false).unwrap();
+    let mut inside = Client::over(e.srv.connect_in_process_from(Role::Desktop, pid).unwrap());
+    inside.hello(range(1, 1));
+    let person_only = [
+        RightsChange::Control { on: true },
+        RightsChange::LinkAdd {
+            target: local(b),
+            answer_prompts: true,
+        },
+        RightsChange::LinkSetAnswer {
+            target: local(b),
+            answer_prompts: true,
+        },
+        RightsChange::Grant {
+            request: Uuid::new_v4(),
+            target: None,
+            answer_prompts: false,
+        },
+    ];
+    for change in &person_only {
+        let err = inside
+            .request(&ClientMsg::TermRights {
+                terminal: a,
+                change: change.clone(),
+            })
+            .unwrap_err();
+        assert_eq!(code(&err), "person_only", "{change:?}: {err}");
+    }
+    let r = e.listed(a, |_| true);
+    assert!(!r.control);
+    assert!(r.links.iter().all(|l| !l.answer_prompts), "{r:?}");
+    // Not person-only: allowed from there too.
+    for change in [
+        RightsChange::Control { on: false },
+        RightsChange::LinkRemove { target: local(b) },
+    ] {
+        inside
+            .request(&ClientMsg::TermRights {
+                terminal: a,
+                change,
+            })
+            .unwrap();
+    }
+    // Across Hosts (slice 5): a Link given on the target's Host and Control on are a
+    // person's too; refused before anything is looked up.
+    let remote = xshell_protocol::agent_control::TerminalRef {
+        host: Some("gkey".into()),
+        terminal: Uuid::new_v4(),
+    };
+    let err = inside
+        .request(&ClientMsg::TermRights {
+            terminal: a,
+            change: RightsChange::InboundAdd {
+                holder: remote.clone(),
+                answer_prompts: false,
+                write: xshell_protocol::peer::PeerWrite {
+                    id: Uuid::new_v4(),
+                    expect: 0,
+                },
+            },
+        })
+        .unwrap_err();
+    assert_eq!(code(&err), "person_only", "{err}");
+    let err = inside
+        .request(&ClientMsg::RingControl {
+            change: xshell_protocol::peer::ControlChange::Set {
+                holder: remote,
+                generation: 1,
+            },
+        })
+        .unwrap_err();
+    assert_eq!(code(&err), "person_only", "{err}");
+    // `desktop.origin` from inside a Terminal: refused.
+    let err = inside
+        .request(&ClientMsg::DesktopOrigin { pid })
+        .unwrap_err();
+    assert_eq!(code(&err), "person_only", "{err}");
+
+    // A process outside every Terminal: every one of them goes through.
+    let me = std::process::id();
+    let mut outside = Client::over(e.srv.connect_in_process_from(Role::Desktop, me).unwrap());
+    outside.hello(range(1, 1));
+    e.link(a, b, false).unwrap();
+    // (Not the Link add: the Link exists already, and adding it again is `already_held`.)
+    for change in [&person_only[0], &person_only[2]] {
+        outside
+            .request(&ClientMsg::TermRights {
+                terminal: a,
+                change: change.clone(),
+            })
+            .unwrap();
+    }
+    let r = e.listed(a, |r| r.control);
+    assert!(r.links.iter().any(|l| l.answer_prompts), "{r:?}");
+    // And it can ask where a process runs.
+    assert_eq!(
+        outside.request(&ClientMsg::DesktopOrigin { pid }).unwrap(),
+        json!({"inTerminal": true})
+    );
+    assert_eq!(
+        outside
+            .request(&ClientMsg::DesktopOrigin { pid: me })
+            .unwrap(),
+        json!({"inTerminal": false})
+    );
+    assert_eq!(
+        code(
+            &outside
+                .request(&ClientMsg::DesktopOrigin { pid: 999_999_999 })
+                .unwrap_err()
+        ),
+        "caller_unverified"
+    );
+
+    // A process that cannot be read: refused.
+    let mut unknown = Client::over(
+        e.srv
+            .connect_in_process_from(Role::Desktop, 999_999_999)
+            .unwrap(),
+    );
+    unknown.hello(range(1, 1));
+    let err = unknown
+        .request(&ClientMsg::TermRights {
+            terminal: b,
+            change: RightsChange::Control { on: true },
+        })
+        .unwrap_err();
+    assert_eq!(code(&err), "person_only", "{err}");
+    assert!(!e.listed(b, |_| true).control);
 }

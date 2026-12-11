@@ -41,6 +41,7 @@ pub mod skills;
 pub mod startup_params;
 pub mod stats;
 pub mod terminal;
+pub mod text_projection;
 pub mod time;
 pub mod transfer;
 

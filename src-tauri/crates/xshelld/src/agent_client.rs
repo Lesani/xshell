@@ -47,6 +47,17 @@ pub fn call_timeout(op: &AgentOp) -> Duration {
         AgentOp::Wait { timeout_s, .. } => Duration::from_secs(
             timeout_s.unwrap_or(xshell_protocol::agent_control::WAIT_DEFAULT_S) + 10,
         ),
+        // R8: longer than the Daemon waits for its Desktop (approve 45 s, remove 45 s).
+        AgentOp::RingApprove { .. } | AgentOp::RingStatus | AgentOp::RingUpdate { .. } => {
+            Duration::from_secs(60)
+        }
+        AgentOp::RingRemove { .. } => Duration::from_secs(30),
+        AgentOp::RingRemoval { timeout_s, .. } => Duration::from_secs(
+            timeout_s
+                .unwrap_or(xshell_protocol::ring_admin::REMOVAL_WAIT_DEFAULT_S)
+                .min(xshell_protocol::ring_admin::REMOVAL_WAIT_MAX_S)
+                + 10,
+        ),
         _ => Duration::from_secs(15),
     }
 }

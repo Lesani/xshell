@@ -142,6 +142,17 @@ impl Peer {
         c.hello(range(1, 1));
         c
     }
+
+    /// [`Peer::client`] whose hello lists `caps` (after `call` and `term`).
+    #[allow(dead_code)]
+    pub fn client_with(&self, daemon: &SignKey, caps: &[&str]) -> Client {
+        let s = self.sessions.open(daemon).expect("session opens");
+        let mut c = Client::from_io(s.try_clone(), s);
+        let mut all = vec!["call", "term"];
+        all.extend_from_slice(caps);
+        c.hello_with(range(1, 1), &all);
+        c
+    }
 }
 
 /// Another Daemon's client over a session `sessions` opens to `daemon`, as a Peer, after a

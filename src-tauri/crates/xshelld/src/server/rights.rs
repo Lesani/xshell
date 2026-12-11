@@ -383,6 +383,18 @@ fn grant_request(
     by: &Grantor,
 ) -> Result<(), AgentError> {
     match right {
+        // Only a person at a Desktop grants a removal, through `term.rights`, which
+        // `super::ring_admin` takes before it reaches here (slice 6, R5).
+        RequestedRight::RingRemove { .. } => Err(err(
+            ErrorCode::PersonOnly,
+            "a removal is approved by a person in the xshell app",
+        )),
+        // A kind this Daemon does not know (only read from a newer peer's record): it can
+        // only be declined.
+        RequestedRight::Other { .. } => Err(err(
+            ErrorCode::BadRequest,
+            "this request is of a kind this xshell does not know; it can only be declined",
+        )),
         RequestedRight::Control => {
             draft.of(holder).control = true;
             Ok(())
@@ -528,6 +540,9 @@ pub(crate) fn change(
                     answer_prompts,
                     by,
                 )?;
+            }
+            if !granted {
+                super::ring_admin::declined(d, &req.right);
             }
             // Kept, ended, so the agent can read how its request went.
             let state = if granted {
@@ -765,8 +780,18 @@ pub(crate) fn sweep_restored(reg: &Registry) -> bool {
             });
         }
         let links_dropped = n != *r;
+        // A removal never survives a restart (slice 6): its request ends `expired`.
+        let removals: Vec<Uuid> = n
+            .requests
+            .iter()
+            .filter(|q| matches!(q.right, RequestedRight::RingRemove { .. }))
+            .map(|q| q.id)
+            .collect();
+        for id in &removals {
+            n.end_request(*id, RequestState::Expired, now_ms());
+        }
         // Requests that expired while the Daemon was down end now; the history keeps its bound.
-        let pruned = n.prune(now_ms());
+        let pruned = n.prune(now_ms()) || !removals.is_empty();
         if links_dropped {
             crate::log!(
                 "WARN",

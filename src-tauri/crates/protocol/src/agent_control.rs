@@ -92,6 +92,164 @@ pub enum Grantor {
     /// The user on this Host (a caller with no Terminal identity: `xshelld ctl` from a shell
     /// outside xshell).
     User,
+    /// A Terminal this connection is not shown (a Mobile is shown direct agent Terminals
+    /// only): no name, Host or id. Only in what a Daemon sends; never stored.
+    OtherAgent,
+}
+
+/// Who a user message in a conversation came from when the Daemon typed it (ADR-0023): the
+/// agent-origin marker on [`crate::msg::ChatItem::User`], [`crate::msg::LastLine`] and
+/// `term.submit-state`. A message a person typed carries none.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum ChatSender {
+    /// An xshell Terminal: the Tab name, agent and Host name its sender line named.
+    #[serde(rename_all = "camelCase")]
+    Terminal {
+        terminal: TerminalRef,
+        name: String,
+        agent: String,
+        host_name: String,
+    },
+    /// The user, through `xshelld ctl` outside any Terminal.
+    #[serde(rename_all = "camelCase")]
+    User { host_name: String },
+    /// An agent Terminal this connection is not shown: no name, Host or id.
+    OtherAgent,
+}
+
+/// The sender line of a message that comes from a Terminal starts with this.
+pub const SENDER_LINE_TERMINAL: &str = "From xshell Terminal \"";
+/// The sender line of a message from the user through `xshelld ctl` starts with this.
+pub const SENDER_LINE_USER: &str = "From the user (xshelld ctl, ";
+/// The sender line a Mobile is shown in place of one that names a Terminal it is not shown.
+pub const SENDER_LINE_OTHER: &str = "From another xshell agent:";
+
+impl ChatSender {
+    /// The first line the Daemon types above a message from this sender.
+    pub fn line(&self) -> String {
+        match self {
+            ChatSender::Terminal {
+                terminal,
+                name,
+                agent,
+                host_name,
+            } => {
+                let id8 = &terminal.terminal.simple().to_string()[..8];
+                format!("{SENDER_LINE_TERMINAL}{name}\" ({agent}, {host_name}, {id8}):")
+            }
+            ChatSender::User { host_name } => format!("{SENDER_LINE_USER}{host_name}):"),
+            ChatSender::OtherAgent => SENDER_LINE_OTHER.to_string(),
+        }
+    }
+}
+
+/// Whether `text` begins with a sender line of any of the three shapes. A user message that
+/// does and carries no [`ChatSender`] may still have come from an agent (its attribution
+/// could not be bound): a Mobile never counts it as one of its own replies.
+pub fn starts_with_sender_line(text: &str) -> bool {
+    let first = text.trim_start().lines().next().unwrap_or("");
+    first == SENDER_LINE_OTHER
+        || first.starts_with(SENDER_LINE_USER) && first.ends_with("):")
+        || sender_line_id8(first, 0).is_some_and(|(start, _, _)| start == 0)
+}
+
+/// The first Terminal sender line in `text` at or after byte `from`: its start, its end
+/// (after the closing `):`) and the 8 hex digits of the Terminal it names.
+pub fn sender_line_id8(text: &str, from: usize) -> Option<(usize, usize, &str)> {
+    let mut at = from;
+    while let Some(i) = text.get(at..)?.find(SENDER_LINE_TERMINAL) {
+        let start = at + i;
+        let name_from = start + SENDER_LINE_TERMINAL.len();
+        let found = (|| {
+            let rest = &text[name_from..];
+            // The name carries no quote and no control character.
+            let q = rest.find('"')?;
+            if rest[..q].chars().any(char::is_control) {
+                return None;
+            }
+            let after = &rest[q + 1..];
+            let inner = after.strip_prefix(" (")?;
+            let close = inner.find("):")?;
+            let parts = &inner[..close];
+            if parts.contains('\n') {
+                return None;
+            }
+            let id8 = parts.rsplit(", ").next()?;
+            if id8.len() != 8 || !id8.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            let id_at = name_from + q + 1 + 2 + close - 8;
+            let end = name_from + q + 1 + 2 + close + 2;
+            Some((start, end, &text[id_at..id_at + 8]))
+        })();
+        if found.is_some() {
+            return found;
+        }
+        at = name_from;
+    }
+    None
+}
+
+/// Where a Terminal sender line starting at byte `start` of `text` ends (after `):`), when it
+/// is whole: `From xshell Terminal "<name>" (<…>):` on one line, the name without a quote or
+/// a control character.
+fn sender_line_end(text: &str, start: usize) -> Option<usize> {
+    let name_from = start + SENDER_LINE_TERMINAL.len();
+    let rest = text.get(name_from..)?;
+    let q = rest.find('"')?;
+    if rest[..q].chars().any(char::is_control) {
+        return None;
+    }
+    let inner = rest[q + 1..].strip_prefix(" (")?;
+    let close = inner.find("):")?;
+    if inner[..close].contains('\n') {
+        return None;
+    }
+    Some(name_from + q + 1 + 2 + close + 2)
+}
+
+/// `text` with every Terminal sender line replaced by [`SENDER_LINE_OTHER`] unless `visible`
+/// says that whole line (`From xshell Terminal "…" (…):`) names a Terminal the reader may
+/// see. Anything that begins like one but is not whole (cut before its `):`, or its shape
+/// broken) is replaced to the end of its line: it is never shown in part. `None` when
+/// nothing changed.
+pub fn redact_sender_lines(text: &str, visible: impl Fn(&str) -> bool) -> Option<String> {
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut at = 0;
+    let mut changed = false;
+    while let Some(i) = text.get(at..).and_then(|r| r.find(SENDER_LINE_TERMINAL)) {
+        let start = at + i;
+        let end = match sender_line_end(text, start) {
+            Some(end) if visible(&text[start..end]) => {
+                at = end;
+                continue;
+            }
+            Some(end) => end,
+            None => text[start..].find('\n').map_or(text.len(), |n| start + n),
+        };
+        out.push_str(&text[copied..start]);
+        out.push_str(SENDER_LINE_OTHER);
+        copied = end;
+        at = end;
+        changed = true;
+    }
+    if !changed {
+        return None;
+    }
+    out.push_str(&text[copied..]);
+    Some(out)
+}
+
+/// A [`ChatSender`] this side cannot read (a newer kind) still marks the message as an
+/// agent's: it reads as [`ChatSender::OtherAgent`]. Absent or `null`: none.
+pub fn lenient_sender<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<ChatSender>, D::Error> {
+    let v = Option::<Value>::deserialize(d)?;
+    Ok(v.filter(|v| !v.is_null())
+        .map(|v| serde_json::from_value(v).unwrap_or(ChatSender::OtherAgent)))
 }
 
 /// A Link this Terminal holds, kept in the holder's record (to show it). The target's
@@ -149,13 +307,130 @@ pub struct RemovedLink {
 }
 
 /// A right a Terminal asks for.
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
-#[serde(tag = "kind", rename_all = "kebab-case")]
+///
+/// Tagged by `kind`. A kind this side does not know (a newer peer's) decodes as
+/// [`RequestedRight::Other`], keeping only its kind: the rest of the rights stays readable,
+/// and the request is shown read-only and can only be declined. A known kind whose fields do
+/// not parse is an error, never `Other`, so nothing malformed reads as a Link or Control.
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum RequestedRight {
     /// A Link to `target`, or to the Terminal `targetHint` describes to the person (at least
     /// one of them). A Terminal without rights sees no other Terminal, so it may name its
     /// target in words; the Daemon never resolves a hint, and answers a request alike whether
     /// or not its target exists (no oracle). The person who grants picks the target.
+    Link {
+        target: Option<TerminalRef>,
+        target_hint: Option<String>,
+        answer_prompts: bool,
+    },
+    Control,
+    /// Remove a device from the Ring (slice 6): asked by a Control Terminal's `ring-remove`,
+    /// given only by a person at a Desktop (a Mobile may only decline it), for this exact
+    /// device and enrollment, until `expiresAtMs`. Never kept across a Daemon restart.
+    RingRemove {
+        member: crate::ring_admin::RemovalMember,
+        enrollment: String,
+        ring: String,
+        expires_at_ms: u64,
+        /// The removal's id (`ring-removal`).
+        removal: Uuid,
+    },
+    /// A kind this side does not know, with only its name (at most [`OTHER_KIND_MAX`]
+    /// characters). Never granted (`bad_request`); declining it is allowed.
+    Other {
+        kind: String,
+    },
+}
+
+/// The longest kind name an [`RequestedRight::Other`] keeps.
+pub const OTHER_KIND_MAX: usize = 64;
+
+const KNOWN_KINDS: [&str; 3] = ["link", "control", "ring-remove"];
+
+impl Serialize for RequestedRight {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let known = match self.clone() {
+            RequestedRight::Link {
+                target,
+                target_hint,
+                answer_prompts,
+            } => KnownRight::Link {
+                target,
+                target_hint,
+                answer_prompts,
+            },
+            RequestedRight::Control => KnownRight::Control,
+            RequestedRight::RingRemove {
+                member,
+                enrollment,
+                ring,
+                expires_at_ms,
+                removal,
+            } => KnownRight::RingRemove {
+                member,
+                enrollment,
+                ring,
+                expires_at_ms,
+                removal,
+            },
+            RequestedRight::Other { kind } => {
+                use serde::ser::SerializeMap;
+                let mut m = s.serialize_map(Some(1))?;
+                m.serialize_entry("kind", &kind)?;
+                return m.end();
+            }
+        };
+        known.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for RequestedRight {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let v = Value::deserialize(d)?;
+        let kind = v
+            .get("kind")
+            .and_then(Value::as_str)
+            .ok_or_else(|| D::Error::custom("a requested right needs a kind"))?;
+        if !KNOWN_KINDS.contains(&kind) {
+            return Ok(RequestedRight::Other {
+                kind: kind.chars().take(OTHER_KIND_MAX).collect(),
+            });
+        }
+        Ok(
+            match serde_json::from_value::<KnownRight>(v).map_err(D::Error::custom)? {
+                KnownRight::Link {
+                    target,
+                    target_hint,
+                    answer_prompts,
+                } => RequestedRight::Link {
+                    target,
+                    target_hint,
+                    answer_prompts,
+                },
+                KnownRight::Control => RequestedRight::Control,
+                KnownRight::RingRemove {
+                    member,
+                    enrollment,
+                    ring,
+                    expires_at_ms,
+                    removal,
+                } => RequestedRight::RingRemove {
+                    member,
+                    enrollment,
+                    ring,
+                    expires_at_ms,
+                    removal,
+                },
+            },
+        )
+    }
+}
+
+/// The wire form of the kinds this side knows ([`RequestedRight`] without `Other`).
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+enum KnownRight {
     #[serde(rename_all = "camelCase")]
     Link {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -166,6 +441,14 @@ pub enum RequestedRight {
         answer_prompts: bool,
     },
     Control,
+    #[serde(rename_all = "camelCase")]
+    RingRemove {
+        member: crate::ring_admin::RemovalMember,
+        enrollment: String,
+        ring: String,
+        expires_at_ms: u64,
+        removal: Uuid,
+    },
 }
 
 /// A pending request of this Terminal, waiting for a person to grant or decline it. It does
@@ -206,6 +489,27 @@ pub struct AnsweredRequest {
     pub at_ms: u64,
     #[serde(default)]
     pub answered_at_ms: u64,
+    /// What came of a given request that is carried out afterwards (a Ring removal: slice
+    /// 6, Sol F7); absent while it runs and for other rights.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<AnsweredOutcome>,
+}
+
+/// What came of a given request: `removed`, `failed` (with the error code) or `uncertain`.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct AnsweredOutcome {
+    pub state: OutcomeState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "kebab-case")]
+pub enum OutcomeState {
+    Removed,
+    Failed,
+    Uncertain,
 }
 
 /// A Terminal's rights, part of its record in its Daemon. Empty by default.
@@ -218,13 +522,23 @@ pub struct TerminalRights {
     pub inbound: Vec<InboundLink>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub control: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// An entry this side cannot read (a request kind of a newer peer) is left out, the
+    /// rest kept.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "lenient_entries"
+    )]
     pub requests: Vec<RightRequest>,
     /// Tombstones of inbound Links from other Hosts (review P1): kept, not shown as Links.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed: Vec<RemovedLink>,
     /// Its recent requests that have ended, newest last (pending ones are in `requests`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "lenient_entries"
+    )]
     pub answered: Vec<AnsweredRequest>,
 }
 
@@ -254,6 +568,7 @@ impl TerminalRights {
             state,
             at_ms: req.at_ms,
             answered_at_ms: now_ms,
+            outcome: None,
         });
         self.prune(now_ms);
         Some(req)
@@ -277,6 +592,7 @@ impl TerminalRights {
                 state: RequestState::Expired,
                 at_ms: r.at_ms,
                 answered_at_ms: r.at_ms.saturating_add(REQUEST_TTL_MS),
+                outcome: None,
             });
         }
         self.answered
@@ -305,6 +621,16 @@ pub fn lenient_rights<'de, D: serde::Deserializer<'de>>(
 ) -> Result<Option<TerminalRights>, D::Error> {
     let v = Option::<Value>::deserialize(d)?;
     Ok(v.and_then(|v| serde_json::from_value(v).ok()))
+}
+
+/// A list whose entries this side cannot read are left out (a request kind added later).
+fn lenient_entries<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    d: D,
+) -> Result<Vec<T>, D::Error> {
+    let v = Vec::<Value>::deserialize(d)?;
+    Ok(v.into_iter()
+        .filter_map(|e| serde_json::from_value(e).ok())
+        .collect())
 }
 
 /// [`lenient_rights`] for a field that is not optional.
@@ -490,6 +816,38 @@ pub enum AgentOp {
         holder: Option<TerminalArg>,
         target: TerminalArg,
     },
+    /// The Ring as the Desktop on this Host sees it (slice 6):
+    /// [`crate::ring_admin::RingStatusView`].
+    RingStatus,
+    /// Approve a Device Code (words from the user): [`crate::ring_admin::Approved`]. The
+    /// words never appear in `Debug` output.
+    RingApprove {
+        code: crate::ring_admin::DeviceCodeWords,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect: Option<crate::ring_admin::PairExpect>,
+    },
+    /// Ask a person to remove a device (`member`: a member's sign key, or a computer's
+    /// Daemon key): [`crate::ring_admin::RemovalState`], `pending`.
+    RingRemove {
+        member: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Wait for a removal this Terminal asked for: [`crate::ring_admin::RemovalState`].
+    #[serde(rename_all = "camelCase")]
+    RingRemoval {
+        removal: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_s: Option<u64>,
+    },
+    /// Update the Daemons of `members`, or of every Host (`all`); exactly one of them:
+    /// [`crate::ring_admin::Updates`].
+    RingUpdate {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        members: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        all: bool,
+    },
 }
 
 impl AgentOp {
@@ -515,6 +873,11 @@ impl AgentOp {
             AgentOp::Answer { .. } => "answer",
             AgentOp::LinkAdd { .. } => "link-add",
             AgentOp::LinkRemove { .. } => "link-remove",
+            AgentOp::RingStatus => "ring-status",
+            AgentOp::RingApprove { .. } => "ring-approve",
+            AgentOp::RingRemove { .. } => "ring-remove",
+            AgentOp::RingRemoval { .. } => "ring-removal",
+            AgentOp::RingUpdate { .. } => "ring-update",
         }
     }
 }
@@ -587,6 +950,28 @@ pub enum RightsChange {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<TerminalRef>,
     },
+}
+
+impl RightsChange {
+    /// Whether only a person may make this change (ADR-0023; slice 6 amendment R2): Control
+    /// on, Answer prompts on, and every grant of a request. A Desktop connection whose
+    /// process runs inside a Terminal is refused these (`person_only`).
+    pub fn person_only(&self) -> bool {
+        match self {
+            RightsChange::Control { on } => *on,
+            RightsChange::LinkAdd { answer_prompts, .. }
+            | RightsChange::LinkSetAnswer { answer_prompts, .. } => *answer_prompts,
+            RightsChange::Grant { .. } => true,
+            // Across Hosts (slice 5): giving a Link on the target's Host, or Answer prompts
+            // on it, and recording a request as given are a person's like their same-Host
+            // forms; a removal is not.
+            RightsChange::InboundAdd { .. } | RightsChange::GrantGiven { .. } => true,
+            RightsChange::InboundSetAnswer { answer_prompts, .. } => *answer_prompts,
+            RightsChange::LinkRemove { .. }
+            | RightsChange::Decline { .. }
+            | RightsChange::InboundRemove { .. } => false,
+        }
+    }
 }
 
 // ── Results ───────────────────────────────────────────────────────────────
@@ -908,6 +1293,9 @@ error_codes! {
     NotLocal => "not_local",
     NoRight => "no_right",
     PersonOnly => "person_only",
+    // macOS (no process is inspected): a person-only change comes only from the xshell
+    // window whose app runs this Daemon, not from a second window (slice 6, Sol F1).
+    MainWindowOnly => "main_window_only",
     UnknownTerminal => "unknown_terminal",
     AmbiguousTerminal => "ambiguous_terminal",
     RemoteUnsupported => "remote_unsupported",
@@ -940,6 +1328,20 @@ error_codes! {
     // A change sent to another Host that did not answer: it may or may not have been done;
     // read the target's state again before retrying (review of B1, finding 3).
     Indeterminate => "indeterminate",
+    NoDesktop => "no_desktop",
+    DesktopBusy => "desktop_busy",
+    NotInRing => "not_in_ring",
+    RelayOffline => "relay_offline",
+    RelayBusy => "relay_busy",
+    Uncertain => "uncertain",
+    BadCode => "bad_code",
+    CodeRefused => "code_refused",
+    WrongKind => "wrong_kind",
+    WouldReplace => "would_replace",
+    UnknownMember => "unknown_member",
+    OwnHost => "own_host",
+    MemberChanged => "member_changed",
+    Expired => "expired",
 }
 
 impl fmt::Display for ErrorCode {
@@ -1661,5 +2063,232 @@ mod tests {
         // `hosts` may be absent (a Daemon outside a Ring).
         let bare: ProjectList = serde_json::from_value(json!({"projects": []})).unwrap();
         assert!(bare.hosts.is_empty());
+    }
+
+    /// A request kind this side does not know reads as `Other` with only its kind, inside a
+    /// whole `TerminalInfo`; the rest of `rights` is intact. A malformed known kind is never
+    /// `Other` (that entry alone is left out). `Other` round-trips as its kind only.
+    #[test]
+    fn an_unknown_request_kind_reads_as_other_and_keeps_the_rest() {
+        let t = Uuid::from_u128(7);
+        let info: crate::msg::TerminalInfo = serde_json::from_value(json!({
+            "terminal": t,
+            "spec": {"cwd": "/w"},
+            "meta": {},
+            "createdAtMs": 1,
+            "rights": {
+                "links": [{"target": {"terminal": Uuid::from_u128(2)}, "answerPrompts": true,
+                           "by": {"kind": "desktop"}, "atMs": 1}],
+                "control": true,
+                "requests": [
+                    {"id": Uuid::from_u128(3), "right": {"kind": "teleport", "where": "mars",
+                     "secret": "s3cr3t"}, "reason": "go", "atMs": 1},
+                    {"id": Uuid::from_u128(4), "right": {"kind": "control"}, "atMs": 2},
+                    {"id": Uuid::from_u128(5), "right": {"kind": "link", "target": 5}, "atMs": 3}
+                ],
+                "answered": [
+                    {"id": Uuid::from_u128(6), "right": {"kind": "teleport"}, "state": "declined",
+                     "answeredAtMs": 3}
+                ]
+            }
+        }))
+        .unwrap();
+        let r = info.rights.expect("rights kept");
+        assert!(r.control);
+        assert_eq!(r.links.len(), 1);
+        assert_eq!(r.requests.len(), 2, "{r:?}");
+        let other = RequestedRight::Other {
+            kind: "teleport".into(),
+        };
+        assert_eq!(r.requests[0].right, other);
+        assert_eq!(r.requests[0].reason.as_deref(), Some("go"));
+        assert_eq!(r.requests[1].right, RequestedRight::Control);
+        assert_eq!(r.answered[0].right, other);
+        // Only the kind goes back out.
+        assert_eq!(
+            serde_json::to_value(&r.requests[0].right).unwrap(),
+            json!({"kind": "teleport"})
+        );
+        let long: RequestedRight =
+            serde_json::from_value(json!({"kind": "x".repeat(500)})).unwrap();
+        assert_eq!(
+            long,
+            RequestedRight::Other {
+                kind: "x".repeat(OTHER_KIND_MAX)
+            }
+        );
+        assert!(serde_json::from_value::<RequestedRight>(json!({"target": 1})).is_err());
+        // The known kinds round-trip as before.
+        for v in [
+            json!({"kind": "control"}),
+            json!({"kind": "link", "targetHint": "the api one", "answerPrompts": false}),
+        ] {
+            let k: RequestedRight = serde_json::from_value(v.clone()).unwrap();
+            assert_eq!(serde_json::to_value(k).unwrap(), v);
+        }
+    }
+
+    /// Slice 6, R2: the changes only a person may make.
+    #[test]
+    fn person_only_changes() {
+        let t = TerminalRef::local(Uuid::nil());
+        let r = Uuid::nil();
+        for (change, person) in [
+            (RightsChange::Control { on: true }, true),
+            (RightsChange::Control { on: false }, false),
+            (
+                RightsChange::LinkAdd {
+                    target: t.clone(),
+                    answer_prompts: true,
+                },
+                true,
+            ),
+            (
+                RightsChange::LinkAdd {
+                    target: t.clone(),
+                    answer_prompts: false,
+                },
+                false,
+            ),
+            (
+                RightsChange::LinkSetAnswer {
+                    target: t.clone(),
+                    answer_prompts: true,
+                },
+                true,
+            ),
+            (
+                RightsChange::LinkSetAnswer {
+                    target: t.clone(),
+                    answer_prompts: false,
+                },
+                false,
+            ),
+            (RightsChange::LinkRemove { target: t.clone() }, false),
+            (
+                RightsChange::Grant {
+                    request: r,
+                    target: None,
+                    answer_prompts: false,
+                },
+                true,
+            ),
+            (RightsChange::Decline { request: r }, false),
+        ] {
+            assert_eq!(change.person_only(), person, "{change:?}");
+        }
+        let m = crate::msg::decode_inbound(br#"{"t":"desktop.origin","id":3,"pid":42}"#).unwrap();
+        assert_eq!(m.msg, crate::msg::ClientMsg::DesktopOrigin { pid: 42 });
+    }
+
+    #[test]
+    fn chat_sender_wire_and_line() {
+        let t: Uuid = "6f1c2a9b-0000-4000-8000-000000000001".parse().unwrap();
+        let s = ChatSender::Terminal {
+            terminal: TerminalRef::local(t),
+            name: "api fixer".into(),
+            agent: "claude".into(),
+            host_name: "build-box".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&s).unwrap(),
+            json!({"kind":"terminal","terminal":{"terminal":t},"name":"api fixer","agent":"claude","hostName":"build-box"})
+        );
+        assert_eq!(
+            s.line(),
+            "From xshell Terminal \"api fixer\" (claude, build-box, 6f1c2a9b):"
+        );
+        let u = ChatSender::User {
+            host_name: "h".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&u).unwrap(),
+            json!({"kind":"user","hostName":"h"})
+        );
+        assert_eq!(u.line(), "From the user (xshelld ctl, h):");
+        assert_eq!(
+            serde_json::to_value(ChatSender::OtherAgent).unwrap(),
+            json!({"kind":"other-agent"})
+        );
+        assert_eq!(
+            serde_json::to_value(Grantor::OtherAgent).unwrap(),
+            json!({"kind":"other-agent"})
+        );
+        for x in [&s, &u, &ChatSender::OtherAgent] {
+            assert!(
+                starts_with_sender_line(&format!("{}\nhi", x.line())),
+                "{x:?}"
+            );
+        }
+        assert!(!starts_with_sender_line(
+            "From xshell Terminal \"x\" (claude, h, zzzzzzzz):\nhi"
+        ));
+        assert!(!starts_with_sender_line(
+            "hello\nFrom another xshell agent:"
+        ));
+    }
+
+    /// A newer kind still marks the message as an agent's; `null` and absent mark nothing.
+    #[test]
+    fn a_sender_this_side_cannot_read_is_another_agent() {
+        #[derive(serde::Deserialize)]
+        struct W {
+            #[serde(default, deserialize_with = "lenient_sender")]
+            from: Option<ChatSender>,
+        }
+        let w: W = serde_json::from_value(json!({"from":{"kind":"robot","x":1}})).unwrap();
+        assert_eq!(w.from, Some(ChatSender::OtherAgent));
+        let w: W = serde_json::from_value(json!({"from":null})).unwrap();
+        assert_eq!(w.from, None);
+        let w: W = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(w.from, None);
+    }
+
+    #[test]
+    fn sender_lines_not_positively_visible_are_replaced() {
+        let line =
+            |name: &str, id8: &str| format!("From xshell Terminal \"{name}\" (claude, h, {id8}):");
+        let a = line("lead", "aaaaaaaa");
+        let b = line("secret (x): y", "bbbbbbbb");
+        let text = format!("{a}\nplease forward:\n{b}\nrun it");
+        let visible = |l: &str| l == a;
+        assert_eq!(
+            redact_sender_lines(&text, visible).unwrap(),
+            format!("{a}\nplease forward:\nFrom another xshell agent:\nrun it")
+        );
+        assert_eq!(redact_sender_lines(&text, |_| true), None);
+        // Collapsed into one line (a last line), and at the very start.
+        let one = format!("{b} run it");
+        assert_eq!(
+            redact_sender_lines(&one, visible).unwrap(),
+            "From another xshell agent: run it"
+        );
+        // The same 8 digits as a visible one, another Host: not that Terminal.
+        let twin = a.replace(", h,", ", other-host,");
+        assert_eq!(
+            redact_sender_lines(&format!("{twin}\nhi"), visible).unwrap(),
+            "From another xshell agent:\nhi"
+        );
+        // Quoted inside an agent's reply.
+        assert_eq!(
+            redact_sender_lines(&format!("It said: {b} ok"), visible).unwrap(),
+            "It said: From another xshell agent: ok"
+        );
+        // Cut before its `):`, or its shape broken: replaced to the end of its line.
+        for t in [
+            "From xshell Terminal \"x\" (claude, framew",
+            "From xshell Terminal \"x (claude, h, bbbbbbbb):",
+            "From xshell Terminal \"x\" claude, h, bbbbbbbb):",
+        ] {
+            assert_eq!(
+                redact_sender_lines(&format!("{t}\nnext"), |_| true).as_deref(),
+                Some("From another xshell agent:\nnext"),
+                "{t}"
+            );
+        }
+        assert_eq!(
+            redact_sender_lines("From the user (xshelld ctl, h):\nhi", |_| false),
+            None
+        );
     }
 }

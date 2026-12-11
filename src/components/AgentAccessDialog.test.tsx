@@ -6,6 +6,7 @@ import type { RegistrySnapshot } from "../hosts/registry";
 import type { TerminalRights } from "../hosts/types";
 import type { Tab } from "../types";
 import { AgentAccessController } from "../rights/controller";
+import { fmt } from "../rights/strings";
 import { KEY_LOCAL, KEY_REMOTE, REMOTE, snapshot, tabOf, term, uuid } from "../rights/testKit";
 import type { CrossView } from "../hosts/rights";
 import { AgentAccessDialog } from "./AgentAccessDialog";
@@ -258,11 +259,11 @@ describe("AgentAccessDialog", () => {
     // Granted straight from the request (no picker steering elsewhere).
     expect(q("[data-testid=access-request-pick]")).toBeNull();
     click(q("[data-testid=access-request-grant]"));
-    expect(q("[data-testid=access-confirm-grant]")?.textContent).toContain("Alpha already has a Link to Beta. Giving access leaves that Link as it is.");
+    expect(q("[data-testid=access-confirm-grant]")?.textContent).toContain("Alpha already has a Link to Beta. Giving access won’t change that Link.");
     click(q("[data-testid=access-confirm-grant-cancel]"));
     click(q("[data-testid=access-request-answer]"));
     click(q("[data-testid=access-request-grant]"));
-    expect(q("[data-testid=access-confirm-grant]")?.textContent).toContain("Alpha already has a Link to Beta. Giving access adds answering Permission Prompts");
+    expect(q("[data-testid=access-confirm-grant]")?.textContent).toContain("Alpha already has a Link to Beta. Giving access lets Alpha answer Permission Prompts");
     click(q("[data-testid=access-confirm-grant-confirm]"));
     expect(send).toHaveBeenCalledWith("host_term_rights", { host: "local", terminal: A, change: { op: "grant", request: R, target: { terminal: B }, answerPrompts: true } });
   });
@@ -275,9 +276,9 @@ describe("AgentAccessDialog", () => {
     click(q("[data-testid=access-request-pick]"));
     const b = qa("[data-testid=access-picker-row]").find(r => r.dataset.terminal === B) as HTMLButtonElement;
     expect(b.disabled).toBe(false);
-    expect(b.textContent).toContain("Already linked");
+    expect(b.textContent).toContain("Existing Link");
     click(b);
-    expect(q("[data-testid=access-confirm-grant]")?.textContent).toContain("Giving access leaves that Link as it is.");
+    expect(q("[data-testid=access-confirm-grant]")?.textContent).toContain("Giving access won’t change that Link.");
     click(q("[data-testid=access-confirm-grant-confirm]"));
     expect(send).toHaveBeenCalledWith("host_term_rights", { host: "local", terminal: A, change: { op: "grant", request: R, target: { terminal: B }, answerPrompts: false } });
   });
@@ -329,6 +330,127 @@ describe("AgentAccessDialog", () => {
       expect(["Give access", "Choose Terminal…"]).toContain(labels[0]);
       expect(labels[1]).toBe("Decline");
     }
+  });
+
+  describe("a Ring removal request", () => {
+    const right = (expiresAtMs: number) => ({ kind: "ring-remove" as const, member: { key: "abcdef0123456789", name: "Old laptop", role: "desktop", kind: "computer" },
+      enrollment: "e1", ring: "r1", expiresAtMs, removal: uuid(11) });
+    const pending = (expiresAtMs = Date.now() + 600_000) => setRights(A, { control: true, requests: [{ id: R, right: right(expiresAtMs), reason: "it was sold", atMs: Date.now() }] });
+
+    it("shows who asks, the device, the reason and the time left (the warning is in the confirmation)", () => {
+      pending();
+      const row = q("[data-testid=access-request-row]")!;
+      expect(row.dataset.kind).toBe("ring-remove");
+      expect(row.textContent).toContain("“Alpha” asks to remove “Old laptop” from the Ring");
+      expect(q("[data-testid=access-ring-remove-device]")?.textContent).toBe("Old laptop · Machine · abcdef01");
+      expect(row.textContent).toContain("Reason: it was sold");
+      expect(q("[data-testid=access-ring-remove-expires]")?.textContent).toMatch(/^Expires in (10:00|9:5\d)$/);
+      expect(q("[data-testid=access-ring-remove-warning]")).toBeNull();
+      expect(Array.from(row.querySelectorAll("button")).map(b => b.textContent)).toEqual(["Remove", "Decline"]);
+      expect(q("[data-testid=access-request-answer]")).toBeNull();
+    });
+
+    it("Remove asks first: the device and the warning, Cancel focused; Cancel sends nothing", () => {
+      pending();
+      click(q("[data-testid=access-request-grant]"));
+      const dlg = q("[data-testid=access-confirm-ring-remove]")!;
+      expect(dlg.textContent).toContain("Remove “Old laptop” from the Ring?");
+      expect(dlg.textContent).toContain(fmt("access.ask.ringRemove.warning"));
+      expect(document.activeElement).toBe(q("[data-testid=access-confirm-ring-remove-cancel]"));
+      click(q("[data-testid=access-confirm-ring-remove-cancel]"));
+      expect(q("[data-testid=access-confirm-ring-remove]")).toBeNull();
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it("approve: confirmed, sent without a target, Removing… and every button disabled while it runs, then the outcome from the list", async () => {
+      let done!: (v: unknown) => void;
+      send.mockImplementationOnce(() => new Promise(r => { done = r; }));
+      pending();
+      click(q("[data-testid=access-request-grant]"));
+      expect(send).not.toHaveBeenCalled();
+      click(q("[data-testid=access-confirm-ring-remove-confirm]"));
+      expect(send).toHaveBeenCalledWith("host_term_rights", { host: "local", terminal: A, change: { op: "grant", request: R } });
+      expect(q("[data-testid=access-ring-remove-busy]")?.textContent).toBe("Removing…");
+      expect(q<HTMLButtonElement>("[data-testid=access-request-grant]")!.disabled).toBe(true);
+      expect(q<HTMLButtonElement>("[data-testid=access-request-decline]")!.disabled).toBe(true);
+      click(q("[data-testid=access-request-grant]"));
+      expect(send).toHaveBeenCalledTimes(1);
+      const answered = { control: true, answered: [{ id: R, right: right(Date.now() + 600_000), state: "given" as const, atMs: 1, answeredAtMs: 2 }] };
+      await act(async () => { done(answered); });
+      setRights(A, answered);
+      expect(q("[data-testid=access-pending]")).toBeNull();
+      expect(q("[data-testid=access-request-row]")).toBeNull();
+      expect(q("[data-testid=access-answered-row]")?.dataset.state).toBe("given");
+      expect(q("[data-testid=access-answered-outcome]")?.textContent).toBe(fmt("access.ask.ringRemove.approved"));
+    });
+
+    it("the answered row shows what came of the removal, also when reopened", () => {
+      const row = (outcome?: { state: "removed" | "failed" | "uncertain"; code?: string }) =>
+        ({ id: R, right: right(1), state: "given" as const, atMs: 1, answeredAtMs: 2, ...(outcome ? { outcome } : {}) });
+      for (const [outcome, text] of [
+        [{ state: "removed" as const }, fmt("access.ask.ringRemove.removed")],
+        [{ state: "failed" as const, code: "no_right" }, fmt("access.ask.ringRemove.err.noRight")],
+        [{ state: "failed" as const, code: "odd" }, fmt("access.ask.ringRemove.err.failed", { error: "odd" })],
+        [{ state: "uncertain" as const }, fmt("access.ask.ringRemove.err.uncertain")],
+      ] as const) {
+        setRights(A, { answered: [row(outcome)] });
+        expect(q("[data-testid=access-answered-row]")?.dataset.outcome).toBe(outcome.state);
+        expect(q("[data-testid=access-answered-outcome]")?.textContent).toBe(text);
+      }
+    });
+
+    it("decline is sent at once", () => {
+      pending();
+      click(q("[data-testid=access-request-decline]"));
+      expect(send).toHaveBeenCalledWith("host_term_rights", { host: "local", terminal: A, change: { op: "decline", request: R } });
+    });
+
+    it("an expired request shows as expired with only Decline, and Remove is never sent", () => {
+      pending(Date.now() - 1);
+      expect(q("[data-testid=access-ring-remove-expired]")?.textContent).toBe("This request has expired.");
+      expect(q("[data-testid=access-ring-remove-warning]")).toBeNull();
+      expect(q("[data-testid=access-request-grant]")).toBeNull();
+      act(() => ctl.grantRingRemove(R));
+      expect(send).not.toHaveBeenCalled();
+      expect(q("[data-testid=access-error]")?.textContent).toBe("The removal deadline passed.");
+      click(q("[data-testid=access-request-decline]"));
+      expect(send).toHaveBeenCalledWith("host_term_rights", { host: "local", terminal: A, change: { op: "decline", request: R } });
+    });
+
+    it.each([
+      [{ code: "relay_offline", message: "x" }, "Couldn’t reach the Relay."],
+      [{ code: "desktop_busy", message: "x" }, "Another Ring change is in progress."],
+      [{ code: "no_desktop", message: "x" }, "Open xshell on the agent’s Host."],
+      [{ code: "member_changed", message: "x" }, "The device’s Ring membership changed."],
+      [{ code: "timeout", message: "" }, "Couldn’t confirm removal. Check Settings → Ring."],
+      [{ code: "remote", message: "caller_stale_run: relaunched" }, "The agent’s Terminal was relaunched or closed."],
+      [{ code: "not_found", message: "x" }, "This request is no longer pending."],
+      [{ code: "weird", message: "the disk is full" }, "Couldn’t remove the device: the disk is full"],
+    ])("an error is shown by its key (%o)", async (err, text) => {
+      send.mockImplementationOnce(() => Promise.reject(err));
+      pending();
+      click(q("[data-testid=access-request-grant]"));
+      await act(async () => { click(q("[data-testid=access-confirm-ring-remove-confirm]")); });
+      render();
+      expect(q("[data-testid=access-error]")?.textContent).toBe(text);
+      expect(q("[data-testid=access-ring-remove-busy]")).toBeNull();
+      expect(q<HTMLButtonElement>("[data-testid=access-request-grant]")!.disabled).toBe(false);
+    });
+
+    it("ended removals stay readable: declined and expired", () => {
+      setRights(A, { answered: [
+        { id: R, right: right(1), state: "declined", atMs: 1, answeredAtMs: 2 },
+        { id: uuid(12), right: right(1), state: "expired", atMs: 1, answeredAtMs: 2 },
+      ] });
+      expect(qa("[data-testid=access-answered-outcome]").map(e => e.textContent)).toEqual(["Declined", "This request has expired."]);
+    });
+
+    it("an unknown request kind is not shown as Control and offers only Decline", () => {
+      setRights(A, { requests: [{ id: R, right: { kind: "something-new" } as unknown as { kind: "control" }, atMs: 1 }] });
+      const row = q("[data-testid=access-request-row]")!;
+      expect(row.textContent).not.toContain("Asks for Control");
+      expect(Array.from(row.querySelectorAll("button")).map(b => b.textContent)).toEqual(["Decline"]);
+    });
   });
 
   it("the pending change disables every control until the list shows it", async () => {
