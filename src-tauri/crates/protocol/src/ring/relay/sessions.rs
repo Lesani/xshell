@@ -271,7 +271,9 @@ impl Shared {
     }
 }
 
-/// How [`Inner::reserve`] went.
+/// How [`Inner::reserve`] went. Short-lived (returned and matched at once), so the large
+/// `Taken` is not boxed.
+#[allow(clippy::large_enum_variant)]
 enum Reserved<R> {
     /// Recorded; the open it replaced and what the first send answered.
     Taken(Option<Pending>, R),

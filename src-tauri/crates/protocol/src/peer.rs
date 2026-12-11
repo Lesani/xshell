@@ -671,8 +671,19 @@ mod tests {
 
     #[test]
     fn forget_and_links_answers_wire_shapes() {
-        let f = Forgot { forgot: 2 };
+        let f = Forgot {
+            forgot: 2,
+            unbarred: vec![],
+        };
         assert_eq!(serde_json::to_value(f).unwrap(), json!({"forgot": 2}));
+        let f = Forgot {
+            forgot: 0,
+            unbarred: vec![t(4)],
+        };
+        assert_eq!(
+            serde_json::to_value(f).unwrap(),
+            json!({"forgot": 0, "unbarred": [t(4)]})
+        );
         let l = PeerLinkList {
             links: vec![
                 PeerLinkEntry {
