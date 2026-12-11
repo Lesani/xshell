@@ -2000,7 +2000,11 @@ mod tests {
             },
             AgentOp::RingStatus,
         ] {
-            assert!(person_provenance(&user, &op, false).is_ok(), "{}", op.name());
+            assert!(
+                person_provenance(&user, &op, false).is_ok(),
+                "{}",
+                op.name()
+            );
         }
     }
 

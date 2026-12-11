@@ -585,7 +585,11 @@ fn admitted_publication_asks_before_every_upload() {
             .unwrap_err()
     });
     assert!(matches!(e, RingError::Invalid(_)), "{e:?}");
-    assert_eq!(asked.load(Ordering::SeqCst), 2, "asked again before the retry");
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        2,
+        "asked again before the retry"
+    );
     assert_eq!(r.head_version(&ring.ring_id()), before, "nothing published");
     r.ignore_roster_puts(false);
     let asked = AtomicUsize::new(0);

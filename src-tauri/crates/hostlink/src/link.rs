@@ -610,17 +610,7 @@ impl Link {
         match f {
             Frame::Output { terminal, data } => ev.output(terminal, &data),
             Frame::Unknown { .. } => {}
-            Frame::Json(mut j) => match {
-                let m = decode_server(&j);
-                // Device Code words: the frame's copy goes once decoded (R6, Sol F6).
-                if matches!(
-                    m,
-                    Ok(ServerMsg::DesktopRingAdmin { .. }) | Err(DecodeError::Invalid { .. })
-                ) {
-                    xshell_protocol::ring_admin::wipe(&mut j);
-                }
-                m
-            } {
+            Frame::Json(j) => match decode_wiping(j) {
                 Ok(ServerMsg::Res(r)) => self.complete(r.id, r.outcome.into_result()),
                 Ok(ServerMsg::Terminals { list }) => ev.terminals(list),
                 Ok(ServerMsg::TermExit { terminal, code }) => ev.term_exit(terminal, code),
@@ -665,6 +655,18 @@ impl Link {
         }
         Ok(())
     }
+}
+
+/// Decode a frame; the frame's copy of Device Code words goes once decoded (R6, Sol F6).
+fn decode_wiping(mut j: Vec<u8>) -> Result<ServerMsg, DecodeError> {
+    let m = decode_server(&j);
+    if matches!(
+        m,
+        Ok(ServerMsg::DesktopRingAdmin { .. }) | Err(DecodeError::Invalid { .. })
+    ) {
+        xshell_protocol::ring_admin::wipe(&mut j);
+    }
+    m
 }
 
 fn read_some(r: &mut dyn Read, buf: &mut [u8]) -> Result<usize, String> {

@@ -979,7 +979,9 @@ impl DesktopRing {
             until = until.min(d);
         }
         if past_deadline() {
-            return Err(format!("{APPROVE_DEADLINE}: the wait for this approval ended"));
+            return Err(format!(
+                "{APPROVE_DEADLINE}: the wait for this approval ended"
+            ));
         }
         let cancel = Arc::new(AtomicBool::new(false));
         self.record_driver_cancel(&cancel)?;
