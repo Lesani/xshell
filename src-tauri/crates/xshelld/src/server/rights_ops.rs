@@ -1339,9 +1339,12 @@ impl Ops<'_> {
             Caller::User { .. } => None,
             Caller::Terminal { .. } | Caller::Peer { .. } => {
                 let caller = self.caller.clone();
-                Some(Arc::new(move |reg: &Registry| {
-                    recheck(reg, &caller, Need::Powerful, None).map_err(|e| e.wire())
-                }))
+                Some(super::relaunch::Recheck {
+                    session: self.caller.session().cloned(),
+                    check: Arc::new(move |reg: &Registry| {
+                        recheck(reg, &caller, Need::Powerful, None).map_err(|e| e.wire())
+                    }),
+                })
             }
         };
         let (tx, rx) = mpsc::channel();
@@ -1916,8 +1919,12 @@ pub(crate) fn current_caller(reg: &Registry, caller: &Caller) -> Result<Caller, 
             run,
             name,
             agent,
+            session,
             ..
         } => {
+            if session.0.is_cut() {
+                return Err(err(ErrorCode::Failed, "the Peer session ended"));
+            }
             let holder = TerminalRef {
                 host: Some(host.clone()),
                 terminal: *terminal,
@@ -1930,6 +1937,7 @@ pub(crate) fn current_caller(reg: &Registry, caller: &Caller) -> Result<Caller, 
                 name: name.clone(),
                 agent: agent.clone(),
                 control: reg.peer.active(&holder),
+                session: session.clone(),
             })
         }
         Caller::Terminal { t, run } => match reg.terminals.get(&t.id) {
@@ -1991,7 +1999,9 @@ fn sender(caller: &Caller) -> super::rights_fence::Sender {
     match caller {
         Caller::Terminal { t, run } => Sender::Local(t.id, *run),
         Caller::User { .. } => Sender::User,
-        Caller::Peer { .. } => Sender::Peer(caller.peer_ref().expect("a Peer caller")),
+        Caller::Peer { session, .. } => {
+            Sender::Peer(caller.peer_ref().expect("a Peer caller"), session.clone())
+        }
     }
 }
 

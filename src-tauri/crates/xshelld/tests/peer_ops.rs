@@ -106,6 +106,13 @@ impl Term {
 
 /// A fake Claude Terminal on `srv` (through its Desktop `desk`), showing its composer.
 fn agent(h: &TestHome, srv: &ServerHandle, desk: &mut Client, name: &str) -> Term {
+    let t = busy_agent(h, desk, name);
+    t.show_composer(srv);
+    t
+}
+
+/// A fake Claude Terminal that has not shown its composer yet: messages to it queue.
+fn busy_agent(h: &TestHome, desk: &mut Client, name: &str) -> Term {
     let cwd = h.project(name);
     fs::write(cwd.join("agent.sh"), AGENT).unwrap();
     let sid = Uuid::new_v4().to_string();
@@ -137,16 +144,21 @@ fn agent(h: &TestHome, srv: &ServerHandle, desk: &mut Client, name: &str) -> Ter
     wait_until("the fake agent started", T, || {
         t.cwd.join("started").exists()
     });
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../core/tests/fixtures/prompts/claude-composer-idle.raw");
-    t.run(&format!(
-        "cat '{}'; printf '\\033[?2004h'",
-        fixture.display()
-    ));
-    wait_until("ready for a message", T, || {
-        srv.reply_ready(t.id) == Some(Ok(()))
-    });
     t
+}
+
+impl Term {
+    fn show_composer(&self, srv: &ServerHandle) {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../core/tests/fixtures/prompts/claude-composer-idle.raw");
+        self.run(&format!(
+            "cat '{}'; printf '\\033[?2004h'",
+            fixture.display()
+        ));
+        wait_until("ready for a message", T, || {
+            srv.reply_ready(self.id) == Some(Ok(()))
+        });
+    }
 }
 
 fn info(srv: &ServerHandle, id: Uuid) -> TerminalInfo {
@@ -949,4 +961,42 @@ fn a_host_removed_from_the_ring_loses_its_rights_here() {
         })
         .unwrap_err();
     assert_eq!(code(&e), "unknown_host", "{e}");
+}
+
+/// Review of B2, finding 1: a Peer's message queued behind a busy composer is never typed
+/// once the session it came on is cut, and a Relaunch of a cut session never signals.
+#[test]
+fn a_cut_sessions_queued_message_is_never_typed() {
+    let mut f = fake(|_| {});
+    let mut desk = Client::in_process(&f.s.srv, Role::Desktop);
+    let g = busy_agent(&f.s.h, &mut desk, "g");
+    let mut p = f.client();
+    let me = Uuid::new_v4();
+    f.control(ControlChange::Set {
+        holder: f.holder(me),
+        generation: 1,
+    });
+    let v = op(
+        &mut p,
+        Some(me),
+        None,
+        AgentOp::Send {
+            target: arg(g.id),
+            text: "queued text".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(v["state"], json!("queued"), "{v}");
+    // The session ends (a revocation, the Peer going away); then the composer is ready.
+    f.s.srv.peer_abort_inbound();
+    wait_until("the Peer connection ended", T, || {
+        f.s.srv.peer_connections() == 0
+    });
+    g.show_composer(&f.s.srv);
+    std::thread::sleep(ms(800));
+    assert!(
+        !g.file("input.bin").contains("queued text"),
+        "{:?}",
+        g.file("input.bin")
+    );
 }

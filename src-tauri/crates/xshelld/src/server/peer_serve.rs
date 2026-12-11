@@ -27,7 +27,7 @@ use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 use xshell_protocol::agent_control::{AgentError, AgentOp, ErrorCode};
@@ -48,12 +48,51 @@ pub(crate) fn key8(k: &SignKey) -> String {
 /// and every answer is made holding [`PeerGate::enter`]; [`PeerGate::cut`] takes the other
 /// side, so once it returns no effect or answer of that connection starts, and every one that
 /// had started is done. A request read after the cut (buffered before it) is never admitted.
+///
+/// It is a counter, not a lock (review of B2, finding 1): [`PeerGate::enter`] never blocks,
+/// so it may be entered again on the same thread (a message typed while its `peer.op` is
+/// still running) and from the threads that type a queued message long after the operation
+/// returned: each paste and Enter of a Peer's message holds it (`rights_fence::Sender`), so a
+/// cut session's queued message is refused at its next write, never typed.
 #[derive(Default)]
 pub(crate) struct PeerGate {
     cut: AtomicBool,
-    lock: RwLock<()>,
+    /// Entries in progress.
+    active: Mutex<usize>,
+    idle: Condvar,
     /// The session, to end it from this side (exit, tests).
     stream: Mutex<Option<SessionStream>>,
+}
+
+/// One effect, answer or PTY write of a Peer session in progress ([`PeerGate::enter`]).
+pub(crate) struct GateEntry<'a>(&'a PeerGate);
+
+impl Drop for GateEntry<'_> {
+    fn drop(&mut self) {
+        let mut n = self.0.active.lock().unwrap_or_else(|e| e.into_inner());
+        *n -= 1;
+        if *n == 0 {
+            self.0.idle.notify_all();
+        }
+    }
+}
+
+/// A Peer session, as what its requests carry to every write they make (by identity).
+#[derive(Clone)]
+pub(crate) struct PeerSession(pub Arc<PeerGate>);
+
+impl PartialEq for PeerSession {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for PeerSession {}
+
+impl std::fmt::Debug for PeerSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PeerSession(cut: {})", self.0.is_cut())
+    }
 }
 
 impl PeerGate {
@@ -66,18 +105,25 @@ impl PeerGate {
         &self.cut
     }
 
-    /// Ends it: no effect or answer starts after the flag, and this returns once the one in
-    /// progress (if any) is done. Never call it holding [`PeerGate::enter`] or the registry
-    /// lock.
+    /// Ends it: no effect, answer or write starts after the flag, and this returns once every
+    /// one in progress is done. Never call it inside [`PeerGate::enter`] or holding the
+    /// registry lock.
     pub fn cut(&self) {
+        let mut n = self.active.lock().unwrap_or_else(|e| e.into_inner());
         self.cut.store(true, Ordering::SeqCst);
-        drop(self.lock.write().unwrap_or_else(|e| e.into_inner()));
+        while *n > 0 {
+            n = self.idle.wait(n).unwrap_or_else(|e| e.into_inner());
+        }
     }
 
-    /// Held across one effect or one answer; `None` once cut. Not re-entrant: never nest it.
-    pub fn enter(&self) -> Option<RwLockReadGuard<'_, ()>> {
-        let g = self.lock.read().unwrap_or_else(|e| e.into_inner());
-        (!self.is_cut()).then_some(g)
+    /// Held across one effect, answer or write; `None` once cut. Never blocks.
+    pub fn enter(&self) -> Option<GateEntry<'_>> {
+        let mut n = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_cut() {
+            return None;
+        }
+        *n += 1;
+        Some(GateEntry(self))
     }
 
     /// Ends the session from this side at once, without waiting behind a blocked write.
@@ -527,7 +573,7 @@ impl PeerServe {
     }
 
     /// One request, done and logged.
-    fn run(&self, req: Req, gate: &PeerGate) -> Result<Value, AgentError> {
+    fn run(&self, req: Req, gate: &Arc<PeerGate>) -> Result<Value, AgentError> {
         let t0 = Instant::now();
         let (name, caller) = (
             req.name(),

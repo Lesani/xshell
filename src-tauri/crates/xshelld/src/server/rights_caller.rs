@@ -38,6 +38,9 @@ pub(crate) enum Caller {
         name: Option<String>,
         agent: Option<String>,
         control: Option<u64>,
+        /// The session the request came on: every effect and every PTY write of the request
+        /// (a queued message's included) holds it, so nothing happens once it is cut.
+        session: super::peer_serve::PeerSession,
     },
 }
 
@@ -67,6 +70,14 @@ impl Caller {
             Caller::Terminal { t, .. } => Some(t.id),
             Caller::Peer { host, terminal, .. } => Some(peer_key(host, Some(*terminal))),
             Caller::User { .. } => None,
+        }
+    }
+
+    /// A Peer caller's session, cut when that session ends.
+    pub fn session(&self) -> Option<&super::peer_serve::PeerSession> {
+        match self {
+            Caller::Peer { session, .. } => Some(session),
+            _ => None,
         }
     }
 

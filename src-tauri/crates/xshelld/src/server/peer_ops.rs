@@ -17,7 +17,7 @@
 //! the session's gate (an operation whose session ended does nothing more), and a Peer never
 //! reaches a shell (E7).
 
-use super::peer_serve::PeerGate;
+use super::peer_serve::{PeerGate, PeerSession};
 use super::registry::Daemon;
 use super::rights_caller::Caller;
 use serde_json::Value;
@@ -60,7 +60,7 @@ pub(crate) fn serve_peer(
     caller: Option<PeerCaller>,
     write: Option<PeerWrite>,
     op: AgentOp,
-    gate: &PeerGate,
+    gate: &Arc<PeerGate>,
     target: &mut String,
 ) -> Result<Value, AgentError> {
     let Some(pc) = caller else {
@@ -95,6 +95,7 @@ pub(crate) fn serve_peer(
             name: pc.name.as_deref().map(clean_name),
             agent: pc.agent,
             control: reg.peer.active(&holder),
+            session: PeerSession(gate.clone()),
         }
     };
     if let Some(key) = caller.limit_key() {
