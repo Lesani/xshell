@@ -1925,6 +1925,8 @@ mod tests {
 
         /// The `n`th delivery's bytes and its outcome; its composer was never read.
         fn finish(&self, n: usize, o: SubmitOutcome) -> Vec<u8> {
+            // The Typing state is visible before `start` hands the delivery over.
+            until("the delivery to start", || self.started() > n);
             let (bytes, done) = {
                 let mut g = self.started.lock().unwrap();
                 let (b, d, _) = &mut g[n];
@@ -1937,6 +1939,7 @@ mod tests {
         /// The same, its writes having seen an empty composer before the paste and
         /// `at_enter` right before Enter (at the current revision).
         fn finish_seen(&self, n: usize, o: SubmitOutcome, at_enter: &str) -> Vec<u8> {
+            until("the delivery to start", || self.started() > n);
             {
                 let g = self.started.lock().unwrap();
                 let at = &g[n].2;
