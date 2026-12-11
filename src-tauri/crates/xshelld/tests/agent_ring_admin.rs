@@ -849,8 +849,9 @@ fn a_late_grant_does_not_extend_the_deadline() {
     assert_eq!(a.ring.view().version, version);
 }
 
-/// R3: the device changed after the agent asked (the person removed it in Settings, and
-/// it was paired again): the grant removes nothing (`member_changed`).
+/// R3: the device changed after the agent asked: the person removed it in Settings and it
+/// was paired again (a real re-enrollment of the same machine, under a new key and
+/// enrollment). The grant removes nothing (`member_changed`); the new enrollment stays.
 #[test]
 fn a_changed_member_is_not_removed() {
     let relay = Relay::start();
@@ -858,10 +859,20 @@ fn a_changed_member_is_not_removed() {
     let x = ask_removal(&a, &relay);
     let s = srv(&a);
     a.ring.remove_member(&x.key).unwrap();
+    // The removed Daemon sets its membership aside and rotates its keys on its own.
+    wait("the guest set its removed membership aside", || {
+        !x.guest.home.paths().ring_dir.join("roster.json").exists()
+    });
+    let again = standalone(&x.guest, &relay, |code| {
+        a.ring.approve_device_code(&code).unwrap();
+    });
+    assert!(members(&a).contains(&again), "paired again");
+    assert_ne!(again, x.key, "a new enrollment under the rotated key");
     let version = a.ring.view().version;
     let e = grant(s, x.ctl.id, x.request).unwrap_err();
     assert_eq!(code(&e), "member_changed", "{e}");
     assert_eq!(a.ring.view().version, version);
+    assert!(members(&a).contains(&again));
 }
 
 // ── R1: who may ask the Desktop ─────────────────────────────────────────
@@ -1019,9 +1030,13 @@ fn results_are_bound_to_the_asked_connection_kind_and_once() {
         let e = answer(&mut d, op_id, wrong).unwrap_err();
         assert!(e.starts_with("bad_request"), "{e}");
         answer(&mut d, op_id, a_status()).unwrap();
-        // Once.
+        // Once: a second answer is rejected, whether or not the waiter took the first yet
+        // (`bad_request` before, `not_found` after).
         let e = answer(&mut d, op_id, a_status()).unwrap_err();
-        assert!(e.starts_with("not_found"), "{e}");
+        assert!(
+            e.starts_with("not_found") || e.starts_with("bad_request"),
+            "{e}"
+        );
         let v = call.join().unwrap().unwrap();
         assert_eq!(v["inRing"], true);
     });
@@ -1180,8 +1195,12 @@ fn only_this_machines_desktop_outside_terminals_is_asked() {
 
 /// `ring-update --all` names every other machine of the Ring with what was started or why
 /// not; this computer is never among them, and named by any of its keys it is skipped.
+/// What `ring-update` names: `--all` targets every other member once (here a standalone
+/// Daemon whose Host is already current, so it is skipped `current`, not started), and
+/// this computer is skipped under its own key. Starting an update is covered by the
+/// Desktop's unit tests (`update_plan`, `reserved_target`), not here.
 #[test]
-fn update_names_every_other_machine_and_skips_this_computer() {
+fn update_targets_every_other_member_and_never_this_computer() {
     let relay = Relay::start();
     let a = desktop(&relay);
     a.create();
@@ -1208,6 +1227,8 @@ fn update_names_every_other_machine_and_skips_this_computer() {
         .map(|m| m["member"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(named, [key.to_string()], "{v}");
+    assert_eq!(v["skipped"][0]["reason"], "current", "{v}");
+    assert!(v["started"].as_array().unwrap().is_empty(), "{v}");
     let own = common::ring::identity(s).0.to_string();
     let v = op(
         s,
