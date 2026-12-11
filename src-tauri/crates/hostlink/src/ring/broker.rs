@@ -27,6 +27,9 @@ const FEATURE_REPLY: &str = "reply";
 /// refuses the operation at admission, under the owner-epoch lock, when the current owner
 /// lacks it (D8).
 const FEATURE_RIGHTS: &str = "rights";
+/// A welcome feature (slice 5): the owner takes [`BrokerOperation::RingControl`], refused at
+/// admission like [`FEATURE_RIGHTS`] when the current owner lacks it.
+const FEATURE_RING_CONTROL: &str = "ring-control";
 const MAX_PENDING: usize = 256;
 const MAX_ATTACHMENTS: usize = 64;
 const REPLAY: usize = 2 * 1024 * 1024;
@@ -124,6 +127,11 @@ pub(crate) enum BrokerOperation {
     Rights {
         terminal: Uuid,
         change: xshell_protocol::agent_control::RightsChange,
+    },
+    /// `ring.control`: a person's change of Control across Hosts (slice 5). Sent only to an
+    /// owner whose welcome lists [`FEATURE_RING_CONTROL`].
+    RingControl {
+        change: xshell_protocol::peer::ControlChange,
     },
     /// `term.attended` of the follower process `attendant`. Sent only to an owner whose
     /// welcome lists [`FEATURE_ATTENDED`]: an older owner does not know the operation.
@@ -834,6 +842,7 @@ impl Session {
                             FEATURE_ATTENDED.into(),
                             FEATURE_REPLY.into(),
                             FEATURE_RIGHTS.into(),
+                            FEATURE_RING_CONTROL.into(),
                         ],
                     },
                     false,
@@ -1238,6 +1247,10 @@ impl Session {
                     }),
                 );
             }
+            BrokerOperation::RingControl { change } => {
+                let session = self.clone();
+                h.ring_control(change, Box::new(move |r| session.finish(id, r)));
+            }
             BrokerOperation::Kick => match raw.kick_admitted() {
                 Ok(()) => {
                     raw.kick();
@@ -1423,6 +1436,8 @@ struct ClientState {
     reply: bool,
     /// The current owner takes [`BrokerOperation::Rights`].
     rights: bool,
+    /// The current owner takes [`BrokerOperation::RingControl`].
+    ring_control: bool,
     client: Option<Uuid>,
     hosts: Vec<AvailableHost>,
     snapshots: Vec<HostSnapshot>,
@@ -1458,6 +1473,7 @@ impl BrokerClient {
                 attended: false,
                 reply: false,
                 rights: false,
+                ring_control: false,
                 client: None,
                 hosts: Vec::new(),
                 snapshots: Vec::new(),
@@ -1566,6 +1582,13 @@ impl BrokerClient {
                 .ok_or_else(|| HostError::offline("Host broker reconnecting"))?;
             // Checked with the epoch it belongs to: a new owner's welcome sets both (D8).
             if matches!(operation, BrokerOperation::Rights { .. }) && !st.rights {
+                return Err(HostError::invalid(format!(
+                    "{}: the xshell window that holds this Host's connection is older; \
+                     update xshell",
+                    crate::errors::RIGHTS_UNSUPPORTED
+                )));
+            }
+            if matches!(operation, BrokerOperation::RingControl { .. }) && !st.ring_control {
                 return Err(HostError::invalid(format!(
                     "{}: the xshell window that holds this Host's connection is older; \
                      update xshell",
@@ -1776,6 +1799,7 @@ impl BrokerClient {
             st.attended = false;
             st.reply = false;
             st.rights = false;
+            st.ring_control = false;
             for desired in st.desired.values_mut() {
                 desired.epoch = 0;
                 desired.needs_reset = true;
@@ -1822,6 +1846,7 @@ impl BrokerClient {
                 st.attended = features.iter().any(|f| f == FEATURE_ATTENDED);
                 st.reply = features.iter().any(|f| f == FEATURE_REPLY);
                 st.rights = features.iter().any(|f| f == FEATURE_RIGHTS);
+                st.ring_control = features.iter().any(|f| f == FEATURE_RING_CONTROL);
                 st.client = Some(client_id);
                 st.sequence = 0;
             }
@@ -2351,6 +2376,14 @@ impl BrokerHostProxy {
                 }))
             }),
         );
+    }
+    pub fn ring_control(
+        &self,
+        change: xshell_protocol::peer::ControlChange,
+        w: Box<dyn FnOnce(Result<Value, HostError>) + Send>,
+    ) {
+        self.client
+            .request(self, BrokerOperation::RingControl { change }, None, w);
     }
     pub fn upgrade(&self, w: Waiter) {
         w(Err(HostError::invalid(
@@ -3876,6 +3909,43 @@ mod rights_tests {
             .unwrap_err();
         assert_eq!(crate::RightsError::from_host(e).code, "update-needed");
         assert!(client.state.lock().unwrap().pending.is_empty());
+        client.stop();
+    }
+
+    /// `ring.control` needs its own feature: an owner with only `rights` refuses it at
+    /// admission; with `ring-control` it is admitted and the owner's answer reaches the caller.
+    #[test]
+    fn broker_ring_control_needs_its_feature() {
+        use xshell_protocol::peer::ControlChange;
+        let (client, host) = client_with_host(vec![FEATURE_RIGHTS.into()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        client
+            .proxy(&host)
+            .unwrap()
+            .ring_control(ControlChange::List, Box::new(move |r| tx.send(r).unwrap()));
+        let e = rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(crate::RightsError::from_host(e).code, "update-needed");
+        assert!(client.state.lock().unwrap().pending.is_empty());
+        client.stop();
+
+        let (client, host) =
+            client_with_host(vec![FEATURE_RIGHTS.into(), FEATURE_RING_CONTROL.into()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        client
+            .proxy(&host)
+            .unwrap()
+            .ring_control(ControlChange::List, Box::new(move |r| tx.send(r).unwrap()));
+        let id = *client.state.lock().unwrap().pending.keys().next().unwrap();
+        client
+            .receive(Event::Reply {
+                request_id: id,
+                result: Ok(json!({"holders": []})),
+            })
+            .unwrap();
+        assert_eq!(rx.recv().unwrap().unwrap(), json!({"holders": []}));
         client.stop();
     }
 

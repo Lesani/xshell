@@ -2547,6 +2547,55 @@ impl HostHandle {
         }
     }
 
+    /// `ring.control`: Control across Hosts as this Host knows it (slice 5, E2), sent as the
+    /// person on this Desktop. Answers the Daemon's JSON (`ControlAnswer` for `set` /
+    /// `remove`, `ControlHolders` for `list`). Refused without sending anything when the
+    /// Daemon does not advertise `agent.peer` ([`crate::errors::RIGHTS_UNSUPPORTED`]); a
+    /// connection lost after sending is `indeterminate`, like [`Self::term_rights`].
+    pub fn ring_control(
+        &self,
+        change: xshell_protocol::peer::ControlChange,
+        w: Box<dyn FnOnce(Result<Value, HostError>) + Send>,
+    ) {
+        let once = Once::new(w);
+        let broker_mutation = self.generation_access.is_some();
+        let sent = {
+            let st = self.sh.lock();
+            self.usable_link(&st).and_then(|(l, _)| {
+                if !st
+                    .status
+                    .daemon_capabilities
+                    .iter()
+                    .any(|c| c == xshell_protocol::cap::AGENT_PEER)
+                {
+                    return Err(HostError::invalid(format!(
+                        "{}: this Host's xshelld has no rights across Hosts; update it first",
+                        crate::errors::RIGHTS_UNSUPPORTED
+                    )));
+                }
+                let o = once.clone();
+                l.request(
+                    ClientMsg::RingControl {
+                        change: change.clone(),
+                    },
+                    self.sh.mc.term_timeout,
+                    Box::new(move |r: Reply| {
+                        o.call(r.map_err(|e| {
+                            if broker_mutation {
+                                e.mutation_outcome()
+                            } else {
+                                e.lost_after_send()
+                            }
+                        }))
+                    }),
+                )
+            })
+        };
+        if let Err(e) = sent {
+            once.call(Err(e));
+        }
+    }
+
     /// A request sent only when the Daemon of the current link advertises every one of
     /// `capabilities`; refused with `refusal` without sending anything otherwise. With
     /// `link_gen`, only on that link generation (the connection the caller saw): after a
@@ -6305,6 +6354,59 @@ pub(crate) mod tests {
             (e.code.as_str(), e.message.as_str()),
             ("already_held", "it already holds Control")
         );
+    }
+
+    #[test]
+    fn ring_control_gated_on_agent_peer_and_wire_shape() {
+        use xshell_protocol::agent_control::TerminalRef;
+        use xshell_protocol::peer::ControlChange;
+        let sh = shared();
+        let t = Uuid::new_v4();
+        let holder = TerminalRef {
+            host: Some("hkey".into()),
+            terminal: t,
+        };
+        let set = ControlChange::Set {
+            holder: holder.clone(),
+            generation: 7,
+        };
+        // A Daemon without rights across Hosts: refused, nothing sent.
+        let mut old = connect_capable(&sh, vec![info(t)], &["term", "agent.control"]);
+        let h = handle(&sh);
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.ring_control(set.clone(), Box::new(move |r| tx.send(r).unwrap()));
+        let e = crate::RightsError::from_host(rx.recv_timeout(T5).unwrap().unwrap_err());
+        assert_eq!(e.code, "update-needed");
+        assert_nothing_sent(&h, &mut old, t);
+
+        let sh = shared();
+        let mut peer = connect_capable(&sh, vec![info(t)], &["term", "agent.control", "agent.peer"]);
+        let h = handle(&sh);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx2 = tx.clone();
+        h.ring_control(set, Box::new(move |r| tx.send(r).unwrap()));
+        let m = peer.expect("ring.control");
+        assert_eq!(
+            m,
+            json!({"t": "ring.control", "id": m["id"],
+                   "change": {"op": "set", "holder": {"host": "hkey", "terminal": t}, "generation": 7}})
+        );
+        peer.reply(m["id"].as_u64().unwrap(), Ok(json!({"outcome": "applied"})));
+        assert_eq!(rx.recv_timeout(T5).unwrap().unwrap(), json!({"outcome": "applied"}));
+        // Sent, then the connection closed: the outcome is unknown.
+        h.ring_control(
+            ControlChange::Remove {
+                holder,
+                generation: 7,
+                at_ms: 9,
+            },
+            Box::new(move |r| tx2.send(r).unwrap()),
+        );
+        let m = peer.expect("ring.control");
+        assert_eq!(m["change"]["atMs"], json!(9));
+        drop(peer);
+        let e = crate::RightsError::from_host(rx.recv_timeout(T5).unwrap().unwrap_err());
+        assert_eq!(e.code, "indeterminate", "{e:?}");
     }
 
     #[test]

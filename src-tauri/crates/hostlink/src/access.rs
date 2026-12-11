@@ -154,6 +154,17 @@ impl HostAccess {
             Box::new(move |r| w(r.map_err(RightsError::from_host)));
         delegate!(self, term_rights, terminal, change, w)
     }
+    /// `ring.control` on the direct link or through the broker owner (slice 5): the Daemon's
+    /// answer as JSON; refusals read like [`Self::term_rights`]'s.
+    pub fn ring_control(
+        &self,
+        change: xshell_protocol::peer::ControlChange,
+        w: Box<dyn FnOnce(Result<Value, RightsError>) + Send>,
+    ) {
+        let w: Box<dyn FnOnce(Result<Value, HostError>) + Send> =
+            Box::new(move |r| w(r.map_err(RightsError::from_host)));
+        delegate!(self, ring_control, change, w)
+    }
     pub fn upgrade(&self, w: Waiter) {
         delegate!(self, upgrade, w)
     }
