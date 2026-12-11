@@ -68,7 +68,12 @@ fn host_notes(v: &Value, o: &mut String) {
         match s(h, "status") {
             Some("ok") | None => {}
             Some(st) => {
-                let _ = write!(o, "{}: {st}", s(h, "name").unwrap_or("?"));
+                let _ = write!(
+                    o,
+                    "{} ({}): {st}",
+                    s(h, "name").unwrap_or("?"),
+                    short_key(v, s(h, "host").unwrap_or("?"))
+                );
                 if let Some(e) = s(h, "error") {
                     let _ = write!(o, " ({e})");
                 }
@@ -78,11 +83,34 @@ fn host_notes(v: &Value, o: &mut String) {
     }
 }
 
-/// A Terminal as `ctl` takes it back: `<id8>`, or `<host>:<id8>` on another Host.
+/// A Host key's short form as `ctl` takes it back: its first 8 characters, more while
+/// another Host of the list shares them (a name is never printed as a selector: it need not
+/// be unique).
+fn short_key(v: &Value, key: &str) -> String {
+    let others: Vec<&str> = v["hosts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|h| s(h, "host"))
+        .filter(|k| *k != key)
+        .collect();
+    let mut n = 8.min(key.len());
+    while n < key.len() && others.iter().any(|o| o.starts_with(&key[..n])) {
+        n += 1;
+    }
+    key[..n].to_string()
+}
+
+/// A Terminal as `ctl` takes it back: `<id8>`, or `<host key short form>:<id8>` on another
+/// Host, with the Host's name after it.
 fn term_ref(v: &Value, t: &Value) -> String {
     let id = id8(s(t, "terminal").unwrap_or("?")).to_string();
-    match host_name(v, s(t, "host")) {
-        Some(h) => format!("{h}:{id}"),
+    match s(t, "host") {
+        Some(k) => format!(
+            "{}:{id} ({})",
+            short_key(v, k),
+            host_name(v, Some(k)).unwrap_or("?")
+        ),
         None => id,
     }
 }

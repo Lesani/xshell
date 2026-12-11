@@ -32,7 +32,7 @@ fn prop(kind: &str, description: &str) -> Value {
 }
 
 const T: &str =
-    "Terminal id, or a unique prefix of at least 8 hex digits; on another Host <host>:<id>";
+    "Terminal id, or a unique prefix of at least 8 hex digits; on another Host <host>:<id>, <host> its key or a unique key prefix of 8+ characters (as xshell_terminals gives it), or a name unique in the Ring";
 
 fn schema(props: Value, required: &[&str]) -> Value {
     json!({

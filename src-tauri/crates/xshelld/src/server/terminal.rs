@@ -2459,11 +2459,14 @@ impl Terminal {
         let rights_held = match rights {
             Some((check, resolved)) => {
                 let held = fence.read();
+                // A Peer's message: its session lives through the write (review of B2,
+                // finding 1).
+                let session = check.enter_session().map_err(|_| REVOKED.to_string())?;
                 if !check.allows(fence, resolved, self).map_err(String::from)? {
                     return Err(REVOKED.into());
                 }
                 d.test_point(self.id, TestPoint::SubmitRightsChecked);
-                Some((held, check))
+                Some((held, session, check))
             }
             None => None,
         };
@@ -2656,7 +2659,7 @@ impl Terminal {
             entered_at = Some(c.last_stamp());
         }
         drop(c);
-        if let (Some((_, check)), Some(at)) = (&rights_held, entered_at) {
+        if let (Some((_, _, check)), Some(at)) = (&rights_held, entered_at) {
             if let Some(reply) = check.reply {
                 d.agent_ops.typed(reply, self.run, at);
             }

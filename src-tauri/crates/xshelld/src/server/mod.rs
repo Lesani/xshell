@@ -504,6 +504,9 @@ pub enum TestPoint {
     /// A Peer connection's reader decoded a request and is about to admit it (no lock held,
     /// may block: the requests after it stay buffered). `terminal`: the caller's Terminal.
     PeerAdmit,
+    /// The calling Host has the target Host's `peer.links` answer and has not dropped any
+    /// display copy yet (the holder's id).
+    PeerReconcileAnswered,
     /// A Terminal's PTY is open and its input thread will get a descriptor for replies'
     /// non-blocking writes (registry locked: do not block). Returning `true` leaves it
     /// without one.

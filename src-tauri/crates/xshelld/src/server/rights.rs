@@ -544,7 +544,7 @@ pub(crate) fn change(
             answer_prompts,
             write,
         } => {
-            super::peer_rights::remote_holder(d, &h, true)?;
+            super::peer_rights::remote_holder(d, &reg.peer, &h, true)?;
             agent()?;
             super::peer_rights::inbound_add(
                 draft.of(holder),
@@ -560,11 +560,11 @@ pub(crate) fn change(
             answer_prompts,
             write,
         } => {
-            super::peer_rights::remote_holder(d, &h, true)?;
+            super::peer_rights::remote_holder(d, &reg.peer, &h, true)?;
             super::peer_rights::inbound_set_answer(draft.of(holder), &h, answer_prompts, &write)?;
         }
         RightsChange::InboundRemove { holder: h, write } => {
-            super::peer_rights::remote_holder(d, &h, false)?;
+            super::peer_rights::remote_holder(d, &reg.peer, &h, false)?;
             super::peer_rights::inbound_remove(draft.of(holder), &h, &write)?;
         }
         // On the holder's Host (E10): the request was given with a Link across Hosts the
@@ -635,13 +635,16 @@ pub(crate) fn link_remove(
     Ok(holder.rights())
 }
 
-/// Drop `holder`'s display copies of Links to Terminals on Host `host` that are not in
+/// A display copy as it was seen before a `peer.links` query.
+pub(crate) type SeenCopy = Link;
+
+/// Drop those of `holder`'s display copies `seen` before the query whose target is not in
 /// `keep` (the target Host's authoritative `peer.links` answer, E4).
 pub(crate) fn drop_copies(
     d: &Daemon,
     reg: &Registry,
     holder: Uuid,
-    host: &str,
+    seen: &[SeenCopy],
     keep: &[Uuid],
 ) -> Result<usize, AgentError> {
     let Some(h) = reg.terminals.get(&holder).cloned() else {
@@ -649,8 +652,10 @@ pub(crate) fn drop_copies(
     };
     let mut r = h.rights();
     let n = r.links.len();
+    // Only a copy exactly as it was seen before the query (same target, Answer prompts,
+    // grantor and time), and that the target's Host does not list.
     r.links
-        .retain(|l| l.target.host.as_deref() != Some(host) || keep.contains(&l.target.terminal));
+        .retain(|l| !seen.contains(l) || keep.contains(&l.target.terminal));
     let dropped = n - r.links.len();
     if dropped > 0 {
         apply(d, reg, vec![(h, r)])?;

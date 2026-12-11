@@ -1565,6 +1565,31 @@ impl Conn {
                 )
                 .wire()),
             ),
+            // One Terminal's rights as held now, under the registry lock (a Mobile: only a
+            // Terminal it sees, without requests).
+            ClientMsg::TermRightsRead { terminal } => {
+                let reg = d.reg.lock().unwrap();
+                let r = match role::listed(&reg, self.role, &terminal).cloned() {
+                    Err(_) if !reg.terminals.contains_key(&terminal) => {
+                        Err(xshell_protocol::agent_control::AgentError::new(
+                            xshell_protocol::agent_control::ErrorCode::UnknownTerminal,
+                            format!("unknown terminal {terminal}"),
+                        )
+                        .wire())
+                    }
+                    Err(e) => Err(e),
+                    Ok(t) => {
+                        let mut read = super::peer_rights::read(&reg, &t);
+                        if self.role == Role::Mobile {
+                            read.rights.requests.clear();
+                            read.rights.answered.clear();
+                        }
+                        serde_json::to_value(read).map_err(|e| e.to_string())
+                    }
+                };
+                drop(reg);
+                reply(&self.ob, id, r);
+            }
             // Control across Hosts, a person's at a computer Desktop (`role::check` refused it
             // from a Mobile and a Peer).
             ClientMsg::RingControl { change } => {
@@ -1778,6 +1803,8 @@ pub(super) fn close_listed(
 ) -> Result<Value, String> {
     let terminal = t.id;
     let rights = t.rights();
+    // The cleanup it owes other Hosts, durable before the close is (review of B2, finding 3).
+    super::peer_rights::owe_before_close(d, reg, terminal, &rights)?;
     // The Links it ends: no write they allowed is left once this is answered.
     let fence = d.agent_ops.fence.change();
     if t.is_exited() {
@@ -1789,11 +1816,13 @@ pub(super) fn close_listed(
             Err(SaveError::NotSaved(e)) => {
                 reg.terminals.insert(terminal, t);
                 undo.rollback();
+                drop(fence);
+                super::peer_rights::unowe(d, reg, terminal);
                 Err(e)
             }
             r => {
                 drop(fence);
-                super::peer_rights::owe(d, reg, terminal, &rights);
+                super::peer_rights::deliver_soon(d);
                 d.touch_idle(reg);
                 d.broadcast_terminals(reg);
                 d.replies.closed(terminal);
@@ -1809,11 +1838,13 @@ pub(super) fn close_listed(
             Err(SaveError::NotSaved(e)) => {
                 t.set_close_intent(false);
                 undo.rollback();
+                drop(fence);
+                super::peer_rights::unowe(d, reg, terminal);
                 Err(e)
             }
             r => {
                 drop(fence);
-                super::peer_rights::owe(d, reg, terminal, &rights);
+                super::peer_rights::deliver_soon(d);
                 if !undo.is_empty() {
                     d.broadcast_terminals(reg);
                 }

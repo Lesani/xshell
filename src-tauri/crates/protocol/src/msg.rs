@@ -478,6 +478,11 @@ pub enum ClientMsg {
         terminal: Uuid,
         change: crate::agent_control::RightsChange,
     },
+    /// Terminal `terminal`'s rights as the Daemon holds them now
+    /// ([`crate::peer::RightsRead`], capability [`crate::cap::TERM_RIGHTS_READ`]). Desktop;
+    /// Mobile for a Terminal it sees.
+    #[serde(rename = "term.rights.read")]
+    TermRightsRead { terminal: Uuid },
     /// An agent operation a Daemon H forwards to this Daemon G for one of H's Terminals
     /// (ADR-0023 "Daemons meet as Peers", capability [`crate::cap::AGENT_PEER`]): sent only on
     /// a Peer connection, a Relay session H opened to G. H is the session's Roster member,
@@ -1324,6 +1329,7 @@ const CLIENT_TYPES: &[&str] = &[
     "peer.forget",
     "peer.links",
     "ring.control",
+    "term.rights.read",
 ];
 
 /// The longest `firstMessage` a `term.open` may carry, in bytes of UTF-8.
@@ -4300,6 +4306,7 @@ mod peer_tests {
                 run: 4,
                 name: Some("api fixer".into()),
                 agent: Some("claude".into()),
+                generation: None,
             }),
             write: None,
             op: AgentOp::Send {
@@ -4321,6 +4328,7 @@ mod peer_tests {
                 run: 4,
                 name: None,
                 agent: None,
+                generation: None,
             }),
             write: Some(PeerWrite {
                 id: t(7),

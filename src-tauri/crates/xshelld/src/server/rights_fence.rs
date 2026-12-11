@@ -77,8 +77,9 @@ pub(crate) enum Sender {
     /// A Terminal on this Host, in its run.
     Local(Uuid, u64),
     /// A Terminal on another Host (slice 5): its Link in the target's record, or its Control
-    /// across Hosts in this Host's record, at each write.
-    Peer(TerminalRef),
+    /// across Hosts in this Host's record, at each write, while the session its request came
+    /// on lives (review of B2, finding 1).
+    Peer(TerminalRef, super::peer_serve::PeerSession),
 }
 
 /// The records a [`WriteCheck`] is checked against, resolved under the registry lock.
@@ -87,10 +88,21 @@ pub(crate) struct Resolved {
     sender: Option<Arc<Terminal>>,
     /// A Peer sender's Control across Hosts, as this Host's record has it.
     peer_control: bool,
+    /// A Peer sender's Host is an effective Daemon member now (review of B2, finding 5).
+    peer_member: bool,
     epoch: u64,
 }
 
 impl WriteCheck {
+    /// A Peer sender's session entry, held from the check to the end of the write: `Err` once
+    /// that session is cut (its message is refused, never typed). Other senders: `Ok(None)`.
+    pub fn enter_session(&self) -> Result<Option<super::peer_serve::GateEntry<'_>>, ()> {
+        match &self.sender {
+            Sender::Peer(_, s) => s.0.enter().map(Some).ok_or(()),
+            _ => Ok(None),
+        }
+    }
+
     /// The current records (registry locked).
     pub fn resolve(&self, fence: &Fence, reg: &Registry) -> Resolved {
         Resolved {
@@ -100,7 +112,13 @@ impl WriteCheck {
                 _ => None,
             },
             peer_control: match &self.sender {
-                Sender::Peer(holder) => reg.peer.active(holder).is_some(),
+                Sender::Peer(holder, _) => reg.peer.active(holder).is_some(),
+                _ => false,
+            },
+            peer_member: match &self.sender {
+                Sender::Peer(holder, _) => {
+                    holder.host.as_deref().is_some_and(|h| reg.peer.member(h))
+                }
                 _ => false,
             },
             epoch: fence.epoch(),
@@ -126,7 +144,10 @@ impl WriteCheck {
         let (sender_id, sender_run) = match &self.sender {
             Sender::User => return Ok(true),
             Sender::Local(id, run) => (*id, *run),
-            Sender::Peer(holder) => {
+            Sender::Peer(holder, session) => {
+                if session.0.is_cut() || !r.peer_member {
+                    return Ok(false);
+                }
                 let link = on.rights().inbound_from(holder).cloned();
                 return Ok(match link {
                     Some(l) if l.answer_prompts => true,
@@ -173,6 +194,9 @@ pub(crate) fn keys_gate(
                     check.resolve(&d.agent_ops.fence, &reg)
                 };
                 let _held = d.agent_ops.fence.read();
+                let Ok(_session) = check.enter_session() else {
+                    return Err(refused());
+                };
                 match check.allows(&d.agent_ops.fence, &resolved, &t) {
                     Err(_) => continue,
                     Ok(false) => return Err(refused()),

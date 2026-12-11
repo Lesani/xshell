@@ -17,7 +17,7 @@
 //! the session's gate (an operation whose session ended does nothing more), and a Peer never
 //! reaches a shell (E7).
 
-use super::peer_serve::PeerGate;
+use super::peer_serve::{PeerGate, PeerSession};
 use super::registry::Daemon;
 use super::rights_caller::Caller;
 use serde_json::Value;
@@ -60,7 +60,7 @@ pub(crate) fn serve_peer(
     caller: Option<PeerCaller>,
     write: Option<PeerWrite>,
     op: AgentOp,
-    gate: &PeerGate,
+    gate: &Arc<PeerGate>,
     target: &mut String,
 ) -> Result<Value, AgentError> {
     let Some(pc) = caller else {
@@ -83,6 +83,13 @@ pub(crate) fn serve_peer(
         if reg.closed {
             return Err(err(ErrorCode::ShuttingDown, "xshelld is exiting"));
         }
+        // An effective Daemon member of the bound Ring, as the registry has it now.
+        if !reg.peer.member(&hb64) {
+            return Err(err(
+                ErrorCode::UnknownHost,
+                "the calling Host is no Daemon of this Ring now",
+            ));
+        }
         let holder = xshell_protocol::agent_control::TerminalRef {
             host: Some(hb64.clone()),
             terminal: pc.terminal,
@@ -95,6 +102,8 @@ pub(crate) fn serve_peer(
             name: pc.name.as_deref().map(clean_name),
             agent: pc.agent,
             control: reg.peer.active(&holder),
+            issued: pc.generation,
+            session: PeerSession(gate.clone()),
         }
     };
     if let Some(key) = caller.limit_key() {
@@ -162,7 +171,7 @@ pub(crate) fn ring_control(
 /// effective chain after a roster callback. Records naming Hosts it no longer authorizes as
 /// Daemons end (E6); a chain of another Ring ends them all (E5).
 pub(crate) fn on_membership(d: &Arc<Daemon>, _epoch: Option<u64>, chain: &RosterChain) {
-    super::peer_rights::on_membership(d, chain);
+    super::peer_rights::on_membership(d, chain, d.ring.sign_key_if_any());
 }
 
 /// The membership was set aside: every cross-Host right of that Ring ends (E5).

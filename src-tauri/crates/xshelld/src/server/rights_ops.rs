@@ -1053,7 +1053,10 @@ impl Ops<'_> {
             Caller::User { .. } => format!("From the user (xshelld ctl, {host}):"),
             // Another Host's Terminal: the Host's name from this Host's verified Roster, the
             // rest as that Host says, cleaned.
+            // The Host part is always the session's (its Roster name and verified key's short
+            // form, review of B2, finding 8); the Terminal's name is as that Host gives it.
             Caller::Peer {
+                host,
                 host_name,
                 terminal,
                 name,
@@ -1071,8 +1074,9 @@ impl Ops<'_> {
                     .unwrap_or("agent");
                 let id8 = &terminal.simple().to_string()[..8];
                 format!(
-                    "From xshell Terminal \"{name}\" ({agent}, {}, {id8}):",
-                    super::peer_ops::clean_name(host_name)
+                    "From xshell Terminal \"{name}\" ({agent}, {} [{}], {id8}):",
+                    super::peer_ops::clean_name(host_name),
+                    super::peer_rights::key8(host)
                 )
             }
             Caller::Terminal { t, .. } => {
@@ -1339,9 +1343,12 @@ impl Ops<'_> {
             Caller::User { .. } => None,
             Caller::Terminal { .. } | Caller::Peer { .. } => {
                 let caller = self.caller.clone();
-                Some(Arc::new(move |reg: &Registry| {
-                    recheck(reg, &caller, Need::Powerful, None).map_err(|e| e.wire())
-                }))
+                Some(super::relaunch::Recheck {
+                    session: self.caller.session().cloned(),
+                    check: Arc::new(move |reg: &Registry| {
+                        recheck(reg, &caller, Need::Powerful, None).map_err(|e| e.wire())
+                    }),
+                })
             }
         };
         let (tx, rx) = mpsc::channel();
@@ -1843,15 +1850,39 @@ impl Ops<'_> {
         let reg = self.d.reg.lock().unwrap();
         let t = current(&reg, &t)?;
         let caller = current_caller(&reg, self.caller)?;
-        let generation = match &caller {
-            Caller::Peer { control, .. } => *control,
-            _ => None,
+        let (generation, issued) = match &caller {
+            Caller::Peer {
+                control, issued, ..
+            } => (*control, *issued),
+            _ => (None, None),
         };
         if (adding || !own) && generation.is_none() {
             return Err(err(
                 ErrorCode::NoRight,
                 "this needs Control; request it with request",
             ));
+        }
+        // A Link given under Control is bound to the generation it was issued under (review
+        // of B2, finding 2): a delayed write from an earlier grant never lands under a later.
+        if adding {
+            match issued {
+                None => {
+                    return Err(err(
+                        ErrorCode::BadRequest,
+                        "a Link write from another Host names the Control generation it was issued under (caller.generation)",
+                    ))
+                }
+                Some(g) if Some(g) != generation => {
+                    return Err(err(
+                        ErrorCode::Conflict,
+                        format!(
+                            "issued under Control generation {g}; Control here is at {}",
+                            generation.map_or("none".to_string(), |g| g.to_string())
+                        ),
+                    ))
+                }
+                Some(_) => {}
+            }
         }
         if adding && !is_agent(&t.spec()) {
             return Err(err(
@@ -1916,8 +1947,20 @@ pub(crate) fn current_caller(reg: &Registry, caller: &Caller) -> Result<Caller, 
             run,
             name,
             agent,
+            session,
+            issued,
             ..
         } => {
+            if session.0.is_cut() {
+                return Err(err(ErrorCode::Failed, "the Peer session ended"));
+            }
+            // Effective membership at the effect (review of B2, finding 5).
+            if !reg.peer.member(host) {
+                return Err(err(
+                    ErrorCode::UnknownHost,
+                    "the calling Host is no Daemon of this Ring now",
+                ));
+            }
             let holder = TerminalRef {
                 host: Some(host.clone()),
                 terminal: *terminal,
@@ -1930,6 +1973,8 @@ pub(crate) fn current_caller(reg: &Registry, caller: &Caller) -> Result<Caller, 
                 name: name.clone(),
                 agent: agent.clone(),
                 control: reg.peer.active(&holder),
+                issued: *issued,
+                session: session.clone(),
             })
         }
         Caller::Terminal { t, run } => match reg.terminals.get(&t.id) {
@@ -1991,7 +2036,9 @@ fn sender(caller: &Caller) -> super::rights_fence::Sender {
     match caller {
         Caller::Terminal { t, run } => Sender::Local(t.id, *run),
         Caller::User { .. } => Sender::User,
-        Caller::Peer { .. } => Sender::Peer(caller.peer_ref().expect("a Peer caller")),
+        Caller::Peer { session, .. } => {
+            Sender::Peer(caller.peer_ref().expect("a Peer caller"), session.clone())
+        }
     }
 }
 

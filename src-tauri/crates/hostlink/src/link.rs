@@ -25,6 +25,17 @@ use xshell_protocol::CAPABILITIES;
 
 pub type Waiter = Box<dyn FnOnce(Result<Value, HostError>) + Send>;
 
+/// What [`Link::withdraw`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Withdrawn {
+    /// It was never written and never will be.
+    Unsent,
+    /// The writer had started to write it: the other side may act on it.
+    Started,
+    /// No longer pending (answered, expired or failed).
+    Gone,
+}
+
 pub struct LinkIo {
     pub read: Box<dyn Read + Send>,
     pub write: Box<dyn Write + Send>,
@@ -206,6 +217,7 @@ fn what(msg: &ClientMsg) -> &'static str {
         ClientMsg::PeerForget { .. } => "peer.forget",
         ClientMsg::PeerLinks { .. } => "peer.links",
         ClientMsg::RingControl { .. } => "ring.control",
+        ClientMsg::TermRightsRead { .. } => "term.rights.read",
     }
 }
 
@@ -389,7 +401,7 @@ impl Link {
     /// Send `msg` with an id. `w` gets the response, a timeout, or the connection loss. On
     /// `Err` the request was not sent and `w` is dropped without being called.
     pub fn request(&self, msg: ClientMsg, timeout: Duration, w: Waiter) -> Result<(), HostError> {
-        self.request_marked(msg, timeout, w, None)
+        self.request_marked(msg, timeout, w, None).map(|_| ())
     }
 
     /// [`Link::request`], and `written` is set once the writer starts to write it: a request
@@ -401,7 +413,7 @@ impl Link {
         timeout: Duration,
         w: Waiter,
         written: Option<Arc<AtomicBool>>,
-    ) -> Result<(), HostError> {
+    ) -> Result<u64, HostError> {
         if self.is_closed() {
             return Err(HostError::offline("not connected"));
         }
@@ -435,7 +447,26 @@ impl Link {
             return Err(e);
         }
         self.p_cv.notify_one();
-        Ok(())
+        Ok(id)
+    }
+
+    /// Take back request `id` of [`Link::request_marked`], decided under the lock the writer
+    /// marks write-start with: still unsent → removed, never written, its waiter dropped
+    /// unanswered ([`Withdrawn::Unsent`]); writing started → it stays pending
+    /// ([`Withdrawn::Started`]); answered, expired or failed already → [`Withdrawn::Gone`].
+    pub fn withdraw(&self, id: u64) -> Withdrawn {
+        let mut p = self.pending.lock().unwrap();
+        let started = match p.corr.get_mut(id) {
+            None => return Withdrawn::Gone,
+            Some(r) => r.written.as_ref().is_some_and(|m| m.load(Ordering::SeqCst)),
+        };
+        if started {
+            return Withdrawn::Started;
+        }
+        if let Some(r) = p.corr.complete(id) {
+            p.deadlines.remove(&(r.deadline, id));
+        }
+        Withdrawn::Unsent
     }
 
     /// Send `msg` without an id: the Daemon does not answer.
@@ -1257,6 +1288,60 @@ mod tests {
         assert_eq!(next["t"], "ring.identity", "{next}");
         assert_ne!(next["id"].as_u64(), Some(id + 1), "B went out: {next}");
         assert!(a.load(Ordering::SeqCst));
+        assert!(!b.load(Ordering::SeqCst));
+    }
+
+    /// Review of B2, finding 4: a request taken back before the writer reached it is never
+    /// written; one the writer started is reported as started.
+    #[test]
+    fn a_withdrawn_request_is_never_written() {
+        struct Held {
+            w: Box<dyn Write + Send>,
+            hold: Arc<AtomicBool>,
+        }
+        impl Write for Held {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                while self.hold.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                self.w.write(b)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.w.flush()
+            }
+        }
+        let (io, mut peer) = pair();
+        let hold = Arc::new(AtomicBool::new(false));
+        let io = LinkIo {
+            read: io.read,
+            write: Box::new(Held {
+                w: io.write,
+                hold: hold.clone(),
+            }),
+        };
+        peer.greet();
+        let link = up(io, &Rec::new());
+        hold.store(true, Ordering::SeqCst);
+        let (wa, _ra) = slot();
+        let a = Arc::new(AtomicBool::new(false));
+        let ia = link
+            .request_marked(ClientMsg::DaemonUpgrade, T5, wa, Some(a.clone()))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let (wb, _rb) = slot();
+        let b = Arc::new(AtomicBool::new(false));
+        let ib = link
+            .request_marked(ClientMsg::RingIdentity, T5, wb, Some(b.clone()))
+            .unwrap();
+        assert_eq!(link.withdraw(ia), Withdrawn::Started);
+        assert_eq!(link.withdraw(ib), Withdrawn::Unsent);
+        assert_eq!(link.withdraw(ib), Withdrawn::Gone);
+        hold.store(false, Ordering::SeqCst);
+        assert_eq!(peer.expect("daemon.upgrade")["id"].as_u64(), Some(ia));
+        let (wc, _rc) = slot();
+        link.request(ClientMsg::RingIdentity, T5, wc).unwrap();
+        let next = peer.read_json();
+        assert_ne!(next["id"].as_u64(), Some(ib), "B went out: {next}");
         assert!(!b.load(Ordering::SeqCst));
     }
 

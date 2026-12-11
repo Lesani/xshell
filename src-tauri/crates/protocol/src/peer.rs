@@ -59,6 +59,12 @@ pub struct PeerCaller {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// The generation of Control across Hosts on the target's Host that a Link write
+    /// (`link-add`) was issued under (review of B2, finding 2): the target's Host refuses
+    /// the write under any other generation, so a delayed write never lands under a later
+    /// grant. Required with `link-add`; ignored otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
 }
 
 /// The condition of a write across Hosts (E4, review P1): idempotent and conditional.
@@ -146,10 +152,23 @@ pub enum ControlChange {
 #[serde(rename_all = "camelCase")]
 pub struct ControlHolder {
     pub holder: TerminalRef,
+    /// `on`: the generation in force; not `on`: the highest generation removed (a tombstone:
+    /// a new `set` must be above it).
     pub generation: u64,
     pub by: Grantor,
     #[serde(default)]
     pub at_ms: u64,
+    /// Whether Control is in force (`true` in `holders`, `false` in `removed`).
+    #[serde(default = "in_force")]
+    pub on: bool,
+    /// The holder was closed on its Host: Control there ended for good (`generation` is then
+    /// u64::MAX, beyond what JavaScript numbers hold exactly; test this flag instead).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed: bool,
+}
+
+fn in_force() -> bool {
+    true
 }
 
 /// A Host's durable record of one holder's Control across Hosts (E1, E2, review P2): the
@@ -252,7 +271,78 @@ pub struct ControlAnswer {
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ControlHolders {
+    /// Holders with Control in force (`on: true`).
     pub holders: Vec<ControlHolder>,
+    /// Holders without Control in force whose removal is remembered (`on: false`,
+    /// `generation` = the highest removed): a Desktop turning Control on picks a generation
+    /// above it.
+    #[serde(default)]
+    pub removed: Vec<ControlHolder>,
+}
+
+/// The answer to `term.rights.read` ([`crate::cap::TERM_RIGHTS_READ`]): one Terminal's
+/// rights as its Daemon holds them at the moment of the read, taken under the registry lock
+/// (never a cached list). A person's client verifies its own writes against it: a slot's
+/// `write` is the id of the write that produced its current revision.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RightsRead {
+    pub terminal: Uuid,
+    /// Its record: `links` (as holder; a target on another Host is a display copy),
+    /// `inbound` (authoritative, with `rev`/`write`/`control`), `removed` (tombstones), its
+    /// own `control` flag, `requests` and `answered` (none for a Mobile).
+    pub rights: crate::agent_control::TerminalRights,
+    /// Every slot of a holder on another Host on this Terminal: live (`removed: false`, the
+    /// Link's revision) or tombstoned (`removed: true`, the removal's revision).
+    pub slots: Vec<RightsSlot>,
+    /// Control across Hosts this Host keeps for other Hosts' Terminals: every holder it has a
+    /// record of, active or ended (an ended one is a barrier: `removed` ≥ any generation set
+    /// again is `stale`; a forgotten, closed holder has `removed` = 2^64-1).
+    pub control: Vec<ControlState>,
+    /// Rights across Hosts are bound to the running Ring and this Host's enrollment; until
+    /// then nothing of another Host is served.
+    pub bound: bool,
+}
+
+/// One slot of [`RightsRead::slots`].
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct RightsSlot {
+    pub holder: TerminalRef,
+    pub rev: u64,
+    /// The write that produced `rev` (absent: made by cleanup, not by a write).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write: Option<Uuid>,
+    pub removed: bool,
+    #[serde(default)]
+    pub answer_prompts: bool,
+    /// The Control generation a live Link was given under by a Terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<u64>,
+}
+
+/// One holder's Control across Hosts in [`RightsRead::control`].
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlState {
+    pub holder: TerminalRef,
+    /// Control in force: `generation` is the active one; else `generation` is the highest
+    /// removed (the tombstone a new `set` must exceed).
+    pub on: bool,
+    pub generation: u64,
+    /// The holder was closed on its Host (`generation` = u64::MAX): Control here ended for
+    /// good.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed: bool,
+    /// The active generation, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<u64>,
+    /// The highest generation removed.
+    #[serde(default)]
+    pub removed: u64,
+    pub by: Grantor,
+    #[serde(default)]
+    pub at_ms: u64,
 }
 
 /// The answer to a `peer.forget`.
@@ -309,6 +399,7 @@ mod tests {
             run: 4,
             name: Some("api fixer".into()),
             agent: Some("claude".into()),
+            generation: None,
         };
         let v = json!({"terminal": t(1), "run": 4, "name": "api fixer", "agent": "claude"});
         assert_eq!(serde_json::to_value(&c).unwrap(), v);
@@ -318,6 +409,7 @@ mod tests {
             run: 0,
             name: None,
             agent: None,
+            generation: None,
         };
         let v = json!({"terminal": t(1), "run": 0});
         assert_eq!(serde_json::to_value(&bare).unwrap(), v);
@@ -492,13 +584,15 @@ mod tests {
             generation: 3,
             by: Grantor::Desktop,
             at_ms: 5,
+            on: true,
+            closed: false,
         };
         let a = ControlAnswer {
             outcome: ControlOutcome::Applied,
             current: Some(holder.clone()),
         };
         let v = json!({"outcome": "applied", "current": {"holder": {"host": "hkey",
-            "terminal": t(2)}, "generation": 3, "by": {"kind": "desktop"}, "atMs": 5}});
+            "terminal": t(2)}, "generation": 3, "by": {"kind": "desktop"}, "atMs": 5, "on": true}});
         assert_eq!(serde_json::to_value(&a).unwrap(), v);
         assert_eq!(serde_json::from_value::<ControlAnswer>(v).unwrap(), a);
         for (o, s) in [
@@ -514,15 +608,24 @@ mod tests {
             assert_eq!(serde_json::to_value(&a).unwrap(), v);
             assert_eq!(serde_json::from_value::<ControlAnswer>(v).unwrap(), a);
         }
+        // A removed generation is listed as a tombstone (`on: false`).
+        let gone = ControlHolder {
+            generation: 7,
+            on: false,
+            ..holder.clone()
+        };
         let l = ControlHolders {
             holders: vec![holder],
+            removed: vec![gone],
         };
         let v = serde_json::to_value(&l).unwrap();
         assert_eq!(v["holders"][0]["generation"], 3);
+        assert_eq!(v["removed"][0]["generation"], 7);
+        assert_eq!(v["removed"][0]["on"], false);
         assert_eq!(serde_json::from_value::<ControlHolders>(v).unwrap(), l);
         assert_eq!(
             serde_json::to_value(ControlHolders::default()).unwrap(),
-            json!({"holders": []})
+            json!({"holders": [], "removed": []})
         );
     }
 

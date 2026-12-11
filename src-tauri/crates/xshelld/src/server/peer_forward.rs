@@ -37,27 +37,52 @@ pub(crate) enum Route {
     Remote(SignKey, AgentOp),
 }
 
-/// The Host `name` names (a sign key or a Roster name): `None` for this Host.
+/// The shortest prefix of a Host key that names a Host on input (review of B2, finding 8).
+pub(crate) const HOST_PREFIX_MIN: usize = 8;
+
+/// The Host `name` names: `None` for this Host. Accepted, all at once (review of B2, finding
+/// 8): a full sign key, a key prefix of at least [`HOST_PREFIX_MIN`] characters, and a Roster
+/// name (this Host's own name included). Exactly one Host must match; none is
+/// `unknown_host`, more is `bad_request` listing the candidates (`<name> <key>`), so a remote
+/// Host that shares this Host's name, or is named like another Host's key, is never chosen
+/// silently.
 fn host_key(d: &Daemon, name: &str) -> Result<Option<SignKey>, AgentError> {
     let name = name.trim();
     let own = d.ring.sign_key_if_any();
-    if own.as_deref() == Some(name) || name == super::ring::host_name() {
-        return Ok(None);
+    let local = super::ring::host_name();
+    // (key, name, is this Host)
+    let mut all: Vec<(String, String, bool)> = d
+        .peers
+        .hosts()
+        .into_iter()
+        .map(|h| (h.key.to_b64(), h.name, false))
+        .collect();
+    if let Some(k) = &own {
+        all.push((k.clone(), local, true));
     }
-    if let Ok(k) = SignKey::parse(name) {
-        return Ok(Some(k));
-    }
-    let hosts = d.peers.hosts();
-    let mut named = hosts.iter().filter(|h| h.name == name);
-    match (named.next(), named.next()) {
-        (Some(h), None) => Ok(Some(h.key)),
-        (Some(_), Some(_)) => Err(err(
-            ErrorCode::BadRequest,
-            format!("more than one Host is named {name:?}; give its key"),
-        )),
-        (None, _) => Err(err(
+    let matches = |key: &str, n: &str| {
+        key == name || (name.len() >= HOST_PREFIX_MIN && key.starts_with(name)) || n == name
+    };
+    let found: Vec<&(String, String, bool)> =
+        all.iter().filter(|(k, n, _)| matches(k, n)).collect();
+    match found.as_slice() {
+        [] => Err(err(
             ErrorCode::UnknownHost,
             format!("no Host {name:?} in this Ring"),
+        )),
+        [(_, _, true)] => Ok(None),
+        [(k, _, false)] => SignKey::parse(k)
+            .map(Some)
+            .map_err(|_| err(ErrorCode::Failed, "a Host key in the Roster does not parse")),
+        many => Err(err(
+            ErrorCode::BadRequest,
+            format!(
+                "{name:?} names more than one Host; give its key: {}",
+                many.iter()
+                    .map(|(k, n, me)| format!("{n} {k}{}", if *me { " (this Host)" } else { "" }))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
         )),
     }
 }
@@ -131,6 +156,7 @@ fn peer_caller(caller: &Caller) -> Result<Option<PeerCaller>, AgentError> {
                 run: *run,
                 name: tab_name(&info.meta),
                 agent: info.spec.agent.clone(),
+                generation: None,
             }))
         }
         Caller::Peer { .. } => Err(err(
@@ -194,16 +220,25 @@ pub(crate) fn forward(
 /// `peer.links`: a copy it does not list is dropped.
 fn reconcile(d: &Arc<Daemon>, holder: Uuid, host: &SignKey, target: &str) {
     let hb64 = host.to_b64();
-    let held = {
+    // The exact copies seen before asking (review of B2, finding 7): only those may go, so a
+    // copy the Desktop wrote anew meanwhile (a new grant) is never dropped by this answer.
+    let seen: Vec<super::rights::SeenCopy> = {
         let reg = d.reg.lock().unwrap();
-        reg.terminals.get(&holder).is_some_and(|t| {
-            t.rights().links.iter().any(|l| {
-                l.target.host.as_deref() == Some(hb64.as_str())
-                    && l.target.terminal.to_string().starts_with(target.trim())
+        reg.terminals
+            .get(&holder)
+            .map(|t| {
+                t.rights()
+                    .links
+                    .into_iter()
+                    .filter(|l| {
+                        l.target.host.as_deref() == Some(hb64.as_str())
+                            && l.target.terminal.to_string().starts_with(target.trim())
+                    })
+                    .collect()
             })
-        })
+            .unwrap_or_default()
     };
-    if !held {
+    if seen.is_empty() {
         return;
     }
     let no = AtomicBool::new(false);
@@ -216,6 +251,7 @@ fn reconcile(d: &Arc<Daemon>, holder: Uuid, host: &SignKey, target: &str) {
     let Ok(list) = serde_json::from_value::<PeerLinkList>(v) else {
         return;
     };
+    d.test_point(holder, super::TestPoint::PeerReconcileAnswered);
     let keep: Vec<Uuid> = list
         .links
         .iter()
@@ -223,7 +259,7 @@ fn reconcile(d: &Arc<Daemon>, holder: Uuid, host: &SignKey, target: &str) {
         .map(|l| l.target)
         .collect();
     let reg = d.reg.lock().unwrap();
-    match super::rights::drop_copies(d, &reg, holder, &hb64, &keep) {
+    match super::rights::drop_copies(d, &reg, holder, &seen, &keep) {
         Ok(0) => {}
         Ok(n) => crate::log!(
             "INFO",

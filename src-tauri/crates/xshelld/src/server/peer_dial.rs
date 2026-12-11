@@ -250,7 +250,8 @@ impl Peers {
         }
         let (tx, rx) = mpsc::channel();
         let written = Arc::new(AtomicBool::new(false));
-        pl.link
+        let id = pl
+            .link
             .request_marked(
                 msg,
                 left,
@@ -279,7 +280,13 @@ impl Peers {
                 Ok(r) => break r,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if cancel.load(Ordering::SeqCst) {
-                        return Err(uncertain(cancelled()));
+                        // Decided under the lock the writer marks write-start with
+                        // (review of B2, finding 4): unsent → taken back, a definite
+                        // `cancelled`; started → it may have been done.
+                        return match pl.link.withdraw(id) {
+                            xshell_hostlink::link::Withdrawn::Unsent => Err(cancelled()),
+                            _ => Err(uncertain(cancelled())),
+                        };
                     }
                     // The link's own deadline answers first; this is a backstop.
                     if Instant::now() > deadline + Duration::from_secs(5) {

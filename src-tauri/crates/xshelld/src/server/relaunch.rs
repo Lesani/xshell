@@ -37,7 +37,15 @@ pub(crate) type Done = Box<dyn FnOnce(Result<Value, String>) + Send>;
 /// Checked under the registry lock when the Relaunch is accepted and again right before the
 /// old process is signalled (ADR-0023, review F3: a Relaunch an agent asked for still needs
 /// its right when it takes effect). `Err` refuses it, with the process untouched.
-pub(crate) type Recheck = Arc<dyn Fn(&Registry) -> Result<(), String> + Send + Sync>;
+/// The right a Relaunch was asked with, checked again under the registry lock.
+pub(crate) type RecheckFn = Arc<dyn Fn(&Registry) -> Result<(), String> + Send + Sync>;
+
+pub(crate) struct Recheck {
+    pub check: RecheckFn,
+    /// A Peer caller's session (review of B2, finding 1): entered from the recheck to the
+    /// signal, so a cut session never signals the old process.
+    pub session: Option<super::peer_serve::PeerSession>,
+}
 
 /// Validate and reserve the Terminal, then end and restart it on a worker thread. Answers
 /// `{pid, relaunched}`; `relaunched` is false when a running Terminal has the requested
@@ -51,7 +59,7 @@ pub(crate) fn start(
     done: Done,
 ) {
     let mut reg = d.reg.lock().unwrap();
-    if let Some(Err(e)) = recheck.as_ref().map(|c| c(&reg)) {
+    if let Some(Err(e)) = recheck.as_ref().map(|c| (c.check)(&reg)) {
         drop(reg);
         done(Err(e));
         return;
@@ -189,8 +197,19 @@ fn run(
     // refusal leaves the process running and the reservation undone.
     if let Some(check) = recheck {
         d.test_point(t.id, TestPoint::RelaunchRecheck);
+        let entry = match &check.session {
+            Some(s) => s.0.enter().map(Some).ok_or(()),
+            None => Ok(None),
+        };
         let mut reg = d.reg.lock().unwrap();
-        if let Err(e) = check(&reg) {
+        let checked = match entry {
+            Ok(_) => (check.check)(&reg),
+            Err(()) => Err(format!(
+                "{}: the Peer session ended",
+                xshell_protocol::agent_control::ErrorCode::Failed.as_str()
+            )),
+        };
+        if let Err(e) = checked {
             let rollback = t.abort_relaunch(d, &mut reg);
             drop(reg);
             done(Err(with_rollback(e, rollback)));

@@ -36,6 +36,7 @@ fn caller(t: Uuid) -> PeerCaller {
         run: 1,
         name: None,
         agent: None,
+        generation: None,
     }
 }
 
@@ -218,11 +219,15 @@ fn peer_allowlist_over_wire() {
     let mut d = Client::in_process(&s.srv, Role::Desktop);
     d.drain_for(Duration::from_millis(200));
     assert!(d.request(&ClientMsg::TermAttach { terminal: t }).is_err());
-    // The three it may send reach the rights engine.
-    for m in [
-        peer_op(Uuid::new_v4()),
-        // The remote open (review P6) reaches it like any other operation.
-        ClientMsg::PeerOp {
+    // The three it may send reach the rights engine, each with its exact answer.
+    let e = p.request(&peer_op(Uuid::new_v4())).unwrap_err();
+    assert!(
+        e.starts_with("unsupported: ") && e.contains("whoami is not served"),
+        "{e}"
+    );
+    // The remote open (review P6) reaches it like any other operation: no Control here.
+    let e = p
+        .request(&ClientMsg::PeerOp {
             caller: Some(caller(Uuid::new_v4())),
             write: None,
             op: AgentOp::OpenOn {
@@ -233,21 +238,21 @@ fn peer_allowlist_over_wire() {
                 first_message: None,
                 skip_permissions: None,
             },
-        },
-        ClientMsg::PeerForget {
+        })
+        .unwrap_err();
+    assert_eq!(code(&e), "no_right", "{e}");
+    let v = p
+        .request(&ClientMsg::PeerForget {
             terminals: vec![Uuid::new_v4()],
             control: true,
             links: true,
-        },
-        ClientMsg::PeerLinks { holders: vec![] },
-    ] {
-        // Served by the rights engine: refused (no rights here) or answered, never
-        // "forbidden for peer".
-        match p.request(&m) {
-            Ok(_) => {}
-            Err(e) => assert!(!e.contains("forbidden for peer"), "{e}"),
-        }
-    }
+        })
+        .unwrap();
+    assert_eq!(v, json!({"forgot": 0}));
+    let v = p
+        .request(&ClientMsg::PeerLinks { holders: vec![] })
+        .unwrap();
+    assert_eq!(v, json!({"links": []}));
     // Too many Terminals in one request.
     let e = p
         .request(&ClientMsg::PeerLinks {
@@ -469,17 +474,30 @@ fn refused_traffic_is_budgeted_and_echoes_nothing() {
     let e = p.wait_res(id).unwrap_err();
     assert!(e.starts_with("bad_request: invalid peer.op"), "{e}");
     assert!(!e.contains("PEER-WROTE"), "{e}");
-    // Refused messages count too: the connection ends past the budget (its last word,
-    // `rate_limited`, may be cut off by the requests still arriving).
-    for _ in 0..30 {
+    // Refused messages count too: exactly the budget is answered, each one checked before
+    // the next is sent; the frame past it ends the connection.
+    for _ in 2..20 {
         let id = p.request_id();
         p.send(&ClientMsg::RingIdentity, Some(id));
+        let e = p.wait_res(id).unwrap_err();
+        assert!(
+            e.starts_with("unsupported: forbidden for peer: ring.identity"),
+            "{e}"
+        );
     }
+    let answered = p.summary().iter().filter(|m| m.starts_with("Res(")).count();
+    assert_eq!(answered, 20, "{:?}", p.summary());
+    let id = p.request_id();
+    p.send(&ClientMsg::RingIdentity, Some(id));
     assert!(session.wait_closed(T));
     p.drain_for(Duration::from_millis(300));
-    let answered = p.summary().iter().filter(|m| m.starts_with("Res(")).count();
-    // Never more than the budget; answers still queued when the session closes may be lost.
-    assert!((2..=20).contains(&answered), "{:?}", p.summary());
+    assert!(
+        !p.summary()
+            .iter()
+            .any(|m| m.contains(&format!("id: {id},")) && m.starts_with("Res(")),
+        "the frame past the budget was answered: {:?}",
+        p.summary()
+    );
     wait_until("the Peer connection ended", T, || {
         s.srv.peer_connections() == 0
     });

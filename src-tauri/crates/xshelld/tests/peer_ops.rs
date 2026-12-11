@@ -29,7 +29,7 @@ use xshell_protocol::msg::{ClientMsg, OpenSpec, TerminalInfo};
 use xshell_protocol::peer::{ControlChange, PeerCaller, PeerWrite};
 use xshell_protocol::ring::relay::contract;
 use xshell_protocol::ring::{DeviceKeys, Role as RingRole, SignKey};
-use xshelld::server::{Config, Role, ServerHandle};
+use xshelld::server::{Config, Role, ServerHandle, TestHook, TestPoint};
 
 const AGENT: &str = r#"exec 3<&0
 stty raw -echo
@@ -92,6 +92,13 @@ impl Term {
         (self.file(&format!("{out}.code")).trim().parse().unwrap(), v)
     }
 
+    /// Runs `line` in the fake agent's shell; its standard output.
+    fn run_out(&self, line: &str) -> String {
+        let out = format!("out-{}.txt", Uuid::new_v4().simple());
+        self.run(&format!("{line} > {out} 2>&1"));
+        self.file(&out)
+    }
+
     fn input_has(&self, want: &str) -> bool {
         let deadline = Instant::now() + T;
         while Instant::now() < deadline {
@@ -106,6 +113,13 @@ impl Term {
 
 /// A fake Claude Terminal on `srv` (through its Desktop `desk`), showing its composer.
 fn agent(h: &TestHome, srv: &ServerHandle, desk: &mut Client, name: &str) -> Term {
+    let t = busy_agent(h, desk, name);
+    t.show_composer(srv);
+    t
+}
+
+/// A fake Claude Terminal that has not shown its composer yet: messages to it queue.
+fn busy_agent(h: &TestHome, desk: &mut Client, name: &str) -> Term {
     let cwd = h.project(name);
     fs::write(cwd.join("agent.sh"), AGENT).unwrap();
     let sid = Uuid::new_v4().to_string();
@@ -137,16 +151,21 @@ fn agent(h: &TestHome, srv: &ServerHandle, desk: &mut Client, name: &str) -> Ter
     wait_until("the fake agent started", T, || {
         t.cwd.join("started").exists()
     });
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../core/tests/fixtures/prompts/claude-composer-idle.raw");
-    t.run(&format!(
-        "cat '{}'; printf '\\033[?2004h'",
-        fixture.display()
-    ));
-    wait_until("ready for a message", T, || {
-        srv.reply_ready(t.id) == Some(Ok(()))
-    });
     t
+}
+
+impl Term {
+    fn show_composer(&self, srv: &ServerHandle) {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../core/tests/fixtures/prompts/claude-composer-idle.raw");
+        self.run(&format!(
+            "cat '{}'; printf '\\033[?2004h'",
+            fixture.display()
+        ));
+        wait_until("ready for a message", T, || {
+            srv.reply_ready(self.id) == Some(Ok(()))
+        });
+    }
 }
 
 fn info(srv: &ServerHandle, id: Uuid) -> TerminalInfo {
@@ -183,10 +202,17 @@ fn tune(c: &mut Config) {
 }
 
 fn two() -> Two {
+    two_hooked(None)
+}
+
+fn two_hooked(hook_a: Option<TestHook>) -> Two {
     shared_fake_agents();
     let relay = workerd::Relay::start();
     let (ha, hb) = (TestHome::new(), TestHome::new());
-    let a = start(&ha, tune);
+    let a = start(&ha, |c| {
+        tune(c);
+        c.test_hook = hook_a;
+    });
     let b = start(&hb, tune);
     let (ka, na, _) = identity(&a);
     let (kb, nb, _) = identity(&b);
@@ -284,7 +310,7 @@ fn a_link_given_on_the_target_host_lets_the_holder_act_and_its_removal_refuses_a
     assert_eq!(c, 0, "{v}");
     let id8 = &t1.id.simple().to_string()[..8];
     assert!(
-        t2.input_has(&format!("(claude, host, {id8}):")),
+        t2.input_has(&format!("(claude, host [{}], {id8}):", &ka[..8])),
         "{:?}",
         t2.file("input.bin")
     );
@@ -312,6 +338,12 @@ fn a_link_given_on_the_target_host_lets_the_holder_act_and_its_removal_refuses_a
         "{list}"
     );
     assert_eq!(list["hosts"][0]["status"], json!("ok"), "{list}");
+    // Review of B2, finding 8: printed as the Host key's short form, taken back as such.
+    let human = t1.run_out(&format!("'{}' ctl terminals", bin()));
+    let short = format!("{}:{}", &kb[..8], &t2.id.simple().to_string()[..8]);
+    assert!(human.contains(&short), "{human}");
+    let (c, v) = t1.ctl(&format!("read {short}"));
+    assert_eq!(c, 0, "{v}");
 
     // Removed on G: the next send is refused at once, and A drops its copy because G's
     // own list no longer has the Link.
@@ -381,6 +413,29 @@ fn cleanup_owed_to_an_offline_host_survives_a_restart_and_is_delivered() {
     let mut desk_b = Client::in_process(daemon(&b), Role::Desktop);
     let t2 = agent(&b.home, daemon(&b), &mut desk_b, "g");
     let t1 = agent(&a.home, daemon(&a), &mut desk_a, "h");
+    // T3 holds a Link on B that A has no display copy of (the Desktop's second write never
+    // came): its cleanup is owed all the same (review of B2, finding 3).
+    let t3 = busy_agent(&a.home, &mut desk_a, "h3");
+    // Review of B2, finding 8: both Daemons have this machine's name, so the name names
+    // two Hosts (this one and B): an error listing both, never this Host by default.
+    let (_, who) = t1.ctl("whoami");
+    let local = who["result"]["hostName"].as_str().unwrap().to_string();
+    let (c, v) = t1.ctl("terminals");
+    assert_eq!(c, 0, "{v}");
+    let b_name = v["result"]["hosts"][0]["name"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        b_name, local,
+        "the fixture names both Daemons after this machine"
+    );
+    {
+        let (c, v) = t1.ctl(&format!("read '{local}:{}'", t2.id));
+        assert_eq!(c, 1, "{v}");
+        let e = v["error"]["message"].as_str().unwrap();
+        assert!(e.contains("more than one Host") && e.contains(&kb), "{e}");
+    }
     let on_a = |t: Uuid| TerminalRef {
         host: Some(ka.clone()),
         terminal: t,
@@ -396,6 +451,12 @@ fn cleanup_owed_to_an_offline_host_survives_a_restart_and_is_delivered() {
     // Control at generation 7.
     on_b(RightsChange::InboundAdd {
         holder: on_a(t1.id),
+        answer_prompts: false,
+        write: write(0),
+    })
+    .unwrap();
+    on_b(RightsChange::InboundAdd {
+        holder: on_a(t3.id),
         answer_prompts: false,
         write: write(0),
     })
@@ -450,6 +511,9 @@ fn cleanup_owed_to_an_offline_host_survives_a_restart_and_is_delivered() {
     );
     desk_a
         .request(&ClientMsg::TermClose { terminal: t1.id })
+        .unwrap();
+    desk_a
+        .request(&ClientMsg::TermClose { terminal: t3.id })
         .unwrap();
     let file = a.home.paths().ring_dir.join("peer-rights.json");
     let owed = || fs::read_to_string(&file).is_ok_and(|s| s.contains(&t1.id.to_string()));
@@ -552,12 +616,24 @@ fn op(
     write: Option<PeerWrite>,
     op: AgentOp,
 ) -> Result<Value, String> {
+    op_at(c, caller, None, write, op)
+}
+
+/// `op` issued under Control generation `generation` on the target's Host.
+fn op_at(
+    c: &mut Client,
+    caller: Option<Uuid>,
+    generation: Option<u64>,
+    write: Option<PeerWrite>,
+    op: AgentOp,
+) -> Result<Value, String> {
     c.request(&ClientMsg::PeerOp {
         caller: caller.map(|t| PeerCaller {
             terminal: t,
             run: 7,
             name: Some("forged \"name\"\u{7}".into()),
             agent: Some("not-an-agent".into()),
+            generation,
         }),
         write,
         op,
@@ -717,7 +793,7 @@ fn the_receiving_host_enforces_every_rule_by_itself() {
         target: arg(g.id),
         answer_prompts: answer,
     };
-    let e = op(&mut p, Some(me), Some(write(0)), add(true, None)).unwrap_err();
+    let e = op_at(&mut p, Some(me), Some(10), Some(write(0)), add(true, None)).unwrap_err();
     assert_eq!(code(&e), "person_only", "{e}");
     let e = op(&mut p, Some(me), None, add(false, None)).unwrap_err();
     assert_eq!(code(&e), "bad_request", "{e}");
@@ -725,18 +801,25 @@ fn the_receiving_host_enforces_every_rule_by_itself() {
         host: Some(contract::keys().sign_key().to_b64()),
         terminal: Uuid::new_v4().to_string(),
     };
-    let e = op(&mut p, Some(me), Some(write(0)), add(false, Some(third))).unwrap_err();
+    let e = op_at(
+        &mut p,
+        Some(me),
+        Some(10),
+        Some(write(0)),
+        add(false, Some(third)),
+    )
+    .unwrap_err();
     assert_eq!(code(&e), "remote_unsupported", "{e}");
     // A Link it gives (its own holder) under Control; Answer it may not.
     let w = write(0);
-    let v = op(&mut p, Some(me), Some(w), add(false, None)).unwrap();
+    let v = op_at(&mut p, Some(me), Some(10), Some(w), add(false, None)).unwrap();
     assert_eq!(
         (v["outcome"].clone(), v["rev"].clone()),
         (json!("applied"), json!(1)),
         "{v}"
     );
     assert_eq!(
-        op(&mut p, Some(me), Some(w), add(false, None)).unwrap()["outcome"],
+        op_at(&mut p, Some(me), Some(10), Some(w), add(false, None)).unwrap()["outcome"],
         json!("unchanged")
     );
     let e = op(
@@ -766,7 +849,8 @@ fn the_receiving_host_enforces_every_rule_by_itself() {
     let id8 = &me.simple().to_string()[..8];
     assert!(
         g.input_has(&format!(
-            "From xshell Terminal \"forged name\" (agent, dev, {id8}):"
+            "From xshell Terminal \"forged name\" (agent, dev [{}], {id8}):",
+            &f.host()[..8]
         )),
         "{:?}",
         g.file("input.bin")
@@ -826,6 +910,25 @@ fn the_receiving_host_enforces_every_rule_by_itself() {
     assert!(r.inbound.iter().any(|l| l.holder == stranger), "{r:?}");
     let held = f.control(ControlChange::List);
     assert_eq!(held["holders"], json!([]), "{held}");
+    // Review of B2, finding 2: the forgotten holder's barriers stay. A delayed first grant
+    // (expecting revision 0) conflicts with its tombstone; a delayed Control set is stale.
+    assert!(r.removed.iter().any(|t| t.holder == f.holder(me)), "{r:?}");
+    let e = desk
+        .request(&ClientMsg::TermRights {
+            terminal: g.id,
+            change: RightsChange::InboundAdd {
+                holder: f.holder(me),
+                answer_prompts: true,
+                write: write(0),
+            },
+        })
+        .unwrap_err();
+    assert_eq!(code(&e), "conflict", "{e}");
+    let v = f.control(ControlChange::Set {
+        holder: f.holder(me),
+        generation: 11,
+    });
+    assert_eq!(v["outcome"], json!("stale"), "{v}");
 }
 
 /// Control across Hosts by generation (review P2), with the Desktops' clocks set apart:
@@ -855,7 +958,7 @@ fn control_generations_clean_up_links_by_generation() {
         target: arg(g.id),
         answer_prompts: false,
     };
-    op(&mut p, Some(me), Some(write(0)), add.clone()).unwrap();
+    op_at(&mut p, Some(me), Some(5), Some(write(0)), add.clone()).unwrap();
     let r = info(&f.s.srv, g.id).rights.unwrap();
     assert_eq!(r.inbound[0].control, Some(5));
     // An older removal (from a Desktop whose clock runs far ahead): stale, the Link stays.
@@ -876,7 +979,7 @@ fn control_generations_clean_up_links_by_generation() {
     assert!(info(&f.s.srv, g.id)
         .rights
         .is_none_or(|r| r.inbound.is_empty()));
-    let e = op(&mut p, Some(me), Some(write(1)), add.clone()).unwrap_err();
+    let e = op_at(&mut p, Some(me), Some(5), Some(write(1)), add.clone()).unwrap_err();
     assert_eq!(code(&e), "no_right", "{e}");
     // A delayed set of generation 4: stale.
     assert_eq!(
@@ -892,9 +995,23 @@ fn control_generations_clean_up_links_by_generation() {
         holder: h.clone(),
         generation: 6,
     });
-    let e = op(&mut p, Some(me), Some(write(1)), add.clone()).unwrap_err();
+    let e = op_at(&mut p, Some(me), Some(6), Some(write(1)), add.clone()).unwrap_err();
     assert_eq!(code(&e), "conflict", "{e}");
-    let v = op(&mut p, Some(me), Some(write(2)), add.clone()).unwrap();
+    // Review of B2, finding 2: a write issued under generation 5, delayed, against a slot
+    // nobody touched (another target): refused under 6, never a Link.
+    let mut desk2 = Client::in_process(&f.s.srv, Role::Desktop);
+    let g2 = agent(&f.s.h, &f.s.srv, &mut desk2, "g2");
+    let add2 = AgentOp::LinkAdd {
+        holder: None,
+        target: arg(g2.id),
+        answer_prompts: false,
+    };
+    let e = op_at(&mut p, Some(me), Some(5), Some(write(0)), add2.clone()).unwrap_err();
+    assert_eq!(code(&e), "conflict", "{e}");
+    let e = op(&mut p, Some(me), Some(write(0)), add2).unwrap_err();
+    assert_eq!(code(&e), "bad_request", "{e}");
+    assert!(rights_of(&f.s.srv, g2.id).inbound.is_empty());
+    let v = op_at(&mut p, Some(me), Some(6), Some(write(2)), add.clone()).unwrap();
     assert_eq!(v["rev"], json!(3), "{v}");
     assert_eq!(
         info(&f.s.srv, g.id).rights.unwrap().inbound[0].control,
@@ -922,7 +1039,7 @@ fn a_host_removed_from_the_ring_loses_its_rights_here() {
         target: arg(g.id),
         answer_prompts: false,
     };
-    op(&mut p, Some(me), Some(write(0)), add).unwrap();
+    op_at(&mut p, Some(me), Some(1), Some(write(0)), add).unwrap();
     assert_eq!(rights_of(&f.s.srv, g.id).inbound.len(), 1);
     // The Desktop removes the other Daemon from the Roster.
     let gone = f.other.sign_key();
@@ -949,4 +1066,612 @@ fn a_host_removed_from_the_ring_loses_its_rights_here() {
         })
         .unwrap_err();
     assert_eq!(code(&e), "unknown_host", "{e}");
+}
+
+/// Review of B2, finding 1: a Peer's message queued behind a busy composer is never typed
+/// once the session it came on is cut, and a Relaunch of a cut session never signals.
+#[test]
+fn a_cut_sessions_queued_message_is_never_typed() {
+    let mut f = fake(|_| {});
+    let mut desk = Client::in_process(&f.s.srv, Role::Desktop);
+    let g = busy_agent(&f.s.h, &mut desk, "g");
+    let mut p = f.client();
+    let me = Uuid::new_v4();
+    f.control(ControlChange::Set {
+        holder: f.holder(me),
+        generation: 1,
+    });
+    let v = op(
+        &mut p,
+        Some(me),
+        None,
+        AgentOp::Send {
+            target: arg(g.id),
+            text: "queued text".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(v["state"], json!("queued"), "{v}");
+    // The session ends (a revocation, the Peer going away); then the composer is ready.
+    f.s.srv.peer_abort_inbound();
+    wait_until("the Peer connection ended", T, || {
+        f.s.srv.peer_connections() == 0
+    });
+    g.show_composer(&f.s.srv);
+    std::thread::sleep(ms(800));
+    assert!(
+        !g.file("input.bin").contains("queued text"),
+        "{:?}",
+        g.file("input.bin")
+    );
+}
+
+/// Something to do once, from a test hook.
+type Once = Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+/// Review of B2, finding 7: the calling Host reconciles its display copies against the
+/// target Host's `peer.links`, and a copy written anew between that answer and the drop (a
+/// re-grant on both Hosts) is kept: only the exact copy seen before the query goes.
+#[test]
+fn reconciliation_drops_only_the_copy_it_saw() {
+    let once: Once = Arc::default();
+    let fire = once.clone();
+    let hook = TestHook(Arc::new(move |_, p| {
+        if p == TestPoint::PeerReconcileAnswered {
+            if let Some(f) = fire.lock().unwrap().take() {
+                f();
+            }
+        }
+        false
+    }));
+    let t = two_hooked(Some(hook));
+    let b = t.b.as_ref().unwrap();
+    let mut desk_a = Client::in_process(&t.a, Role::Desktop);
+    let mut desk_b = Client::in_process(b, Role::Desktop);
+    let t2 = agent(&t.hb, b, &mut desk_b, "g");
+    let t1 = agent(&t.ha, &t.a, &mut desk_a, "h");
+    let (ka, kb) = (t.ka.to_b64(), t.kb.to_b64());
+    let holder = TerminalRef {
+        host: Some(ka.clone()),
+        terminal: t1.id,
+    };
+    let target = TerminalRef {
+        host: Some(kb.clone()),
+        terminal: t2.id,
+    };
+    let copy = |desk: &mut Client| {
+        desk.request(&ClientMsg::TermRights {
+            terminal: t1.id,
+            change: RightsChange::LinkAdd {
+                target: target.clone(),
+                answer_prompts: false,
+            },
+        })
+        .unwrap();
+    };
+    let on_b = |desk: &mut Client, change| {
+        desk.request(&ClientMsg::TermRights {
+            terminal: t2.id,
+            change,
+        })
+        .unwrap();
+    };
+    on_b(
+        &mut desk_b,
+        RightsChange::InboundAdd {
+            holder: holder.clone(),
+            answer_prompts: false,
+            write: write(0),
+        },
+    );
+    copy(&mut desk_a);
+    on_b(
+        &mut desk_b,
+        RightsChange::InboundRemove {
+            holder: holder.clone(),
+            write: write(1),
+        },
+    );
+    // Between B's answer and A's drop, the Desktop gives the Link again: B first, then a new
+    // copy on A (a later time stamp).
+    let (mut da, mut db) = (
+        Client::in_process(&t.a, Role::Desktop),
+        Client::in_process(b, Role::Desktop),
+    );
+    let (h2, tgt2, id1, id2) = (holder.clone(), target.clone(), t1.id, t2.id);
+    *once.lock().unwrap() = Some(Box::new(move || {
+        db.request(&ClientMsg::TermRights {
+            terminal: id2,
+            change: RightsChange::InboundAdd {
+                holder: h2,
+                answer_prompts: false,
+                write: write(2),
+            },
+        })
+        .unwrap();
+        std::thread::sleep(ms(5));
+        da.request(&ClientMsg::TermRights {
+            terminal: id1,
+            change: RightsChange::LinkRemove {
+                target: tgt2.clone(),
+            },
+        })
+        .unwrap();
+        da.request(&ClientMsg::TermRights {
+            terminal: id1,
+            change: RightsChange::LinkAdd {
+                target: tgt2,
+                answer_prompts: false,
+            },
+        })
+        .unwrap();
+    }));
+    let (c, v) = t1.ctl(&format!("send {kb}:{} hi", t2.id));
+    assert_eq!(c, 1, "{v}");
+    wait_until("the reconciliation ran", T, || {
+        once.lock().unwrap().is_none()
+    });
+    std::thread::sleep(ms(300));
+    let r = rights_of(&t.a, t1.id);
+    assert_eq!(r.links.len(), 1, "the new copy was dropped: {r:?}");
+    // And it is real: the send goes through now.
+    let (c, v) = t1.ctl(&format!("send {kb}:{} again", t2.id));
+    assert_eq!(c, 0, "{v}");
+}
+
+/// Part C addition A: `term.rights.read` answers one Terminal's rights straight from the
+/// registry: live and tombstoned slots with their revisions and the write that produced
+/// each, every Control record, whether rights across Hosts are bound; a Mobile only for a
+/// Terminal it sees, without requests.
+#[test]
+fn term_rights_read_is_the_authoritative_read() {
+    let mut f = fake(|_| {});
+    let mut desk = Client::in_process(&f.s.srv, Role::Desktop);
+    let g = agent(&f.s.h, &f.s.srv, &mut desk, "g");
+    let shell = Uuid::new_v4();
+    desk.open(shell, sh_spec(&f.s.h.project("sh")));
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    let (wa, wr) = (write(0), write(1));
+    for change in [
+        RightsChange::InboundAdd {
+            holder: f.holder(a),
+            answer_prompts: true,
+            write: wa,
+        },
+        RightsChange::InboundAdd {
+            holder: f.holder(b),
+            answer_prompts: false,
+            write: write(0),
+        },
+        RightsChange::InboundRemove {
+            holder: f.holder(b),
+            write: wr,
+        },
+    ] {
+        desk.request(&ClientMsg::TermRights {
+            terminal: g.id,
+            change,
+        })
+        .unwrap();
+    }
+    f.control(ControlChange::Set {
+        holder: f.holder(a),
+        generation: 9,
+    });
+    let v = desk
+        .request(&ClientMsg::TermRightsRead { terminal: g.id })
+        .unwrap();
+    assert_eq!(v["terminal"], json!(g.id), "{v}");
+    assert_eq!(v["bound"], json!(true), "{v}");
+    let slot = |h: Uuid| {
+        v["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["holder"]["terminal"] == json!(h))
+            .cloned()
+            .unwrap_or_else(|| panic!("no slot of {h}: {v}"))
+    };
+    let sa = slot(a);
+    assert_eq!(
+        (
+            sa["rev"].clone(),
+            sa["removed"].clone(),
+            sa["write"].clone()
+        ),
+        (json!(1), json!(false), json!(wa.id)),
+        "{v}"
+    );
+    assert_eq!(sa["answerPrompts"], json!(true), "{v}");
+    let sb = slot(b);
+    assert_eq!(
+        (
+            sb["rev"].clone(),
+            sb["removed"].clone(),
+            sb["write"].clone()
+        ),
+        (json!(2), json!(true), json!(wr.id)),
+        "{v}"
+    );
+    let c = &v["control"][0];
+    assert_eq!(
+        (c["holder"]["terminal"].clone(), c["active"].clone()),
+        (json!(a), json!(9)),
+        "{v}"
+    );
+    assert_eq!(
+        (c["on"].clone(), c["generation"].clone()),
+        (json!(true), json!(9)),
+        "{v}"
+    );
+    assert_eq!(v["rights"]["inbound"][0]["rev"], json!(1), "{v}");
+    // A removal leaves the removed generation, in the read and in `ring.control list`, so a
+    // Desktop turning Control on again picks a generation above it.
+    let r = f.control(ControlChange::Remove {
+        holder: f.holder(a),
+        generation: 9,
+        at_ms: 1,
+    });
+    assert_eq!(r["outcome"], json!("applied"), "{r}");
+    let v = desk
+        .request(&ClientMsg::TermRightsRead { terminal: g.id })
+        .unwrap();
+    let c = &v["control"][0];
+    assert_eq!(
+        (
+            c["holder"]["terminal"].clone(),
+            c["on"].clone(),
+            c["generation"].clone()
+        ),
+        (json!(a), json!(false), json!(9)),
+        "{v}"
+    );
+    let l = f.control(ControlChange::List);
+    assert_eq!(l["holders"], json!([]), "{l}");
+    assert_eq!(
+        (
+            l["removed"][0]["holder"]["terminal"].clone(),
+            l["removed"][0]["on"].clone(),
+            l["removed"][0]["generation"].clone()
+        ),
+        (json!(a), json!(false), json!(9)),
+        "{l}"
+    );
+    let r = f.control(ControlChange::Set {
+        holder: f.holder(a),
+        generation: 9,
+    });
+    assert_eq!(r["outcome"], json!("stale"), "{r}");
+    let r = f.control(ControlChange::Set {
+        holder: f.holder(a),
+        generation: 10,
+    });
+    assert_eq!(r["outcome"], json!("applied"), "{r}");
+    // Gone, and a Mobile's view.
+    let e = desk
+        .request(&ClientMsg::TermRightsRead {
+            terminal: Uuid::new_v4(),
+        })
+        .unwrap_err();
+    assert_eq!(code(&e), "unknown_terminal", "{e}");
+    let mut mobile = Client::in_process(&f.s.srv, Role::Mobile);
+    let m = mobile
+        .request(&ClientMsg::TermRightsRead { terminal: g.id })
+        .unwrap();
+    assert_eq!(m["slots"], v["slots"], "{m}");
+    assert!(
+        m["rights"]["requests"]
+            .as_array()
+            .is_none_or(|r| r.is_empty()),
+        "{m}"
+    );
+    assert!(mobile
+        .request(&ClientMsg::TermRightsRead { terminal: shell })
+        .is_err());
+    // The capability is in the hello.
+    let (hello, _) = Client::in_process_raw(&f.s.srv, Role::Desktop).hello(range(1, 1));
+    assert!(hello
+        .capabilities
+        .iter()
+        .any(|c| c == xshell_protocol::cap::TERM_RIGHTS_READ));
+}
+
+/// Part C addition B: every commit that changes rights publishes the Terminal list to
+/// person clients, the cleanup commits across Hosts included (a Control removal's cleanup,
+/// `peer.forget`).
+#[test]
+fn rights_cleanup_across_hosts_is_published() {
+    let mut f = fake(|_| {});
+    let mut desk = Client::in_process(&f.s.srv, Role::Desktop);
+    let g = agent(&f.s.h, &f.s.srv, &mut desk, "g");
+    let mut p = f.client();
+    let me = Uuid::new_v4();
+    let add = AgentOp::LinkAdd {
+        holder: None,
+        target: arg(g.id),
+        answer_prompts: false,
+    };
+    let mut watch = Client::in_process(&f.s.srv, Role::Desktop);
+    let inbound_of = |m: &xshell_protocol::msg::ServerMsg, n: usize| match m {
+        xshell_protocol::msg::ServerMsg::Terminals { list } => list
+            .iter()
+            .any(|i| i.terminal == g.id && i.rights.as_ref().map_or(0, |r| r.inbound.len()) == n),
+        _ => false,
+    };
+    // Given under Control, then dropped by the removal's cleanup: both published.
+    f.control(ControlChange::Set {
+        holder: f.holder(me),
+        generation: 1,
+    });
+    op_at(&mut p, Some(me), Some(1), Some(write(0)), add.clone()).unwrap();
+    watch.expect_msg("the Link published", |m| inbound_of(m, 1));
+    f.control(ControlChange::Remove {
+        holder: f.holder(me),
+        generation: 1,
+        at_ms: 1,
+    });
+    watch.expect_msg("the cleanup published", |m| inbound_of(m, 0));
+    // A Link given by a person, then forgotten by the holder's Host: published.
+    let other = Uuid::new_v4();
+    desk.request(&ClientMsg::TermRights {
+        terminal: g.id,
+        change: RightsChange::InboundAdd {
+            holder: f.holder(other),
+            answer_prompts: false,
+            write: write(0),
+        },
+    })
+    .unwrap();
+    watch.expect_msg("the person's Link published", |m| inbound_of(m, 1));
+    p.request(&ClientMsg::PeerForget {
+        terminals: vec![other],
+        control: true,
+        links: true,
+    })
+    .unwrap();
+    watch.expect_msg("the forget published", |m| inbound_of(m, 0));
+}
+
+impl Term {
+    /// Its current run, as its fake agent wrote it (`XSHELL_TERMINAL_ID` = `<id>.<run>`).
+    fn run_no(&self) -> u64 {
+        let deadline = Instant::now() + T;
+        loop {
+            let s = self.file("terminal.id");
+            if let Some(run) = s
+                .split_whitespace()
+                .next()
+                .and_then(|id| id.split_once('.'))
+                .and_then(|(_, r)| r.parse().ok())
+            {
+                return run;
+            }
+            assert!(Instant::now() < deadline, "no terminal.id");
+            std::thread::sleep(ms(20));
+        }
+    }
+}
+
+/// Review of B2, test gaps: a Peer's Link with Answer prompts, given on this Host by a
+/// person, lets that Peer answer a Permission Prompt here; Control alone does not.
+#[test]
+fn answer_prompts_across_hosts() {
+    let mut f = fake(|_| {});
+    let mut desk = Client::in_process(&f.s.srv, Role::Desktop);
+    let g = agent(&f.s.h, &f.s.srv, &mut desk, "g");
+    let mut p = f.client();
+    let me = Uuid::new_v4();
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../core/tests/fixtures/prompts/claude-bash-100x30.raw");
+    g.run(&format!("cat '{}'", fixture.display()));
+    desk.request(&ClientMsg::TermEvent {
+        terminal: g.id,
+        run: g.run_no(),
+        status: xshell_core::agent_status::AgentStatus::NeedsYou,
+        session_id: None,
+        session_reason: None,
+        session_incarnation: None,
+        session_seq: None,
+        link_only: false,
+        session_cwd: None,
+    })
+    .unwrap();
+    let prompt = {
+        let deadline = Instant::now() + T;
+        loop {
+            if let Some(p) = info(&f.s.srv, g.id).permission_prompt {
+                break p;
+            }
+            assert!(Instant::now() < deadline, "no prompt");
+            std::thread::sleep(ms(20));
+        }
+    };
+    let answer = AgentOp::Answer {
+        target: arg(g.id),
+        prompt: prompt.id,
+        option: 0,
+    };
+    // Control alone: no.
+    f.control(ControlChange::Set {
+        holder: f.holder(me),
+        generation: 1,
+    });
+    let e = op(&mut p, Some(me), None, answer.clone()).unwrap_err();
+    assert_eq!(code(&e), "no_right", "{e}");
+    // A Link with Answer prompts from a person here: yes, and the key is typed.
+    desk.request(&ClientMsg::TermRights {
+        terminal: g.id,
+        change: RightsChange::InboundAdd {
+            holder: f.holder(me),
+            answer_prompts: true,
+            write: write(0),
+        },
+    })
+    .unwrap();
+    op(&mut p, Some(me), None, answer).unwrap();
+    wait_until("the answer was typed", T, || {
+        !g.file("input.bin").is_empty()
+    });
+}
+
+/// Review of B2, test gaps: an `open-on` in a Project this Host knows, by a Peer holding
+/// Control here, starts the agent Terminal; the Peer may close it again.
+#[test]
+fn open_on_a_known_project_succeeds() {
+    let mut f = fake(|_| {});
+    let mut desk = Client::in_process(&f.s.srv, Role::Desktop);
+    let g = agent(&f.s.h, &f.s.srv, &mut desk, "g");
+    let mut p = f.client();
+    let me = Uuid::new_v4();
+    f.control(ControlChange::Set {
+        holder: f.holder(me),
+        generation: 1,
+    });
+    let v = op(
+        &mut p,
+        Some(me),
+        None,
+        AgentOp::OpenOn {
+            host: f.s.daemon.to_b64(),
+            agent: "claude".into(),
+            project: g.cwd.to_string_lossy().into_owned(),
+            params: vec![],
+            first_message: None,
+            skip_permissions: None,
+        },
+    )
+    .unwrap();
+    let id: Uuid = v["terminal"].as_str().unwrap().parse().unwrap();
+    let i = info(&f.s.srv, id);
+    assert_eq!(i.spec.agent.as_deref(), Some("claude"), "{v}");
+    assert_eq!(i.spec.cwd, g.cwd.to_string_lossy(), "{v}");
+    op(&mut p, Some(me), None, AgentOp::Close { terminal: arg(id) }).unwrap();
+}
+
+/// Review of B2, test gaps: a removal of an older Control generation is `stale` while a
+/// newer one stays active, and still drops the Links given under the older one only.
+#[test]
+fn a_stale_removal_drops_older_links_and_keeps_the_newer_control() {
+    let mut f = fake(|_| {});
+    let mut desk = Client::in_process(&f.s.srv, Role::Desktop);
+    let g1 = agent(&f.s.h, &f.s.srv, &mut desk, "g1");
+    let g2 = agent(&f.s.h, &f.s.srv, &mut desk, "g2");
+    let mut p = f.client();
+    let me = Uuid::new_v4();
+    let h = f.holder(me);
+    let add = |t: Uuid| AgentOp::LinkAdd {
+        holder: None,
+        target: arg(t),
+        answer_prompts: false,
+    };
+    f.control(ControlChange::Set {
+        holder: h.clone(),
+        generation: 5,
+    });
+    op_at(&mut p, Some(me), Some(5), Some(write(0)), add(g1.id)).unwrap();
+    let v = f.control(ControlChange::Set {
+        holder: h.clone(),
+        generation: 6,
+    });
+    assert_eq!(v["outcome"], json!("applied"), "{v}");
+    op_at(&mut p, Some(me), Some(6), Some(write(0)), add(g2.id)).unwrap();
+    let v = f.control(ControlChange::Remove {
+        holder: h.clone(),
+        generation: 5,
+        at_ms: 1,
+    });
+    assert_eq!(v["outcome"], json!("stale"), "{v}");
+    assert!(rights_of(&f.s.srv, g1.id).inbound.is_empty());
+    assert_eq!(rights_of(&f.s.srv, g2.id).inbound[0].control, Some(6));
+    let held = f.control(ControlChange::List);
+    assert_eq!(held["holders"][0]["generation"], json!(6), "{held}");
+}
+
+/// Review of B2, test gaps: a Peer's message admitted to the queue while it held a Link is
+/// never typed once the Link is removed (revocation after admission).
+#[test]
+fn a_queued_message_is_not_typed_after_its_link_is_removed() {
+    let f = fake(|_| {});
+    let mut desk = Client::in_process(&f.s.srv, Role::Desktop);
+    let g = busy_agent(&f.s.h, &mut desk, "g");
+    let mut p = f.client();
+    let me = Uuid::new_v4();
+    let rights = |desk: &mut Client, change| {
+        desk.request(&ClientMsg::TermRights {
+            terminal: g.id,
+            change,
+        })
+        .unwrap();
+    };
+    rights(
+        &mut desk,
+        RightsChange::InboundAdd {
+            holder: f.holder(me),
+            answer_prompts: false,
+            write: write(0),
+        },
+    );
+    let v = op(
+        &mut p,
+        Some(me),
+        None,
+        AgentOp::Send {
+            target: arg(g.id),
+            text: "queued text".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(v["state"], json!("queued"), "{v}");
+    rights(
+        &mut desk,
+        RightsChange::InboundRemove {
+            holder: f.holder(me),
+            write: write(1),
+        },
+    );
+    g.show_composer(&f.s.srv);
+    std::thread::sleep(ms(800));
+    assert!(!g.file("input.bin").contains("queued text"));
+}
+
+/// Review of B2, test gaps and finding 3: a Terminal holding Control on another Host (and no
+/// Link, no flag here) is closed: that Host's Control record of it ends.
+#[test]
+fn a_control_holder_that_closes_loses_control_on_the_other_host() {
+    let t = two();
+    let b = t.b.as_ref().unwrap();
+    let mut desk_a = Client::in_process(&t.a, Role::Desktop);
+    let mut desk_b = Client::in_process(b, Role::Desktop);
+    let t4 = busy_agent(&t.ha, &mut desk_a, "h4");
+    let holder = TerminalRef {
+        host: Some(t.ka.to_b64()),
+        terminal: t4.id,
+    };
+    desk_b
+        .request(&ClientMsg::RingControl {
+            change: ControlChange::Set {
+                holder: holder.clone(),
+                generation: 3,
+            },
+        })
+        .unwrap();
+    desk_a
+        .request(&ClientMsg::TermClose { terminal: t4.id })
+        .unwrap();
+    let deadline = Instant::now() + ms(20_000);
+    loop {
+        let v = desk_b
+            .request(&ClientMsg::RingControl {
+                change: ControlChange::List,
+            })
+            .unwrap();
+        if v["holders"] == json!([]) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "B kept the closed holder's Control: {v}"
+        );
+        std::thread::sleep(ms(50));
+    }
 }
