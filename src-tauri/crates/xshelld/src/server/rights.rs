@@ -544,7 +544,7 @@ pub(crate) fn change(
             answer_prompts,
             write,
         } => {
-            super::peer_rights::remote_holder(d, &h, true)?;
+            super::peer_rights::remote_holder(d, &reg.peer, &h, true)?;
             agent()?;
             super::peer_rights::inbound_add(
                 draft.of(holder),
@@ -560,11 +560,11 @@ pub(crate) fn change(
             answer_prompts,
             write,
         } => {
-            super::peer_rights::remote_holder(d, &h, true)?;
+            super::peer_rights::remote_holder(d, &reg.peer, &h, true)?;
             super::peer_rights::inbound_set_answer(draft.of(holder), &h, answer_prompts, &write)?;
         }
         RightsChange::InboundRemove { holder: h, write } => {
-            super::peer_rights::remote_holder(d, &h, false)?;
+            super::peer_rights::remote_holder(d, &reg.peer, &h, false)?;
             super::peer_rights::inbound_remove(draft.of(holder), &h, &write)?;
         }
         // On the holder's Host (E10): the request was given with a Link across Hosts the

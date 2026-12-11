@@ -131,6 +131,7 @@ fn peer_caller(caller: &Caller) -> Result<Option<PeerCaller>, AgentError> {
                 run: *run,
                 name: tab_name(&info.meta),
                 agent: info.spec.agent.clone(),
+                generation: None,
             }))
         }
         Caller::Peer { .. } => Err(err(

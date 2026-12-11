@@ -88,6 +88,8 @@ pub(crate) struct Resolved {
     sender: Option<Arc<Terminal>>,
     /// A Peer sender's Control across Hosts, as this Host's record has it.
     peer_control: bool,
+    /// A Peer sender's Host is an effective Daemon member now (review of B2, finding 5).
+    peer_member: bool,
     epoch: u64,
 }
 
@@ -111,6 +113,12 @@ impl WriteCheck {
             },
             peer_control: match &self.sender {
                 Sender::Peer(holder, _) => reg.peer.active(holder).is_some(),
+                _ => false,
+            },
+            peer_member: match &self.sender {
+                Sender::Peer(holder, _) => {
+                    holder.host.as_deref().is_some_and(|h| reg.peer.member(h))
+                }
                 _ => false,
             },
             epoch: fence.epoch(),
@@ -137,7 +145,7 @@ impl WriteCheck {
             Sender::User => return Ok(true),
             Sender::Local(id, run) => (*id, *run),
             Sender::Peer(holder, session) => {
-                if session.0.is_cut() {
+                if session.0.is_cut() || !r.peer_member {
                     return Ok(false);
                 }
                 let link = on.rights().inbound_from(holder).cloned();

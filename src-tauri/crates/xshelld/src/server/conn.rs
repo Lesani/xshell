@@ -1778,6 +1778,8 @@ pub(super) fn close_listed(
 ) -> Result<Value, String> {
     let terminal = t.id;
     let rights = t.rights();
+    // The cleanup it owes other Hosts, durable before the close is (review of B2, finding 3).
+    super::peer_rights::owe_before_close(d, reg, terminal, &rights)?;
     // The Links it ends: no write they allowed is left once this is answered.
     let fence = d.agent_ops.fence.change();
     if t.is_exited() {
@@ -1789,11 +1791,13 @@ pub(super) fn close_listed(
             Err(SaveError::NotSaved(e)) => {
                 reg.terminals.insert(terminal, t);
                 undo.rollback();
+                drop(fence);
+                super::peer_rights::unowe(d, reg, terminal);
                 Err(e)
             }
             r => {
                 drop(fence);
-                super::peer_rights::owe(d, reg, terminal, &rights);
+                super::peer_rights::deliver_soon(d);
                 d.touch_idle(reg);
                 d.broadcast_terminals(reg);
                 d.replies.closed(terminal);
@@ -1809,11 +1813,13 @@ pub(super) fn close_listed(
             Err(SaveError::NotSaved(e)) => {
                 t.set_close_intent(false);
                 undo.rollback();
+                drop(fence);
+                super::peer_rights::unowe(d, reg, terminal);
                 Err(e)
             }
             r => {
                 drop(fence);
-                super::peer_rights::owe(d, reg, terminal, &rights);
+                super::peer_rights::deliver_soon(d);
                 if !undo.is_empty() {
                     d.broadcast_terminals(reg);
                 }

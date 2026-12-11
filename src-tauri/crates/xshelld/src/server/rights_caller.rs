@@ -38,6 +38,9 @@ pub(crate) enum Caller {
         name: Option<String>,
         agent: Option<String>,
         control: Option<u64>,
+        /// The Control generation the request says it was issued under (a Link write is
+        /// refused under any other).
+        issued: Option<u64>,
         /// The session the request came on: every effect and every PTY write of the request
         /// (a queued message's included) holds it, so nothing happens once it is cut.
         session: super::peer_serve::PeerSession,

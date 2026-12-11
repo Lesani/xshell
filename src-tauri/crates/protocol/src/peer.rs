@@ -59,6 +59,12 @@ pub struct PeerCaller {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// The generation of Control across Hosts on the target's Host that a Link write
+    /// (`link-add`) was issued under (review of B2, finding 2): the target's Host refuses
+    /// the write under any other generation, so a delayed write never lands under a later
+    /// grant. Required with `link-add`; ignored otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
 }
 
 /// The condition of a write across Hosts (E4, review P1): idempotent and conditional.
@@ -309,6 +315,7 @@ mod tests {
             run: 4,
             name: Some("api fixer".into()),
             agent: Some("claude".into()),
+            generation: None,
         };
         let v = json!({"terminal": t(1), "run": 4, "name": "api fixer", "agent": "claude"});
         assert_eq!(serde_json::to_value(&c).unwrap(), v);
@@ -318,6 +325,7 @@ mod tests {
             run: 0,
             name: None,
             agent: None,
+            generation: None,
         };
         let v = json!({"terminal": t(1), "run": 0});
         assert_eq!(serde_json::to_value(&bare).unwrap(), v);

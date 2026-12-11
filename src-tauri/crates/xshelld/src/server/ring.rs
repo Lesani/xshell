@@ -254,12 +254,14 @@ fn write_private_inner(
 }
 
 /// The files one identity reset moves aside, in this order.
-const RESET_FILES: [&str; 4] = [
+const RESET_FILES: [&str; 5] = [
     "roster.json",
     "keys.json",
     "companion.json",
     // A finished standalone obligation belongs to the membership set aside.
     "standalone-adoption.json",
+    // Rights across Hosts of the old Ring (review of B2, finding 6).
+    super::peer_rights::FILE,
 ];
 const RESET_OBLIGATION: &str = "reset-pending.json";
 
@@ -272,7 +274,7 @@ struct ResetObligation {
 #[cfg(test)]
 static RESET_STOP_AFTER: Mutex<Option<usize>> = Mutex::new(None);
 
-fn sync_dir(dir: &Path) -> Result<(), String> {
+pub(crate) fn sync_dir(dir: &Path) -> Result<(), String> {
     #[cfg(unix)]
     fs::File::open(dir)
         .and_then(|f| f.sync_all())
@@ -2420,7 +2422,13 @@ mod tests {
             let store = Store::new(dir.path().join("ring"));
             store.ensure_dir().unwrap();
             let old = store.load_or_create_keys().unwrap();
-            for name in ["roster.json", "companion.json", "standalone-adoption.json"] {
+            for name in [
+                "roster.json",
+                "companion.json",
+                "standalone-adoption.json",
+                // Rights across Hosts go with the reset (review of B2, finding 6).
+                super::super::peer_rights::FILE,
+            ] {
                 write_private(&store.dir.join(name), b"{}").unwrap();
             }
             write_reset_obligation(&store, "removed", 7).unwrap();

@@ -393,6 +393,9 @@ fn cleanup_owed_to_an_offline_host_survives_a_restart_and_is_delivered() {
     let mut desk_b = Client::in_process(daemon(&b), Role::Desktop);
     let t2 = agent(&b.home, daemon(&b), &mut desk_b, "g");
     let t1 = agent(&a.home, daemon(&a), &mut desk_a, "h");
+    // T3 holds a Link on B that A has no display copy of (the Desktop's second write never
+    // came): its cleanup is owed all the same (review of B2, finding 3).
+    let t3 = busy_agent(&a.home, &mut desk_a, "h3");
     let on_a = |t: Uuid| TerminalRef {
         host: Some(ka.clone()),
         terminal: t,
@@ -408,6 +411,12 @@ fn cleanup_owed_to_an_offline_host_survives_a_restart_and_is_delivered() {
     // Control at generation 7.
     on_b(RightsChange::InboundAdd {
         holder: on_a(t1.id),
+        answer_prompts: false,
+        write: write(0),
+    })
+    .unwrap();
+    on_b(RightsChange::InboundAdd {
+        holder: on_a(t3.id),
         answer_prompts: false,
         write: write(0),
     })
@@ -462,6 +471,9 @@ fn cleanup_owed_to_an_offline_host_survives_a_restart_and_is_delivered() {
     );
     desk_a
         .request(&ClientMsg::TermClose { terminal: t1.id })
+        .unwrap();
+    desk_a
+        .request(&ClientMsg::TermClose { terminal: t3.id })
         .unwrap();
     let file = a.home.paths().ring_dir.join("peer-rights.json");
     let owed = || fs::read_to_string(&file).is_ok_and(|s| s.contains(&t1.id.to_string()));
@@ -564,12 +576,24 @@ fn op(
     write: Option<PeerWrite>,
     op: AgentOp,
 ) -> Result<Value, String> {
+    op_at(c, caller, None, write, op)
+}
+
+/// `op` issued under Control generation `generation` on the target's Host.
+fn op_at(
+    c: &mut Client,
+    caller: Option<Uuid>,
+    generation: Option<u64>,
+    write: Option<PeerWrite>,
+    op: AgentOp,
+) -> Result<Value, String> {
     c.request(&ClientMsg::PeerOp {
         caller: caller.map(|t| PeerCaller {
             terminal: t,
             run: 7,
             name: Some("forged \"name\"\u{7}".into()),
             agent: Some("not-an-agent".into()),
+            generation,
         }),
         write,
         op,
@@ -729,7 +753,7 @@ fn the_receiving_host_enforces_every_rule_by_itself() {
         target: arg(g.id),
         answer_prompts: answer,
     };
-    let e = op(&mut p, Some(me), Some(write(0)), add(true, None)).unwrap_err();
+    let e = op_at(&mut p, Some(me), Some(10), Some(write(0)), add(true, None)).unwrap_err();
     assert_eq!(code(&e), "person_only", "{e}");
     let e = op(&mut p, Some(me), None, add(false, None)).unwrap_err();
     assert_eq!(code(&e), "bad_request", "{e}");
@@ -737,18 +761,25 @@ fn the_receiving_host_enforces_every_rule_by_itself() {
         host: Some(contract::keys().sign_key().to_b64()),
         terminal: Uuid::new_v4().to_string(),
     };
-    let e = op(&mut p, Some(me), Some(write(0)), add(false, Some(third))).unwrap_err();
+    let e = op_at(
+        &mut p,
+        Some(me),
+        Some(10),
+        Some(write(0)),
+        add(false, Some(third)),
+    )
+    .unwrap_err();
     assert_eq!(code(&e), "remote_unsupported", "{e}");
     // A Link it gives (its own holder) under Control; Answer it may not.
     let w = write(0);
-    let v = op(&mut p, Some(me), Some(w), add(false, None)).unwrap();
+    let v = op_at(&mut p, Some(me), Some(10), Some(w), add(false, None)).unwrap();
     assert_eq!(
         (v["outcome"].clone(), v["rev"].clone()),
         (json!("applied"), json!(1)),
         "{v}"
     );
     assert_eq!(
-        op(&mut p, Some(me), Some(w), add(false, None)).unwrap()["outcome"],
+        op_at(&mut p, Some(me), Some(10), Some(w), add(false, None)).unwrap()["outcome"],
         json!("unchanged")
     );
     let e = op(
@@ -838,6 +869,25 @@ fn the_receiving_host_enforces_every_rule_by_itself() {
     assert!(r.inbound.iter().any(|l| l.holder == stranger), "{r:?}");
     let held = f.control(ControlChange::List);
     assert_eq!(held["holders"], json!([]), "{held}");
+    // Review of B2, finding 2: the forgotten holder's barriers stay. A delayed first grant
+    // (expecting revision 0) conflicts with its tombstone; a delayed Control set is stale.
+    assert!(r.removed.iter().any(|t| t.holder == f.holder(me)), "{r:?}");
+    let e = desk
+        .request(&ClientMsg::TermRights {
+            terminal: g.id,
+            change: RightsChange::InboundAdd {
+                holder: f.holder(me),
+                answer_prompts: true,
+                write: write(0),
+            },
+        })
+        .unwrap_err();
+    assert_eq!(code(&e), "conflict", "{e}");
+    let v = f.control(ControlChange::Set {
+        holder: f.holder(me),
+        generation: 11,
+    });
+    assert_eq!(v["outcome"], json!("stale"), "{v}");
 }
 
 /// Control across Hosts by generation (review P2), with the Desktops' clocks set apart:
@@ -867,7 +917,7 @@ fn control_generations_clean_up_links_by_generation() {
         target: arg(g.id),
         answer_prompts: false,
     };
-    op(&mut p, Some(me), Some(write(0)), add.clone()).unwrap();
+    op_at(&mut p, Some(me), Some(5), Some(write(0)), add.clone()).unwrap();
     let r = info(&f.s.srv, g.id).rights.unwrap();
     assert_eq!(r.inbound[0].control, Some(5));
     // An older removal (from a Desktop whose clock runs far ahead): stale, the Link stays.
@@ -888,7 +938,7 @@ fn control_generations_clean_up_links_by_generation() {
     assert!(info(&f.s.srv, g.id)
         .rights
         .is_none_or(|r| r.inbound.is_empty()));
-    let e = op(&mut p, Some(me), Some(write(1)), add.clone()).unwrap_err();
+    let e = op_at(&mut p, Some(me), Some(5), Some(write(1)), add.clone()).unwrap_err();
     assert_eq!(code(&e), "no_right", "{e}");
     // A delayed set of generation 4: stale.
     assert_eq!(
@@ -904,9 +954,23 @@ fn control_generations_clean_up_links_by_generation() {
         holder: h.clone(),
         generation: 6,
     });
-    let e = op(&mut p, Some(me), Some(write(1)), add.clone()).unwrap_err();
+    let e = op_at(&mut p, Some(me), Some(6), Some(write(1)), add.clone()).unwrap_err();
     assert_eq!(code(&e), "conflict", "{e}");
-    let v = op(&mut p, Some(me), Some(write(2)), add.clone()).unwrap();
+    // Review of B2, finding 2: a write issued under generation 5, delayed, against a slot
+    // nobody touched (another target): refused under 6, never a Link.
+    let mut desk2 = Client::in_process(&f.s.srv, Role::Desktop);
+    let g2 = agent(&f.s.h, &f.s.srv, &mut desk2, "g2");
+    let add2 = AgentOp::LinkAdd {
+        holder: None,
+        target: arg(g2.id),
+        answer_prompts: false,
+    };
+    let e = op_at(&mut p, Some(me), Some(5), Some(write(0)), add2.clone()).unwrap_err();
+    assert_eq!(code(&e), "conflict", "{e}");
+    let e = op(&mut p, Some(me), Some(write(0)), add2).unwrap_err();
+    assert_eq!(code(&e), "bad_request", "{e}");
+    assert!(rights_of(&f.s.srv, g2.id).inbound.is_empty());
+    let v = op_at(&mut p, Some(me), Some(6), Some(write(2)), add.clone()).unwrap();
     assert_eq!(v["rev"], json!(3), "{v}");
     assert_eq!(
         info(&f.s.srv, g.id).rights.unwrap().inbound[0].control,
@@ -934,7 +998,7 @@ fn a_host_removed_from_the_ring_loses_its_rights_here() {
         target: arg(g.id),
         answer_prompts: false,
     };
-    op(&mut p, Some(me), Some(write(0)), add).unwrap();
+    op_at(&mut p, Some(me), Some(1), Some(write(0)), add).unwrap();
     assert_eq!(rights_of(&f.s.srv, g.id).inbound.len(), 1);
     // The Desktop removes the other Daemon from the Roster.
     let gone = f.other.sign_key();
