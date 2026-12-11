@@ -6,7 +6,7 @@ import type { RegistrySnapshot } from "../hosts/registry";
 import type { RightRequest, TerminalRef } from "../hosts/types";
 import { NO_CROSS, type CrossView } from "../hosts/rights";
 import type { AccessDialogState, AgentAccessController } from "../rights/controller";
-import { accessUnavailable, controlPending, grantorLabel, hostKeyOf, hostLabel, hostNameOfKey, inboundLinks, infoOf, linkCandidates, nameOfRef, outboundLinks, removalsPending, requestView, type AccessTerminal, type LinkCandidate } from "../rights/model";
+import { accessUnavailable, controlPending, grantorLabel, hostKeyOf, hostLabel, hostNameOfKey, inboundLinks, infoOf, linkCandidates, nameOfRef, outboundLinks, removalsPending, requestView, survivingControl, type AccessTerminal, type LinkCandidate } from "../rights/model";
 import { fmt } from "../rights/strings";
 import { timeAgo } from "../utils";
 import { ConfirmDialog } from "./ConfirmDialog";
@@ -15,7 +15,9 @@ import { useModal } from "./useModal";
 
 // "Agent access" for one Terminal (ADR-0023): Control, its Links, who may use it, and its
 // pending requests. Everything shown comes from the `terminals` list; a change shows as pending
-// until the list reflects it. A request is never answered with Permission Prompt options: only
+// until the list reflects it. What the Desktop still owes other Hosts (removals of Links and of
+// Control) shows in its own section, whether or not a row for it is on screen, and Control that
+// another Host still reports shows from that Host's own report. A request is never answered with Permission Prompt options: only
 // Give access (after a confirmation that names holder, target and permission) or Decline.
 
 function Switch({ checked, disabled, label, testId, onChange }: { checked: boolean; disabled: boolean; label: string; testId: string; onChange: (v: boolean) => void }) {
@@ -38,7 +40,8 @@ export function AgentAccessDialog({ dialog, tab, tabs, snap, controller, returnF
   dialog: AccessDialogState; tab: Tab; tabs: Tab[]; snap: RegistrySnapshot; controller: AgentAccessController;
   // Gets keyboard focus when the dialog closes (the terminal it was opened over), if still there.
   returnFocus?: HTMLElement | null;
-  // What waits for Hosts (slice 5): Control changes and Link removals not yet confirmed.
+  // What waits for Hosts (slice 5): Control changes and Link removals not yet confirmed, and
+  // the other Hosts' own reports of this Terminal's Control.
   cross?: CrossView;
 }) {
   const id = useId();
@@ -68,12 +71,17 @@ export function AgentAccessDialog({ dialog, tab, tabs, snap, controller, returnF
   const control = controlPending(holder, snap, cross);
   const removals = removalsPending(holder, snap, cross);
   const removalOf = (t: TerminalRef) => removals.find(r => r.target.terminal === t.terminal && r.target.host === (t.host ?? hostKeyOf(snap, dialog.wire)));
+  const surviving = survivingControl(!!rights.control, cross);
+  // Control removals still owed: after Control off, and from before while it is on again.
+  const controlDebt = control ? [...(control.on ? [] : control.hosts), ...control.owed] : [];
+  const showDebt = removals.length > 0 || controlDebt.length > 0;
 
   const grantLink = (req: RightRequest, c: LinkCandidate) => controller.requestGrant(req.id, { target: c.ref, holderName, targetName: c.name, answerPrompts: !!answerChoice[req.id], ...(c.existing ? { existing: c.existing } : {}) });
   const onPick = (c: LinkCandidate) => {
     const p = picker;
     setPicker(null);
     if (!p || c.disabled) return;
+    // A Link to another Host asks first (the controller); one on this Host is added at once.
     if (p.mode === "add") { controller.change({ op: "link-add", target: c.ref }); return; }
     const req = rights.requests?.find(q => q.id === p.request);
     if (req) grantLink(req, c);
@@ -84,7 +92,9 @@ export function AgentAccessDialog({ dialog, tab, tabs, snap, controller, returnF
     : c.kind === "control" || c.kind === "grant-control"
       ? { title: fmt("access.control.confirm.title"), body: fmt("access.control.confirm.body"), ok: fmt("access.control.confirm.ok"), testId: c.kind === "control" ? "access-confirm-control" : "access-confirm-grant" }
       : c.kind === "link-answer"
-        ? { title: fmt("access.link.answer.confirm.title"), body: fmt("access.link.answer.confirm.body"), ok: fmt("access.link.answer.confirm.ok"), testId: "access-confirm-answer" }
+        ? { title: fmt("access.link.answer.confirm.title"), body: fmt("access.link.answer.confirm.body", { holder: c.holderName, target: c.targetName }), ok: fmt("access.link.answer.confirm.ok"), testId: "access-confirm-answer" }
+      : c.kind === "link-add"
+        ? { title: fmt("access.addAcross.confirm.title"), body: fmt("access.addAcross.confirm.body", { holder: c.holderName, holderHost: c.holderHost, target: c.targetName, targetHost: c.targetHost }), ok: fmt("access.addAcross.confirm.ok"), testId: "access-confirm-add" }
         : { title: fmt("access.grant.confirm.title"), body: fmt(grantBody(c.answerPrompts, c.existing), { holder: c.holderName, target: c.targetName }), ok: fmt("access.grant.confirm.ok"), testId: "access-confirm-grant" };
 
   return createPortal(<div className="settings-overlay access-overlay" onPointerDown={e => { if (e.target === e.currentTarget && !c && !picker) controller.dismiss(); }}>
@@ -108,9 +118,12 @@ export function AgentAccessDialog({ dialog, tab, tabs, snap, controller, returnF
                 onChange={on => controller.change({ op: "control", on })} />
             </div>
           </div>
-          {control && <ul className="access-control-hosts" data-testid="access-control-hosts">
-            {control.hosts.map(h => <li key={h.key} className="access-row-reason" data-testid="access-control-host" data-state={control.on ? h.state : "removal"} data-host={h.key}>
-              {fmt(!control.on ? "access.control.removalPending" : h.state === "stale" ? "access.control.hostStale" : "access.control.hostPending", { host: hostNameOfKey(snap, h.key, h.name) })}
+          {((control?.on && control.hosts.length > 0) || surviving.length > 0) && <ul className="access-control-hosts" data-testid="access-control-hosts">
+            {control?.on && control.hosts.map(h => <li key={h.key} className="access-row-reason" data-testid="access-control-host" data-state={h.state} data-host={h.key}>
+              {fmt(h.state === "stale" ? "access.control.hostStale" : "access.control.hostPending", { host: hostNameOfKey(snap, h.key, h.name) })}
+            </li>)}
+            {surviving.map(r => <li key={`remote-${r.key}`} className="access-row-reason" data-testid="access-control-remote" data-host={r.key}>
+              {fmt("access.control.remote", { host: hostNameOfKey(snap, r.key, r.name) })}
             </li>)}
           </ul>}
         </section>
@@ -174,6 +187,29 @@ export function AgentAccessDialog({ dialog, tab, tabs, snap, controller, returnF
           })}
         </section>
 
+        {showDebt && <section className="access-section" aria-labelledby={`${id}-debt`} data-testid="access-debt">
+          <h3 id={`${id}-debt`}>{fmt("access.debt.heading")}</h3>
+          {removals.map(r => {
+            const host = hostNameOfKey(snap, r.target.host ?? "", r.targetName);
+            return <div key={`link-${r.target.host ?? ""}:${r.target.terminal}`} className="access-row" data-testid="access-debt-link" data-terminal={r.target.terminal} data-state={r.state}>
+              <span className="access-row-text">
+                <span className="access-row-title">{fmt("access.debt.link", { target: name(r.target) })}</span>
+                <span className="access-row-detail">{fmt("access.link.onHost", { host })}</span>
+                <span className="access-row-reason">{r.state === "conflict" ? fmt("access.err.conflict") : fmt("access.link.removalPending", { host })}</span>
+              </span>
+            </div>;
+          })}
+          {controlDebt.map(h => {
+            const host = hostNameOfKey(snap, h.key, h.name);
+            return <div key={`control-${h.key}`} className="access-row" data-testid="access-debt-control" data-host={h.key} data-state={h.state}>
+              <span className="access-row-text">
+                <span className="access-row-title">{fmt("access.debt.control", { host })}</span>
+                <span className="access-row-reason">{fmt("access.control.removalPending", { host })}</span>
+              </span>
+            </div>;
+          })}
+        </section>}
+
         <section className="access-section" aria-labelledby={`${id}-requests`} data-testid="access-requests">
           <h3 id={`${id}-requests`}>{fmt("access.requests.heading")}</h3>
           {!rights.requests?.length && <p className="access-empty">{fmt("access.requests.empty")}</p>}
@@ -207,6 +243,7 @@ export function AgentAccessDialog({ dialog, tab, tabs, snap, controller, returnF
           })}
         </section>
 
+        {cross.error && <p className="access-error" role="alert" data-testid="access-store-error">{fmt("access.store.error", { error: cross.error })}</p>}
         {dialog.error && <p className="access-error" role="alert" data-testid="access-error">{dialog.error}</p>}
         {dialog.note && !dialog.error && <p className="access-note" role="status" data-testid="access-note">{dialog.note}</p>}
         {dialog.pending && <p className="access-note" role="status" data-testid="access-pending">{fmt("access.pending")}</p>}
@@ -217,6 +254,6 @@ export function AgentAccessDialog({ dialog, tab, tabs, snap, controller, returnF
     </div>
     {picker && <LinkTargetPicker mode={picker.mode} groups={picker.mode === "grant" ? grantGroups : groups} onPick={onPick} onCancel={() => setPicker(null)} />}
     {confirm && <ConfirmDialog title={confirm.title} body={confirm.body} confirm={confirm.ok} testId={confirm.testId}
-      onConfirm={() => { void controller.confirm(); }} onCancel={controller.cancelConfirm} />}
+      onConfirm={() => { void controller.confirm(c?.token); }} onCancel={controller.cancelConfirm} />}
   </div>, document.body);
 }

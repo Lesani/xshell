@@ -55,7 +55,7 @@ describe("enabling asks first: no invoke before confirmation, none after cancel"
   it("Control on", async () => {
     ctl.change({ op: "control", on: true });
     expect(send).not.toHaveBeenCalled();
-    expect(ctl.getSnapshot().dialog?.confirm).toEqual({ kind: "control" });
+    expect(ctl.getSnapshot().dialog?.confirm).toMatchObject({ kind: "control" });
     ctl.cancelConfirm();
     expect(ctl.getSnapshot().dialog?.confirm).toBeNull(); expect(send).not.toHaveBeenCalled();
     ctl.change({ op: "control", on: true }); void ctl.confirm();
@@ -98,7 +98,7 @@ describe("enabling asks first: no invoke before confirmation, none after cancel"
     setRights(A, { requests: [{ id: R, right: { kind: "control" }, atMs: 1 }] });
     ctl.requestGrant(R);
     expect(send).not.toHaveBeenCalled();
-    expect(ctl.getSnapshot().dialog?.confirm).toEqual({ kind: "grant-control", request: R });
+    expect(ctl.getSnapshot().dialog?.confirm).toMatchObject({ kind: "grant-control", request: R });
     ctl.cancelConfirm(); expect(send).not.toHaveBeenCalled();
     ctl.requestGrant(R); void ctl.confirm();
     expect(lastCall()[1]).toEqual({ host: "local", terminal: A, change: { op: "grant", request: R } });
@@ -319,11 +319,11 @@ describe("a remote Host (D5)", () => {
     expect(send).not.toHaveBeenCalled();
     void ctl.confirm();
     expect(send).toHaveBeenCalledTimes(1);
-    expect(lastCall()).toEqual(["host_link_across", { ends: { holderHost: "local", holder: A, targetHost: REMOTE, target: B }, change: { op: "add", answerPrompts: true, request: R } }]);
+    expect(lastCall()).toEqual(["host_link_across", { ends: { holderHost: "local", holder: A, targetHost: REMOTE, target: B }, change: { op: "add", answerPrompts: true, request: R, rev: 0 } }]);
     await reply({ holderError: { code: "failed", message: "x" } });
-    expect(ctl.getSnapshot().dialog?.note).toBe("The Link is given, but the request couldn’t be marked as answered.");
+    expect(ctl.getSnapshot().dialog?.note).toBe("The Link was given, but xshell couldn’t mark the request as answered.");
   });
-  it("a target on another Host already linked: grant-given only (no second Link)", async () => {
+  it("a target on another Host already linked: the same sequence; the Desktop reads the target's Host before marking it given", async () => {
     const inb = { holder: { host: KEY_LOCAL, terminal: A }, answerPrompts: false, by: { kind: "desktop" as const }, atMs: 1, rev: 1 };
     snap = snapshot([term(1, { name: "A", rights: { requests: [linkRequest({ target: { host: KEY_REMOTE, terminal: B } })] } })], [term(2, { name: "B", rights: { inbound: [inb] } })]);
     tabs = [tabOf(snap.live.local![0])];
@@ -331,8 +331,8 @@ describe("a remote Host (D5)", () => {
     ctl.open(tabs[0]);
     ctl.requestGrant(R, { target: { host: KEY_REMOTE, terminal: B }, holderName: "A", targetName: "B", answerPrompts: false, existing: { answerPrompts: false } });
     void ctl.confirm();
-    await Promise.resolve();
-    expect(lastCall()).toEqual(["host_term_rights", { host: "local", terminal: A, change: { op: "grant-given", request: R, target: { host: KEY_REMOTE, terminal: B } } }]);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(lastCall()).toEqual(["host_link_across", { ends: { holderHost: "local", holder: A, targetHost: REMOTE, target: B }, change: { op: "add", answerPrompts: false, request: R, rev: 1 } }]);
   });
 });
 
@@ -346,18 +346,42 @@ describe("Links and Control across Hosts", () => {
     ctl.open(tabs[0]);
   });
   const ends = { holderHost: "local", holder: A, targetHost: REMOTE, target: B };
-  it("add, set Answer prompts off and remove go to host_link_across with both ends", () => {
+  it("a plain Add to another Host asks first, naming both Terminals and both Hosts, then one call", () => {
     ctl.change({ op: "link-add", target: { host: KEY_REMOTE, terminal: B } });
-    expect(lastCall()).toEqual(["host_link_across", { ends, change: { op: "add", answerPrompts: false } }]);
+    expect(send).not.toHaveBeenCalled();
+    expect(ctl.getSnapshot().dialog?.confirm).toMatchObject({ kind: "link-add", holderName: "A", targetName: "B", holderHost: "This computer", targetHost: "Studio", rev: 0 });
+    ctl.cancelConfirm(); expect(send).not.toHaveBeenCalled();
+    ctl.change({ op: "link-add", target: { host: KEY_REMOTE, terminal: B } });
+    void ctl.confirm();
+    expect(lastCall()).toEqual(["host_link_across", { ends, change: { op: "add", answerPrompts: false, rev: 0 } }]);
+  });
+  it("OK answers only the confirmation it showed", () => {
+    ctl.change({ op: "link-add", target: { host: KEY_REMOTE, terminal: B } });
+    const first = ctl.getSnapshot().dialog!.confirm!.token;
+    ctl.change({ op: "control", on: true });
+    void ctl.confirm(first);
+    expect(send).not.toHaveBeenCalled();
+    void ctl.confirm(ctl.getSnapshot().dialog!.confirm!.token);
+    expect(lastCall()[0]).toBe("host_control_across");
+  });
+  it("set Answer prompts off and remove name the revision the dialog showed", () => {
+    snap = { ...snap, live: { ...snap.live, [REMOTE]: [term(2, { name: "B", rights: { inbound: [inb(true)] } })] } };
+    ctl.change({ op: "link-set-answer", target: { host: KEY_REMOTE, terminal: B }, answerPrompts: false });
+    expect(lastCall()).toEqual(["host_link_across", { ends, change: { op: "set-answer", answerPrompts: false, rev: 1 } }]);
+  });
+  it("a removal with no list of the target's Host names no revision (the Desktop refuses to guess)", async () => {
+    snap = { ...snap, live: { local: snap.live.local } };
+    ctl.change({ op: "link-remove", target: { host: KEY_REMOTE, terminal: B } });
+    expect(lastCall()).toEqual(["host_link_across", { ends, change: { op: "remove" } }]);
   });
   it("Answer prompts on asks once, then one call; settles when the target's Host shows it", async () => {
     snap = { ...snap, live: { ...snap.live, local: [term(1, { name: "A", rights: { links: [{ target: { host: KEY_REMOTE, terminal: B }, answerPrompts: false, by: { kind: "desktop" }, atMs: 1 }] } })], [REMOTE]: [term(2, { name: "B", rights: { inbound: [inb()] } })] } };
     ctl.change({ op: "link-set-answer", target: { host: KEY_REMOTE, terminal: B }, answerPrompts: true });
     expect(send).not.toHaveBeenCalled();
-    expect(ctl.getSnapshot().dialog?.confirm).toMatchObject({ kind: "link-answer" });
+    expect(ctl.getSnapshot().dialog?.confirm).toMatchObject({ kind: "link-answer", holderName: "A", targetName: "B", rev: 1 });
     void ctl.confirm();
     expect(send).toHaveBeenCalledTimes(1);
-    expect(lastCall()).toEqual(["host_link_across", { ends, change: { op: "set-answer", answerPrompts: true } }]);
+    expect(lastCall()).toEqual(["host_link_across", { ends, change: { op: "set-answer", answerPrompts: true, rev: 1 } }]);
     await reply({});
     expect(ctl.getSnapshot().dialog?.pending).toMatchObject({ replied: true, watch: REMOTE });
     // The holder's copy alone does not settle it; the target's record does.
@@ -373,32 +397,43 @@ describe("Links and Control across Hosts", () => {
     ctl = new AgentAccessController(() => tabs, () => snap, send);
     expect(ctl.open(tabs[0])).toBe(true);
     ctl.change({ op: "link-remove", target: { terminal: B } }, A, "local");
-    expect(lastCall()).toEqual(["host_link_across", { ends: { holderHost: "local", holder: A, targetHost: REMOTE, target: B }, change: { op: "remove" } }]);
+    expect(lastCall()).toEqual(["host_link_across", { ends: { holderHost: "local", holder: A, targetHost: REMOTE, target: B }, change: { op: "remove", rev: 1 } }]);
   });
   it("half-linked, conflict and an offline Host read as their messages; a pending removal is a note", async () => {
-    ctl.change({ op: "link-add", target: { host: KEY_REMOTE, terminal: B } });
+    const add = () => { ctl.change({ op: "link-add", target: { host: KEY_REMOTE, terminal: B } }); void ctl.confirm(); };
+    add();
     await refuse({ code: "half-linked", message: "x" });
-    expect(ctl.getSnapshot().dialog?.error).toBe("Couldn’t finish the Link on both Hosts or undo it. Remove it to clean up.");
-    ctl.change({ op: "link-add", target: { host: KEY_REMOTE, terminal: B } });
+    expect(ctl.getSnapshot().dialog?.error).toBe("The change may still be in effect on the target’s Host. Check the Link there before trying again.");
+    add();
     await refuse({ code: "conflict", message: "x" });
-    expect(ctl.getSnapshot().dialog?.error).toBe("Agent access changed on another device. Check it and try again.");
-    ctl.change({ op: "link-add", target: { host: KEY_REMOTE, terminal: B } });
+    expect(ctl.getSnapshot().dialog?.error).toBe("Agent access changed. Review it before trying again.");
+    add();
     await refuse({ code: "offline", message: "x" });
-    expect(ctl.getSnapshot().dialog?.error).toBe("Reconnect both Hosts to change this Link.");
+    expect(ctl.getSnapshot().dialog?.error).toBe("Reconnect both Hosts to make this change.");
+    add();
+    await refuse({ code: "save_failed", message: "x" });
+    expect(ctl.getSnapshot().dialog?.error).toBe("xshell couldn’t save this change, so nothing was sent. Try again.");
     ctl.change({ op: "link-remove", target: { host: KEY_REMOTE, terminal: B } });
     await reply({ pending: true });
-    expect(ctl.getSnapshot().dialog?.note).toBe("The Link will be removed when Studio is back online. Until then it still works.");
+    expect(ctl.getSnapshot().dialog?.note).toBe("The agent still has this Link on Studio until xshell can reach that Host and remove it.");
   });
   it("Control on every Host: confirmed once, one host_control_across; off at once", async () => {
     ctl.change({ op: "control", on: true });
     expect(send).not.toHaveBeenCalled();
     void ctl.confirm();
     expect(send).toHaveBeenCalledTimes(1);
-    expect(lastCall()).toEqual(["host_control_across", { host: "local", terminal: A, on: true }]);
+    expect(lastCall()).toEqual(["host_control_across", { host: "local", terminal: A, on: true, request: null }]);
     await reply({ on: true, generation: 1, hosts: [] });
     await vi.waitFor(() => expect(ctl.getSnapshot().dialog?.pending).toBeNull(), { timeout: LIST_WAIT_MS + 500 });
     ctl.change({ op: "control", on: false });
-    expect(lastCall()).toEqual(["host_control_across", { host: "local", terminal: A, on: false }]);
+    expect(lastCall()).toEqual(["host_control_across", { host: "local", terminal: A, on: false, request: null }]);
+  });
+  it("a confirmed Control request goes to every Host like Control on", async () => {
+    snap = { ...snap, live: { ...snap.live, local: [term(1, { name: "A", rights: { requests: [{ id: R, right: { kind: "control" }, atMs: 1 }] } })] } };
+    ctl.requestGrant(R);
+    expect(send).not.toHaveBeenCalled();
+    void ctl.confirm();
+    expect(lastCall()).toEqual(["host_control_across", { host: "local", terminal: A, on: true, request: R }]);
   });
 });
 

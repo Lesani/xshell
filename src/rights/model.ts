@@ -8,7 +8,7 @@ import { daemonHost, LOCAL_HOST } from "../hosts/localHost";
 import { isUsableStatus, resolveHostAlias, type RegistrySnapshot } from "../hosts/registry";
 import { keyOfTab, lookupKey } from "../hosts/projectKey";
 import { fmt as hostsFmt } from "../hosts/strings";
-import { AGENT_CONTROL_CAPABILITY, AGENT_PEER_CAPABILITY, type CrossView, type HostControl } from "../hosts/rights";
+import { AGENT_CONTROL_CAPABILITY, AGENT_PEER_CAPABILITY, type CrossView, type HostControl, type RemoteControl } from "../hosts/rights";
 import type { Grantor, HostId, InboundLink, RightRequest, TerminalInfo, TerminalRef, TerminalRights } from "../hosts/types";
 import { fmt } from "./strings";
 
@@ -300,11 +300,30 @@ export function inboundLinks(target: AccessTerminal, snap: RegistrySnapshot): In
 // ── Control and removals waiting for Hosts ──
 
 // Hosts that have not taken this Terminal's last Control change yet, from the Desktop's durable
-// record (`on` false: a removal not yet confirmed there, the stated gap of ADR-0023).
-export function controlPending(holder: AccessTerminal, snap: RegistrySnapshot, cross: CrossView): { on: boolean; hosts: HostControl[] } | null {
+// record (`on` false: a removal not yet confirmed there, the stated gap of ADR-0023). `owed`:
+// removals of an earlier generation still owed while Control is on again.
+export function controlPending(holder: AccessTerminal, snap: RegistrySnapshot, cross: CrossView): { on: boolean; hosts: HostControl[]; owed: HostControl[] } | null {
   const me = refOn(snap, holder.wire, holder.terminal);
   const e = me && cross.control.find(c => sameRef(c.holder, me));
-  return e && e.hosts.length ? { on: e.on, hosts: e.hosts } : null;
+  return e && (e.hosts.length || e.owed?.length) ? { on: e.on, hosts: e.hosts, owed: e.owed ?? [] } : null;
+}
+
+// Hosts whose own report says this Terminal still holds Control there while it is off on its
+// Host (another Desktop's grant, or a removal that has not landed): whoever gave it.
+export function survivingControl(on: boolean, cross: CrossView): RemoteControl[] {
+  return on ? [] : (cross.remote ?? []).filter(r => typeof r.generation === "number");
+}
+
+// The holder's slot revision on the target's Host as this dialog shows it (that Host's list):
+// what a change names so it is refused when the slot moved since. Undefined: no list.
+export function slotRev(snap: RegistrySnapshot, holderWire: HostId, holderTerminal: string, targetWire: HostId, targetTerminal: string): number | undefined {
+  const list = snap.live[targetWire];
+  const me = refOn(snap, holderWire, holderTerminal);
+  if (!list || !me) return undefined;
+  const t = list.find(x => x.terminal === targetTerminal);
+  if (!t) return undefined;
+  const r = t.rights ?? {};
+  return r.inbound?.find(l => sameRef(l.holder, me))?.rev ?? r.removed?.find(t => sameRef(t.holder, me))?.rev ?? 0;
 }
 
 // Link removals of this holder that wait for the target's Host.

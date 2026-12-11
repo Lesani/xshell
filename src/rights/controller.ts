@@ -10,10 +10,13 @@
 // Terminal closes or leaves the list, and every submit checks again first (D6).
 //
 // A Link whose holder and target are on two Hosts (slice 5) is one change for the person: one
-// confirmation, then the Desktop's two-Host sequence (`host_link_across`: the target's Host
-// first, rolled back on failure). Its list to watch is the target's Host's (the authority).
-// Control is set on every Host of the Ring when the Desktop knows other Hosts
-// (`host_control_across`).
+// confirmation naming holder, target and both Hosts, then the Desktop's two-Host sequence
+// (`host_link_across`: the target's Host first, decided on its authoritative read). Each change
+// names the slot revision the dialog showed (`rev`), so it is refused when the slot moved since.
+// Its list to watch is the target's Host's (the authority). Control, and a granted Control
+// request, are set on every Host of the Ring when the Desktop knows other Hosts
+// (`host_control_across`). Every confirmation carries a token: OK confirms exactly the change
+// it showed, never one that replaced it meanwhile.
 
 import type { Tab } from "../types";
 import { daemonHost } from "../hosts/localHost";
@@ -21,7 +24,7 @@ import { resolveHostAlias, type RegistrySnapshot } from "../hosts/registry";
 import { changeControlAcross, changeLinkAcross, changeRights, type LinkChange, type LinkDone, type LinkEnds, type SendRights } from "../hosts/rights";
 import { invoke } from "@tauri-apps/api/core";
 import type { HostId, RightsChange, TerminalInfo, TerminalRef } from "../hosts/types";
-import { accessUnavailable, accessTerminalOf, existingLink, hostKeyOf, hostLabel, infoOf, linkCandidates, refIs, wireOfRef } from "./model";
+import { accessUnavailable, accessTerminalOf, existingLink, hostKeyOf, hostLabel, infoOf, linkCandidates, refIs, slotRev, terminalName, wireOfRef } from "./model";
 import { fmt, type AccessStringKey } from "./strings";
 
 export interface AccessDialogTarget {
@@ -33,13 +36,19 @@ export interface AccessDialogTarget {
   config: string;
 }
 
-// What waits for the person's confirmation. Names are captured when it opens: the person
-// confirms exactly what they saw (D3). `holderWire`: an inbound Link's holder on another Host.
-export type AccessConfirm =
+// What waits for the person's confirmation. Names (and, across Hosts, the slot revision `rev`)
+// are captured when it opens: the person confirms exactly what they saw (D3). `holderWire`: an
+// inbound Link's holder on another Host. `token`: which confirmation OK answers.
+export type AccessConfirm = { token: number } & (
   | { kind: "control" }
-  | { kind: "link-answer"; holder: string; target: TerminalRef; inbound: boolean; holderWire?: HostId }
+  | { kind: "link-answer"; holder: string; target: TerminalRef; inbound: boolean; holderWire?: HostId; holderName: string; targetName: string; rev?: number }
+  | { kind: "link-add"; target: TerminalRef; holderName: string; targetName: string; holderHost: string; targetHost: string; rev?: number }
   | { kind: "grant-control"; request: string }
-  | { kind: "grant-link"; request: string; target: TerminalRef; answerPrompts: boolean; holderName: string; targetName: string; existing?: { answerPrompts: boolean } };
+  | { kind: "grant-link"; request: string; target: TerminalRef; answerPrompts: boolean; holderName: string; targetName: string; existing?: { answerPrompts: boolean } });
+
+// What opens a confirmation (the controller adds the token).
+type Distribute<T> = T extends unknown ? Omit<T, "token"> : never;
+export type AccessConfirmRequest = Distribute<AccessConfirm>;
 
 export interface AccessPending {
   terminal: string; // the Terminal the change was sent to (the holder of a Link change)
@@ -110,6 +119,7 @@ const CODE_KEYS: Record<string, AccessStringKey> = {
   timeout: "access.err.notConfirmed",
   indeterminate: "access.err.notConfirmed",
   conflict: "access.err.conflict",
+  save_failed: "access.err.saveFailed",
   "half-linked": "access.err.halfLinked",
   unknown_host: "access.err.unknownHost",
   "unknown-host": "access.err.unknownHost",
@@ -152,11 +162,12 @@ function reflects(info: TerminalInfo | undefined, change: RightsChange, snap: Re
 // A Link change of the dialog, resolved to its two Hosts.
 interface Across { ends: LinkEnds; change: LinkChange; check: (snap: RegistrySnapshot) => boolean }
 
-function linkChangeOf(change: RightsChange): LinkChange | null {
+function linkChangeOf(change: RightsChange, rev: number | undefined): LinkChange | null {
+  const seen = rev === undefined ? {} : { rev };
   switch (change.op) {
-    case "link-add": return { op: "add", answerPrompts: !!change.answerPrompts };
-    case "link-set-answer": return { op: "set-answer", answerPrompts: change.answerPrompts };
-    case "link-remove": return { op: "remove" };
+    case "link-add": return { op: "add", answerPrompts: !!change.answerPrompts, ...seen };
+    case "link-set-answer": return { op: "set-answer", answerPrompts: change.answerPrompts, ...seen };
+    case "link-remove": return { op: "remove", ...seen };
     default: return null;
   }
 }
@@ -164,6 +175,7 @@ function linkChangeOf(change: RightsChange): LinkChange | null {
 export class AgentAccessController {
   private state: AccessState = { dialog: null };
   private listeners = new Set<() => void>();
+  private tokens = 0;
   constructor(
     private tabs: () => Tab[],
     private snapshot: () => RegistrySnapshot,
@@ -171,6 +183,12 @@ export class AgentAccessController {
     // Fetches the `terminals` lists again (the registry's `hosts_status` snapshot).
     private refresh: () => Promise<void> = async () => {},
   ) {}
+  private ask(confirm: AccessConfirmRequest) {
+    this.patch({ confirm: { ...confirm, token: ++this.tokens } as AccessConfirm, error: null, note: null });
+  }
+  private terminalName(wire: HostId, terminal: string): string {
+    return terminalName(this.tabs(), this.snapshot(), wire, terminal) ?? terminal.slice(0, 8);
+  }
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
   getSnapshot = () => this.state;
   private emit(dialog: AccessDialogState | null) { this.state = { dialog }; for (const l of this.listeners) l(); }
@@ -221,11 +239,11 @@ export class AgentAccessController {
 
   // A Link change whose two ends are on two Hosts, or null (same Host). `holderWire`: the holder
   // of an inbound Link (`terminal`) on that Host; else the holder is the dialog's Terminal.
-  private across(change: RightsChange, terminal: string, holderWire?: HostId): Across | null {
+  // `seen`: the slot revision a confirmation captured (else the one the lists show now).
+  private across(change: RightsChange, terminal: string, holderWire?: HostId, seen?: { rev?: number }): Across | null {
     const d = this.state.dialog;
-    const lc = linkChangeOf(change);
     const target = change.op === "link-add" || change.op === "link-set-answer" || change.op === "link-remove" ? change.target : null;
-    if (!d || !lc || !target) return null;
+    if (!d || !target) return null;
     const snap = this.snapshot();
     let ends: LinkEnds;
     if (holderWire && holderWire !== d.wire) {
@@ -235,6 +253,9 @@ export class AgentAccessController {
       if (!wire || wire === d.wire) return null;
       ends = { holderHost: d.wire, holder: d.terminal, targetHost: wire, target: target.terminal };
     }
+    const rev = seen ? seen.rev : slotRev(snap, ends.holderHost, ends.holder, ends.targetHost, ends.target);
+    const lc = linkChangeOf(change, rev);
+    if (!lc) return null;
     const holder = { host: ends.holderHost, wire: ends.holderHost, terminal: ends.holder };
     const now = (s: RegistrySnapshot) => existingLink(holder, s, ends.targetHost, ends.target);
     const check = lc.op === "remove" ? (s: RegistrySnapshot) => !now(s)
@@ -259,13 +280,34 @@ export class AgentAccessController {
     const d = this.state.dialog;
     if (!d || d.pending) return;
     const holder = terminal ?? d.terminal;
-    if (change.op === "control" && change.on) { this.patch({ confirm: { kind: "control" }, error: null, note: null }); return; }
+    if (change.op === "control" && change.on) { this.ask({ kind: "control" }); return; }
     if (change.op === "link-set-answer" && change.answerPrompts) {
-      this.patch({ confirm: { kind: "link-answer", holder, target: change.target, inbound: holder !== d.terminal, ...(holderWire && holderWire !== d.wire ? { holderWire } : {}) }, error: null, note: null }); return;
+      const across = this.across(change, holder, holderWire);
+      const inbound = holder !== d.terminal;
+      const holderAt = across?.ends.holderHost ?? d.wire;
+      const targetAt = across?.ends.targetHost ?? wireOfRef(this.snapshot(), d.wire, change.target) ?? d.wire;
+      this.ask({
+        kind: "link-answer", holder, target: change.target, inbound,
+        holderName: this.terminalName(holderAt, holder), targetName: this.terminalName(targetAt, change.target.terminal),
+        ...(holderWire && holderWire !== d.wire ? { holderWire } : {}),
+        ...(across && across.change.rev !== undefined ? { rev: across.change.rev } : {}),
+      });
+      return;
     }
     if (needsConfirmation(change)) return; // grants go through requestGrant
     if (change.op === "control" && this.controlAcross()) { void this.submitControl(false); return; }
     const across = this.across(change, holder, holderWire);
+    // A new Link to another Host: confirmed first, naming both Terminals and both Hosts.
+    if (across && change.op === "link-add") {
+      const snap = this.snapshot();
+      this.ask({
+        kind: "link-add", target: change.target,
+        holderName: this.terminalName(across.ends.holderHost, across.ends.holder), targetName: this.terminalName(across.ends.targetHost, across.ends.target),
+        holderHost: hostLabel(snap, across.ends.holderHost), targetHost: hostLabel(snap, across.ends.targetHost),
+        ...(across.change.rev !== undefined ? { rev: across.change.rev } : {}),
+      });
+      return;
+    }
     if (across) { void this.submitAcross(across, change); return; }
     void this.submit(holder, change);
   };
@@ -277,17 +319,20 @@ export class AgentAccessController {
     if (!d || d.pending) return;
     const req = infoOf(this.snapshot(), d.wire, d.terminal)?.rights?.requests?.find(q => q.id === request);
     if (!req) { this.patch({ error: fmt("access.err.requestGone") }); return; }
-    if (req.right.kind === "control") { this.patch({ confirm: { kind: "grant-control", request }, error: null, note: null }); return; }
+    if (req.right.kind === "control") { this.ask({ kind: "grant-control", request }); return; }
     if (!pick) return;
-    this.patch({ confirm: { kind: "grant-link", request, ...pick }, error: null, note: null });
+    this.ask({ kind: "grant-link", request, ...pick });
   };
 
   cancelConfirm = () => { this.patch({ confirm: null }); };
 
-  confirm = async () => {
+  // `token`: the confirmation the person answered; another one (it replaced that one) is not
+  // confirmed by it.
+  confirm = async (token?: number) => {
     const d = this.state.dialog;
     const c = d?.confirm;
     if (!d || !c || d.pending) return;
+    if (token !== undefined && token !== c.token) return;
     const snap = this.snapshot();
     const tab = this.currentTab();
     if (!tab) { this.dismiss(); return; }
@@ -295,14 +340,17 @@ export class AgentAccessController {
     if (unavailable) { this.patch({ confirm: null, error: unavailable }); return; }
     const rights = infoOf(snap, d.wire, d.terminal)?.rights;
     if (c.kind === "control") return this.controlAcross() ? this.submitControl(true) : this.submit(d.terminal, { op: "control", on: true });
+    if (c.kind === "link-add") {
+      const change: RightsChange = { op: "link-add", target: c.target };
+      const across = this.across(change, d.terminal, undefined, { rev: c.rev });
+      if (!across) { this.patch({ confirm: null, error: fmt("access.err.conflict") }); return; }
+      return this.submitAcross(across, change);
+    }
     if (c.kind === "link-answer") {
       const change: RightsChange = { op: "link-set-answer", target: c.target, answerPrompts: true };
-      const across = this.across(change, c.holder, c.holderWire);
-      if (across) {
-        const holder = { host: across.ends.holderHost, wire: across.ends.holderHost, terminal: across.ends.holder };
-        if (!existingLink(holder, snap, across.ends.targetHost, across.ends.target)) { this.patch({ confirm: null, error: fmt("access.err.unknownTerminal") }); return; }
-        return this.submitAcross(across, change);
-      }
+      const across = this.across(change, c.holder, c.holderWire, { rev: c.rev });
+      // The target's Host decides on its own read whether the Link (at that revision) is there.
+      if (across) return this.submitAcross(across, change);
       const holderRights = c.inbound ? infoOf(snap, d.wire, c.holder)?.rights : rights;
       if (!holderRights?.links?.some(l => refIs(snap, d.wire, l.target, wireOfRef(snap, d.wire, c.target) ?? "", c.target.terminal))) {
         this.patch({ confirm: null, error: fmt("access.err.unknownTerminal") }); return;
@@ -310,7 +358,7 @@ export class AgentAccessController {
       return this.submit(c.holder, change);
     }
     if (!rights?.requests?.some(q => q.id === c.request)) { this.patch({ confirm: null, error: fmt("access.err.requestGone") }); return; }
-    if (c.kind === "grant-control") return this.submit(d.terminal, { op: "grant", request: c.request });
+    if (c.kind === "grant-control") return this.controlAcross() ? this.submitControl(true, c.request) : this.submit(d.terminal, { op: "grant", request: c.request });
     const holder = { host: d.host, wire: d.wire, terminal: d.terminal };
     const target = c.target;
     const candidate = linkCandidates(holder, this.tabs(), snap, "grant").flatMap(g => g.candidates).find(x => refIs(snap, d.wire, target, x.wire, x.terminal));
@@ -324,29 +372,20 @@ export class AgentAccessController {
     return this.submit(d.terminal, { op: "grant", request: c.request, target: candidate.ref, answerPrompts: c.answerPrompts });
   };
 
-  // E10: a request whose target is on another Host. A new Link: the two-Host sequence with the
-  // request (the holder's Host records it as given). A Link that is there: raise Answer prompts
-  // across Hosts if the person chose it, then record the request as given on the holder's Host.
-  private async grantAcross(request: string, wire: HostId, terminal: string, answerPrompts: boolean, existing?: { answerPrompts: boolean }) {
+  // E10: a request whose target is on another Host: one two-Host sequence with the request. The
+  // Desktop reads the target's Host first: a new Link is given; onto a Link that is there it
+  // raises Answer prompts if the person chose it; then the holder's Host records the request as
+  // given (never on a cached Link alone).
+  private async grantAcross(request: string, wire: HostId, terminal: string, answerPrompts: boolean, _existing?: { answerPrompts: boolean }) {
     const d = this.state.dialog!;
     const ends: LinkEnds = { holderHost: d.wire, holder: d.terminal, targetHost: wire, target: terminal };
     const holder = { host: d.wire, wire: d.wire, terminal: d.terminal };
     const given = (s: RegistrySnapshot) => !infoOf(s, d.wire, d.terminal)?.rights?.requests?.some(q => q.id === request);
     const ref = { host: hostKeyOf(this.snapshot(), wire) ?? undefined, terminal };
     const change: RightsChange = { op: "grant", request, target: ref, answerPrompts };
-    if (!existing) {
-      const linked = (s: RegistrySnapshot) => !!existingLink(holder, s, wire, terminal) && given(s);
-      return this.submitAcross({ ends, change: { op: "add", answerPrompts, request }, check: linked }, change, true);
-    }
-    const run = async () => {
-      if (answerPrompts && !existing.answerPrompts) {
-        const done = await changeLinkAcross(ends, { op: "set-answer", answerPrompts: true }, this.send);
-        if (done.holderError) throw done.holderError;
-      }
-      await changeRights(d.host, d.terminal, { op: "grant-given", request, target: ref }, this.send);
-      return null;
-    };
-    return this.run(d.terminal, change, run, { watch: d.wire, check: given });
+    const linked = (s: RegistrySnapshot) => !!existingLink(holder, s, wire, terminal) && given(s);
+    const rev = slotRev(this.snapshot(), d.wire, d.terminal, wire, terminal);
+    return this.submitAcross({ ends, change: { op: "add", answerPrompts, request, ...(rev === undefined ? {} : { rev }) }, check: linked }, change, true);
   }
 
   private async submit(terminal: string, change: RightsChange) {
@@ -364,11 +403,12 @@ export class AgentAccessController {
       { watch: across.ends.targetHost, check: across.check, across: true });
   }
 
-  private async submitControl(on: boolean) {
+  // Control on every Host; with `request`, turning it on grants that Control request.
+  private async submitControl(on: boolean, request?: string) {
     const d = this.state.dialog;
     if (!d) return;
-    const change: RightsChange = { op: "control", on };
-    return this.run(d.terminal, change, async () => { await changeControlAcross(d.wire, d.terminal, on, this.send); return null; });
+    const change: RightsChange = request ? { op: "grant", request } : { op: "control", on };
+    return this.run(d.terminal, change, async () => { await changeControlAcross(d.wire, d.terminal, on, request, this.send); return null; });
   }
 
   // Send a change and keep it pending until the list that decides shows it (see the top).

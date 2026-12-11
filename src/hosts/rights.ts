@@ -23,26 +23,40 @@ export function changeRights(host: HostId, terminal: string, change: RightsChang
 // The two ends of a Link whose holder and target are on two Hosts (Host ids).
 export interface LinkEnds { holderHost: HostId; holder: string; targetHost: HostId; target: string }
 
+// `rev`: the holder's slot revision on the target's Host that the person saw (G's `inbound[].rev`
+// or tombstone `removed[].rev`); the change is refused (`conflict`) when it moved since.
 export type LinkChange =
-  | { op: "add"; answerPrompts?: boolean; request?: string }
-  | { op: "set-answer"; answerPrompts: boolean }
-  | { op: "remove" };
+  | { op: "add"; answerPrompts?: boolean; request?: string; rev?: number }
+  | { op: "set-answer"; answerPrompts: boolean; rev?: number }
+  | { op: "remove"; rev?: number };
 
 // `holderError`: the holder's Host missed its part after the target's Host took the change (it
-// catches up). `pending`: a removal waits until the target's Host is back.
+// catches up). `pending`: the removal is owed to the target's Host (offline, a lost answer or a
+// failed save); until it takes it the Link stays valid.
 export interface LinkDone { holderError?: { code: string; message: string }; pending?: boolean }
 
 export type HostControlState = "done" | "pending" | "stale";
-export interface HostControl { key: string; host?: HostId; name: string; state: HostControlState }
+// `surviving`: the Control generation the Host still reports after a removal.
+export interface HostControl { key: string; host?: HostId; name: string; state: HostControlState; surviving?: number }
 export interface ControlReport { on: boolean; generation: number; hosts: HostControl[] }
 
 // What waits for Hosts (durable in the Desktop): Control changes not confirmed everywhere (only
-// the Hosts not done are listed) and Link removals.
+// the Hosts not done are listed; `owed`: removals of an earlier generation still owed) and Link
+// removals. `error`: the file could not be read or saved, so what is owed may not be kept.
+export type RemovalState = "pending" | "conflict" | "failed";
+export interface RemovalView { holder: TerminalRef; target: TerminalRef; targetName: string; atMs: number; state: RemovalState; error?: string }
 export interface CrossView {
-  control: { holder: TerminalRef; on: boolean; hosts: HostControl[] }[];
-  removals: { holder: TerminalRef; target: TerminalRef; targetName: string; atMs: number }[];
+  control: { holder: TerminalRef; on: boolean; hosts: HostControl[]; owed?: HostControl[] }[];
+  removals: RemovalView[];
+  error?: string;
+  // Frontend only: the other Hosts' own reports of the dialog Terminal's Control.
+  remote?: RemoteControl[];
 }
 export const NO_CROSS: CrossView = { control: [], removals: [] };
+
+// One other Host's own report of a Terminal's Control there, whoever gave it. `generation`
+// absent: the Host could not be asked; `null`: it holds no Control there.
+export interface RemoteControl { key: string; host: HostId; name: string; generation?: number | null }
 export const CROSS_HOST_EVENT = "cross-host:changed";
 
 // The target's Host first, then the holder's; rejects like `changeRights`, plus `half-linked`
@@ -52,8 +66,13 @@ export function changeLinkAcross(ends: LinkEnds, change: LinkChange, send: SendR
 }
 
 // Control on the Terminal's Host and on every other Host of the Ring.
-export function changeControlAcross(host: HostId, terminal: string, on: boolean, send: SendRights = invoke): Promise<ControlReport> {
-  return send("host_control_across", { host, terminal, on }) as Promise<ControlReport>;
+// With `request`, turning it on grants that Control request of the Terminal.
+export function changeControlAcross(host: HostId, terminal: string, on: boolean, request?: string, send: SendRights = invoke): Promise<ControlReport> {
+  return send("host_control_across", { host, terminal, on, request: request ?? null }) as Promise<ControlReport>;
+}
+
+export function controlReport(host: HostId, terminal: string, send: SendRights = invoke): Promise<RemoteControl[]> {
+  return send("host_control_report", { host, terminal }) as Promise<RemoteControl[]>;
 }
 
 export function crossHostPending(send: SendRights = invoke): Promise<CrossView> {

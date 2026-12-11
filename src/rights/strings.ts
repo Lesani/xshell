@@ -22,7 +22,7 @@ export const S = {
   "access.links.add": "Add Link…",
   "access.link.answer.label": "May answer Permission Prompts",
   "access.link.answer.confirm.title": "Allow answers to Permission Prompts?",
-  "access.link.answer.confirm.body": "The agent with this Link can approve actions in the other Terminal, including running commands, without you seeing the Permission Prompt.",
+  "access.link.answer.confirm.body": "{holder} will be able to approve actions in {target}, including running commands, without you seeing the Permission Prompt.", // slice 5 review: names both Terminals, draft
   "access.link.answer.confirm.ok": "Allow answers",
   "access.link.remove": "Remove Link",
   "access.link.by.desktop": "Given on Desktop",
@@ -32,7 +32,7 @@ export const S = {
   "access.inbound.heading": "Who may use this Terminal",
   "access.inbound.desc": "This list shows Links to this Terminal. Agents with Control can also message this agent and read its conversation.",
   "access.inbound.empty": "No other Terminals have a Link to this one.",
-  "access.inbound.unknownHost": "This Terminal’s Host is no longer in your Ring. Its Link ends there.", // slice 5, for copy review
+  "access.inbound.unknownHost": "xshell doesn’t recognize the Host that holds this Link.",
   "access.requests.heading": "Requests",
   "access.requests.empty": "No access requests.",
   "access.request.control": "Asks for Control",
@@ -57,25 +57,25 @@ export const S = {
   "access.picker.search": "Search agent Terminals…",
   "access.picker.empty": "No matching agent Terminals.",
   "access.picker.cancel": "Cancel", // not in the copy table
-  "access.picker.disabled.shell": "Links are only for Terminals running an agent.", // slice 5, for copy review
-  "access.picker.disabled.noRing": "Links between Hosts need both Hosts in your Ring.", // slice 5, for copy review
-  "access.picker.disabled.holderUnsupported": "Update xshell on this agent’s Host to add Links to other Hosts.", // slice 5, for copy review
+  "access.picker.disabled.shell": "Only Terminals running an agent can receive a Link.",
+  "access.picker.disabled.noRing": "Both Hosts must be in your Ring to add this Link.",
+  "access.picker.disabled.holderUnsupported": "Update xshell on this agent’s Host to add Links to other Hosts.",
   "access.picker.disabled.linked": "This agent already has a Link to this Terminal.",
   "access.picker.existing": "Already linked", // not in the copy table (review finding 1)
   "access.picker.disabled.offline": "This Host is offline.",
   "access.picker.disabled.unsupported": "Update xshell on this Host to add a Link.",
   "access.picker.unknownHost": "{id} · Unknown Host",
-  "access.ref.otherHost": "{id} · {host}", // slice 5, for copy review: a Terminal on another Host not in its list
-  "access.link.onHost": "On {host}", // slice 5, for copy review
-  "access.link.halfLinked": "Half-linked: {target} still allows this Link, but {holder} has no record of it. Remove it to clean up.", // slice 5, for copy review
-  "access.link.notConfirmed": "{target} has no record of this Link, so it doesn’t work. Remove it to clean up.", // slice 5, for copy review
-  "access.link.removalPending": "Removal not yet confirmed on {host}. The Link still works there until {host} is back online.", // slice 5, for copy review
-  "access.control.hostPending": "Not yet on {host}. It gets Control there when it’s back online.", // slice 5, for copy review
-  "access.control.hostStale": "Not on {host}: Control was changed there from another device. Turn Control off and on again to retry.", // slice 5, for copy review
-  "access.control.removalPending": "Removal not yet confirmed on {host}. This agent keeps Control there until {host} is back online.", // slice 5, for copy review
-  "access.note.holderLater": "Done. {host} shows the change when it’s back online.", // slice 5, for copy review
-  "access.note.removalPending": "The Link will be removed when {host} is back online. Until then it still works.", // slice 5, for copy review
-  "access.note.requestOpen": "The Link is given, but the request couldn’t be marked as answered.", // slice 5, for copy review
+  "access.ref.otherHost": "{id} · {host}",
+  "access.link.onHost": "On {host}",
+  "access.link.halfLinked": "The agent still has this Link on {target}, but {holder} has no copy. You can remove the Link here.",
+  "access.link.notConfirmed": "Couldn’t confirm this Link on {target}. Don’t assume it’s gone.",
+  "access.link.removalPending": "The agent still has this Link on {host} until xshell can reach that Host and remove it.",
+  "access.control.hostPending": "Turning on Control on {host} has not been confirmed.",
+  "access.control.hostStale": "A newer Control change on {host} blocked this one. Review Agent access before trying again.",
+  "access.control.removalPending": "The agent still has Control on {host} until xshell can reach that Host and remove it.",
+  "access.note.holderLater": "The change took effect, but xshell couldn’t update its copy on {host}.",
+  "access.note.removalPending": "The agent still has this Link on {host} until xshell can reach that Host and remove it.",
+  "access.note.requestOpen": "The Link was given, but xshell couldn’t mark the request as answered.",
   "access.mark.control": "Holds Control",
   "access.mark.links": "Links: {n}",
   "access.mark.asks": "Access requests: {n}",
@@ -91,10 +91,19 @@ export const S = {
   "access.err.exited": "The agent has exited.",
   "access.err.personOnly": "Only a person can make this change.",
   "access.err.notConfirmed": "Couldn’t confirm the change. Check Agent access before trying again.",
-  "access.err.halfLinked": "Couldn’t finish the Link on both Hosts or undo it. Remove it to clean up.", // slice 5, for copy review
-  "access.err.conflict": "Agent access changed on another device. Check it and try again.", // slice 5, for copy review
-  "access.err.bothHosts": "Reconnect both Hosts to change this Link.", // slice 5, for copy review
-  "access.err.unknownHost": "This Host is no longer in your Ring.", // slice 5, for copy review
+  "access.err.halfLinked": "The change may still be in effect on the target’s Host. Check the Link there before trying again.",
+  "access.err.conflict": "Agent access changed. Review it before trying again.",
+  "access.err.bothHosts": "Reconnect both Hosts to make this change.",
+  "access.err.unknownHost": "xshell couldn’t find this Host in your Ring.",
+  "access.err.saveFailed": "xshell couldn’t save this change, so nothing was sent. Try again.", // slice 5 review, draft
+  "access.addAcross.confirm.title": "Add a Link to another Host?", // slice 5 review, draft
+  "access.addAcross.confirm.body": "{holder} on {holderHost} will be able to message {target} on {targetHost}, read its conversation and wait for it.", // slice 5 review, draft
+  "access.addAcross.confirm.ok": "Add Link", // slice 5 review, draft
+  "access.debt.heading": "Removals not yet confirmed", // slice 5 review, draft
+  "access.debt.link": "Link to {target}", // slice 5 review, draft
+  "access.debt.control": "Control on {host}", // slice 5 review, draft
+  "access.control.remote": "The agent still has Control on {host}.", // slice 5 review, draft
+  "access.store.error": "xshell couldn’t keep its list of changes your Hosts still owe. Some may not be retried: {error}", // slice 5 review, draft
   "access.err.failed": "Couldn’t change Agent access: {error}",
   "access.updateNeeded": "Check for xshell updates on Desktop and the Terminal’s Host.",
   "access.pending": "Waiting for Host confirmation…",

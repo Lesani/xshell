@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { RightRequest } from "../hosts/types";
-import { accessMarks, accessTerminalOf, accessUnavailable, accessUnavailableReason, asksByProject, controlPending, grantorLabel, inboundLinks, linkCandidates, nameOfRef, outboundLinks, removalsPending, requestView, filterCandidates } from "./model";
+import { accessMarks, accessTerminalOf, accessUnavailable, accessUnavailableReason, asksByProject, controlPending, grantorLabel, inboundLinks, linkCandidates, nameOfRef, outboundLinks, removalsPending, requestView, filterCandidates, slotRev, survivingControl } from "./model";
 import { hostStatus, KEY_LOCAL, KEY_REMOTE, REMOTE, snapshot, tabOf, term, uuid } from "./testKit";
 
 const holderInfo = term(1, { name: "Holder" });
@@ -174,10 +174,26 @@ describe("Links across Hosts in the dialog", () => {
     const cross = {
       control: [{ holder: H, on: false, hosts: [{ key: KEY_REMOTE, host: REMOTE, name: "Studio", state: "pending" as const }] },
         { holder: { host: KEY_LOCAL, terminal: uuid(2) }, on: true, hosts: [{ key: KEY_REMOTE, name: "Studio", state: "pending" as const }] }],
-      removals: [{ holder: H, target: { host: KEY_REMOTE, terminal: uuid(6) }, targetName: "Studio", atMs: 1 }],
+      removals: [{ holder: H, target: { host: KEY_REMOTE, terminal: uuid(6) }, targetName: "Studio", atMs: 1, state: "pending" as const }],
     };
-    expect(controlPending(holder, snap, cross)).toEqual({ on: false, hosts: cross.control[0].hosts });
+    expect(controlPending(holder, snap, cross)).toEqual({ on: false, hosts: cross.control[0].hosts, owed: [] });
     expect(removalsPending(holder, snap, cross)).toHaveLength(1);
     expect(controlPending(holder, snap, { control: [], removals: [] })).toBeNull();
+  });
+  it("the slot revision a change names comes from the target's Host's list; none without a list", () => {
+    const snap = snapshot([holderInfo], [
+      term(6, { rights: { inbound: [{ holder: H, answerPrompts: false, by: { kind: "desktop" }, atMs: 1, rev: 4 }] } }),
+      term(7, { rights: { removed: [{ holder: H, rev: 6 }] } }),
+      term(8)]);
+    expect(slotRev(snap, "local", holderInfo.terminal, REMOTE, uuid(6))).toBe(4);
+    expect(slotRev(snap, "local", holderInfo.terminal, REMOTE, uuid(7))).toBe(6);
+    expect(slotRev(snap, "local", holderInfo.terminal, REMOTE, uuid(8))).toBe(0);
+    expect(slotRev(snap, "local", holderInfo.terminal, REMOTE, uuid(99))).toBeUndefined();
+    expect(slotRev({ ...snap, live: { local: snap.live.local } }, "local", holderInfo.terminal, REMOTE, uuid(6))).toBeUndefined();
+  });
+  it("Control a Host still reports counts only while Control is off here and the Host answered", () => {
+    const remote = [{ key: "a", host: "r_a", name: "A", generation: 3 }, { key: "b", host: "r_b", name: "B", generation: null }, { key: "c", host: "r_c", name: "C" }];
+    expect(survivingControl(false, { control: [], removals: [], remote }).map(r => r.key)).toEqual(["a"]);
+    expect(survivingControl(true, { control: [], removals: [], remote })).toEqual([]);
   });
 });

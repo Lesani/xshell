@@ -1324,7 +1324,8 @@ export default function App() {
   const agentAccessState = useSyncExternalStore(agentAccess.subscribe, agentAccess.getSnapshot);
   useEffect(() => { agentAccess.invalidate(); }, [agentAccess, tabs, hostsSnap, closingTabIds]);
   const agentAccessTab = agentAccessState.dialog ? agentAccess.currentTab() : undefined;
-  const accessCross = useCrossView(!!agentAccessState.dialog);
+  const accessDialog = agentAccessState.dialog;
+  const accessCross = useCrossView(accessDialog ? { host: accessDialog.wire, terminal: accessDialog.terminal } : null);
   // Where keyboard focus goes when the dialog closes: from the Tab menu, the active Tab's terminal
   // (the menu item that had focus is gone by then); from a Project-page row, that row.
   const accessReturnRef = useRef<HTMLElement | null>(null);
