@@ -134,6 +134,9 @@ struct Conn {
     cred: Option<super::desktop::Cred>,
     /// A Mobile whose hello lists `push.asks-access`: its app reads that push status.
     reads_asks_access: bool,
+    /// A Mobile that negotiated `term.rights.mobile` (offered here, listed in its hello):
+    /// only then may it change rights.
+    rights_mobile: bool,
 }
 
 pub(crate) fn handle(
@@ -398,12 +401,19 @@ pub(crate) fn handle_from(
             d.push.cannot_read_asks_access(p);
         }
     }
+    let rights_mobile = role == Role::Mobile
+        && offered(&d.cfg, xshell_protocol::cap::TERM_RIGHTS_MOBILE)
+        && theirs
+            .capabilities
+            .iter()
+            .any(|c| c == xshell_protocol::cap::TERM_RIGHTS_MOBILE);
     let mut c = Conn {
         d: d.clone(),
         id,
         role,
         peer,
         reads_asks_access,
+        rights_mobile,
         ingress,
         ob: ob.clone(),
         touched: HashSet::new(),
@@ -1492,10 +1502,15 @@ impl Conn {
                 .wire()),
             ),
             // A Mobile's: judged and projected on its own (`rights_mobile`).
+            // Only when negotiated on this connection.
             ClientMsg::TermRights { terminal, change } if self.role == Role::Mobile => reply(
                 &self.ob,
                 id,
-                super::rights_mobile::term_rights(&d, terminal, change),
+                if self.rights_mobile {
+                    super::rights_mobile::term_rights(&d, terminal, change)
+                } else {
+                    Err("term.rights unsupported: term.rights.mobile was not negotiated".into())
+                },
             ),
             ClientMsg::TermRights { terminal, change } => {
                 let reg = d.reg.lock().unwrap();

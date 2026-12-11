@@ -108,8 +108,11 @@ impl Env {
         .unwrap()
     }
 
+    /// A Mobile that negotiated `term.rights.mobile`.
     fn mobile(&self) -> Client {
-        Client::in_process(&self.srv, Role::Mobile)
+        let mut c = Client::in_process_raw(&self.srv, Role::Mobile);
+        c.hello_with(range(1, 1), &["call", "term", "term.rights.mobile"]);
+        c
     }
 
     /// A Mobile's `term.rights`: the raw body it receives.
@@ -171,6 +174,41 @@ fn the_capability_is_advertised_with_agent_control_only() {
     let mut m = Client::in_process_raw(&srv, Role::Mobile);
     let (hello, _) = m.hello(range(1, 1));
     assert!(!hello.capabilities.iter().any(|c| c == "term.rights.mobile"));
+}
+
+/// Offered is not enough: a Mobile whose hello does not list `term.rights.mobile`, or one
+/// talking to a Daemon that does not offer it, changes nothing.
+#[test]
+fn a_mobile_that_did_not_negotiate_the_capability_is_refused() {
+    let mut e = env();
+    let (a, b) = (e.claude(), e.claude());
+    let mut m = Client::in_process(&e.srv, Role::Mobile);
+    let err = m
+        .request(&ClientMsg::TermRights {
+            terminal: a,
+            change: link_add(b, false),
+        })
+        .unwrap_err();
+    assert!(err.starts_with("term.rights unsupported"), "{err}");
+    assert!(e.rights(Role::Desktop, a).is_empty());
+    let h = TestHome::new();
+    let cwd = h.project("app");
+    let fake = Fake::in_dir(&cwd);
+    let _reaper = FakeReaper(fake.pids_log.clone());
+    let srv = start(&h, |c| c.hide_capabilities = vec!["agent.control".into()]);
+    let mut desk = Client::in_process(&srv, Role::Desktop);
+    let (x, y) = (Uuid::new_v4(), Uuid::new_v4());
+    desk.open(x, claude_spec(&cwd, None));
+    desk.open(y, claude_spec(&cwd, None));
+    let mut m = Client::in_process_raw(&srv, Role::Mobile);
+    m.hello_with(range(1, 1), &["call", "term", "term.rights.mobile"]);
+    let err = m
+        .request(&ClientMsg::TermRights {
+            terminal: x,
+            change: link_add(y, false),
+        })
+        .unwrap_err();
+    assert!(err.starts_with("term.rights unsupported"), "{err}");
 }
 
 // ── Each change, as real state on both records ──────────────────────────────
