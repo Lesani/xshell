@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 use xshell_protocol::agent_control::{AgentError, AgentOp, ErrorCode, RightsChange};
 use xshell_protocol::msg::{ClientMsg, ServerMsg};
-use xshell_protocol::peer::{PeerCaller, PEER_FRAME_MAX};
+use xshell_protocol::peer::{PeerCaller, PEER_FRAME_MAX, PEER_HELLO_MAX};
 use xshell_protocol::ring::relay::contract;
 use xshell_protocol::ring::{DeviceKeys, Role as RingRole, SignKey};
 use xshelld::server::{Config, Role, ServerHandle, TestHook, TestPoint};
@@ -251,6 +251,34 @@ fn peer_allowlist_over_wire() {
         })
         .unwrap_err();
     assert_eq!(code(&e), "bad_request", "{e}");
+}
+
+/// Review of B1, finding 7: a Peer's first frame (its hello) is read with the hello limit.
+#[test]
+fn peer_hello_over_the_hello_limit_is_refused() {
+    let (s, _, peer) = peer_setup(fast);
+    let session = peer.sessions.open(&s.daemon).unwrap();
+    let mut c = Client::from_io(session.try_clone(), session.try_clone());
+    let mut caps = vec!["agent.peer".to_string()];
+    caps.extend((0..2000).map(|i| format!("padding-{i:08}")));
+    assert!(serde_json::to_vec(&caps).unwrap().len() > PEER_HELLO_MAX);
+    c.send(
+        &ClientMsg::Hello(xshell_protocol::msg::Hello {
+            protocol: range(1, 1),
+            version: "test".into(),
+            capabilities: caps,
+            build: None,
+            desktop: None,
+        }),
+        None,
+    );
+    let m = c.expect_msg("error", |m| matches!(m, ServerMsg::Error { .. }));
+    assert!(
+        matches!(&m, ServerMsg::Error { code, .. } if code == "expected_hello"),
+        "{m:?}"
+    );
+    assert!(session.wait_closed(T));
+    assert_eq!(s.srv.peer_connections(), 0);
 }
 
 /// A Desktop or a Mobile that lists `agent.peer` stays what its Roster entry says (E8).

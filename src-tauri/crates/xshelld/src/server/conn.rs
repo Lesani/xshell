@@ -248,9 +248,10 @@ pub(crate) fn handle_from(
 
     let mut reader = BufReader::new(&sock);
     let _ = sock.set_read_timeout(Some(d.cfg.hello_timeout));
-    // A Peer's frames are capped from the first one (E9).
+    // A Peer's first frame is its hello, capped like the initiator's (E9; review of B1,
+    // finding 7); its later frames at PEER_FRAME_MAX.
     let max = if role == Role::Peer {
-        xshell_protocol::peer::PEER_FRAME_MAX as u32
+        xshell_protocol::peer::PEER_HELLO_MAX as u32
     } else {
         MAX_FRAME_LEN
     };

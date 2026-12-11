@@ -652,14 +652,50 @@ impl Traffic {
 /// Answers a request, unless the session ended (finding 1: the answer is fenced like an
 /// effect).
 fn answer(gate: &PeerGate, ob: &Outbox, id: Option<u64>, r: Result<Value, AgentError>) {
+    let r = bounded(r);
     if let Some(_open) = gate.enter() {
         super::conn::reply(ob, id, r.map_err(|e| e.wire()));
     }
 }
 
+/// Room a `res` frame needs besides its value.
+const RES_OVERHEAD: usize = 1024;
+
+/// An answer that fits in a frame the calling Host reads ([`PEER_FRAME_MAX`]); a larger one
+/// is answered `too_large`, so the link (and every other call on it) survives (review of
+/// B1, finding 7).
+fn bounded(r: Result<Value, AgentError>) -> Result<Value, AgentError> {
+    let n = match &r {
+        Ok(v) => serde_json::to_vec(v).map_or(usize::MAX, |b| b.len()),
+        Err(e) => e.wire().len(),
+    };
+    if n + RES_OVERHEAD <= PEER_FRAME_MAX {
+        return r;
+    }
+    Err(AgentError::new(
+        ErrorCode::TooLarge,
+        format!(
+            "the answer is {n} bytes, more than a Peer link carries ({} bytes); ask for less",
+            PEER_FRAME_MAX - RES_OVERHEAD
+        ),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review of B1, finding 7: an answer too large for the calling Host's frame limit is
+    /// refused `too_large` instead of killing its link.
+    #[test]
+    fn an_oversized_answer_is_refused_too_large() {
+        let small = serde_json::json!({"x": "y"});
+        assert_eq!(bounded(Ok(small.clone())), Ok(small));
+        let big = serde_json::json!({"x": "y".repeat(PEER_FRAME_MAX)});
+        let e = bounded(Ok(big)).unwrap_err();
+        assert_eq!(e.code, ErrorCode::TooLarge);
+        assert!(e.wire().len() < 200);
+    }
 
     /// Review of B1, finding 6: once the Daemon begins to exit, every Peer gate is cut and a
     /// session that arrives afterwards is born cut (never admitted).
