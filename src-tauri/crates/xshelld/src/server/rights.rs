@@ -544,7 +544,7 @@ pub(crate) fn change(
             answer_prompts,
             write,
         } => {
-            super::peer_rights::remote_holder(d, &h)?;
+            super::peer_rights::remote_holder(d, &h, true)?;
             agent()?;
             super::peer_rights::inbound_add(
                 draft.of(holder),
@@ -560,11 +560,11 @@ pub(crate) fn change(
             answer_prompts,
             write,
         } => {
-            super::peer_rights::remote_holder(d, &h)?;
+            super::peer_rights::remote_holder(d, &h, true)?;
             super::peer_rights::inbound_set_answer(draft.of(holder), &h, answer_prompts, &write)?;
         }
         RightsChange::InboundRemove { holder: h, write } => {
-            super::peer_rights::remote_holder(d, &h)?;
+            super::peer_rights::remote_holder(d, &h, false)?;
             super::peer_rights::inbound_remove(draft.of(holder), &h, &write)?;
         }
         // On the holder's Host (E10): the request was given with a Link across Hosts the
@@ -649,9 +649,8 @@ pub(crate) fn drop_copies(
     };
     let mut r = h.rights();
     let n = r.links.len();
-    r.links.retain(|l| {
-        l.target.host.as_deref() != Some(host) || keep.contains(&l.target.terminal)
-    });
+    r.links
+        .retain(|l| l.target.host.as_deref() != Some(host) || keep.contains(&l.target.terminal));
     let dropped = n - r.links.len();
     if dropped > 0 {
         apply(d, reg, vec![(h, r)])?;

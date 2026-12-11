@@ -17,8 +17,8 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 use xshell_protocol::agent_control::{
-    AgentError, AgentOp, ErrorCode, HostState, HostStatus, ProjectEntry, ProjectList,
-    TerminalArg, TerminalEntry, TerminalList, WAIT_DEFAULT_S, WAIT_MAX_S,
+    AgentError, AgentOp, ErrorCode, HostState, HostStatus, ProjectEntry, ProjectList, TerminalArg,
+    TerminalEntry, TerminalList, WAIT_DEFAULT_S, WAIT_MAX_S,
 };
 use xshell_protocol::msg::ClientMsg;
 use xshell_protocol::peer::{PeerCaller, PeerLinkList, RING_LIST_DEADLINE, WAIT_SLACK};
@@ -64,10 +64,7 @@ fn host_key(d: &Daemon, name: &str) -> Result<Option<SignKey>, AgentError> {
 
 /// `op` with its Terminal argument's `host` resolved: this Host's own (dropped) or another's.
 pub(crate) fn remote(d: &Daemon, op: AgentOp) -> Result<Route, AgentError> {
-    fn split(
-        d: &Daemon,
-        a: &mut TerminalArg,
-    ) -> Result<Option<SignKey>, AgentError> {
+    fn split(d: &Daemon, a: &mut TerminalArg) -> Result<Option<SignKey>, AgentError> {
         let Some(h) = a.host.take() else {
             return Ok(None);
         };

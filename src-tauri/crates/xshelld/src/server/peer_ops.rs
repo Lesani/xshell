@@ -23,9 +23,7 @@ use super::rights_caller::Caller;
 use serde_json::Value;
 use std::sync::Arc;
 use uuid::Uuid;
-use xshell_protocol::agent_control::{
-    AgentError, AgentOp, ErrorCode, ProjectList, TerminalList,
-};
+use xshell_protocol::agent_control::{AgentError, AgentOp, ErrorCode, ProjectList, TerminalList};
 use xshell_protocol::peer::{Forgot, PeerCaller, PeerWrite};
 use xshell_protocol::ring::{Member, RosterChain};
 

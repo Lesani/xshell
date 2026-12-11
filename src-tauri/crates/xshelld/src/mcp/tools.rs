@@ -31,7 +31,8 @@ fn prop(kind: &str, description: &str) -> Value {
     json!({"type": kind, "description": description})
 }
 
-const T: &str = "Terminal id, or a unique prefix of at least 8 hex digits; on another Host <host>:<id>";
+const T: &str =
+    "Terminal id, or a unique prefix of at least 8 hex digits; on another Host <host>:<id>";
 
 fn schema(props: Value, required: &[&str]) -> Value {
     json!({

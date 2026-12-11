@@ -1073,7 +1073,10 @@ mod tests {
 
     #[test]
     fn a_terminal_on_another_host_is_written_host_colon_id() {
-        assert_eq!(TerminalArg::qualified("a41d0000"), TerminalArg::new("a41d0000"));
+        assert_eq!(
+            TerminalArg::qualified("a41d0000"),
+            TerminalArg::new("a41d0000")
+        );
         let q = TerminalArg::qualified("build-box:a41d0000");
         assert_eq!(q.host.as_deref(), Some("build-box"));
         assert_eq!(q.terminal, "a41d0000");

@@ -1695,7 +1695,10 @@ pub(crate) fn serve_peer_op(
             "open means the caller's own Host; another Host opens with open-on",
         )),
         AgentOp::Rights { of } => {
-            let a = peer_arg(d, of.ok_or_else(|| err(ErrorCode::BadRequest, "name a Terminal with of"))?)?;
+            let a = peer_arg(
+                d,
+                of.ok_or_else(|| err(ErrorCode::BadRequest, "name a Terminal with of"))?,
+            )?;
             authorize(caller, Need::Powerful, None)?;
             let t = ops.resolve(&a)?;
             let mut r = t.rights();
@@ -1730,7 +1733,14 @@ pub(crate) fn serve_peer_op(
                 ));
             }
             authorize(caller, Need::Powerful, None)?;
-            ops.open(agent, project, params, first_message, false, skip_permissions)
+            ops.open(
+                agent,
+                project,
+                params,
+                first_message,
+                false,
+                skip_permissions,
+            )
         }
         AgentOp::Close { terminal } => {
             authorize(caller, Need::Powerful, None)?;

@@ -1242,7 +1242,10 @@ mod tests {
             Some(b.clone()),
         )
         .unwrap();
-        assert_eq!(rb.recv_timeout(T5).unwrap().unwrap_err().code, HostErrorCode::Timeout);
+        assert_eq!(
+            rb.recv_timeout(T5).unwrap().unwrap_err().code,
+            HostErrorCode::Timeout
+        );
         hold.store(false, Ordering::SeqCst);
         let id = peer.expect("daemon.upgrade")["id"].as_u64().unwrap();
         peer.reply(id, Ok(json!(1)));

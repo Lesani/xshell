@@ -629,7 +629,7 @@ fn call(from: &ServerHandle, to: &SignKey) -> Result<Value, AgentError> {
 fn unsupported(r: Result<Value, AgentError>) {
     let e = r.unwrap_err();
     assert_eq!(e.code, ErrorCode::Unsupported, "{e:?}");
-    assert!(e.message.contains("peer.op whoami is not served"), "{e:?}");
+    assert!(e.message.contains("whoami is not served"), "{e:?}");
 }
 
 #[test]

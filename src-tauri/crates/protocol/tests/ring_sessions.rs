@@ -1870,7 +1870,10 @@ fn a_delayed_older_head_does_not_end_newer_sessions() {
     assert!(older.head().member(&hkey).is_none());
     g.pair.sweep(older.head());
     g.pair.sweep_chain(&older);
-    assert!(!out.wait_closed(Duration::from_millis(300)), "an older head ended it");
+    assert!(
+        !out.wait_closed(Duration::from_millis(300)),
+        "an older head ended it"
+    );
     echo_round(&mut out, b"still");
     let _ = &hp.connector;
 }

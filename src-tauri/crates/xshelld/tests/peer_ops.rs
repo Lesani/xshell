@@ -1,0 +1,952 @@
+#![cfg(target_os = "linux")]
+//! ADR-0023 "Daemons meet as Peers", Part B2: rights across Hosts, decided by the target's
+//! Host from its own records, and the operations the caller's Host forwards there.
+//!
+//! The first group runs two real Daemons in one Ring on a local workerd Relay (needs
+//! `WORKERD` and `XSHELL_ADOPTION_RELAY_DIR`, see `desktop/workerd.rs`; never the production
+//! Relay), with fake agents, and drives the caller's side through `xshelld ctl` run inside a
+//! Terminal. The second runs one real Daemon behind the Rust test Relay and a fake Daemon
+//! member that builds its `peer.op` frames by hand, as a modified or taken-over Host would.
+
+mod common;
+#[path = "desktop/relay_fixture.rs"]
+mod fixture;
+#[path = "desktop/workerd.rs"]
+#[allow(dead_code)]
+mod workerd;
+
+use common::ring::*;
+use common::*;
+use serde_json::{json, Value};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+use xshell_core::launch::LaunchSpec;
+use xshell_protocol::agent_control::{AgentOp, RightsChange, TerminalArg, TerminalRef};
+use xshell_protocol::msg::{ClientMsg, OpenSpec, TerminalInfo};
+use xshell_protocol::peer::{ControlChange, PeerCaller, PeerWrite};
+use xshell_protocol::ring::relay::contract;
+use xshell_protocol::ring::{DeviceKeys, Role as RingRole, SignKey};
+use xshelld::server::{Config, Role, ServerHandle};
+
+const AGENT: &str = r#"exec 3<&0
+stty raw -echo
+cat <&3 >> input.bin &
+echo $! >> pids.log
+echo "$XSHELL_TERMINAL_ID $XSHELL_TERMINAL_KEY" > terminal.id
+: > started
+n=0
+while :; do
+  if [ -f "ctl.$n" ]; then . "./ctl.$n"; : > "ack.$n"; n=$((n + 1)); else sleep 0.02; fi
+done
+"#;
+
+const PEER: &[&str] = &["agent.peer"];
+
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+fn code(e: &str) -> &str {
+    e.split(": ").next().unwrap()
+}
+
+struct Term {
+    id: Uuid,
+    cwd: PathBuf,
+    _reaper: FakeReaper,
+}
+
+impl Term {
+    fn file(&self, name: &str) -> String {
+        String::from_utf8_lossy(&fs::read(self.cwd.join(name)).unwrap_or_default()).into_owned()
+    }
+
+    /// Runs `line` in the fake agent's shell and waits until it ran.
+    fn run(&self, line: &str) {
+        let n = (0..)
+            .find(|n| !self.cwd.join(format!("ctl.{n}")).exists())
+            .unwrap();
+        let tmp = self.cwd.join(format!(".ctl.{n}"));
+        fs::write(&tmp, format!("{line}\n")).unwrap();
+        fs::rename(&tmp, self.cwd.join(format!("ctl.{n}"))).unwrap();
+        let ack = self.cwd.join(format!("ack.{n}"));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !ack.exists() {
+            assert!(Instant::now() < deadline, "{line:?} not run");
+            std::thread::sleep(ms(10));
+        }
+    }
+
+    /// `xshelld ctl <args> --json` run inside this Terminal: its exit code and output.
+    fn ctl(&self, args: &str) -> (i32, Value) {
+        let out = format!("out-{}.json", Uuid::new_v4().simple());
+        self.run(&format!(
+            "'{}' ctl {args} --json > {out}; echo $? > {out}.code",
+            bin()
+        ));
+        let v = serde_json::from_str(&self.file(&out))
+            .unwrap_or_else(|e| panic!("ctl {args}: {e}: {:?}", self.file(&out)));
+        (self.file(&format!("{out}.code")).trim().parse().unwrap(), v)
+    }
+
+    fn input_has(&self, want: &str) -> bool {
+        let deadline = Instant::now() + T;
+        while Instant::now() < deadline {
+            if self.file("input.bin").contains(want) {
+                return true;
+            }
+            std::thread::sleep(ms(20));
+        }
+        false
+    }
+}
+
+/// A fake Claude Terminal on `srv` (through its Desktop `desk`), showing its composer.
+fn agent(h: &TestHome, srv: &ServerHandle, desk: &mut Client, name: &str) -> Term {
+    let cwd = h.project(name);
+    fs::write(cwd.join("agent.sh"), AGENT).unwrap();
+    let sid = Uuid::new_v4().to_string();
+    claude_history(h, &cwd, &sid);
+    let id = Uuid::new_v4();
+    desk.request(&ClientMsg::TermOpen {
+        spec: OpenSpec {
+            terminal: id,
+            launch: LaunchSpec {
+                agent: Some("claude".into()),
+                shell_mode: Some("claude".into()),
+                session_id: Some(sid),
+                cwd: cwd.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+            cols: 100,
+            rows: 30,
+            meta: Default::default(),
+            first_message: None,
+            adopt_existing: false,
+        },
+    })
+    .unwrap();
+    let t = Term {
+        id,
+        _reaper: FakeReaper(cwd.join("pids.log")),
+        cwd,
+    };
+    wait_until("the fake agent started", T, || {
+        t.cwd.join("started").exists()
+    });
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../core/tests/fixtures/prompts/claude-composer-idle.raw");
+    t.run(&format!(
+        "cat '{}'; printf '\\033[?2004h'",
+        fixture.display()
+    ));
+    wait_until("ready for a message", T, || {
+        srv.reply_ready(t.id) == Some(Ok(()))
+    });
+    t
+}
+
+fn info(srv: &ServerHandle, id: Uuid) -> TerminalInfo {
+    let mut c = Client::in_process_raw(srv, Role::Desktop);
+    let list = c.hello(range(1, 1)).1;
+    c.shutdown();
+    list.into_iter().find(|i| i.terminal == id).expect("listed")
+}
+
+fn write(expect: u64) -> PeerWrite {
+    PeerWrite {
+        id: Uuid::new_v4(),
+        expect,
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Two real Daemons on workerd.
+
+struct Two {
+    _relay: workerd::Relay,
+    ha: TestHome,
+    hb: TestHome,
+    a: ServerHandle,
+    b: Option<ServerHandle>,
+    ka: SignKey,
+    kb: SignKey,
+}
+
+fn tune(c: &mut Config) {
+    fast(c);
+    c.peer_dial_backoff = ms(100);
+    c.peer_owed_retry = ms(200);
+}
+
+fn two() -> Two {
+    shared_fake_agents();
+    let relay = workerd::Relay::start();
+    let (ha, hb) = (TestHome::new(), TestHome::new());
+    let a = start(&ha, tune);
+    let b = start(&hb, tune);
+    let (ka, na, _) = identity(&a);
+    let (kb, nb, _) = identity(&b);
+    let mut ring = Ring::new(&relay.url(), (ka, na));
+    ring.add_keys(kb, nb, RingRole::Daemon);
+    join(&a, &ring.chain);
+    join(&b, &ring.chain);
+    wait_until("both Daemons see each other online", ms(20_000), || {
+        a.peer_online(&kb.to_b64()) && b.peer_online(&ka.to_b64())
+    });
+    Two {
+        _relay: relay,
+        ha,
+        hb,
+        a,
+        b: Some(b),
+        ka,
+        kb,
+    }
+}
+
+/// A Link given on G (the target's Host, B) lets H:T1 (A) send, read, wait and list across
+/// Hosts through `xshelld ctl` with a Host-qualified Terminal; G writes the sender line with
+/// A's Roster name; revisions make retries idempotent and delayed writes conflicts; removing
+/// the Link on G refuses the next send at once, and A drops its display copy only after G's
+/// authoritative `peer.links` says so.
+#[test]
+fn a_link_given_on_the_target_host_lets_the_holder_act_and_its_removal_refuses_at_once() {
+    let t = two();
+    let b = t.b.as_ref().unwrap();
+    let mut desk_a = Client::in_process(&t.a, Role::Desktop);
+    let mut desk_b = Client::in_process(b, Role::Desktop);
+    let t2 = agent(&t.hb, b, &mut desk_b, "g");
+    let t1 = agent(&t.ha, &t.a, &mut desk_a, "h");
+    let (ka, kb) = (t.ka.to_b64(), t.kb.to_b64());
+    // B is "dev" in the Roster: a Host by name.
+    let target = format!("dev:{}", t2.id);
+
+    // No Link yet: G refuses; A's surface does not decide.
+    let (c, v) = t1.ctl(&format!("send {target} hello"));
+    assert_eq!(
+        (c, v["error"]["code"].as_str()),
+        (1, Some("unknown_terminal")),
+        "{v}"
+    );
+
+    // The Desktop writes G first, then A's display copy.
+    let holder = TerminalRef {
+        host: Some(ka.clone()),
+        terminal: t1.id,
+    };
+    let add = write(0);
+    let rights = |desk: &mut Client, change| {
+        desk.request(&ClientMsg::TermRights {
+            terminal: t2.id,
+            change,
+        })
+    };
+    let r = rights(
+        &mut desk_b,
+        RightsChange::InboundAdd {
+            holder: holder.clone(),
+            answer_prompts: false,
+            write: add,
+        },
+    )
+    .unwrap();
+    assert_eq!(r["inbound"][0]["rev"], json!(1), "{r}");
+    // A lost answer, retried with the same write: nothing changes.
+    let again = rights(
+        &mut desk_b,
+        RightsChange::InboundAdd {
+            holder: holder.clone(),
+            answer_prompts: false,
+            write: add,
+        },
+    )
+    .unwrap();
+    assert_eq!(again, r);
+    desk_a
+        .request(&ClientMsg::TermRights {
+            terminal: t1.id,
+            change: RightsChange::LinkAdd {
+                target: TerminalRef {
+                    host: Some(kb.clone()),
+                    terminal: t2.id,
+                },
+                answer_prompts: false,
+            },
+        })
+        .unwrap();
+
+    // send, with G's sender line naming A as G's Roster has it.
+    let (c, v) = t1.ctl(&format!("send {target} 'Run the tests'"));
+    assert_eq!(c, 0, "{v}");
+    let id8 = &t1.id.simple().to_string()[..8];
+    assert!(
+        t2.input_has(&format!("(claude, host, {id8}):")),
+        "{:?}",
+        t2.file("input.bin")
+    );
+    assert!(t2.input_has("Run the tests"));
+    let reply = v["result"]["reply"].as_str().unwrap().to_string();
+
+    // read and wait across Hosts; the resume names the Host.
+    let (c, v) = t1.ctl(&format!("read {target}"));
+    assert_eq!(c, 0, "{v}");
+    assert!(v["result"]["entries"].is_array(), "{v}");
+    let (c, v) = t1.ctl(&format!("wait {target} --reply {reply} --timeout 1"));
+    assert!(c == 0 || c == 4, "{v}");
+    assert_eq!(v["result"]["resume"]["target"]["host"], json!(kb), "{v}");
+
+    // terminals: G's Link target with its Host, and how G answered.
+    let (c, v) = t1.ctl("terminals");
+    assert_eq!(c, 0, "{v}");
+    let list = &v["result"];
+    assert!(
+        list["terminals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["terminal"] == json!(t2.id) && e["host"] == json!(kb)),
+        "{list}"
+    );
+    assert_eq!(list["hosts"][0]["status"], json!("ok"), "{list}");
+
+    // Removed on G: the next send is refused at once, and A drops its copy because G's
+    // own list no longer has the Link.
+    rights(
+        &mut desk_b,
+        RightsChange::InboundRemove {
+            holder: holder.clone(),
+            write: write(1),
+        },
+    )
+    .unwrap();
+    let (c, v) = t1.ctl(&format!("send {target} again"));
+    assert_eq!(
+        (c, v["error"]["code"].as_str()),
+        (1, Some("unknown_terminal")),
+        "{v}"
+    );
+    wait_until("A dropped its display copy", T, || {
+        info(&t.a, t1.id).rights.is_none_or(|r| r.links.is_empty())
+    });
+    // The delayed add of before: a conflict, not a new Link.
+    let e = rights(
+        &mut desk_b,
+        RightsChange::InboundAdd {
+            holder,
+            answer_prompts: false,
+            write: add,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(code(&e), "conflict", "{e}");
+}
+
+/// Rings of format 2 (a Daemon restarted on a format-1 Ring sets it aside): two Computers on
+/// workerd, B joined to A, each with its Daemon.
+fn computers() -> (workerd::Relay, fixture::Computer, fixture::Computer) {
+    shared_fake_agents();
+    let relay = workerd::Relay::start();
+    let a = fixture::Computer::with_config(&relay, tune);
+    a.create();
+    let b = fixture::Computer::with_config(&relay, tune);
+    b.join(&a);
+    (relay, a, b)
+}
+
+fn daemon(c: &fixture::Computer) -> &ServerHandle {
+    c.daemon.as_ref().unwrap()
+}
+
+fn rights_of(srv: &ServerHandle, t: Uuid) -> xshell_protocol::agent_control::TerminalRights {
+    info(srv, t).rights.unwrap_or_default()
+}
+
+/// A holder closed while its target's Host is offline: the cleanup owed there is saved,
+/// survives a restart of the holder's Host, and is delivered once the target's Host is back
+/// (E5). The target's Host restores its records with their tombstones and Control
+/// generations (review P2) across its own restart.
+#[test]
+fn cleanup_owed_to_an_offline_host_survives_a_restart_and_is_delivered() {
+    let (_relay, mut a, mut b) = computers();
+    let ka = identity(daemon(&a)).0.to_b64();
+    let kb = identity(daemon(&b)).0.to_b64();
+    wait_until("both Daemons see each other online", ms(30_000), || {
+        daemon(&a).peer_online(&kb) && daemon(&b).peer_online(&ka)
+    });
+    let mut desk_a = Client::in_process(daemon(&a), Role::Desktop);
+    let mut desk_b = Client::in_process(daemon(&b), Role::Desktop);
+    let t2 = agent(&b.home, daemon(&b), &mut desk_b, "g");
+    let t1 = agent(&a.home, daemon(&a), &mut desk_a, "h");
+    let on_a = |t: Uuid| TerminalRef {
+        host: Some(ka.clone()),
+        terminal: t,
+    };
+    let x = Uuid::new_v4();
+    let mut on_b = |change| {
+        desk_b.request(&ClientMsg::TermRights {
+            terminal: t2.id,
+            change,
+        })
+    };
+    // T1 holds a Link on B; X held one, removed (a tombstone at revision 2), and holds
+    // Control at generation 7.
+    on_b(RightsChange::InboundAdd {
+        holder: on_a(t1.id),
+        answer_prompts: false,
+        write: write(0),
+    })
+    .unwrap();
+    on_b(RightsChange::InboundAdd {
+        holder: on_a(x),
+        answer_prompts: false,
+        write: write(0),
+    })
+    .unwrap();
+    on_b(RightsChange::InboundRemove {
+        holder: on_a(x),
+        write: write(1),
+    })
+    .unwrap();
+    desk_b
+        .request(&ClientMsg::RingControl {
+            change: ControlChange::Set {
+                holder: on_a(x),
+                generation: 7,
+            },
+        })
+        .unwrap();
+    desk_a
+        .request(&ClientMsg::TermRights {
+            terminal: t1.id,
+            change: RightsChange::LinkAdd {
+                target: TerminalRef {
+                    host: Some(kb.clone()),
+                    terminal: t2.id,
+                },
+                answer_prompts: false,
+            },
+        })
+        .unwrap();
+
+    // B goes away; T1 is closed on A.
+    desk_b.shutdown();
+    b.stop_daemon();
+    wait_until("A sees B offline", ms(30_000), || {
+        !daemon(&a).peer_online(&kb)
+    });
+    // The Ring-wide list says B is offline rather than leaving it out.
+    let (c, v) = t1.ctl("terminals");
+    assert_eq!(c, 0, "{v}");
+    let hosts = v["result"]["hosts"].as_array().unwrap();
+    assert!(
+        hosts
+            .iter()
+            .any(|h| h["host"] == json!(kb) && h["status"] == json!("offline")),
+        "{v}"
+    );
+    desk_a
+        .request(&ClientMsg::TermClose { terminal: t1.id })
+        .unwrap();
+    let file = a.home.paths().ring_dir.join("peer-rights.json");
+    let owed = || fs::read_to_string(&file).is_ok_and(|s| s.contains(&t1.id.to_string()));
+    wait_until("the owed cleanup is saved", T, owed);
+    // A restarts: still owed.
+    desk_a.shutdown();
+    a.stop_daemon();
+    a.restart_daemon(tune);
+    assert!(owed(), "{:?}", fs::read_to_string(&file));
+
+    // B is back: its records restored, T1's Link gone once A delivered, X's tombstone and
+    // Control kept.
+    b.restart_daemon(tune);
+    wait_until("B dropped the closed holder's Link", ms(30_000), || {
+        rights_of(daemon(&b), t2.id).inbound.is_empty()
+    });
+    wait_until("nothing more is owed", T, || !owed());
+    let r = rights_of(daemon(&b), t2.id);
+    assert!(
+        r.removed.iter().any(|t| t.holder == on_a(x) && t.rev == 2),
+        "{r:?}"
+    );
+    let mut desk_b = Client::in_process(daemon(&b), Role::Desktop);
+    let held = desk_b
+        .request(&ClientMsg::RingControl {
+            change: ControlChange::List,
+        })
+        .unwrap();
+    assert_eq!(held["holders"][0]["generation"], json!(7), "{held}");
+    // The delayed add of before: a conflict against the restored tombstone.
+    let e = desk_b
+        .request(&ClientMsg::TermRights {
+            terminal: t2.id,
+            change: RightsChange::InboundAdd {
+                holder: on_a(x),
+                answer_prompts: false,
+                write: write(0),
+            },
+        })
+        .unwrap_err();
+    assert_eq!(code(&e), "conflict", "{e}");
+}
+
+// ---------------------------------------------------------------------------------------
+// One Daemon and a fake Daemon member that writes its frames by hand.
+
+struct Fake {
+    s: Setup,
+    peer: Peer,
+    other: Arc<DeviceKeys>,
+    desk: Client,
+}
+
+fn fake(tweak: impl FnOnce(&mut Config)) -> Fake {
+    shared_fake_agents();
+    let mut s = setup_with(|c| {
+        fast(c);
+        tweak(c);
+    });
+    let other = contract::keys();
+    let next = s.ring.add(&other, RingRole::Daemon);
+    let (c, _) = contract::connect(&s.r.target(), &s.ring.chain, s.ring.desk.clone());
+    c.publish_roster(&next).unwrap();
+    let peer = Peer::new(&s.r, &s.ring.chain, &other);
+    let desk = Client::in_process(&s.srv, Role::Desktop);
+    Fake {
+        s,
+        peer,
+        other,
+        desk,
+    }
+}
+
+impl Fake {
+    fn host(&self) -> String {
+        self.other.sign_key().to_b64()
+    }
+
+    fn holder(&self, t: Uuid) -> TerminalRef {
+        TerminalRef {
+            host: Some(self.host()),
+            terminal: t,
+        }
+    }
+
+    fn client(&self) -> Client {
+        peer_client(&self.peer.sessions, &self.s.daemon, PEER).0
+    }
+
+    fn control(&mut self, change: ControlChange) -> Value {
+        self.desk
+            .request(&ClientMsg::RingControl { change })
+            .unwrap()
+    }
+}
+
+fn op(
+    c: &mut Client,
+    caller: Option<Uuid>,
+    write: Option<PeerWrite>,
+    op: AgentOp,
+) -> Result<Value, String> {
+    c.request(&ClientMsg::PeerOp {
+        caller: caller.map(|t| PeerCaller {
+            terminal: t,
+            run: 7,
+            name: Some("forged \"name\"\u{7}".into()),
+            agent: Some("not-an-agent".into()),
+        }),
+        write,
+        op,
+    })
+}
+
+fn arg(t: Uuid) -> TerminalArg {
+    TerminalArg::new(t.to_string())
+}
+
+/// The receiving Host enforces every rule by itself, whatever the sending Host claims (E3,
+/// E7): no right without its own record, never a shell, never forbidden parameters, never
+/// Answer prompts from a Peer, never another member's records; `caller: null` lists nothing.
+#[test]
+fn the_receiving_host_enforces_every_rule_by_itself() {
+    let mut f = fake(|_| {});
+    let mut desk = Client::in_process(&f.s.srv, Role::Desktop);
+    let g = agent(&f.s.h, &f.s.srv, &mut desk, "g");
+    let shell = Uuid::new_v4();
+    desk.open(shell, sh_spec(&f.s.h.project("sh")));
+    let mut p = f.client();
+    let me = Uuid::new_v4();
+
+    // The user on the other Host: empty listings, nothing else.
+    assert_eq!(
+        op(&mut p, None, None, AgentOp::Terminals).unwrap(),
+        json!({"terminals": [], "hosts": []})
+    );
+    let e = op(
+        &mut p,
+        None,
+        None,
+        AgentOp::Send {
+            target: arg(g.id),
+            text: "x".into(),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(code(&e), "person_only", "{e}");
+
+    // A Terminal there, claiming whatever it likes: no record here, no right.
+    let e = op(
+        &mut p,
+        Some(me),
+        None,
+        AgentOp::Send {
+            target: arg(g.id),
+            text: "x".into(),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(code(&e), "unknown_terminal", "{e}");
+    let own = f.s.daemon.to_b64();
+    let open = |skip: Option<bool>, params: Vec<String>| AgentOp::OpenOn {
+        host: own.clone(),
+        agent: "claude".into(),
+        project: g.cwd.to_string_lossy().into_owned(),
+        params,
+        first_message: None,
+        skip_permissions: skip,
+    };
+    let e = op(&mut p, Some(me), None, open(None, vec![])).unwrap_err();
+    assert_eq!(code(&e), "no_right", "{e}");
+    for (who, change) in [
+        (
+            None,
+            AgentOp::Grant {
+                terminal: arg(g.id),
+                request: Uuid::new_v4(),
+                target: None,
+                answer_prompts: false,
+            },
+        ),
+        (
+            Some(me),
+            AgentOp::Control {
+                terminal: arg(g.id),
+                on: true,
+            },
+        ),
+    ] {
+        let e = op(&mut p, who, None, change).unwrap_err();
+        assert_eq!(code(&e), "person_only", "{e}");
+    }
+
+    // With Control across Hosts given here by a person.
+    let r = f.control(ControlChange::Set {
+        holder: f.holder(me),
+        generation: 10,
+    });
+    assert_eq!(r["outcome"], json!("applied"), "{r}");
+    // Never a shell, by any path.
+    let list = op(&mut p, Some(me), None, AgentOp::Terminals).unwrap();
+    let ids: Vec<_> = list["terminals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["terminal"].clone())
+        .collect();
+    assert!(
+        ids.contains(&json!(g.id)) && !ids.contains(&json!(shell)),
+        "{list}"
+    );
+    assert!(list["terminals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|e| e["requests"].is_null() || e["requests"] == json!([])));
+    for o in [
+        AgentOp::Send {
+            target: arg(shell),
+            text: "x".into(),
+        },
+        AgentOp::Close {
+            terminal: arg(shell),
+        },
+        AgentOp::Read {
+            target: arg(shell),
+            limit: None,
+            before: None,
+        },
+    ] {
+        let e = op(&mut p, Some(me), None, o).unwrap_err();
+        assert_eq!(code(&e), "unknown_terminal", "{e}");
+    }
+    let projects = op(&mut p, Some(me), None, AgentOp::Projects).unwrap();
+    assert!(!projects.to_string().contains("/sh\""), "{projects}");
+    // Forbidden parameters, built by hand: refused here.
+    let e = op(&mut p, Some(me), None, open(Some(true), vec![])).unwrap_err();
+    assert_eq!(code(&e), "forbidden_param", "{e}");
+    let e = op(
+        &mut p,
+        Some(me),
+        None,
+        open(None, vec!["--dangerously-skip-permissions".into()]),
+    )
+    .unwrap_err();
+    assert_eq!(code(&e), "forbidden_param", "{e}");
+    let e = op(
+        &mut p,
+        Some(me),
+        None,
+        AgentOp::Open {
+            agent: "claude".into(),
+            project: "/".into(),
+            params: vec![],
+            first_message: None,
+            shell: true,
+            skip_permissions: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(code(&e), "bad_request", "{e}");
+    // Link writes: Answer prompts never; a write condition always; a third Host's holder no.
+    let add = |answer: bool, holder: Option<TerminalArg>| AgentOp::LinkAdd {
+        holder,
+        target: arg(g.id),
+        answer_prompts: answer,
+    };
+    let e = op(&mut p, Some(me), Some(write(0)), add(true, None)).unwrap_err();
+    assert_eq!(code(&e), "person_only", "{e}");
+    let e = op(&mut p, Some(me), None, add(false, None)).unwrap_err();
+    assert_eq!(code(&e), "bad_request", "{e}");
+    let third = TerminalArg {
+        host: Some(contract::keys().sign_key().to_b64()),
+        terminal: Uuid::new_v4().to_string(),
+    };
+    let e = op(&mut p, Some(me), Some(write(0)), add(false, Some(third))).unwrap_err();
+    assert_eq!(code(&e), "remote_unsupported", "{e}");
+    // A Link it gives (its own holder) under Control; Answer it may not.
+    let w = write(0);
+    let v = op(&mut p, Some(me), Some(w), add(false, None)).unwrap();
+    assert_eq!(
+        (v["outcome"].clone(), v["rev"].clone()),
+        (json!("applied"), json!(1)),
+        "{v}"
+    );
+    assert_eq!(
+        op(&mut p, Some(me), Some(w), add(false, None)).unwrap()["outcome"],
+        json!("unchanged")
+    );
+    let e = op(
+        &mut p,
+        Some(me),
+        None,
+        AgentOp::Answer {
+            target: arg(g.id),
+            prompt: 1,
+            option: 1,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(code(&e), "no_right", "{e}");
+    // The sender line: this Host's Roster name for the Peer ("dev"), the name cleaned, the
+    // agent only when known.
+    op(
+        &mut p,
+        Some(me),
+        None,
+        AgentOp::Send {
+            target: arg(g.id),
+            text: "hi there".into(),
+        },
+    )
+    .unwrap();
+    let id8 = &me.simple().to_string()[..8];
+    assert!(
+        g.input_has(&format!(
+            "From xshell Terminal \"forged name\" (agent, dev, {id8}):"
+        )),
+        "{:?}",
+        g.file("input.bin")
+    );
+
+    // peer.forget and peer.links reach only this member's records: a Link of another
+    // Daemon member's Terminal, given here by a person, stays.
+    let other2 = contract::keys();
+    let next = f.s.ring.add(&other2, RingRole::Daemon);
+    let (c, _) = contract::connect(&f.s.r.target(), &f.s.ring.chain, f.s.ring.desk.clone());
+    c.publish_roster(&next).unwrap();
+    let stranger = TerminalRef {
+        host: Some(other2.sign_key().to_b64()),
+        terminal: Uuid::new_v4(),
+    };
+    let deadline = Instant::now() + T;
+    loop {
+        let r = desk.request(&ClientMsg::TermRights {
+            terminal: g.id,
+            change: RightsChange::InboundAdd {
+                holder: stranger.clone(),
+                answer_prompts: false,
+                write: write(0),
+            },
+        });
+        match r {
+            Ok(_) => break,
+            Err(e) if code(&e) == "unknown_host" && Instant::now() < deadline => {
+                std::thread::sleep(ms(50))
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+    let links = p
+        .request(&ClientMsg::PeerLinks { holders: vec![] })
+        .unwrap();
+    assert_eq!(links["links"].as_array().unwrap().len(), 1, "{links}");
+    assert_eq!(links["links"][0]["holder"], json!(me), "{links}");
+    let gone = p
+        .request(&ClientMsg::PeerForget {
+            terminals: vec![stranger.terminal],
+            control: true,
+            links: true,
+        })
+        .unwrap();
+    assert_eq!(gone["forgot"], json!(0), "{gone}");
+    let gone = p
+        .request(&ClientMsg::PeerForget {
+            terminals: vec![me],
+            control: true,
+            links: true,
+        })
+        .unwrap();
+    assert!(gone["forgot"].as_u64().unwrap() >= 2, "{gone}");
+    let r = info(&f.s.srv, g.id).rights.unwrap_or_default();
+    assert!(r.inbound.iter().all(|l| l.holder != f.holder(me)), "{r:?}");
+    assert!(r.inbound.iter().any(|l| l.holder == stranger), "{r:?}");
+    let held = f.control(ControlChange::List);
+    assert_eq!(held["holders"], json!([]), "{held}");
+}
+
+/// Control across Hosts by generation (review P2), with the Desktops' clocks set apart:
+/// a remove of an older generation is `stale` and keeps the newer one's Links, a remove of
+/// the active one drops every Link given under it (leaving tombstones), a set at or below a
+/// removal is `stale`.
+#[test]
+fn control_generations_clean_up_links_by_generation() {
+    let mut f = fake(|_| {});
+    let mut desk = Client::in_process(&f.s.srv, Role::Desktop);
+    let g = agent(&f.s.h, &f.s.srv, &mut desk, "g");
+    let mut p = f.client();
+    let me = Uuid::new_v4();
+    let h = f.holder(me);
+    let far_past = 1_000;
+    let far_future = 4_000_000_000_000;
+    assert_eq!(
+        f.control(ControlChange::Set {
+            holder: h.clone(),
+            generation: 5
+        })["outcome"],
+        json!("applied")
+    );
+    // A Link given under generation 5.
+    let add = AgentOp::LinkAdd {
+        holder: None,
+        target: arg(g.id),
+        answer_prompts: false,
+    };
+    op(&mut p, Some(me), Some(write(0)), add.clone()).unwrap();
+    let r = info(&f.s.srv, g.id).rights.unwrap();
+    assert_eq!(r.inbound[0].control, Some(5));
+    // An older removal (from a Desktop whose clock runs far ahead): stale, the Link stays.
+    let v = f.control(ControlChange::Remove {
+        holder: h.clone(),
+        generation: 3,
+        at_ms: far_future,
+    });
+    assert_eq!(v["outcome"], json!("stale"), "{v}");
+    assert_eq!(info(&f.s.srv, g.id).rights.unwrap().inbound.len(), 1);
+    // The removal of generation 5 (a clock far behind): applied, its Link dropped at once.
+    let v = f.control(ControlChange::Remove {
+        holder: h.clone(),
+        generation: 5,
+        at_ms: far_past,
+    });
+    assert_eq!(v["outcome"], json!("applied"), "{v}");
+    assert!(info(&f.s.srv, g.id)
+        .rights
+        .is_none_or(|r| r.inbound.is_empty()));
+    let e = op(&mut p, Some(me), Some(write(1)), add.clone()).unwrap_err();
+    assert_eq!(code(&e), "no_right", "{e}");
+    // A delayed set of generation 4: stale.
+    assert_eq!(
+        f.control(ControlChange::Set {
+            holder: h.clone(),
+            generation: 4
+        })["outcome"],
+        json!("stale")
+    );
+    // Generation 6: a delayed add of the Link dropped under 5 conflicts with its
+    // tombstone; one naming that tombstone is a new Link under 6.
+    f.control(ControlChange::Set {
+        holder: h.clone(),
+        generation: 6,
+    });
+    let e = op(&mut p, Some(me), Some(write(1)), add.clone()).unwrap_err();
+    assert_eq!(code(&e), "conflict", "{e}");
+    let v = op(&mut p, Some(me), Some(write(2)), add.clone()).unwrap();
+    assert_eq!(v["rev"], json!(3), "{v}");
+    assert_eq!(
+        info(&f.s.srv, g.id).rights.unwrap().inbound[0].control,
+        Some(6)
+    );
+    drop(desk);
+}
+
+/// A Host removed from the Ring loses everything it held here at once (E6), and so does
+/// every Host when this one leaves the Ring (its records name the old Ring's members).
+#[test]
+fn a_host_removed_from_the_ring_loses_its_rights_here() {
+    let mut f = fake(|_| {});
+    let mut desk = Client::in_process(&f.s.srv, Role::Desktop);
+    let g = agent(&f.s.h, &f.s.srv, &mut desk, "g");
+    let mut p = f.client();
+    let me = Uuid::new_v4();
+    let h = f.holder(me);
+    f.control(ControlChange::Set {
+        holder: h.clone(),
+        generation: 1,
+    });
+    let add = AgentOp::LinkAdd {
+        holder: None,
+        target: arg(g.id),
+        answer_prompts: false,
+    };
+    op(&mut p, Some(me), Some(write(0)), add).unwrap();
+    assert_eq!(rights_of(&f.s.srv, g.id).inbound.len(), 1);
+    // The Desktop removes the other Daemon from the Roster.
+    let gone = f.other.sign_key();
+    let next = f.s.ring.next(|d| {
+        d.remove(&gone);
+    });
+    let (c, _) = contract::connect(&f.s.r.target(), &f.s.ring.chain, f.s.ring.desk.clone());
+    c.publish_roster(&next).unwrap();
+    wait_until("its Links here are dropped", T, || {
+        let r = rights_of(&f.s.srv, g.id);
+        r.inbound.is_empty() && r.removed.is_empty()
+    });
+    let held = f.control(ControlChange::List);
+    assert_eq!(held["holders"], json!([]), "{held}");
+    // And it cannot be given anything any more.
+    let e = desk
+        .request(&ClientMsg::TermRights {
+            terminal: g.id,
+            change: RightsChange::InboundAdd {
+                holder: h,
+                answer_prompts: false,
+                write: write(0),
+            },
+        })
+        .unwrap_err();
+    assert_eq!(code(&e), "unknown_host", "{e}");
+}

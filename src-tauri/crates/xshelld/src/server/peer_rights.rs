@@ -140,7 +140,10 @@ pub(crate) fn restore(d: &Daemon, reg: &mut Registry) {
         Ok(b) => match serde_json::from_slice(&b) {
             Ok(st) => st,
             Err(e) => {
-                crate::log!("WARN", "{FILE} is unreadable ({e}); rights across Hosts dropped");
+                crate::log!(
+                    "WARN",
+                    "{FILE} is unreadable ({e}); rights across Hosts dropped"
+                );
                 PeerState::default()
             }
         },
@@ -164,16 +167,34 @@ fn cleanup_edits(
         .values()
         .filter_map(|t| {
             let mut r = t.rights();
-            let n = r.inbound.len();
+            let gone: Vec<_> = r
+                .inbound
+                .iter()
+                .filter(|l| !survives_cleanup(l, holder, upto))
+                .map(|l| (l.holder.clone(), l.rev))
+                .collect();
+            if gone.is_empty() {
+                return None;
+            }
             r.inbound.retain(|l| survives_cleanup(l, holder, upto));
-            (r.inbound.len() != n).then(|| (t.clone(), r))
+            // Each dropped Link leaves a tombstone one revision on, so that a delayed write
+            // naming the old revision is a conflict, not a new Link.
+            for (h, rev) in gone {
+                bury(&mut r, h, rev + 1, None);
+            }
+            Some((t.clone(), r))
         })
         .collect()
 }
 
-/// A holder on another Host, as a change names it: its `host` set, a sign key, and not this
-/// Host's own.
-pub(crate) fn remote_holder(d: &Daemon, holder: &TerminalRef) -> Result<(), AgentError> {
+/// A holder on another Host, as a change names it: its `host` set, a sign key, not this
+/// Host's own, and (`member`: for a change that gives a right) an effective Daemon member of
+/// the Ring now (E6).
+pub(crate) fn remote_holder(
+    d: &Daemon,
+    holder: &TerminalRef,
+    member: bool,
+) -> Result<(), AgentError> {
     let Some(host) = &holder.host else {
         return Err(err(
             ErrorCode::BadRequest,
@@ -187,6 +208,12 @@ pub(crate) fn remote_holder(d: &Daemon, holder: &TerminalRef) -> Result<(), Agen
             "the holder is on this Host: give it with link-add or control",
         ));
     }
+    if member && !d.peers.hosts().iter().any(|h| h.key.to_b64() == *host) {
+        return Err(err(
+            ErrorCode::UnknownHost,
+            "the holder's Host is no Daemon of this Ring",
+        ));
+    }
     Ok(())
 }
 
@@ -197,12 +224,12 @@ pub(crate) fn ring_control(
     d: &Arc<Daemon>,
     change: ControlChange,
 ) -> Result<serde_json::Value, AgentError> {
-    let mut reg = d.reg.lock().unwrap();
     let holder = match &change {
-        ControlChange::List => return to_value(reg.peer.holders()),
+        ControlChange::List => return to_value(d.reg.lock().unwrap().peer.holders()),
         ControlChange::Set { holder, .. } | ControlChange::Remove { holder, .. } => holder.clone(),
     };
-    remote_holder(d, &holder)?;
+    remote_holder(d, &holder, matches!(change, ControlChange::Set { .. }))?;
+    let mut reg = d.reg.lock().unwrap();
     if reg.frozen {
         return Err(err(
             ErrorCode::ShuttingDown,
@@ -214,7 +241,9 @@ pub(crate) fn ring_control(
     let e = reg.peer.entry(&holder);
     let step = e.record.apply(&change);
     match &change {
-        ControlChange::Set { .. } if step.outcome == xshell_protocol::peer::ControlOutcome::Applied => {
+        ControlChange::Set { .. }
+            if step.outcome == xshell_protocol::peer::ControlOutcome::Applied =>
+        {
             e.by = Grantor::Desktop;
             e.at_ms = now_ms();
         }
@@ -265,7 +294,11 @@ fn commit(
         let after = std::mem::replace(&mut reg.peer, before);
         if after != reg.peer {
             if let Err(e2) = save(d, &reg.peer) {
-                crate::log!("WARN", "rights across Hosts: cannot put back {FILE}: {}", e2.message);
+                crate::log!(
+                    "WARN",
+                    "rights across Hosts: cannot put back {FILE}: {}",
+                    e2.message
+                );
             }
         }
         return Err(e);
@@ -385,17 +418,18 @@ pub(crate) fn inbound_remove(
         WriteCheck::Apply(_) if r.inbound_from(holder).is_none() => Err(conflict(holder, at)),
         WriteCheck::Apply(next) => {
             r.inbound.retain(|l| &l.holder != holder);
-            r.removed.retain(|t| &t.holder != holder);
-            r.removed.push(RemovedLink {
-                holder: holder.clone(),
-                rev: next.rev,
-                write: next.write,
-            });
-            let extra = r.removed.len().saturating_sub(REMOVED_MAX);
-            r.removed.drain(..extra);
+            bury(r, holder.clone(), next.rev, next.write);
             Ok(Wrote::Applied)
         }
     }
+}
+
+/// Leaves `holder`'s tombstone at `rev`, keeping at most [`REMOVED_MAX`].
+fn bury(r: &mut TerminalRights, holder: TerminalRef, rev: u64, write: Option<Uuid>) {
+    r.removed.retain(|t| t.holder != holder);
+    r.removed.push(RemovedLink { holder, rev, write });
+    let extra = r.removed.len().saturating_sub(REMOVED_MAX);
+    r.removed.drain(..extra);
 }
 
 // ── peer.forget, peer.links (G side) ────────────────────────────────────────
@@ -515,7 +549,8 @@ fn drop_hosts(d: &Daemon, reg: &mut Registry, gone: &dyn Fn(&str) -> bool, why: 
             let mut n = r.clone();
             n.inbound
                 .retain(|l| !l.holder.host.as_deref().is_some_and(gone));
-            n.links.retain(|l| !l.target.host.as_deref().is_some_and(gone));
+            n.links
+                .retain(|l| !l.target.host.as_deref().is_some_and(gone));
             n.removed
                 .retain(|t| !t.holder.host.as_deref().is_some_and(gone));
             Some((t.clone(), n))
@@ -530,7 +565,9 @@ fn drop_hosts(d: &Daemon, reg: &mut Registry, gone: &dyn Fn(&str) -> bool, why: 
         // Not saved: still dropped in memory (a removal only narrows rights); the next
         // change or start saves it.
         crate::log!("WARN", "rights across Hosts: not saved: {}", e.message);
-        reg.peer.control.retain(|c| !c.holder.host.as_deref().is_some_and(gone));
+        reg.peer
+            .control
+            .retain(|c| !c.holder.host.as_deref().is_some_and(gone));
         reg.peer.owed.retain(|h, _| !gone(h));
         for (t, r) in edits {
             t.set_rights(r);
@@ -746,7 +783,10 @@ mod tests {
         // The delayed add: conflict; the remove's retry: unchanged.
         let e = inbound_add(&mut r, &h, false, Grantor::Desktop, None, &add).unwrap_err();
         assert_eq!(e.code, ErrorCode::Conflict);
-        assert_eq!(inbound_remove(&mut r, &h, &w(4, 3)).unwrap(), Wrote::Unchanged);
+        assert_eq!(
+            inbound_remove(&mut r, &h, &w(4, 3)).unwrap(),
+            Wrote::Unchanged
+        );
         // A fresh add names the tombstone's revision.
         inbound_add(&mut r, &h, false, Grantor::Desktop, None, &w(5, 4)).unwrap();
         assert_eq!(r.inbound_from(&h).unwrap().rev, 5);
