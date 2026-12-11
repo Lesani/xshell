@@ -662,7 +662,10 @@ mod tests {
             "member": {"key": "Zk3q", "name": "old laptop", "role": "computer"}, "expiresAtMs": 1});
         let (code, out, _, _) = run_stdin("ring remove Zk3q", "", Ok(removal));
         assert_eq!(code, 0);
-        assert!(out.contains("waits for a person") && out.contains("ring removal 6f1c4b9e"));
+        assert_eq!(
+            out,
+            "Waiting for Desktop approval. Removal ID: 6f1c4b9e-0000-4000-8000-000000000001.\n"
+        );
         let (_, out, _, _) = run_stdin(
             "ring update --all",
             "",
@@ -671,7 +674,48 @@ mod tests {
                 "skipped": [{"member": "b", "name": "nas", "reason": "offline"}]}),
             ),
         );
-        assert_eq!(out, "updating box to 1.6.0\nskipped nas: offline\n");
+        assert_eq!(
+            out,
+            "Started updating box to 1.6.0 (dev).\nSkipped nas: offline.\n"
+        );
+        for (state, extra, text) in [
+            ("removed", json!({"version": 7}), "Removed old laptop.\n"),
+            ("declined", json!({}), "Removal declined.\n"),
+            ("expired", json!({}), "Removal expired.\n"),
+            (
+                "timeout",
+                json!({}),
+                "No outcome yet. Check again with 6f1c4b9e-0000-4000-8000-000000000001.\n",
+            ),
+            (
+                "failed",
+                json!({"error": {"code": "no_right", "message": "the requester no longer holds Control"}}),
+                "Removal failed: the requester no longer holds Control.\n",
+            ),
+            (
+                "failed",
+                json!({"error": {"code": "uncertain", "message": "x"}}),
+                "Removal unconfirmed. Check `ring status`.\n",
+            ),
+        ] {
+            let mut v = json!({"removal": "6f1c4b9e-0000-4000-8000-000000000001", "state": state,
+                "member": {"key": "Zk3q", "name": "old laptop", "role": "computer"}, "expiresAtMs": 1});
+            for (k, x) in extra.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            let (_, out, _, _) = run_stdin(
+                "ring removal 6f1c4b9e-0000-4000-8000-000000000001",
+                "",
+                Ok(v),
+            );
+            assert_eq!(out, text, "{state}");
+        }
+        let (_, out, _, _) = run_stdin(
+            "ring approve -",
+            "abacus abdomen abide ability able abrasion abreast absence",
+            Ok(json!({"names": ["nas"], "version": 4})),
+        );
+        assert_eq!(out, "Paired nas.\n");
         let (_, out, _, _) = run_stdin("ring status", "", Ok(json!({"inRing": false})));
         assert_eq!(out, "this computer is in no Ring\n");
     }

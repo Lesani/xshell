@@ -495,9 +495,7 @@ own; removing another Terminal's needs Control.",
     },
     ToolDef {
         name: "xshell_ring_status",
-        description: "Show this computer's Ring as its xshell app sees it: the Relay, every \
-member (key, name, kind, presence, Daemon version, whether an update is possible). Needs \
-Control and the xshell app running on this computer (else no_desktop).",
+        description: "List Ring devices, keys, presence and updates. Requires Control and xshell on this Host.",
         schema: || schema(json!({}), &[]),
         to_op: |_| Ok(AgentOp::RingStatus),
         example: "{}",
@@ -505,13 +503,9 @@ Control and the xshell app running on this computer (else no_desktop).",
     },
     ToolDef {
         name: "xshell_ring_approve",
-        description: "Approve a new computer or Daemon into this computer's Ring with the \
-eight-word Device Code it shows (`xshelld pair` or the xshell app). Only pass a code the user \
-gave you for this purpose. The code is single use and expires within minutes; it stays in your \
-conversation, so never repeat it. Phones are never approved this way (wrong_kind), nor a device \
-that would replace one in the Ring (would_replace): the user approves those in Settings → \
-Ring. `expect` (daemon or computer) refuses a code of the other kind. Needs Control and the \
-xshell app running on this computer. After two refused codes you are paused for ten minutes.",
+        description: "Pair a Computer Device or standalone Daemon using a Device Code from the user. Requires \
+Control and local xshell. Codes are single use, expire and may appear in tool history. Never \
+repeat them. Phones and replacements are not supported.",
         schema: || {
             schema(
                 json!({
@@ -541,11 +535,8 @@ xshell app running on this computer. After two refused codes you are paused for 
     },
     ToolDef {
         name: "xshell_ring_remove",
-        description: "Ask the user to remove a device from this computer's Ring, by its key \
-(or its Daemon key) from xshell_ring_status. Nothing is removed until a person approves it in \
-the xshell app; the request expires after ten minutes. Returns a `removal` id: call \
-xshell_ring_removal with it to learn the outcome. This computer itself can't be removed this \
-way. Needs Control.",
+        description: "Request removal by device key. Requires Control and Desktop approval within ten minutes. \
+Returns a removal ID.",
         schema: || {
             schema(
                 json!({
@@ -566,9 +557,7 @@ way. Needs Control.",
     },
     ToolDef {
         name: "xshell_ring_removal",
-        description: "Wait for a removal from xshell_ring_remove: it ends removed, declined, \
-expired or failed. Waits at most `timeoutS` (default 30, at most 50); state timeout means it \
-is still waiting for the user: call again with the same id.",
+        description: "Wait for a removal outcome. On timeout, check again with the same ID.",
         schema: || {
             schema(
                 json!({
@@ -592,10 +581,8 @@ is still waiting for the user: call again with the same id.",
     },
     ToolDef {
         name: "xshell_ring_update",
-        description: "Update the Daemons of other computers in this computer's Ring to this \
-xshell app's version and channel: `members` by key from xshell_ring_status, or `all`. Members \
-that are current, offline, busy or can't update are listed as skipped with the reason. Needs \
-Control and the xshell app running on this computer.",
+        description: "Start updates by Ring device key, or for all eligible machines except this one. Reports \
+started and skipped updates.",
         schema: || {
             schema(
                 json!({

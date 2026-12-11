@@ -306,15 +306,12 @@ pub fn render(op: &str, v: &Value) -> String {
                 .as_array()
                 .map(|a| a.iter().map(text).collect())
                 .unwrap_or_default();
-            format!(
-                "approved {} (Ring version {})\n",
-                if names.is_empty() {
-                    "the device".to_string()
-                } else {
-                    names.join(", ")
-                },
-                text(&v["version"])
-            )
+            let device = if names.is_empty() {
+                "the device".to_string()
+            } else {
+                names.join(", ")
+            };
+            format!("Paired {device}.\n")
         }
         "ring-remove" | "ring-removal" => removal(v),
         "ring-update" => ring_update(v),
@@ -364,22 +361,22 @@ fn ring_status(v: &Value) -> String {
 
 fn removal(v: &Value) -> String {
     let id = s(v, "removal").unwrap_or("?");
-    let who = s(&v["member"], "name").unwrap_or("the device");
+    let device = s(&v["member"], "name").unwrap_or("the device");
     match s(v, "state") {
-        Some("pending") => format!(
-            "removal {id} of {who} waits for a person in the xshell app; \
-             follow it with: xshelld ctl ring removal {id}\n"
-        ),
-        Some("removing") => format!("removal {id} of {who} is being carried out\n"),
-        Some("removed") => format!("{who} removed (Ring version {})\n", text(&v["version"])),
-        Some("declined") => format!("the removal of {who} was declined\n"),
-        Some("expired") => format!("the removal of {who} expired\n"),
-        Some("timeout") => {
-            format!("removal {id} still waits; resume with: xshelld ctl ring removal {id}\n")
+        Some("pending") => format!("Waiting for Desktop approval. Removal ID: {id}.\n"),
+        Some("removing") => format!("Removing {device}.\n"),
+        Some("removed") => format!("Removed {device}.\n"),
+        Some("declined") => "Removal declined.\n".into(),
+        Some("expired") => "Removal expired.\n".into(),
+        Some("timeout") => format!("No outcome yet. Check again with {id}.\n"),
+        Some("failed") if s(&v["error"], "code") == Some("uncertain") => {
+            "Removal unconfirmed. Check `ring status`.\n".into()
         }
         Some("failed") => format!(
-            "the removal of {who} failed: {}\n",
-            s(&v["error"], "message").unwrap_or("?")
+            "Removal failed: {}.\n",
+            s(&v["error"], "message")
+                .map(|m| m.trim_end_matches('.'))
+                .unwrap_or("?")
         ),
         _ => generic(v),
     }
@@ -390,21 +387,22 @@ fn ring_update(v: &Value) -> String {
     for u in v["started"].as_array().into_iter().flatten() {
         let _ = writeln!(
             o,
-            "updating {} to {}",
+            "Started updating {} to {} ({}).",
             s(u, "name").unwrap_or("?"),
-            s(u, "version").unwrap_or("?")
+            s(u, "version").unwrap_or("?"),
+            s(u, "channel").unwrap_or("?")
         );
     }
     for u in v["skipped"].as_array().into_iter().flatten() {
         let _ = writeln!(
             o,
-            "skipped {}: {}",
+            "Skipped {}: {}.",
             s(u, "name").unwrap_or("?"),
             s(u, "reason").unwrap_or("?")
         );
     }
     if o.is_empty() {
-        o.push_str("nothing to update\n");
+        o.push_str("Nothing to update.\n");
     }
     o
 }

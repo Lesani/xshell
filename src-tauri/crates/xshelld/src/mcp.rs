@@ -462,8 +462,8 @@ mod tests {
         assert!(INSTRUCTIONS.contains("xshell_request"));
         // R6: the words are single use, expire and are not to be repeated.
         let a = d("xshell_ring_approve");
-        assert!(a.contains("single use") && a.contains("expires") && a.contains("never repeat"));
-        assert!(d("xshell_ring_remove").contains("Nothing is removed until a person approves"));
+        assert!(a.contains("single use") && a.contains("expire") && a.contains("Never repeat"));
+        assert!(d("xshell_ring_remove").contains("Desktop approval within ten minutes"));
     }
 
     /// R6: the words never come back in an MCP result, whatever the Daemon answers.

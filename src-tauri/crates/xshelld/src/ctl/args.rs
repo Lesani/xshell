@@ -42,15 +42,11 @@ operations:
   answer T --prompt ID --option N      answer a Permission Prompt
   link add [--holder H] --target T [--answer-prompts]
   link remove [--holder H] --target T
-  ring status                          this computer's Ring, as its xshell app sees it
-  ring approve [--expect daemon|computer] -
-                                       approve a device: its eight-word Device Code is
-                                       read from standard input (single use, expires)
-  ring remove KEY [--reason TEXT]      ask a person to remove a device (they approve it
-                                       in the xshell app); prints a removal id
-  ring removal ID [--timeout S]        wait until that removal is done, declined or expired
+  ring status | ring approve [--expect daemon|computer] -
+  ring remove KEY [--reason TEXT] | ring removal ID [--timeout S]
   ring update KEY... | ring update --all
-                                       update the Daemons of other computers in the Ring
+                                       Show Ring status; pair from stdin; request removal;
+                                       wait by removal ID; start updates on other Ring machines.
 
 T is a Terminal's id or a unique prefix of at least 8 hex digits.
 --json prints one JSON object: {\"ok\":true,\"result\":...} or {\"ok\":false,\"error\":{...}}.

@@ -148,11 +148,11 @@ describe("AgentAccessDialog", () => {
     // Granted straight from the request (no picker steering elsewhere).
     expect(q("[data-testid=access-request-pick]")).toBeNull();
     click(q("[data-testid=access-request-grant]"));
-    expect(q("[data-testid=access-confirm-grant]")?.textContent).toContain("Alpha already has a Link to Beta. Giving access leaves that Link as it is.");
+    expect(q("[data-testid=access-confirm-grant]")?.textContent).toContain("Alpha already has a Link to Beta. Giving access won’t change that Link.");
     click(q("[data-testid=access-confirm-grant-cancel]"));
     click(q("[data-testid=access-request-answer]"));
     click(q("[data-testid=access-request-grant]"));
-    expect(q("[data-testid=access-confirm-grant]")?.textContent).toContain("Alpha already has a Link to Beta. Giving access adds answering Permission Prompts");
+    expect(q("[data-testid=access-confirm-grant]")?.textContent).toContain("Alpha already has a Link to Beta. Giving access lets Alpha answer Permission Prompts");
     click(q("[data-testid=access-confirm-grant-confirm]"));
     expect(send).toHaveBeenCalledWith("host_term_rights", { host: "local", terminal: A, change: { op: "grant", request: R, target: { terminal: B }, answerPrompts: true } });
   });
@@ -165,9 +165,9 @@ describe("AgentAccessDialog", () => {
     click(q("[data-testid=access-request-pick]"));
     const b = qa("[data-testid=access-picker-row]").find(r => r.dataset.terminal === B) as HTMLButtonElement;
     expect(b.disabled).toBe(false);
-    expect(b.textContent).toContain("Already linked");
+    expect(b.textContent).toContain("Existing Link");
     click(b);
-    expect(q("[data-testid=access-confirm-grant]")?.textContent).toContain("Giving access leaves that Link as it is.");
+    expect(q("[data-testid=access-confirm-grant]")?.textContent).toContain("Giving access won’t change that Link.");
     click(q("[data-testid=access-confirm-grant-confirm]"));
     expect(send).toHaveBeenCalledWith("host_term_rights", { host: "local", terminal: A, change: { op: "grant", request: R, target: { terminal: B }, answerPrompts: false } });
   });
@@ -230,7 +230,7 @@ describe("AgentAccessDialog", () => {
       pending();
       const row = q("[data-testid=access-request-row]")!;
       expect(row.dataset.kind).toBe("ring-remove");
-      expect(row.textContent).toContain("Alpha asks to remove Old laptop");
+      expect(row.textContent).toContain("“Alpha” asks to remove “Old laptop” from the Ring");
       expect(q("[data-testid=access-ring-remove-device]")?.textContent).toBe("Old laptop · Machine · abcdef01");
       expect(row.textContent).toContain("Reason: it was sold");
       expect(q("[data-testid=access-ring-remove-expires]")?.textContent).toMatch(/^Expires in (10:00|9:5\d)$/);
@@ -301,18 +301,18 @@ describe("AgentAccessDialog", () => {
       expect(q("[data-testid=access-request-grant]")).toBeNull();
       act(() => ctl.grantRingRemove(R));
       expect(send).not.toHaveBeenCalled();
-      expect(q("[data-testid=access-error]")?.textContent).toBe("The time to approve this request has ended. The device was not removed.");
+      expect(q("[data-testid=access-error]")?.textContent).toBe("The removal deadline passed.");
       click(q("[data-testid=access-request-decline]"));
       expect(send).toHaveBeenCalledWith("host_term_rights", { host: "local", terminal: A, change: { op: "decline", request: R } });
     });
 
     it.each([
-      [{ code: "relay_offline", message: "x" }, "Couldn’t reach the Relay. The device was not removed. Try again when you’re online."],
-      [{ code: "desktop_busy", message: "x" }, "xshell on that Host is busy with another Ring change. Try again in a moment."],
-      [{ code: "no_desktop", message: "x" }, "The xshell app isn’t running on the agent’s Host. Open it there and try again."],
-      [{ code: "member_changed", message: "x" }, "The device changed after the agent asked. The device was not removed."],
-      [{ code: "timeout", message: "" }, "Couldn’t confirm the removal. Check Settings → Ring before trying again."],
-      [{ code: "remote", message: "caller_stale_run: relaunched" }, "The agent’s Terminal was relaunched. The device was not removed."],
+      [{ code: "relay_offline", message: "x" }, "Couldn’t reach the Relay."],
+      [{ code: "desktop_busy", message: "x" }, "Another Ring change is in progress."],
+      [{ code: "no_desktop", message: "x" }, "Open xshell on the agent’s Host."],
+      [{ code: "member_changed", message: "x" }, "The device’s Ring membership changed."],
+      [{ code: "timeout", message: "" }, "Couldn’t confirm removal. Check Settings → Ring."],
+      [{ code: "remote", message: "caller_stale_run: relaunched" }, "The agent’s Terminal was relaunched or closed."],
       [{ code: "not_found", message: "x" }, "This request is no longer pending."],
       [{ code: "weird", message: "the disk is full" }, "Couldn’t remove the device: the disk is full"],
     ])("an error is shown by its key (%o)", async (err, text) => {
@@ -331,7 +331,7 @@ describe("AgentAccessDialog", () => {
         { id: R, right: right(1), state: "declined", atMs: 1, answeredAtMs: 2 },
         { id: uuid(12), right: right(1), state: "expired", atMs: 1, answeredAtMs: 2 },
       ] });
-      expect(qa("[data-testid=access-answered-outcome]").map(e => e.textContent)).toEqual(["Declined.", "This request has expired."]);
+      expect(qa("[data-testid=access-answered-outcome]").map(e => e.textContent)).toEqual(["Declined", "This request has expired."]);
     });
 
     it("an unknown request kind is not shown as Control and offers only Decline", () => {
