@@ -37,6 +37,8 @@ mod last_line;
 mod orphans;
 mod peer;
 mod peer_dial;
+#[cfg(test)]
+mod peer_e6_tests;
 mod peer_ops;
 mod peer_serve;
 #[cfg(any(unix, windows))]
