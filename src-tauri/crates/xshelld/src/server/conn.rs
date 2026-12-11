@@ -1658,20 +1658,29 @@ impl Conn {
             // Terminal it sees, without requests).
             ClientMsg::TermRightsRead { terminal } => {
                 let reg = d.reg.lock().unwrap();
+                let unknown = || {
+                    xshell_protocol::agent_control::AgentError::new(
+                        xshell_protocol::agent_control::ErrorCode::UnknownTerminal,
+                        format!("unknown terminal {terminal}"),
+                    )
+                    .wire()
+                };
                 let r = match role::listed(&reg, self.role, &terminal).cloned() {
-                    Err(_) if !reg.terminals.contains_key(&terminal) => {
-                        Err(xshell_protocol::agent_control::AgentError::new(
-                            xshell_protocol::agent_control::ErrorCode::UnknownTerminal,
-                            format!("unknown terminal {terminal}"),
-                        )
-                        .wire())
-                    }
+                    Err(_) if !reg.terminals.contains_key(&terminal) => Err(unknown()),
+                    // A Terminal a Mobile is not shown reads exactly like one that is gone
+                    // (final review, finding 1).
+                    Err(_) if self.role == Role::Mobile => Err(unknown()),
                     Err(e) => Err(e),
                     Ok(t) => {
                         let mut read = super::peer_rights::read(&reg, &t);
                         if self.role == Role::Mobile {
-                            read.rights.requests.clear();
-                            read.rights.answered.clear();
+                            // The Mobile projection of the lists (`rights_mobile::Shown`) on
+                            // every field; nothing across Hosts (a Mobile writes no rights
+                            // across Hosts): no slots, no Control records, no held Control.
+                            read.rights =
+                                super::rights_mobile::Shown::of(&reg).rights(&read.rights);
+                            read.slots.clear();
+                            read.control.clear();
                             read.held_control = None;
                         }
                         serde_json::to_value(read).map_err(|e| e.to_string())

@@ -1355,21 +1355,33 @@ fn term_rights_read_is_the_authoritative_read() {
         })
         .unwrap_err();
     assert_eq!(code(&e), "unknown_terminal", "{e}");
+    // A Mobile (final review, finding 1): the lists' projection on every field, nothing
+    // across Hosts, and a Terminal it is not shown reads exactly like one that is gone.
+    assert!(v["heldControl"].is_object(), "{v}");
     let mut mobile = Client::in_process(&f.s.srv, Role::Mobile);
     let m = mobile
         .request(&ClientMsg::TermRightsRead { terminal: g.id })
         .unwrap();
-    assert_eq!(m["slots"], v["slots"], "{m}");
+    assert_eq!(m["slots"], json!([]), "{m}");
+    assert_eq!(m["control"], json!([]), "{m}");
     assert!(m.get("heldControl").is_none(), "{m}");
-    assert!(
-        m["rights"]["requests"]
-            .as_array()
-            .is_none_or(|r| r.is_empty()),
-        "{m}"
-    );
-    assert!(mobile
+    for field in ["inbound", "removed", "links"] {
+        assert!(
+            m["rights"][field].as_array().is_none_or(|l| l.is_empty()),
+            "{field}: {m}"
+        );
+    }
+    let gone = Uuid::new_v4();
+    let hidden = mobile
         .request(&ClientMsg::TermRightsRead { terminal: shell })
-        .is_err());
+        .unwrap_err();
+    let absent = mobile
+        .request(&ClientMsg::TermRightsRead { terminal: gone })
+        .unwrap_err();
+    assert_eq!(
+        hidden.replace(&shell.to_string(), "<id>"),
+        absent.replace(&gone.to_string(), "<id>")
+    );
     // The capability is in the hello.
     let (hello, _) = Client::in_process_raw(&f.s.srv, Role::Desktop).hello(range(1, 1));
     assert!(hello
