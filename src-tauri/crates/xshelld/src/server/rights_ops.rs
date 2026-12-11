@@ -1053,7 +1053,10 @@ impl Ops<'_> {
             Caller::User { .. } => format!("From the user (xshelld ctl, {host}):"),
             // Another Host's Terminal: the Host's name from this Host's verified Roster, the
             // rest as that Host says, cleaned.
+            // The Host part is always the session's (its Roster name and verified key's short
+            // form, review of B2, finding 8); the Terminal's name is as that Host gives it.
             Caller::Peer {
+                host,
                 host_name,
                 terminal,
                 name,
@@ -1071,8 +1074,9 @@ impl Ops<'_> {
                     .unwrap_or("agent");
                 let id8 = &terminal.simple().to_string()[..8];
                 format!(
-                    "From xshell Terminal \"{name}\" ({agent}, {}, {id8}):",
-                    super::peer_ops::clean_name(host_name)
+                    "From xshell Terminal \"{name}\" ({agent}, {} [{}], {id8}):",
+                    super::peer_ops::clean_name(host_name),
+                    super::peer_rights::key8(host)
                 )
             }
             Caller::Terminal { t, .. } => {

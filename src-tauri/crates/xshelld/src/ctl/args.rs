@@ -33,7 +33,7 @@ operations:
   projects                             the Projects of this computer and the Ring's
   open --agent A --project DIR [--param P]... [--first-message TEXT |
        --first-message-file FILE] [--shell] [--skip-permissions] [--host HOST]
-                                       (--host: another Host of the Ring, by name or key)
+                                       (--host: another Host: its key, a unique key prefix of 8+, or a unique name)
   close T
   name T NAME | name T --clear
   relaunch T [--param P]... [--skip-permissions on|off]
@@ -45,7 +45,8 @@ operations:
   link remove [--holder H] --target T
 
 T is a Terminal's id or a unique prefix of at least 8 hex digits; on another Host
-HOST:T (HOST: its name or key, as terminals shows it).
+HOST:T (HOST: its key, a unique key prefix of 8+ characters as terminals prints it,
+or a name only when it is unique in the Ring).
 --json prints one JSON object: {\"ok\":true,\"result\":...} or {\"ok\":false,\"error\":{...}}.
 The socket is --socket, then $XSHELL_EVENT_SOCKET, then the Daemon's default.
 

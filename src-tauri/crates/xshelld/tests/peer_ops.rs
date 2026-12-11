@@ -92,6 +92,13 @@ impl Term {
         (self.file(&format!("{out}.code")).trim().parse().unwrap(), v)
     }
 
+    /// Runs `line` in the fake agent's shell; its standard output.
+    fn run_out(&self, line: &str) -> String {
+        let out = format!("out-{}.txt", Uuid::new_v4().simple());
+        self.run(&format!("{line} > {out} 2>&1"));
+        self.file(&out)
+    }
+
     fn input_has(&self, want: &str) -> bool {
         let deadline = Instant::now() + T;
         while Instant::now() < deadline {
@@ -303,7 +310,7 @@ fn a_link_given_on_the_target_host_lets_the_holder_act_and_its_removal_refuses_a
     assert_eq!(c, 0, "{v}");
     let id8 = &t1.id.simple().to_string()[..8];
     assert!(
-        t2.input_has(&format!("(claude, host, {id8}):")),
+        t2.input_has(&format!("(claude, host [{}], {id8}):", &ka[..8])),
         "{:?}",
         t2.file("input.bin")
     );
@@ -331,6 +338,12 @@ fn a_link_given_on_the_target_host_lets_the_holder_act_and_its_removal_refuses_a
         "{list}"
     );
     assert_eq!(list["hosts"][0]["status"], json!("ok"), "{list}");
+    // Review of B2, finding 8: printed as the Host key's short form, taken back as such.
+    let human = t1.run_out(&format!("'{}' ctl terminals", bin()));
+    let short = format!("{}:{}", &kb[..8], &t2.id.simple().to_string()[..8]);
+    assert!(human.contains(&short), "{human}");
+    let (c, v) = t1.ctl(&format!("read {short}"));
+    assert_eq!(c, 0, "{v}");
 
     // Removed on G: the next send is refused at once, and A drops its copy because G's
     // own list no longer has the Link.
@@ -403,6 +416,26 @@ fn cleanup_owed_to_an_offline_host_survives_a_restart_and_is_delivered() {
     // T3 holds a Link on B that A has no display copy of (the Desktop's second write never
     // came): its cleanup is owed all the same (review of B2, finding 3).
     let t3 = busy_agent(&a.home, &mut desk_a, "h3");
+    // Review of B2, finding 8: both Daemons have this machine's name, so the name names
+    // two Hosts (this one and B): an error listing both, never this Host by default.
+    let (_, who) = t1.ctl("whoami");
+    let local = who["result"]["hostName"].as_str().unwrap().to_string();
+    let (c, v) = t1.ctl("terminals");
+    assert_eq!(c, 0, "{v}");
+    let b_name = v["result"]["hosts"][0]["name"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        b_name, local,
+        "the fixture names both Daemons after this machine"
+    );
+    {
+        let (c, v) = t1.ctl(&format!("read '{local}:{}'", t2.id));
+        assert_eq!(c, 1, "{v}");
+        let e = v["error"]["message"].as_str().unwrap();
+        assert!(e.contains("more than one Host") && e.contains(&kb), "{e}");
+    }
     let on_a = |t: Uuid| TerminalRef {
         host: Some(ka.clone()),
         terminal: t,
@@ -816,7 +849,8 @@ fn the_receiving_host_enforces_every_rule_by_itself() {
     let id8 = &me.simple().to_string()[..8];
     assert!(
         g.input_has(&format!(
-            "From xshell Terminal \"forged name\" (agent, dev, {id8}):"
+            "From xshell Terminal \"forged name\" (agent, dev [{}], {id8}):",
+            &f.host()[..8]
         )),
         "{:?}",
         g.file("input.bin")
