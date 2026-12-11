@@ -1796,6 +1796,37 @@ fn a_peer_link_add_naming_a_closed_holder_is_refused() {
     assert_eq!(rights_of(&f.s.srv, g.id).inbound.len(), 1);
 }
 
+/// Last review, E: a Peer (here a Terminal of its Host holding Control, which sees every
+/// Terminal) removing a Link that is not there gets `unchanged` and allocates no slot: only
+/// the person's path fences an empty slot, so a Peer cannot use up the 256 slots.
+#[test]
+fn a_peer_removal_of_a_missing_link_allocates_no_slot() {
+    let mut f = fake(|_| {});
+    let mut desk = Client::in_process(&f.s.srv, Role::Desktop);
+    let g = agent(&f.s.h, &f.s.srv, &mut desk, "g");
+    wait_bound(&mut desk, g.id);
+    let mut p = f.client();
+    let (me, y) = (Uuid::new_v4(), Uuid::new_v4());
+    f.control(ControlChange::Set {
+        holder: f.holder(me),
+        generation: 5,
+    });
+    let rm = AgentOp::LinkRemove {
+        holder: Some(TerminalArg {
+            host: Some(f.host()),
+            terminal: y.to_string(),
+        }),
+        target: arg(g.id),
+    };
+    let v = op_at(&mut p, Some(me), Some(5), Some(write(0)), rm.clone()).unwrap();
+    assert_eq!(v["outcome"], json!("unchanged"), "{v}");
+    let r = rights_of(&f.s.srv, g.id);
+    assert!(r.removed.is_empty() && r.inbound.is_empty(), "{r:?}");
+    let e = op_at(&mut p, Some(me), Some(5), Some(write(4)), rm).unwrap_err();
+    assert_eq!(code(&e), "conflict", "{e}");
+    assert!(rights_of(&f.s.srv, g.id).removed.is_empty());
+}
+
 /// Final review, finding 3, the closing side: a Terminal whose cleanup cannot be recorded
 /// is not closed (capacity here; a save failure is refused the same way).
 #[test]

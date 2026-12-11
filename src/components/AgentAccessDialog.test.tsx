@@ -155,6 +155,19 @@ describe("AgentAccessDialog", () => {
     expect(q("[data-testid=access-debt-link]")!.textContent).toContain("Agent access changed. Review it before trying again.");
   });
 
+  it("a queued removal whose Link changed since is a conflict on its row, and Remove sends the Link as it is now", () => {
+    const far = { target: { host: KEY_REMOTE, terminal: uuid(6) }, answerPrompts: false, by: { kind: "desktop" as const }, atMs: 1 };
+    cross = { control: [], removals: [{ holder: { host: KEY_LOCAL, terminal: A }, target: far.target, targetName: "Studio", atMs: 1, state: "conflict" }] };
+    setRights(A, { links: [far] });
+    const row = q("[data-testid=access-link-row]")!;
+    expect(row.querySelector("[data-testid=access-link-reason]")?.textContent).toBe("Agent access changed. Review it before trying again.");
+    expect(row.querySelector<HTMLInputElement>("[data-testid=access-link-answer]")!.disabled).toBe(true);
+    const rm = row.querySelector<HTMLButtonElement>("[data-testid=access-link-remove]")!;
+    expect(rm.disabled).toBe(false);
+    click(rm);
+    expect(send).toHaveBeenCalledWith("host_link_across", expect.objectContaining({ change: expect.objectContaining({ op: "remove" }) }));
+  });
+
   it("adds a Link through the picker: grouped by Host, a shell disabled with its reason, itself left out", () => {
     click(q("[data-testid=access-link-add]"));
     expect(q("[data-testid=access-picker]")?.textContent).toContain("Choose a Terminal for this Link");

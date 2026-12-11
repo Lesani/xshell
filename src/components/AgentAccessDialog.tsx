@@ -158,7 +158,11 @@ export function AgentAccessDialog({ dialog, tab, tabs, snap, controller, returnF
             const remote = l.wire !== dialog.wire;
             const removal = remote ? removalOf(l.target) : undefined;
             const targetHost = l.wire ? hostLabel(snap, l.wire) : "";
-            const reason = removal ? fmt("access.link.removalPending", { host: hostNameOfKey(snap, removal.target.host ?? "", removal.targetName) })
+            // A queued removal whose Link changed since (last review, E) is shown as a conflict;
+            // the person reviews it and may remove the Link as it is now.
+            const conflict = removal?.state === "conflict";
+            const reason = conflict ? fmt("access.err.conflict")
+              : removal ? fmt("access.link.removalPending", { host: hostNameOfKey(snap, removal.target.host ?? "", removal.targetName) })
               : l.health === "halfLinked" ? fmt("access.link.halfLinked", { target: targetHost, holder: thisHost })
               : l.health === "notConfirmed" ? fmt("access.link.notConfirmed", { target: targetHost }) : null;
             return <div key={`${l.target.host ?? ""}:${l.target.terminal}`} className="access-row" data-testid="access-link-row" data-terminal={l.target.terminal} data-health={removal ? "removal" : l.health}>
@@ -172,7 +176,7 @@ export function AgentAccessDialog({ dialog, tab, tabs, snap, controller, returnF
                 <Switch checked={l.answerPrompts} disabled={busy || l.health !== "ok" || !!removal} label={fmt("access.link.answer.label")} testId="access-link-answer"
                   onChange={v => controller.change({ op: "link-set-answer", target: l.target, answerPrompts: v })} />
               </label>
-              <button className="btn btn-ghost" disabled={busy || !!removal} data-testid="access-link-remove" onClick={() => controller.change({ op: "link-remove", target: l.target })}>{fmt("access.link.remove")}</button>
+              <button className="btn btn-ghost" disabled={busy || (!!removal && !conflict)} data-testid="access-link-remove" onClick={() => controller.change({ op: "link-remove", target: l.target })}>{fmt("access.link.remove")}</button>
             </div>;
           })}
           <button className="btn btn-ghost access-add" disabled={busy} data-testid="access-link-add" onClick={() => setPicker({ mode: "add" })}>{fmt("access.links.add")}</button>

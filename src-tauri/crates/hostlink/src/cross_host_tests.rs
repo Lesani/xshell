@@ -964,7 +964,7 @@ fn an_owed_removal_never_deletes_a_grant_made_after_it() {
     let v = x.view();
     assert_eq!(v.removals.len(), 1);
     assert_eq!(v.removals[0].state, RemovalState::Conflict);
-    // Once G shows no Link, nothing is left to revoke and the debt goes.
+    // Once neither Host shows the Link, nothing is left to revoke and the debt goes.
     s.ring.with("g", |d| {
         let r = d.terminals.get_mut(&s.t2).unwrap();
         tombstone(
@@ -977,7 +977,16 @@ fn an_owed_removal_never_deletes_a_grant_made_after_it() {
         );
     });
     x.deliver_pending();
+    assert_eq!(
+        x.view().removals[0].state,
+        RemovalState::Conflict,
+        "H still has its copy"
+    );
+    s.ring
+        .with("h", |d| d.terminals.get_mut(&s.t1).unwrap().links.clear());
+    x.deliver_pending();
     assert!(x.view().removals.is_empty());
+    assert!(!s.ring.ops().contains(&"g:inbound-remove".to_string()));
 }
 
 /// Final review, finding 4: an Add whose answer was lost has not reached G; the person
@@ -1020,16 +1029,17 @@ fn a_removal_that_finds_no_link_fences_a_delayed_add() {
     assert_eq!(v.removals[0].state, RemovalState::Conflict);
 }
 
-/// The same for an owed removal: when G finally shows no Link, the delivery fences the slot
-/// before it settles.
+/// Last review, E: an owed removal whose slot moved (here G's cleanup tombstoned the Link at
+/// revision 2) is a conflict shown to the person, never rebased onto the empty revision
+/// there now: nothing is written, and a fresh Add at that revision still lands. It goes,
+/// without a write, once the holder's Host has no copy either.
 #[test]
-fn an_owed_removal_of_an_empty_slot_is_fenced_before_it_settles() {
+fn an_owed_removal_whose_slot_moved_is_a_conflict_never_rebased() {
     let s = two();
     let x = cross(&s.ring);
     x.link(&s.ends, ADD).unwrap();
     s.ring.set_online("g", false);
     assert!(x.link(&s.ends, remove(1)).unwrap().pending);
-    // Meanwhile G's cleanup removed it (no write id).
     s.ring.with("g", |d| {
         tombstone(
             d.terminals.get_mut(&s.t2).unwrap(),
@@ -1042,7 +1052,72 @@ fn an_owed_removal_of_an_empty_slot_is_fenced_before_it_settles() {
     });
     s.ring.set_online("g", true);
     x.deliver_pending();
-    assert_eq!(s.ring.rights("g", s.t2).removed[0].rev, 3, "fenced");
+    assert!(!s.ring.ops().contains(&"g:inbound-remove".to_string()));
+    assert_eq!(s.ring.rights("g", s.t2).removed[0].rev, 2, "not fenced");
+    let v = x.view();
+    assert_eq!(v.removals.len(), 1);
+    assert_eq!(v.removals[0].state, RemovalState::Conflict);
+    // Someone's fresh Add at revision 2 is not fenced away.
+    let fresh = RightsChange::InboundAdd {
+        holder: holder(s.t1),
+        answer_prompts: false,
+        write: PeerWrite {
+            id: Uuid::new_v4(),
+            expect: 2,
+        },
+    };
+    s.ring.term_rights("g", s.t2, fresh).unwrap();
+    s.ring.with("g", |d| {
+        tombstone(
+            d.terminals.get_mut(&s.t2).unwrap(),
+            &holder(s.t1),
+            Revision {
+                rev: 4,
+                write: None,
+            },
+        )
+    });
+    // The holder's copy is gone too: nothing left to remove or show.
+    s.ring
+        .with("h", |d| d.terminals.get_mut(&s.t1).unwrap().links.clear());
+    x.deliver_pending();
+    assert!(x.view().removals.is_empty());
+    assert!(!s.ring.ops().contains(&"g:inbound-remove".to_string()));
+}
+
+/// Last review, E (the person's path): a removal that finds an empty slot at another revision
+/// than the person saw writes no fence there.
+#[test]
+fn a_removal_never_fences_an_empty_slot_the_person_did_not_see() {
+    let s = two();
+    let x = cross(&s.ring);
+    s.ring.with("g", |d| {
+        tombstone(
+            d.terminals.get_mut(&s.t2).unwrap(),
+            &holder(s.t1),
+            Revision {
+                rev: 2,
+                write: None,
+            },
+        )
+    });
+    assert_eq!(x.link(&s.ends, remove(0)).unwrap_err().code, "conflict");
+    assert!(s.ring.ops().is_empty(), "{:?}", s.ring.ops());
+    assert!(x.view().removals.is_empty());
+}
+
+/// An owed removal of an empty slot at exactly the revision the person saw (its fence was
+/// not taken) is sent as it was: the fence at that revision.
+#[test]
+fn an_owed_fence_at_the_revision_seen_is_sent_as_it_was() {
+    let s = two();
+    let x = cross(&s.ring);
+    s.ring
+        .fault("g", "inbound-remove", Fault::Refuse("offline"));
+    assert!(x.link(&s.ends, remove(0)).unwrap().pending);
+    assert_eq!(x.view().removals[0].state, RemovalState::Pending);
+    x.deliver_pending();
+    assert_eq!(s.ring.rights("g", s.t2).removed[0].rev, 1);
     assert!(x.view().removals.is_empty());
 }
 

@@ -2042,7 +2042,9 @@ impl Ops<'_> {
                 &write,
             )?
         } else {
-            super::peer_rights::inbound_remove(&mut r, &holder, &write)?
+            // A Peer never fences an empty slot (final review, finding 4): only the person's
+            // path allocates a tombstone where no Link is.
+            super::peer_rights::inbound_remove(&mut r, &holder, &write, false)?
         };
         rights::apply(self.d, &reg, vec![(t.clone(), r)])?;
         let rev = t

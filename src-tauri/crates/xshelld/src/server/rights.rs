@@ -580,7 +580,8 @@ pub(crate) fn change(
         }
         RightsChange::InboundRemove { holder: h, write } => {
             super::peer_rights::remote_holder(d, &reg.peer, &h, false)?;
-            super::peer_rights::inbound_remove(draft.of(holder), &h, &write)?;
+            // The person's path (a Desktop): an empty slot is fenced with a tombstone.
+            super::peer_rights::inbound_remove(draft.of(holder), &h, &write, true)?;
         }
         // On the holder's Host (E10): the request was given with a Link across Hosts the
         // Desktop already wrote on both Hosts; it ends `given`, and no Link is made here.

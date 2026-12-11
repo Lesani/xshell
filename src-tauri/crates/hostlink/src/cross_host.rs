@@ -1068,8 +1068,12 @@ impl<P: HostPort> CrossHost<P> {
                 }
             }
         } else if let Some(slot) = slot {
-            // No Link on G: an Add whose answer was lost may still arrive. A tombstone at the
-            // revision read now fences it before the removal counts as done.
+            // No Link on G: an Add whose answer was lost may still arrive. A tombstone fences it
+            // before the removal counts as done, at the revision the person saw only (never one
+            // the slot moved to since: last review, E).
+            if seen.is_some_and(|s| s != slot.rev.rev) {
+                return Err(changed(&g.name));
+            }
             if let Err((write, e)) = self.fence(g, holder, target, &slot) {
                 let state = if e.code == "conflict" {
                     RemovalState::Conflict
@@ -1573,19 +1577,15 @@ impl<P: HostPort> CrossHost<P> {
         if slot.link.is_none() && slot.rev.write == Some(r.write.id) {
             return gone(self);
         }
-        // No Link there: fenced with a tombstone at the revision read now (an Add whose
-        // answer was lost cannot land after it). A conflict stays owed and shown.
-        if slot.link.is_none() {
-            return match self.fence(g, &r.holder, &r.target, &slot) {
-                Ok(()) => gone(self),
-                Err((_, e)) if transient(&e) => {}
-                Err((_, e)) if e.code == "conflict" => {
-                    settle(Some((RemovalState::Conflict, Some(e.message))))
-                }
-                Err((_, e)) => settle(Some((RemovalState::Failed, Some(e.message)))),
-            };
-        }
+        // The slot moved since the person removed the Link: never rebased onto the revision
+        // there now (an empty one may be fenced against someone else's fresh Add); kept as a
+        // conflict and shown (last review, E). When neither Host has the Link any more, both
+        // records agree there is nothing to remove or show, and it goes without a write.
         if slot.rev.rev != r.write.expect {
+            if slot.link.is_none() && self.holder_copy(r) == Some(false) {
+                settle(None);
+                return;
+            }
             if r.state != RemovalState::Conflict {
                 settle(Some((
                     RemovalState::Conflict,
@@ -1594,6 +1594,8 @@ impl<P: HostPort> CrossHost<P> {
             }
             return;
         }
+        // At the revision the person saw: our write (on an empty slot, the fence at exactly
+        // that revision).
         match self.port.term_rights(
             &g.id,
             r.target.terminal,
@@ -1611,6 +1613,17 @@ impl<P: HostPort> CrossHost<P> {
                 settle(Some((RemovalState::Conflict, Some(e.message))))
             }
             Err(e) => settle(Some((RemovalState::Failed, Some(e.message)))),
+        }
+    }
+
+    /// Whether the holder's Host, read authoritatively now, still keeps its display copy of
+    /// `r`'s Link (`None`: it could not be read).
+    fn holder_copy(&self, r: &LinkRemoval) -> Option<bool> {
+        let h = r.holder.host.as_deref().and_then(|k| self.by_key(k))?;
+        match self.port.read_rights(&h.id, r.holder.terminal) {
+            Ok(Some(read)) => Some(read.rights.links.iter().any(|l| l.target == r.target)),
+            Ok(None) => Some(false),
+            Err(_) => None,
         }
     }
 
