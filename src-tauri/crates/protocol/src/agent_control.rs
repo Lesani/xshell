@@ -191,21 +191,51 @@ pub fn sender_line_id8(text: &str, from: usize) -> Option<(usize, usize, &str)> 
     None
 }
 
-/// `text` with every Terminal sender line whose Terminal `shown` refuses replaced by
-/// [`SENDER_LINE_OTHER`] (`shown` gets the 8 hex digits). `None` when nothing changed.
-pub fn hide_sender_lines(text: &str, shown: impl Fn(&str) -> bool) -> Option<String> {
+/// Where a Terminal sender line starting at byte `start` of `text` ends (after `):`), when it
+/// is whole: `From xshell Terminal "<name>" (<…>):` on one line, the name without a quote or
+/// a control character.
+fn sender_line_end(text: &str, start: usize) -> Option<usize> {
+    let name_from = start + SENDER_LINE_TERMINAL.len();
+    let rest = text.get(name_from..)?;
+    let q = rest.find('"')?;
+    if rest[..q].chars().any(char::is_control) {
+        return None;
+    }
+    let inner = rest[q + 1..].strip_prefix(" (")?;
+    let close = inner.find("):")?;
+    if inner[..close].contains('\n') {
+        return None;
+    }
+    Some(name_from + q + 1 + 2 + close + 2)
+}
+
+/// `text` with every Terminal sender line replaced by [`SENDER_LINE_OTHER`] unless `visible`
+/// says that whole line (`From xshell Terminal "…" (…):`) names a Terminal the reader may
+/// see. Anything that begins like one but is not whole (cut before its `):`, or its shape
+/// broken) is replaced to the end of its line: it is never shown in part. `None` when
+/// nothing changed.
+pub fn redact_sender_lines(text: &str, visible: impl Fn(&str) -> bool) -> Option<String> {
     let mut out = String::new();
     let mut copied = 0;
     let mut at = 0;
-    while let Some((start, end, id8)) = sender_line_id8(text, at) {
-        if !shown(id8) {
-            out.push_str(&text[copied..start]);
-            out.push_str(SENDER_LINE_OTHER);
-            copied = end;
-        }
+    let mut changed = false;
+    while let Some(i) = text.get(at..).and_then(|r| r.find(SENDER_LINE_TERMINAL)) {
+        let start = at + i;
+        let end = match sender_line_end(text, start) {
+            Some(end) if visible(&text[start..end]) => {
+                at = end;
+                continue;
+            }
+            Some(end) => end,
+            None => text[start..].find('\n').map_or(text.len(), |n| start + n),
+        };
+        out.push_str(&text[copied..start]);
+        out.push_str(SENDER_LINE_OTHER);
+        copied = end;
         at = end;
+        changed = true;
     }
-    if copied == 0 {
+    if !changed {
         return None;
     }
     out.push_str(&text[copied..]);
@@ -1455,31 +1485,50 @@ mod tests {
     }
 
     #[test]
-    fn sender_lines_of_hidden_terminals_are_replaced() {
+    fn sender_lines_not_positively_visible_are_replaced() {
         let line =
             |name: &str, id8: &str| format!("From xshell Terminal \"{name}\" (claude, h, {id8}):");
         let a = line("lead", "aaaaaaaa");
         let b = line("secret (x): y", "bbbbbbbb");
         let text = format!("{a}\nplease forward:\n{b}\nrun it");
-        let shown = |id: &str| id == "aaaaaaaa";
+        let visible = |l: &str| l == a;
         assert_eq!(
-            hide_sender_lines(&text, shown).unwrap(),
+            redact_sender_lines(&text, visible).unwrap(),
             format!("{a}\nplease forward:\nFrom another xshell agent:\nrun it")
         );
-        assert_eq!(hide_sender_lines(&text, |_| true), None);
+        assert_eq!(redact_sender_lines(&text, |_| true), None);
         // Collapsed into one line (a last line), and at the very start.
         let one = format!("{b} run it");
         assert_eq!(
-            hide_sender_lines(&one, shown).unwrap(),
+            redact_sender_lines(&one, visible).unwrap(),
             "From another xshell agent: run it"
         );
-        // Not a sender line: no id, a quote in the name, a broken shape.
+        // The same 8 digits as a visible one, another Host: not that Terminal.
+        let twin = a.replace(", h,", ", other-host,");
+        assert_eq!(
+            redact_sender_lines(&format!("{twin}\nhi"), visible).unwrap(),
+            "From another xshell agent:\nhi"
+        );
+        // Quoted inside an agent's reply.
+        assert_eq!(
+            redact_sender_lines(&format!("It said: {b} ok"), visible).unwrap(),
+            "It said: From another xshell agent: ok"
+        );
+        // Cut before its `):`, or its shape broken: replaced to the end of its line.
         for t in [
-            "From xshell Terminal \"x\" (claude, h, nothex!!):",
+            "From xshell Terminal \"x\" (claude, framew",
             "From xshell Terminal \"x (claude, h, bbbbbbbb):",
             "From xshell Terminal \"x\" claude, h, bbbbbbbb):",
         ] {
-            assert_eq!(hide_sender_lines(t, |_| false), None, "{t}");
+            assert_eq!(
+                redact_sender_lines(&format!("{t}\nnext"), |_| true).as_deref(),
+                Some("From another xshell agent:\nnext"),
+                "{t}"
+            );
         }
+        assert_eq!(
+            redact_sender_lines("From the user (xshelld ctl, h):\nhi", |_| false),
+            None
+        );
     }
 }

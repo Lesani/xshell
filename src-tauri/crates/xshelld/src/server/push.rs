@@ -1206,6 +1206,9 @@ impl Inner {
                 t.agent_status() == Some(AgentStatus::NeedsYou) && t.spec().is_direct_agent()
             })
             .count();
+        // A title that is a first prompt may begin with a sender line the Mobile may not
+        // see: projected before the payload clips it (review 1).
+        let shown = super::rights_mobile::Shown::of(reg);
         Some(Snap {
             agent,
             project: info.spec.cwd.clone(),
@@ -1213,7 +1216,7 @@ impl Inner {
                 .meta
                 .get("title")
                 .and_then(Value::as_str)
-                .map(str::to_string),
+                .map(|t| shown.project(t).unwrap_or_else(|| t.to_string())),
             needs_you: needs_you.min(u32::MAX as usize) as u32,
         })
     }
@@ -2020,5 +2023,30 @@ mod tests {
         assert_eq!(s.title.as_deref(), Some("seen"));
         // Three Terminals need you; the Mobile is shown one.
         assert_eq!(s.needs_you, 1);
+    }
+
+    /// Review 1: a title that is a first prompt beginning with a hidden sender's line is
+    /// pushed with that line replaced, before the payload clips it.
+    #[test]
+    fn a_pushed_title_hides_a_sender_the_mobile_is_not_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon(dir.path());
+        let header = "From xshell Terminal \"secret\" (claude, elsewhere, 0123abcd):";
+        let t = needs_you(
+            &d,
+            LaunchSpec {
+                agent: Some("claude".into()),
+                shell_mode: Some("claude".into()),
+                cwd: "/direct".into(),
+                ..Default::default()
+            },
+            &format!("{header}\ndeploy it"),
+        );
+        let reg = d.reg.lock().unwrap();
+        let s = Inner::current_in(&reg, &ev(&t)).unwrap();
+        assert_eq!(
+            s.title.as_deref(),
+            Some("From another xshell agent:\ndeploy it")
+        );
     }
 }

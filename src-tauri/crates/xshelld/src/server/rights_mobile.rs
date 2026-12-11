@@ -6,9 +6,20 @@
 //! the answer to its own `term.rights`, chat entries, the last line and `term.submit-state`.
 //! A Terminal it is not shown never appears there as a holder, a target, an inbound holder,
 //! a request's target, a grantor or a sender: a Link to or from one is left out, a request
-//! naming one reads as a request that names no Terminal ("pick one"), a grantor or a sender
-//! reads `{"kind":"other-agent"}`, and a sender line naming one reads
-//! [`SENDER_LINE_OTHER`](xshell_protocol::agent_control::SENDER_LINE_OTHER).
+//! naming one reads as a request that names no Terminal ("pick one", its hint and reason
+//! dropped too), a grantor or a sender reads `{"kind":"other-agent"}`, and a sender line
+//! naming one reads [`SENDER_LINE_OTHER`](xshell_protocol::agent_control::SENDER_LINE_OTHER).
+//! A sender line is judged by the full identity where the Daemon has it (the attribution
+//! record); in text alone only a whole line equal to a shown Terminal's current line, whose
+//! 8 hex digits no other listed Terminal shares, stays: anything else that begins like one
+//! (cut, renamed, another Host's) is replaced. The same projection covers the Mobile's
+//! `call` results with message or title text (applied before core clips them) and a push's
+//! title.
+//!
+//! **Residual, by design:** the raw Terminal View stream is not projected. The sender line
+//! is typed into the target Terminal for its agent to read, so it is on that Terminal's
+//! screen, which a Mobile that may open the Terminal sees. The role limits what a Mobile may
+//! act on; it is not a secrecy boundary for text shown in a Terminal it can open.
 //!
 //! A Mobile may send every `term.rights` change a Desktop may (capability
 //! `term.rights.mobile`), on the Terminals it is shown; the grantor is recorded as
@@ -20,19 +31,21 @@ use super::registry::{Daemon, Registry};
 use super::rights;
 use super::role::{self, Role};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 use xshell_protocol::agent_control::{
-    hide_sender_lines, AgentError, AnsweredRequest, ChatSender, ErrorCode, Grantor, RequestedRight,
-    RightsChange, TerminalRef, TerminalRights,
+    redact_sender_lines, AgentError, AnsweredRequest, ChatSender, ErrorCode, Grantor,
+    RequestedRight, RightRequest, RightsChange, TerminalRef, TerminalRights, SENDER_LINE_OTHER,
 };
 use xshell_protocol::msg::{ChatEntry, ChatItem, LastLine, TerminalInfo};
 
 /// What a Mobile is shown, read under the registry lock.
 pub(crate) struct Shown {
     ids: HashSet<Uuid>,
-    /// The first 8 hex digits of each, for the sender lines in text.
-    id8: HashSet<String>,
+    /// The sender line of each shown Terminal as it would be typed now, for those whose 8
+    /// hex digits no other listed Terminal shares: only such a line in text is positively a
+    /// visible sender (review 2; never the 8 digits alone).
+    lines: HashSet<String>,
 }
 
 impl Shown {
@@ -44,11 +57,19 @@ impl Shown {
             .filter(|t| role::sees(Role::Mobile, &t.spec()))
             .map(|t| t.id)
             .collect();
-        let id8 = ids
-            .iter()
-            .map(|id| id.simple().to_string()[..8].to_string())
+        let id8 = |id: &Uuid| id.simple().to_string()[..8].to_string();
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        for id in reg.terminals.keys() {
+            *seen.entry(id8(id)).or_default() += 1;
+        }
+        let host = super::ring::host_name();
+        let lines = reg
+            .terminals
+            .values()
+            .filter(|t| ids.contains(&t.id) && seen.get(&id8(&t.id)) == Some(&1))
+            .map(|t| super::rights_ops::terminal_sender(t, host.clone()).line())
             .collect();
-        Shown { ids, id8 }
+        Shown { ids, lines }
     }
 
     /// Whether `r` names a Terminal a Mobile is shown: on this Host, listed, a direct agent.
@@ -77,22 +98,54 @@ impl Shown {
         }
     }
 
-    /// `text` with every sender line naming a Terminal it is not shown replaced.
+    /// `text` with every Terminal sender line that is not positively a shown Terminal's
+    /// replaced, a partial one included (`redact_sender_lines`).
     pub fn text(&self, text: &mut String) {
-        if let Some(t) = hide_sender_lines(text, |id8| self.id8.contains(id8)) {
+        if let Some(t) = redact_sender_lines(text, |l| self.lines.contains(l)) {
             *text = t;
         }
     }
 
+    /// The text of a message whose sender the Daemon knows (`from`, the full identity from
+    /// its attribution record): the sender line it begins with is kept or replaced by that
+    /// identity; the rest of the text as [`Shown::text`].
+    pub fn text_from(&self, text: &mut String, from: Option<&ChatSender>) {
+        let Some(from) = from else {
+            return self.text(text);
+        };
+        let line = from.line();
+        if !text.starts_with(line.as_str()) {
+            return self.text(text);
+        }
+        let mut rest = text[line.len()..].to_string();
+        self.text(&mut rest);
+        let head = match self.sender(from) {
+            ChatSender::OtherAgent => SENDER_LINE_OTHER.to_string(),
+            _ => line,
+        };
+        *text = head + &rest;
+    }
+
+    /// `q` as a Mobile is shown it: a target it is not shown is removed with the hint and
+    /// the reason, which may name it (review 2); the request reads as "pick one".
+    fn request(&self, q: &RightRequest) -> RightRequest {
+        let hidden = self.hides(&q.right);
+        RightRequest {
+            right: self.right(&q.right),
+            reason: if hidden { None } else { q.reason.clone() },
+            ..q.clone()
+        }
+    }
+
+    fn hides(&self, r: &RequestedRight) -> bool {
+        matches!(r, RequestedRight::Link { target: Some(t), .. } if !self.terminal(t))
+    }
+
     fn right(&self, r: &RequestedRight) -> RequestedRight {
         match r {
-            RequestedRight::Link {
-                target: Some(t),
-                target_hint,
-                answer_prompts,
-            } if !self.terminal(t) => RequestedRight::Link {
+            RequestedRight::Link { answer_prompts, .. } if self.hides(r) => RequestedRight::Link {
                 target: None,
-                target_hint: target_hint.clone(),
+                target_hint: None,
                 answer_prompts: *answer_prompts,
             },
             r => r.clone(),
@@ -123,15 +176,7 @@ impl Shown {
                 })
                 .collect(),
             control: r.control,
-            requests: r
-                .requests
-                .iter()
-                .map(|q| {
-                    let mut q = q.clone();
-                    q.right = self.right(&q.right);
-                    q
-                })
-                .collect(),
+            requests: r.requests.iter().map(|q| self.request(q)).collect(),
             answered: r
                 .answered
                 .iter()
@@ -144,7 +189,8 @@ impl Shown {
     }
 
     pub fn last_line(&self, l: &mut LastLine) {
-        self.text(&mut l.text);
+        let from = l.sender.as_ref().map(|s| s.from.clone());
+        self.text_from(&mut l.text, from.as_ref());
         if let Some(s) = l.sender.as_mut() {
             s.from = self.sender(&s.from);
             s.skip = skip_of(&l.text, &s.from);
@@ -166,16 +212,31 @@ impl Shown {
         }
     }
 
-    /// Chat entries as a Mobile is shown them.
+    /// Chat entries as a Mobile is shown them: every text, an agent's reply or a tool's
+    /// output included (they may quote a sender line).
     pub fn entries(&self, items: &mut [ChatEntry]) {
         for e in items {
-            if let ChatItem::User { text, from, .. } = &mut e.item {
-                self.text(text);
-                if let Some(f) = from.as_mut() {
-                    *f = self.sender(f);
+            match &mut e.item {
+                ChatItem::User { text, from, .. } => {
+                    self.text_from(text, from.as_ref());
+                    if let Some(f) = from.as_mut() {
+                        *f = self.sender(f);
+                    }
+                }
+                ChatItem::Agent { text, .. } | ChatItem::ToolResult { text, .. } => self.text(text),
+                ChatItem::ToolCall { summary, input, .. } => {
+                    self.text(summary);
+                    if let Some(i) = input.as_mut() {
+                        self.text(i);
+                    }
                 }
             }
         }
+    }
+
+    /// Any text a Mobile is sent outside the shapes above (`call` results, a push's title).
+    pub fn project(&self, text: &str) -> Option<String> {
+        redact_sender_lines(text, |l| self.lines.contains(l))
     }
 }
 
@@ -280,56 +341,110 @@ mod tests {
         assert_eq!(skip_of("hi", &s), 0);
     }
 
+    fn term(r: TerminalRef, name: &str, host: &str) -> ChatSender {
+        ChatSender::Terminal {
+            terminal: r,
+            name: name.into(),
+            agent: "claude".into(),
+            host_name: host.into(),
+        }
+    }
+
     /// A sender on another Host, or a local one not shown, is another agent; its sender line
-    /// in text is replaced; a shown one and the user stay as they are.
+    /// in text is replaced, decided by the full identity, never the 8 digits alone (a remote
+    /// sender sharing them with a shown Terminal included); a shown one and the user stay.
     #[test]
     fn remote_and_hidden_senders_read_as_another_agent() {
         let shown_id = Uuid::new_v4();
         let hidden_id = Uuid::new_v4();
+        let visible = term(TerminalRef::local(shown_id), "lead", "here");
         let shown = Shown {
             ids: [shown_id].into(),
-            id8: [shown_id.simple().to_string()[..8].to_string()].into(),
+            lines: [visible.line()].into(),
         };
-        let term = |r: TerminalRef| ChatSender::Terminal {
-            terminal: r,
-            name: "n".into(),
-            agent: "claude".into(),
-            host_name: "other".into(),
-        };
-        let remote = TerminalRef {
-            host: Some("another-host-sign-key".into()),
-            ..TerminalRef::local(shown_id)
-        };
-        assert_eq!(shown.sender(&term(remote.clone())), ChatSender::OtherAgent);
-        assert_eq!(
-            shown.sender(&term(TerminalRef::local(hidden_id))),
-            ChatSender::OtherAgent
+        // Another Host's Terminal with the very same uuid (so the same 8 digits).
+        let remote = term(
+            TerminalRef {
+                host: Some("another-host-sign-key".into()),
+                ..TerminalRef::local(shown_id)
+            },
+            "secret",
+            "elsewhere",
         );
-        let local = term(TerminalRef::local(shown_id));
-        assert_eq!(shown.sender(&local), local);
+        assert_eq!(shown.sender(&remote), ChatSender::OtherAgent);
+        let hidden = term(TerminalRef::local(hidden_id), "n", "here");
+        assert_eq!(shown.sender(&hidden), ChatSender::OtherAgent);
+        assert_eq!(shown.sender(&visible), visible);
         let user = ChatSender::User {
             host_name: "h".into(),
         };
         assert_eq!(shown.sender(&user), user);
-        // A remote sender's line: its id8 is not one shown here unless it collides; a hidden
-        // local one's line is replaced in an entry, and its sender projected.
-        let mut items = vec![ChatEntry {
+        let entry = |from: &ChatSender, attributed: bool| ChatEntry {
             id: "1:0".into(),
             at_ms: None,
             item: ChatItem::User {
-                text: format!("{}\nhi", term(TerminalRef::local(hidden_id)).line()),
+                text: format!("{}\nhi {}", from.line(), visible.line()),
                 truncated: false,
-                from: Some(term(TerminalRef::local(hidden_id))),
+                from: attributed.then(|| from.clone()),
             },
-        }];
+        };
+        let other = format!("From another xshell agent:\nhi {}", visible.line());
+        for from in [&remote, &hidden] {
+            for attributed in [true, false] {
+                let mut items = vec![entry(from, attributed)];
+                shown.entries(&mut items);
+                assert_eq!(
+                    items[0].item,
+                    ChatItem::User {
+                        text: other.clone(),
+                        truncated: false,
+                        from: attributed.then_some(ChatSender::OtherAgent),
+                    },
+                    "{from:?} attributed {attributed}"
+                );
+            }
+        }
+        // A shown sender renamed since: by its record it is still that Terminal.
+        let renamed = term(TerminalRef::local(shown_id), "old name", "here");
+        let mut items = vec![entry(&renamed, true)];
         shown.entries(&mut items);
+        assert!(matches!(&items[0].item, ChatItem::User { text, .. }
+            if text.starts_with(&renamed.line())));
+        // Without the record the old line is not positively visible.
+        let mut items = vec![entry(&renamed, false)];
+        shown.entries(&mut items);
+        assert!(matches!(&items[0].item, ChatItem::User { text, .. }
+            if text.starts_with(SENDER_LINE_OTHER)));
+        // A hidden target takes its hint and reason with it.
+        let q = RightRequest {
+            id: Uuid::new_v4(),
+            right: RequestedRight::Link {
+                target: Some(TerminalRef::local(hidden_id)),
+                target_hint: Some("the secret box".into()),
+                answer_prompts: true,
+            },
+            reason: Some("to read the secret box".into()),
+            at_ms: 1,
+        };
+        let got = shown.request(&q);
         assert_eq!(
-            items[0].item,
-            ChatItem::User {
-                text: "From another xshell agent:\nhi".into(),
-                truncated: false,
-                from: Some(ChatSender::OtherAgent),
+            got.right,
+            RequestedRight::Link {
+                target: None,
+                target_hint: None,
+                answer_prompts: true
             }
         );
+        assert_eq!(got.reason, None);
+        // A hint alone (no structured target) stays.
+        let q = RightRequest {
+            right: RequestedRight::Link {
+                target: None,
+                target_hint: Some("the reviewer".into()),
+                answer_prompts: false,
+            },
+            ..q
+        };
+        assert_eq!(shown.request(&q), q);
     }
 }

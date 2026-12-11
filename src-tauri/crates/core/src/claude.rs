@@ -70,7 +70,9 @@ pub fn parse_session(
         .and_then(|m| m.modified().ok());
 
     // Cache lookup — return clone if all three keys match (jsonl mtime, stats mtime, project_path).
-    if let Ok(cache) = session_cache().lock() {
+    // A projected read (a Mobile's call) neither uses nor fills the cache.
+    let projected = crate::text_projection::active();
+    if let Some(cache) = session_cache().lock().ok().filter(|_| !projected) {
         if let Some(entry) = cache.get(path) {
             if entry.jsonl_mtime == modified
                 && entry.stats_mtime == stats_mtime
@@ -400,7 +402,7 @@ pub fn parse_session(
         daily_tokens,
         agent: "claude".into(),
     };
-    if let Ok(mut cache) = session_cache().lock() {
+    if let Some(mut cache) = session_cache().lock().ok().filter(|_| !projected) {
         cache.insert(
             path.to_path_buf(),
             SessionCacheEntry {
@@ -482,7 +484,7 @@ pub(crate) fn user_prompt(json: &serde_json::Value) -> Option<String> {
         .and_then(|m| m.get("content"))
         .or_else(|| json.get("content"))?;
     if let Some(s) = content.as_str() {
-        return (!s.is_empty()).then(|| unwrap_pasted(s).chars().take(120).collect());
+        return (!s.is_empty()).then(|| crate::text_projection::clip(unwrap_pasted(s), 120));
     }
     let arr = content.as_array()?;
     // Real prompt = at least one text/image part AND no tool_result parts.
@@ -500,7 +502,7 @@ pub(crate) fn user_prompt(json: &serde_json::Value) -> Option<String> {
         .iter()
         .find_map(|item| item.get("text").and_then(|t| t.as_str()))
         .unwrap_or_default();
-    Some(unwrap_pasted(text).chars().take(120).collect())
+    Some(crate::text_projection::clip(unwrap_pasted(text), 120))
 }
 
 pub fn list_claude_projects(ctx: &HostCtx) -> Vec<ProjectInfo> {
@@ -623,7 +625,7 @@ pub fn get_session_messages(
         let Some((role, text)) = message_text(&json) else {
             continue;
         };
-        let text: String = text.chars().take(200).collect();
+        let text = crate::text_projection::clip(text, 200);
         if text.is_empty() {
             continue;
         }

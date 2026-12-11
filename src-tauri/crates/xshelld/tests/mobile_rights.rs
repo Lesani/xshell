@@ -439,15 +439,16 @@ fn a_mobile_grants_and_declines_requests() {
     assert!(body.get("requests").is_none(), "{body}");
     assert_eq!(e.state_rights(a)["control"], json!(true));
 
-    // Naming a Terminal it is not shown: the Mobile sees no target, so it must pick one;
-    // the hidden one is refused like a missing one; another is granted.
+    // Naming a Terminal it is not shown: the Mobile sees no target and no hint (which may
+    // name it), so it must pick one; the hidden one is refused like a missing one; another
+    // is granted.
     let shown = e.rights(Role::Mobile, d);
     let q = shown.requests.iter().find(|r| r.id == hidden).unwrap();
     assert_eq!(
         q.right,
         RequestedRight::Link {
             target: None,
-            target_hint: Some("the wrapped one".into()),
+            target_hint: None,
             answer_prompts: true
         }
     );
@@ -648,10 +649,10 @@ fn a_mobile_is_shown_no_hidden_terminal_in_rights() {
         json!({
             "links":[{"target":{"terminal":b},"answerPrompts":false,"by":{"kind":"other-agent"},"atMs":1}],
             "requests":[
-                {"id":asks_w,"right":{"kind":"link","targetHint":"hint","answerPrompts":false},"atMs":at},
+                {"id":asks_w,"right":{"kind":"link","answerPrompts":false},"atMs":at},
                 {"id":asks_b,"right":{"kind":"link","target":{"terminal":b},"targetHint":"hint","answerPrompts":false},"atMs":at}
             ],
-            "answered":[{"id":gave_w,"right":{"kind":"link","targetHint":"hint","answerPrompts":false},
+            "answered":[{"id":gave_w,"right":{"kind":"link","answerPrompts":false},
                          "state":"given","atMs":at,"answeredAtMs":at}]
         })
     );

@@ -966,27 +966,11 @@ impl Ops<'_> {
 
     /// Who this caller is as the sender of a message.
     fn sender(&self) -> ChatSender {
-        let host_name = super::ring::host_name();
         match self.caller {
-            Caller::User { .. } => ChatSender::User { host_name },
-            Caller::Terminal { t, .. } => {
-                let info = t.info();
-                let name = tab_name(&info.meta)
-                    .and_then(|n| xshell_protocol::terminal_meta::normalize_custom_title(&n).ok())
-                    .unwrap_or_else(|| "unnamed".into());
-                let name: String = name
-                    .chars()
-                    .filter(|c| *c != '"' && !c.is_control())
-                    .take(SENDER_NAME_MAX_CHARS)
-                    .collect();
-                let agent = info.spec.agent.clone().unwrap_or_else(|| "agent".into());
-                ChatSender::Terminal {
-                    terminal: TerminalRef::local(t.id),
-                    name,
-                    agent,
-                    host_name,
-                }
-            }
+            Caller::User { .. } => ChatSender::User {
+                host_name: super::ring::host_name(),
+            },
+            Caller::Terminal { t, .. } => terminal_sender(t, super::ring::host_name()),
         }
     }
 
@@ -1597,6 +1581,26 @@ fn current(reg: &Registry, t: &Arc<Terminal>) -> Result<Arc<Terminal>, AgentErro
 
 /// The Terminals `caller` sees (registry locked): all for the user and Control; else itself
 /// and its Links' targets.
+/// Terminal `t` as the sender of a message typed now, on Host `host_name`.
+pub(crate) fn terminal_sender(t: &Terminal, host_name: String) -> ChatSender {
+    let info = t.info();
+    let name = tab_name(&info.meta)
+        .and_then(|n| xshell_protocol::terminal_meta::normalize_custom_title(&n).ok())
+        .unwrap_or_else(|| "unnamed".into());
+    let name: String = name
+        .chars()
+        .filter(|c| *c != '"' && !c.is_control())
+        .take(SENDER_NAME_MAX_CHARS)
+        .collect();
+    let agent = info.spec.agent.clone().unwrap_or_else(|| "agent".into());
+    ChatSender::Terminal {
+        terminal: TerminalRef::local(t.id),
+        name,
+        agent,
+        host_name,
+    }
+}
+
 fn visible<'a>(reg: &'a Registry, caller: &Caller) -> impl Iterator<Item = &'a Arc<Terminal>> {
     let me = caller.terminal().map(|t| t.id);
     let all = caller.is_user() || control(caller);

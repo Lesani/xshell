@@ -315,7 +315,7 @@ impl Env {
             .open(self.session_file(t))
             .unwrap();
         let line = json!({"type": "user", "timestamp": xshell_core::time::unix_ms_to_iso(at_ms),
-                          "message": {"role": "user", "content": text}});
+                          "cwd": t.cwd, "message": {"role": "user", "content": text}});
         writeln!(f, "{line}").unwrap();
     }
 
@@ -768,5 +768,52 @@ fn attribution_survives_relaunch_and_restart_and_goes_with_close() {
     while e.marks_file()["marks"].get(b.id.to_string()).is_some() {
         assert!(Instant::now() < deadline, "the marks stayed after close");
         std::thread::sleep(ms(50));
+    }
+}
+
+/// Review 1: a Mobile's `call` results that carry message or title text (message previews,
+/// first-prompt titles) show a hidden sender's line replaced; the Desktop's do not.
+#[test]
+fn history_calls_hide_a_sender_a_mobile_is_not_shown() {
+    let mut e = env();
+    let w = e.hidden();
+    let b = e.ready();
+    e.link(&w, &b);
+    e.send(&w, &b, "deploy it");
+    let full = b.pasted(true);
+    e.entry(&b, &full, now_ms());
+    let id8 = w.id.simple().to_string()[..8].to_string();
+    let spec = e.info(Role::Desktop, &b).spec;
+    let enc = xshell_core::claude::encode_project_name(&spec.cwd);
+    let sid = spec.session_id.clone().unwrap();
+    let calls = [
+        (
+            "get_session_messages",
+            json!({"encodedName": enc, "sessionId": sid, "limit": 10}),
+        ),
+        (
+            "get_project_sessions",
+            json!({"cwd": spec.cwd, "limit": 10}),
+        ),
+        ("get_sessions", json!({"encodedName": enc})),
+        ("get_all_recent_sessions", json!({"limit": 10})),
+    ];
+    let mut m = Client::in_process(&e.srv, Role::Mobile);
+    let mut d = Client::in_process(&e.srv, Role::Desktop);
+    for (method, params) in calls {
+        // The Desktop's read first: a cache it fills is not what the Mobile gets, and the
+        // Mobile's projected read fills no cache the Desktop then gets (checked below).
+        d.call(method, params.clone()).unwrap();
+        let mobile = m.call(method, params.clone()).unwrap().to_string();
+        assert!(!mobile.contains(&id8), "{method}: {mobile}");
+        assert!(
+            mobile.contains("From another xshell agent:"),
+            "{method}: {mobile}"
+        );
+        let desk = d.call(method, params).unwrap().to_string();
+        assert!(
+            desk.contains("From xshell Terminal \\\"unnamed\\\""),
+            "{method}: {desk}"
+        );
     }
 }
