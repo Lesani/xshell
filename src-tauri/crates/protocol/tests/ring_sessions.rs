@@ -1852,6 +1852,29 @@ fn sweep_kills_both_directions() {
     let _ = &hp.connector;
 }
 
+/// Review of B1, finding 2: a delayed older head (one before H was admitted) does not end
+/// a session a newer head allows.
+#[test]
+fn a_delayed_older_head_does_not_end_newer_sessions() {
+    let r = relay();
+    let (ring, h) = two_daemons(&r);
+    let g = pair_side(&r, &ring, &ring.daemon);
+    let hp = pair_side(&r, &ring, &h);
+    let hkey = h.sign_key();
+    let mut out = g.pair.open(&hkey, &|| false).unwrap();
+    echo_round(&mut out, b"out");
+    let newest = ring.chain.head().clone();
+    g.pair.sweep(&newest);
+    // The head before H was added arrives late.
+    let older = ring.up_to(newest.version() - 1);
+    assert!(older.head().member(&hkey).is_none());
+    g.pair.sweep(older.head());
+    g.pair.sweep_chain(&older);
+    assert!(!out.wait_closed(Duration::from_millis(300)), "an older head ended it");
+    echo_round(&mut out, b"still");
+    let _ = &hp.connector;
+}
+
 /// P5: this Daemon's own revocation (a head that no longer makes it an effective member)
 /// ends its sessions in both directions at once, while the Relay still routes it and the
 /// other Daemon stays a member; and nothing is installed for it afterwards.

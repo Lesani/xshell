@@ -165,10 +165,12 @@ impl Budget {
         }
     }
 
-    /// Ends every Peer session served now, from this side (a hard cut; tests).
+    /// Ends every Peer session served now, from this side: its requests are cut at once (a
+    /// set-aside membership; a hard cut in tests).
     pub fn abort_all(&self) {
         let gates: Vec<Arc<PeerGate>> = self.lock().gates.values().cloned().collect();
         for g in gates {
+            g.cut();
             g.abort("cut");
         }
     }

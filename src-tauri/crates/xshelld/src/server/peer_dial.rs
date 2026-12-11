@@ -127,6 +127,8 @@ struct Inner {
     st: Mutex<St>,
     cv: Condvar,
     dials: AtomicU64,
+    /// Memberships set aside so far (tests).
+    asides: AtomicU64,
 }
 
 impl Inner {
@@ -617,6 +619,38 @@ impl Peers {
         }
     }
 
+    /// The membership was set aside (a reset, a removal, another Ring joined): every link,
+    /// every remembered failure and every session served to a Peer of that Ring end now
+    /// (E5; review of B1, finding 2). Dials start again for the next Ring.
+    pub fn drop_all(&self) {
+        self.inner.asides.fetch_add(1, Ordering::SeqCst);
+        let links: Vec<Arc<PeerLink>> = {
+            let mut st = self.inner.lock();
+            st.down.clear();
+            let ups: Vec<SignKey> = st
+                .links
+                .iter()
+                .filter(|(_, s)| matches!(s, Slot::Up(_)))
+                .map(|(k, _)| *k)
+                .collect();
+            ups.iter()
+                .filter_map(|k| match st.links.remove(k) {
+                    Some(Slot::Up(l)) => Some(l),
+                    _ => None,
+                })
+                .collect()
+        };
+        self.inner.cv.notify_all();
+        for l in links {
+            l.link.close();
+        }
+        if let Some(d) = self.daemon.get().and_then(Weak::upgrade) {
+            d.peer_budget.abort_all();
+            d.agent_ops.waits.notify();
+            super::peer_ops::on_aside(&d);
+        }
+    }
+
     /// Ends every link at once (each is cut, without waiting behind its writer or the Relay
     /// queue); no dial starts afterwards.
     pub fn stop(&self) {
@@ -637,6 +671,11 @@ impl Peers {
             // The link's cut aborts its session (`SessionStream::abort`, never blocking).
             l.link.close();
         }
+    }
+
+    /// Memberships set aside so far (tests).
+    pub fn asides(&self) -> u64 {
+        self.inner.asides.load(Ordering::SeqCst)
     }
 
     /// Dials started so far (tests).

@@ -89,6 +89,9 @@ pub(crate) fn ring_control(
 /// when this runs; Part B2 drops their rights here.
 pub(crate) fn on_membership(_d: &Arc<Daemon>, _epoch: Option<u64>, _chain: &RosterChain) {}
 
+/// The membership was set aside: every cross-Host right of that Ring ends (E5).
+pub(crate) fn on_aside(_d: &Daemon) {}
+
 /// A name a Peer or a Roster gives, fit for a log line or a sender line: at most 64
 /// characters, no quotes and no control characters.
 pub(crate) fn clean_name(s: &str) -> String {

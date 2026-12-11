@@ -1052,6 +1052,8 @@ impl Server {
             }));
             let on_members = peers.clone();
             ring.set_on_members(Arc::new(move |c| on_members.on_membership(None, c)));
+            let on_aside = peers.clone();
+            ring.set_on_aside(Arc::new(move || on_aside.drop_all()));
         }
         let last_lines = last_line::LastLines::new(cfg.last_line_retry);
         let prompts = prompts::Prompts::new(cfg.prompt_settle, cfg.prompt_recheck);
@@ -1405,6 +1407,13 @@ impl ServerHandle {
             )
         })?;
         self.d.peers.call(&host, msg, timeout, cancel)
+    }
+
+    /// Test hook: how many times this Host's membership was set aside (every Peer link,
+    /// session and cross-Host right dropped with it).
+    #[doc(hidden)]
+    pub fn peer_asides(&self) -> u64 {
+        self.d.peers.asides()
     }
 
     /// Test hook: how many dials this Host started to other Hosts so far.

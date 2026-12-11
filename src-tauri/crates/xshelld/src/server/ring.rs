@@ -860,6 +860,13 @@ struct Persist {
     on_members: std::sync::OnceLock<MembersHook>,
     /// Bumped, with the chain's lock held, every time a chain is adopted.
     epoch: AtomicU64,
+    /// The installed Connector's generation: bumped by every install, set-aside and stop.
+    /// A retired Connector's callbacks (its generation is older) change nothing (review of
+    /// B1, finding 2).
+    gen: AtomicU64,
+    /// Told when the membership is set aside (a reset, a removal): cross-Host authority
+    /// ends with it (E5).
+    on_aside: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
     /// The Ring a local Leave set aside (its id), while no chain is trusted.
     left: Mutex<Option<String>>,
 }
@@ -941,6 +948,8 @@ impl Persist {
 
 struct Events {
     persist: Arc<Persist>,
+    /// The generation this Connector was installed under.
+    gen: u64,
     pair: SessionPair,
     removal_signal: Arc<AtomicBool>,
     last_refusal: Arc<Mutex<Option<String>>>,
@@ -968,13 +977,22 @@ impl ConnectorEvents for Events {
     }
 
     fn roster(&self, chain: &RosterChain) {
+        // A Connector retired by a join, a reset or a stop: its view is not this Host's.
+        let current = || self.persist.gen.load(Ordering::SeqCst) == self.gen;
+        if !current() {
+            return;
+        }
         let c = self.connector.get().and_then(std::sync::Weak::upgrade);
-        // Effective membership first (E6): a same-head terminal observation is not a newer
-        // head, so `keep_newer` would not sweep for it; both directions die either way.
-        self.pair.sweep_chain(chain);
         self.persist.keep_newer(chain, c.as_deref(), &self.pair);
+        // Effective membership (E6), as the Connector holds it now (the newest it merged,
+        // never a delayed older callback's): a same-head terminal observation is not a newer
+        // head, so `keep_newer` would not sweep for it; both directions die either way.
+        let effective = c.as_deref().map_or_else(|| chain.clone(), Connector::chain);
+        self.pair.sweep_chain(&effective);
+        if !current() {
+            return;
+        }
         if let Some(hook) = self.persist.on_members.get() {
-            let effective = c.as_deref().map_or_else(|| chain.clone(), Connector::chain);
             hook(&effective);
         }
     }
@@ -1100,6 +1118,8 @@ impl Ring {
                 on_head: std::sync::OnceLock::new(),
                 on_members: std::sync::OnceLock::new(),
                 epoch: AtomicU64::new(0),
+                gen: AtomicU64::new(0),
+                on_aside: std::sync::OnceLock::new(),
                 left: Mutex::new(None),
             }),
             keys: Mutex::new(None),
@@ -1142,6 +1162,12 @@ impl Ring {
     /// [`MembersHook`]). Set once, before `resume`.
     pub fn set_on_members(&self, f: MembersHook) {
         let _ = self.persist.on_members.set(f);
+    }
+
+    /// Calls `f` after the membership was set aside (reset, removal, expiry): every Peer
+    /// link and every cross-Host right of the Ring left ends (E5). Set once, before `resume`.
+    pub fn set_on_aside(&self, f: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.persist.on_aside.set(f);
     }
 
     /// The chain this Host trusts, if it is in a Ring.
@@ -1350,12 +1376,16 @@ impl Ring {
         *self.keys.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *cached = None;
         self.persist.adopt();
+        self.persist.gen.fetch_add(1, Ordering::SeqCst);
         let retired = life.joined.take();
         drop(cached);
         drop(life);
         if let Some(old) = retired {
             old.pair.stop();
             old.connector.stop(ByeReason::quit());
+        }
+        if let Some(f) = self.persist.on_aside.get() {
+            f();
         }
         crate::log!(
             "INFO",
@@ -1619,6 +1649,7 @@ impl Ring {
                 Err(_) => old.connector.stop(ByeReason::quit()),
             }
         }
+        let gen = self.persist.gen.fetch_add(1, Ordering::SeqCst) + 1;
         let pair = self.hub.pair(keys.clone());
         let mut client = RingClientConfig::new(chain, keys);
         client.timeouts = self.timeouts;
@@ -1629,6 +1660,7 @@ impl Ring {
             cfg,
             Arc::new(Events {
                 persist: self.persist.clone(),
+                gen,
                 pair: pair.clone(),
                 removal_signal: self.removal_signal.clone(),
                 last_refusal: self.last_refusal.clone(),
@@ -1953,6 +1985,7 @@ impl Ring {
         let (joined, retiring) = {
             let mut life = self.lock_life();
             life.stopped = true;
+            self.persist.gen.fetch_add(1, Ordering::SeqCst);
             (life.joined.take(), std::mem::take(&mut life.retiring))
         };
         if let Some(j) = joined {

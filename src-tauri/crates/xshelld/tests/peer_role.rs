@@ -766,6 +766,7 @@ fn roster_removal_drops_the_sessions_both_ways() {
         t.b().peer_links() == 0 && t.b().peer_connections() == 0
     });
     assert!(call(t.b(), &t.ka).is_err());
+    assert_eq!(t.a.peer_asides(), 0);
 }
 
 /// Review of B1, findings 3 and 5: a call given up before it is sent sends nothing; a

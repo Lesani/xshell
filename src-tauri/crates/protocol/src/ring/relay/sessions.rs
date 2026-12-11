@@ -1164,7 +1164,9 @@ impl Sessions {
     }
 
     /// A head this device adopted: sessions with peers it no longer lists (with the same
-    /// keys and role) die.
+    /// keys and role) die. Judged against the newest head of the Ring this manager has
+    /// swept: a delayed older head never ends a session a newer one allows (review of B1,
+    /// finding 2).
     pub fn sweep(&self, head: &SignedRoster) {
         let dead: Vec<Arc<Shared>> = {
             let mut st = lk(&self.inner.st);
@@ -1175,6 +1177,8 @@ impl Sessions {
             {
                 st.swept = Some(head.clone());
             }
+            let newest = st.swept.clone().unwrap_or_else(|| head.clone());
+            let head = &newest;
             let terminal = st.terminal.clone();
             // This device no longer an effective member (a removal, or same-head terminal
             // evidence): every session dies, in both directions, whether or not the Relay
