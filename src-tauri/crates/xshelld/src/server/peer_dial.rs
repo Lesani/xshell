@@ -497,8 +497,7 @@ impl Peers {
                         let why = match slot {
                             Slot::Up(l) if !l.alive() => "gone",
                             Slot::Up(l)
-                                if l.busy.load(Ordering::SeqCst) == 0
-                                    && l.idle_for() >= idle =>
+                                if l.busy.load(Ordering::SeqCst) == 0 && l.idle_for() >= idle =>
                             {
                                 "idle"
                             }

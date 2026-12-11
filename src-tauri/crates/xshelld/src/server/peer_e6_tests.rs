@@ -9,7 +9,8 @@
 //! terminal; so two real Daemons run on the in-process test Relay that carries membership v2
 //! as plain history (`membership_v2_history`), with an activity key the test holds. Never
 //! the production Relay.
-use super::{Config, Server, ServerHandle};
+use super::{Config, Server, ServerHandle, TestHook, TestPoint};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use xshell_protocol::agent_control::{AgentError, AgentOp, ErrorCode};
 use xshell_protocol::peer::PeerCaller;
@@ -32,6 +33,10 @@ fn wait_until(what: &str, within: Duration, f: impl Fn() -> bool) {
 }
 
 fn start(home: &tempfile::TempDir) -> ServerHandle {
+    start_with(home, None)
+}
+
+fn start_with(home: &tempfile::TempDir, hook: Option<TestHook>) -> ServerHandle {
     let paths = crate::paths::resolve(home.path(), None, None);
     let mut c = Config::new(home.path().into(), paths);
     c.ring_backoff_unit = Duration::from_millis(10);
@@ -43,6 +48,7 @@ fn start(home: &tempfile::TempDir) -> ServerHandle {
         bye: Duration::from_millis(800),
     };
     c.peer_dial_backoff = Duration::from_millis(100);
+    c.test_hook = hook;
     // Never the real release server.
     c.get_base = "http://127.0.0.1:9".into();
     Server::start(c).unwrap()
@@ -156,7 +162,12 @@ fn same_head_revocation_ends_both_directions() {
         ..Default::default()
     });
     let (ha, hb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let (a, b) = (start(&ha), start(&hb));
+    // A request from B's Terminal `held` is held in its worker at A until it is cut.
+    let held = uuid::Uuid::new_v4();
+    let hook = TestHook(Arc::new(move |t, point| {
+        point == TestPoint::PeerWorker && t == held
+    }));
+    let (a, b) = (start_with(&ha, Some(hook)), start(&hb));
     let (ka, kb) = (keys_of(&a), keys_of(&b));
     let (desk, source) = (contract::keys(), contract::keys());
     let chain = ring(&relay.url(), &desk, &source, ka, kb);
@@ -176,22 +187,54 @@ fn same_head_revocation_ends_both_directions() {
     assert_eq!((a.peer_links(), a.peer_connections()), (1, 1));
     assert_eq!((b.peer_links(), b.peer_connections()), (1, 1));
     let dials = a.peer_dials();
+    // A request of B's is being served at A when the evidence arrives (review of B1,
+    // finding 8).
+    std::thread::scope(|scope| {
+        let in_flight = {
+            let b = &b;
+            scope.spawn(move || {
+                b.peer_call(
+                    &ka.to_b64(),
+                    Some(PeerCaller {
+                        terminal: held,
+                        run: 1,
+                        name: None,
+                        agent: None,
+                    }),
+                    AgentOp::Whoami,
+                    Duration::from_secs(3),
+                )
+            })
+        };
+        wait_until("A serves B's request", Duration::from_secs(5), || {
+            a.peer_workers() == 1
+        });
 
-    // A learns, on the same signed head, that B's unit has expired.
-    let token = b_expired(&chain, &source, kb);
-    let (connector, _, _) = a.d.ring.peer_link().unwrap();
-    let pin = ChainPin {
-        version: chain.head().version(),
-        hash: chain.head().hash(),
-    };
-    connector
-        .test_with_stable_attempt(|| connector.test_observe_activity(&pin, ka, &token, || {}))
-        .unwrap();
-    let effective = connector.chain();
-    assert_eq!(effective.head(), chain.head(), "no new roster");
-    assert!(effective.authorized_member(&kb).is_none());
+        // A learns, on the same signed head, that B's unit has expired.
+        let token = b_expired(&chain, &source, kb);
+        let (connector, _, _) = a.d.ring.peer_link().unwrap();
+        let pin = ChainPin {
+            version: chain.head().version(),
+            hash: chain.head().hash(),
+        };
+        connector
+            .test_with_stable_attempt(|| connector.test_observe_activity(&pin, ka, &token, || {}))
+            .unwrap();
+        let effective = connector.chain();
+        assert_eq!(effective.head(), chain.head(), "no new roster");
+        assert!(effective.authorized_member(&kb).is_none());
 
-    // Both directions end at A at once.
+        // Both directions end at A at once; the request in flight is cut promptly and its
+        // answer never sent: B, on its retained link, hears nothing (`host_offline` at its
+        // deadline, not the worker's `cancelled`).
+        wait_until(
+            "A cut B's request in flight",
+            Duration::from_secs(1),
+            || a.peer_workers() == 0,
+        );
+        let e = in_flight.join().unwrap().unwrap_err();
+        assert_eq!(e.code, ErrorCode::HostOffline, "{e:?}");
+    });
     wait_until("A dropped its link to B", Duration::from_secs(5), || {
         a.peer_links() == 0
     });

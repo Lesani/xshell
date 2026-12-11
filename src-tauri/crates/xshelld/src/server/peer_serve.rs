@@ -80,11 +80,7 @@ impl PeerGate {
 
     /// Ends the session from this side at once, without waiting behind a blocked write.
     fn abort(&self, why: &str) {
-        let s = self
-            .stream
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let s = self.stream.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(s) = s {
             s.abort(why);
         }
@@ -595,7 +591,10 @@ fn over_budget(me: &PeerServe, what: &str) {
     super::conn::push_error(
         &me.ob,
         ErrorCode::RateLimited.as_str(),
-        format!("{}: too many {what} on this Peer connection", ErrorCode::RateLimited),
+        format!(
+            "{}: too many {what} on this Peer connection",
+            ErrorCode::RateLimited
+        ),
     );
 }
 

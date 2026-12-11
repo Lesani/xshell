@@ -20,9 +20,9 @@
 //!
 //! Until Part B2 fills them in, every request is answered `unsupported`.
 
+use super::peer_serve::PeerGate;
 use super::registry::Daemon;
 use serde_json::Value;
-use super::peer_serve::PeerGate;
 use std::sync::Arc;
 use uuid::Uuid;
 use xshell_protocol::agent_control::{AgentError, AgentOp, ErrorCode};

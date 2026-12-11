@@ -520,7 +520,11 @@ fn receiver_hard_cut_fences_buffered_requests_and_cancels_at_once() {
     wait_until("the worker was cancelled", Duration::from_secs(3), || {
         s.srv.peer_workers() == 0
     });
-    assert!(cut.elapsed() < Duration::from_secs(3), "{:?}", cut.elapsed());
+    assert!(
+        cut.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        cut.elapsed()
+    );
     release.store(true, Ordering::SeqCst);
     wait_until("the connection ended", T, || s.srv.peer_connections() == 0);
     std::thread::sleep(Duration::from_millis(300));
@@ -803,13 +807,16 @@ fn unanswered_and_cancelled_calls() {
     };
     // Given up before it is sent: nothing reaches B.
     let cancel = AtomicBool::new(true);
-    let e = t
-        .a
-        .peer_send(&kb, op(marked, AgentOp::Whoami), T, &cancel)
-        .unwrap_err();
+    let e =
+        t.a.peer_send(&kb, op(marked, AgentOp::Whoami), T, &cancel)
+            .unwrap_err();
     assert_eq!(e.code, ErrorCode::Failed, "{e:?}");
     std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(admitted.load(Ordering::SeqCst), 0, "a cancelled call was sent");
+    assert_eq!(
+        admitted.load(Ordering::SeqCst),
+        0,
+        "a cancelled call was sent"
+    );
     // Sent, not answered: a change is uncertain, a read is offline.
     let remove = AgentOp::LinkRemove {
         holder: None,
@@ -819,17 +826,15 @@ fn unanswered_and_cancelled_calls() {
     let ms = Duration::from_millis(400);
     let e = t.a.peer_send(&kb, op(held, remove), ms, &no).unwrap_err();
     assert_eq!(e.code, ErrorCode::Indeterminate, "{e:?}");
-    let e = t
-        .a
-        .peer_send(&kb, op(held, AgentOp::Whoami), ms, &no)
-        .unwrap_err();
+    let e =
+        t.a.peer_send(&kb, op(held, AgentOp::Whoami), ms, &no)
+            .unwrap_err();
     assert_eq!(e.code, ErrorCode::HostOffline, "{e:?}");
     assert_eq!(t.a.peer_links(), 1);
     // The third in a row: the link is retired and B backed off, without a dial.
-    let e = t
-        .a
-        .peer_send(&kb, op(held, AgentOp::Whoami), ms, &no)
-        .unwrap_err();
+    let e =
+        t.a.peer_send(&kb, op(held, AgentOp::Whoami), ms, &no)
+            .unwrap_err();
     assert_eq!(e.code, ErrorCode::HostOffline, "{e:?}");
     wait_until("the silent link was retired", T, || t.a.peer_links() == 0);
     let dials = t.a.peer_dials();
