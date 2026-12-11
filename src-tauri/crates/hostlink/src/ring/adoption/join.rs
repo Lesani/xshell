@@ -905,12 +905,17 @@ impl DesktopRing {
     /// refused with [`APPROVE_WRONG_KIND`], a replacing one with [`APPROVE_WOULD_REPLACE`].
     /// A Relay that throttles pairing opens answers `rate_limited:`. Otherwise the same
     /// errors as `approve_device_code`.
+    ///
+    /// `deadline` is the Daemon's signed expiry (R8, Sol F3): the pairing ends by then, and
+    /// right before publication the approval is refused once it passed
+    /// ([`APPROVE_DEADLINE`]): the agent has been told `uncertain` and nothing is published.
     pub fn approve_device_code_for_agent(
         &self,
         code: &DeviceCode,
         kind: Option<xshell_protocol::ring_admin::PairExpect>,
+        deadline: Instant,
     ) -> Result<ApprovalOutcome, String> {
-        self.approve_device_code_bound(code, Some(&ApproveExpect::Agent(kind)))
+        self.approve_device_code_within(code, Some(&ApproveExpect::Agent(kind)), Some(deadline))
     }
 
     fn approve_device_code_bound(
@@ -918,6 +923,17 @@ impl DesktopRing {
         code: &DeviceCode,
         expected: Option<&ApproveExpect>,
     ) -> Result<ApprovalOutcome, String> {
+        self.approve_device_code_within(code, expected, None)
+    }
+
+    fn approve_device_code_within(
+        &self,
+        code: &DeviceCode,
+        expected: Option<&ApproveExpect>,
+        deadline: Option<Instant>,
+    ) -> Result<ApprovalOutcome, String> {
+        let past_deadline = || deadline.is_some_and(|d| Instant::now() >= d);
+        let late = AtomicBool::new(false);
         let agent = matches!(expected, Some(ApproveExpect::Agent(_)));
         let _admission = self.reserve_adoption().map_err(|e| format!("busy: {e}"))?;
         if !self.pairing_ipc_owner() {
@@ -958,7 +974,13 @@ impl DesktopRing {
         {
             return Err("not_approver: approval requires an authorized Computer".into());
         }
-        let until = Instant::now() + self.cfg.pair_ttl.min(Duration::from_secs(600));
+        let mut until = Instant::now() + self.cfg.pair_ttl.min(Duration::from_secs(600));
+        if let Some(d) = deadline {
+            until = until.min(d);
+        }
+        if past_deadline() {
+            return Err(format!("{APPROVE_DEADLINE}: the wait for this approval ended"));
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         self.record_driver_cancel(&cancel)?;
         let relay = member.chain.head().roster().relay_url.clone();
@@ -1177,6 +1199,12 @@ impl DesktopRing {
                 self.adoption_test_point(
                     super::super::desktop::AdoptionTestPoint::ApprovalBeforePublish,
                 );
+                // Right before publication: an agent's approval past the Daemon's wait
+                // publishes nothing (Sol F3).
+                if past_deadline() {
+                    late.store(true, Ordering::Release);
+                    return Err(PairError::Cancelled);
+                }
                 if cancel.load(Ordering::Acquire)
                     || now() >= original_expiry
                     || !self.pairing_ipc_owner()
@@ -1238,6 +1266,14 @@ impl DesktopRing {
         if let Some(refusal) = refused.into_inner().unwrap_or_else(|e| e.into_inner()) {
             return Err(refusal);
         }
+        if late.load(Ordering::Acquire) {
+            // Not published by this machine; the journal is resolved as for any approval
+            // whose publication is uncertain.
+            self.kick_reconciler();
+            return Err(format!(
+                "{APPROVE_DEADLINE}: the wait for this approval ended; nothing was published"
+            ));
+        }
         let op = operation.into_inner().unwrap_or_else(|e| e.into_inner());
         if let Some(chain) = published.into_inner().unwrap_or_else(|e| e.into_inner()) {
             // Even a lost guest ACK after this point does not undo known Relay publication.
@@ -1298,6 +1334,8 @@ impl ApproveExpect {
 pub const APPROVE_WRONG_KIND: &str = "wrong_kind";
 /// [`DesktopRing::approve_device_code_for_agent`]'s refusal of a replacing intent.
 pub const APPROVE_WOULD_REPLACE: &str = "would_replace";
+/// An agent's approval reached its publication after the Daemon's wait ended (Sol F3).
+pub const APPROVE_DEADLINE: &str = "deadline";
 
 /// Why an agent may not approve this joining intent (R4), in `code: detail` form; `None`
 /// when its kind is the one expected. Whether it would replace an enrollment is checked

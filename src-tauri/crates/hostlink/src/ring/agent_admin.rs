@@ -125,7 +125,9 @@ impl RingAdmin {
                     return refused("bad_code");
                 };
                 let before: HashSet<SignKey> = view.members.iter().map(|m| m.sign_key).collect();
-                let r = self.ring.approve_device_code_for_agent(&code, *expect);
+                let r = self
+                    .ring
+                    .approve_device_code_for_agent(&code, *expect, call.deadline());
                 drop(code);
                 match r {
                     Ok(outcome) => {
@@ -339,6 +341,8 @@ pub(crate) fn approve_code(e: &str) -> &'static str {
         "rate_limited" => "relay_busy",
         "wrong_kind" => "wrong_kind",
         "would_replace" => "would_replace",
+        // Past the Daemon's wait: nothing published (Sol F3).
+        "deadline" => "expired",
         _ => "failed",
     }
 }
@@ -922,6 +926,7 @@ mod tests {
         assert_eq!(approve_code("other_window: x"), "not_owner");
         assert_eq!(approve_code("wrong_kind: a phone"), "wrong_kind");
         assert_eq!(approve_code("would_replace: x"), "would_replace");
+        assert_eq!(approve_code("deadline: the wait ended"), "expired");
         assert_eq!(approve_code("something odd"), "failed");
         assert_eq!(remove_code(REMOVE_OFFLINE), "offline");
         assert_eq!(remove_code(REMOVE_CONFLICT), "conflict");

@@ -460,6 +460,53 @@ fn control_terminal_pairs_headless_daemon_by_code() {
     assert_no_words(&used);
 }
 
+/// Sol F3: an approval held right before its publication past the Daemon's wait: the
+/// agent is told `uncertain`, and the Desktop, past the signed expiry, publishes nothing.
+#[test]
+fn an_approval_past_the_daemons_wait_publishes_nothing() {
+    let relay = Relay::start();
+    let gate = Gate::default();
+    let hook = gate.hook_at(AdoptionTestPoint::ApprovalBeforePublish);
+    let a = desktop_with(
+        &relay,
+        |c| c.ring_admin_wait.approve = Duration::from_secs(3),
+        move |c| c.adoption_test_hook = Some(hook),
+    );
+    a.create();
+    let ctl = agent(&a, true);
+    let s = srv(&a);
+    let version = a.ring.view().version;
+    let guest = Computer::new(&relay);
+    let (tx, rx) = mpsc::channel::<String>();
+    let url = relay.url();
+    let used = std::thread::scope(|scope| {
+        let joining = scope.spawn(|| {
+            guest.daemon.as_ref().unwrap().adopt_standalone(
+                &url,
+                Duration::from_secs(15),
+                &Arc::new(AtomicBool::new(false)),
+                |code| tx.send(words(code)).unwrap(),
+                |p, lease| Ok(Some(lease.confirm(&p.proposal_hash)?)),
+            )
+        });
+        let w = rx.recv_timeout(WAIT).unwrap();
+        let words = w.clone();
+        let ctl = &ctl;
+        let asking =
+            scope.spawn(move || op(s, Some(ctl), approve(&words, Some(PairExpect::Daemon))));
+        gate.reached();
+        let e = asking.join().unwrap().unwrap_err();
+        assert_eq!(code(&e), "uncertain", "{e}");
+        gate.release();
+        let _ = joining.join();
+        w
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!members(&a).contains(&common::ring::identity(srv(&guest)).0));
+    assert_eq!(a.ring.view().version, version);
+    assert_no_words(&used);
+}
+
 /// R4: a Computer that would replace its own standalone Daemon in the Ring is never
 /// approved by an agent, whatever `expect` says; the person does that in Settings.
 #[test]
@@ -525,14 +572,18 @@ fn relay_throttling_is_relay_busy_and_refused_codes_are_limited() {
 
 // ── Removals ────────────────────────────────────────────────────────────
 
-/// Pauses a removal right before its publication until released.
+/// Pauses a removal (or, with [`Gate::hook_at`], another step) right before its
+/// publication until released.
 #[derive(Clone, Default)]
 struct Gate(Arc<(Mutex<(bool, bool)>, Condvar)>);
 impl Gate {
     fn hook(&self) -> AdoptionTestHook {
+        self.hook_at(AdoptionTestPoint::RemoveBeforePublish)
+    }
+    fn hook_at(&self, at: AdoptionTestPoint) -> AdoptionTestHook {
         let g = self.clone();
         AdoptionTestHook(Arc::new(move |p| {
-            if p == AdoptionTestPoint::RemoveBeforePublish {
+            if p == at {
                 let (m, cv) = &*g.0;
                 let mut st = m.lock().unwrap();
                 st.0 = true;
