@@ -1210,15 +1210,25 @@ fn update_targets_every_other_member_and_never_this_computer() {
     });
     let ctl = agent(&a, true);
     let s = srv(&a);
-    let v = op(
-        s,
-        Some(&ctl),
-        AgentOp::RingUpdate {
-            members: vec![],
-            all: true,
-        },
-    )
-    .unwrap();
+    // Until this Desktop's link to the new member is up, it is skipped `offline`. At most
+    // four tries: six updates an hour per Terminal, and one more call follows.
+    let mut tries = 0;
+    let v = loop {
+        tries += 1;
+        let v = op(
+            s,
+            Some(&ctl),
+            AgentOp::RingUpdate {
+                members: vec![],
+                all: true,
+            },
+        )
+        .unwrap();
+        if v["skipped"][0]["reason"] != "offline" || tries == 4 {
+            break v;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    };
     let named: Vec<String> = v["started"]
         .as_array()
         .unwrap()
