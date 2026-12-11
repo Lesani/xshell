@@ -195,16 +195,25 @@ pub(crate) fn forward(
 /// `peer.links`: a copy it does not list is dropped.
 fn reconcile(d: &Arc<Daemon>, holder: Uuid, host: &SignKey, target: &str) {
     let hb64 = host.to_b64();
-    let held = {
+    // The exact copies seen before asking (review of B2, finding 7): only those may go, so a
+    // copy the Desktop wrote anew meanwhile (a new grant) is never dropped by this answer.
+    let seen: Vec<super::rights::SeenCopy> = {
         let reg = d.reg.lock().unwrap();
-        reg.terminals.get(&holder).is_some_and(|t| {
-            t.rights().links.iter().any(|l| {
-                l.target.host.as_deref() == Some(hb64.as_str())
-                    && l.target.terminal.to_string().starts_with(target.trim())
+        reg.terminals
+            .get(&holder)
+            .map(|t| {
+                t.rights()
+                    .links
+                    .into_iter()
+                    .filter(|l| {
+                        l.target.host.as_deref() == Some(hb64.as_str())
+                            && l.target.terminal.to_string().starts_with(target.trim())
+                    })
+                    .collect()
             })
-        })
+            .unwrap_or_default()
     };
-    if !held {
+    if seen.is_empty() {
         return;
     }
     let no = AtomicBool::new(false);
@@ -217,6 +226,7 @@ fn reconcile(d: &Arc<Daemon>, holder: Uuid, host: &SignKey, target: &str) {
     let Ok(list) = serde_json::from_value::<PeerLinkList>(v) else {
         return;
     };
+    d.test_point(holder, super::TestPoint::PeerReconcileAnswered);
     let keep: Vec<Uuid> = list
         .links
         .iter()
@@ -224,7 +234,7 @@ fn reconcile(d: &Arc<Daemon>, holder: Uuid, host: &SignKey, target: &str) {
         .map(|l| l.target)
         .collect();
     let reg = d.reg.lock().unwrap();
-    match super::rights::drop_copies(d, &reg, holder, &hb64, &keep) {
+    match super::rights::drop_copies(d, &reg, holder, &seen, &keep) {
         Ok(0) => {}
         Ok(n) => crate::log!(
             "INFO",

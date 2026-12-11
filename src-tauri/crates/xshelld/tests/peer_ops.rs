@@ -29,7 +29,7 @@ use xshell_protocol::msg::{ClientMsg, OpenSpec, TerminalInfo};
 use xshell_protocol::peer::{ControlChange, PeerCaller, PeerWrite};
 use xshell_protocol::ring::relay::contract;
 use xshell_protocol::ring::{DeviceKeys, Role as RingRole, SignKey};
-use xshelld::server::{Config, Role, ServerHandle};
+use xshelld::server::{Config, Role, ServerHandle, TestHook, TestPoint};
 
 const AGENT: &str = r#"exec 3<&0
 stty raw -echo
@@ -195,10 +195,17 @@ fn tune(c: &mut Config) {
 }
 
 fn two() -> Two {
+    two_hooked(None)
+}
+
+fn two_hooked(hook_a: Option<TestHook>) -> Two {
     shared_fake_agents();
     let relay = workerd::Relay::start();
     let (ha, hb) = (TestHome::new(), TestHome::new());
-    let a = start(&ha, tune);
+    let a = start(&ha, |c| {
+        tune(c);
+        c.test_hook = hook_a;
+    });
     let b = start(&hb, tune);
     let (ka, na, _) = identity(&a);
     let (kb, nb, _) = identity(&b);
@@ -1063,4 +1070,117 @@ fn a_cut_sessions_queued_message_is_never_typed() {
         "{:?}",
         g.file("input.bin")
     );
+}
+
+/// Something to do once, from a test hook.
+type Once = Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+/// Review of B2, finding 7: the calling Host reconciles its display copies against the
+/// target Host's `peer.links`, and a copy written anew between that answer and the drop (a
+/// re-grant on both Hosts) is kept: only the exact copy seen before the query goes.
+#[test]
+fn reconciliation_drops_only_the_copy_it_saw() {
+    let once: Once = Arc::default();
+    let fire = once.clone();
+    let hook = TestHook(Arc::new(move |_, p| {
+        if p == TestPoint::PeerReconcileAnswered {
+            if let Some(f) = fire.lock().unwrap().take() {
+                f();
+            }
+        }
+        false
+    }));
+    let t = two_hooked(Some(hook));
+    let b = t.b.as_ref().unwrap();
+    let mut desk_a = Client::in_process(&t.a, Role::Desktop);
+    let mut desk_b = Client::in_process(b, Role::Desktop);
+    let t2 = agent(&t.hb, b, &mut desk_b, "g");
+    let t1 = agent(&t.ha, &t.a, &mut desk_a, "h");
+    let (ka, kb) = (t.ka.to_b64(), t.kb.to_b64());
+    let holder = TerminalRef {
+        host: Some(ka.clone()),
+        terminal: t1.id,
+    };
+    let target = TerminalRef {
+        host: Some(kb.clone()),
+        terminal: t2.id,
+    };
+    let copy = |desk: &mut Client| {
+        desk.request(&ClientMsg::TermRights {
+            terminal: t1.id,
+            change: RightsChange::LinkAdd {
+                target: target.clone(),
+                answer_prompts: false,
+            },
+        })
+        .unwrap();
+    };
+    let on_b = |desk: &mut Client, change| {
+        desk.request(&ClientMsg::TermRights {
+            terminal: t2.id,
+            change,
+        })
+        .unwrap();
+    };
+    on_b(
+        &mut desk_b,
+        RightsChange::InboundAdd {
+            holder: holder.clone(),
+            answer_prompts: false,
+            write: write(0),
+        },
+    );
+    copy(&mut desk_a);
+    on_b(
+        &mut desk_b,
+        RightsChange::InboundRemove {
+            holder: holder.clone(),
+            write: write(1),
+        },
+    );
+    // Between B's answer and A's drop, the Desktop gives the Link again: B first, then a new
+    // copy on A (a later time stamp).
+    let (mut da, mut db) = (
+        Client::in_process(&t.a, Role::Desktop),
+        Client::in_process(b, Role::Desktop),
+    );
+    let (h2, tgt2, id1, id2) = (holder.clone(), target.clone(), t1.id, t2.id);
+    *once.lock().unwrap() = Some(Box::new(move || {
+        db.request(&ClientMsg::TermRights {
+            terminal: id2,
+            change: RightsChange::InboundAdd {
+                holder: h2,
+                answer_prompts: false,
+                write: write(2),
+            },
+        })
+        .unwrap();
+        std::thread::sleep(ms(5));
+        da.request(&ClientMsg::TermRights {
+            terminal: id1,
+            change: RightsChange::LinkRemove {
+                target: tgt2.clone(),
+            },
+        })
+        .unwrap();
+        da.request(&ClientMsg::TermRights {
+            terminal: id1,
+            change: RightsChange::LinkAdd {
+                target: tgt2,
+                answer_prompts: false,
+            },
+        })
+        .unwrap();
+    }));
+    let (c, v) = t1.ctl(&format!("send {kb}:{} hi", t2.id));
+    assert_eq!(c, 1, "{v}");
+    wait_until("the reconciliation ran", T, || {
+        once.lock().unwrap().is_none()
+    });
+    std::thread::sleep(ms(300));
+    let r = rights_of(&t.a, t1.id);
+    assert_eq!(r.links.len(), 1, "the new copy was dropped: {r:?}");
+    // And it is real: the send goes through now.
+    let (c, v) = t1.ctl(&format!("send {kb}:{} again", t2.id));
+    assert_eq!(c, 0, "{v}");
 }
