@@ -126,18 +126,25 @@ impl PeerState {
     }
 
     fn holders(&self) -> ControlHolders {
+        let entry = |c: &ForeignControl, generation, on| ControlHolder {
+            holder: c.holder.clone(),
+            generation,
+            by: c.by.clone(),
+            at_ms: c.at_ms,
+            on,
+            closed: c.record.removed == u64::MAX,
+        };
         ControlHolders {
             holders: self
                 .control
                 .iter()
-                .filter_map(|c| {
-                    c.record.active.map(|generation| ControlHolder {
-                        holder: c.holder.clone(),
-                        generation,
-                        by: c.by.clone(),
-                        at_ms: c.at_ms,
-                    })
-                })
+                .filter_map(|c| c.record.active.map(|g| entry(c, g, true)))
+                .collect(),
+            removed: self
+                .control
+                .iter()
+                .filter(|c| c.record.active.is_none() && c.record.removed > 0)
+                .map(|c| entry(c, c.record.removed, false))
                 .collect(),
         }
     }
@@ -296,6 +303,8 @@ pub(crate) fn ring_control(
         generation,
         by: e.by.clone(),
         at_ms: e.at_ms,
+        on: true,
+        closed: false,
     });
     let outcome = step.outcome;
     let edits = step
@@ -638,6 +647,9 @@ pub(crate) fn read(reg: &Registry, t: &Terminal) -> xshell_protocol::peer::Right
             .iter()
             .map(|c| ControlState {
                 holder: c.holder.clone(),
+                on: c.record.active.is_some(),
+                generation: c.record.active.unwrap_or(c.record.removed),
+                closed: c.record.removed == u64::MAX,
                 active: c.record.active,
                 removed: c.record.removed,
                 by: c.by.clone(),

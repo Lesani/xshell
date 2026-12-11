@@ -152,10 +152,23 @@ pub enum ControlChange {
 #[serde(rename_all = "camelCase")]
 pub struct ControlHolder {
     pub holder: TerminalRef,
+    /// `on`: the generation in force; not `on`: the highest generation removed (a tombstone:
+    /// a new `set` must be above it).
     pub generation: u64,
     pub by: Grantor,
     #[serde(default)]
     pub at_ms: u64,
+    /// Whether Control is in force (`true` in `holders`, `false` in `removed`).
+    #[serde(default = "in_force")]
+    pub on: bool,
+    /// The holder was closed on its Host: Control there ended for good (`generation` is then
+    /// u64::MAX, beyond what JavaScript numbers hold exactly; test this flag instead).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed: bool,
+}
+
+fn in_force() -> bool {
+    true
 }
 
 /// A Host's durable record of one holder's Control across Hosts (E1, E2, review P2): the
@@ -258,7 +271,13 @@ pub struct ControlAnswer {
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ControlHolders {
+    /// Holders with Control in force (`on: true`).
     pub holders: Vec<ControlHolder>,
+    /// Holders without Control in force whose removal is remembered (`on: false`,
+    /// `generation` = the highest removed): a Desktop turning Control on picks a generation
+    /// above it.
+    #[serde(default)]
+    pub removed: Vec<ControlHolder>,
 }
 
 /// The answer to `term.rights.read` ([`crate::cap::TERM_RIGHTS_READ`]): one Terminal's
@@ -307,6 +326,14 @@ pub struct RightsSlot {
 #[serde(rename_all = "camelCase")]
 pub struct ControlState {
     pub holder: TerminalRef,
+    /// Control in force: `generation` is the active one; else `generation` is the highest
+    /// removed (the tombstone a new `set` must exceed).
+    pub on: bool,
+    pub generation: u64,
+    /// The holder was closed on its Host (`generation` = u64::MAX): Control here ended for
+    /// good.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed: bool,
     /// The active generation, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<u64>,
@@ -557,13 +584,15 @@ mod tests {
             generation: 3,
             by: Grantor::Desktop,
             at_ms: 5,
+            on: true,
+            closed: false,
         };
         let a = ControlAnswer {
             outcome: ControlOutcome::Applied,
             current: Some(holder.clone()),
         };
         let v = json!({"outcome": "applied", "current": {"holder": {"host": "hkey",
-            "terminal": t(2)}, "generation": 3, "by": {"kind": "desktop"}, "atMs": 5}});
+            "terminal": t(2)}, "generation": 3, "by": {"kind": "desktop"}, "atMs": 5, "on": true}});
         assert_eq!(serde_json::to_value(&a).unwrap(), v);
         assert_eq!(serde_json::from_value::<ControlAnswer>(v).unwrap(), a);
         for (o, s) in [
@@ -579,15 +608,24 @@ mod tests {
             assert_eq!(serde_json::to_value(&a).unwrap(), v);
             assert_eq!(serde_json::from_value::<ControlAnswer>(v).unwrap(), a);
         }
+        // A removed generation is listed as a tombstone (`on: false`).
+        let gone = ControlHolder {
+            generation: 7,
+            on: false,
+            ..holder.clone()
+        };
         let l = ControlHolders {
             holders: vec![holder],
+            removed: vec![gone],
         };
         let v = serde_json::to_value(&l).unwrap();
         assert_eq!(v["holders"][0]["generation"], 3);
+        assert_eq!(v["removed"][0]["generation"], 7);
+        assert_eq!(v["removed"][0]["on"], false);
         assert_eq!(serde_json::from_value::<ControlHolders>(v).unwrap(), l);
         assert_eq!(
             serde_json::to_value(ControlHolders::default()).unwrap(),
-            json!({"holders": []})
+            json!({"holders": [], "removed": []})
         );
     }
 

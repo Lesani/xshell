@@ -1299,7 +1299,54 @@ fn term_rights_read_is_the_authoritative_read() {
         (json!(a), json!(9)),
         "{v}"
     );
+    assert_eq!(
+        (c["on"].clone(), c["generation"].clone()),
+        (json!(true), json!(9)),
+        "{v}"
+    );
     assert_eq!(v["rights"]["inbound"][0]["rev"], json!(1), "{v}");
+    // A removal leaves the removed generation, in the read and in `ring.control list`, so a
+    // Desktop turning Control on again picks a generation above it.
+    let r = f.control(ControlChange::Remove {
+        holder: f.holder(a),
+        generation: 9,
+        at_ms: 1,
+    });
+    assert_eq!(r["outcome"], json!("applied"), "{r}");
+    let v = desk
+        .request(&ClientMsg::TermRightsRead { terminal: g.id })
+        .unwrap();
+    let c = &v["control"][0];
+    assert_eq!(
+        (
+            c["holder"]["terminal"].clone(),
+            c["on"].clone(),
+            c["generation"].clone()
+        ),
+        (json!(a), json!(false), json!(9)),
+        "{v}"
+    );
+    let l = f.control(ControlChange::List);
+    assert_eq!(l["holders"], json!([]), "{l}");
+    assert_eq!(
+        (
+            l["removed"][0]["holder"]["terminal"].clone(),
+            l["removed"][0]["on"].clone(),
+            l["removed"][0]["generation"].clone()
+        ),
+        (json!(a), json!(false), json!(9)),
+        "{l}"
+    );
+    let r = f.control(ControlChange::Set {
+        holder: f.holder(a),
+        generation: 9,
+    });
+    assert_eq!(r["outcome"], json!("stale"), "{r}");
+    let r = f.control(ControlChange::Set {
+        holder: f.holder(a),
+        generation: 10,
+    });
+    assert_eq!(r["outcome"], json!("applied"), "{r}");
     // Gone, and a Mobile's view.
     let e = desk
         .request(&ClientMsg::TermRightsRead {
