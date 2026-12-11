@@ -123,7 +123,7 @@ export function AgentAccessDialog({ dialog, tab, tabs, snap, controller, returnF
     <div ref={panel} className="settings-panel access-dialog" role="dialog" aria-modal="true" aria-labelledby={`${id}-title`} data-testid="access-dialog" data-terminal={dialog.terminal}
       onKeyDown={e => { e.stopPropagation(); if (e.key === "Escape" && !c && !picker) { e.preventDefault(); controller.dismiss(); } }}>
       <div className="settings-header">
-        <span id={`${id}-title`}>{fmt("access.dialog.title", { tab: holderName })}</span>
+        <span id={`${id}-title`} className="access-dialog-title" title={fmt("access.dialog.title", { tab: holderName })}>{fmt("access.dialog.title", { tab: holderName })}</span>
         <button className="settings-close" onClick={controller.dismiss} aria-label={fmt("access.dialog.close")} data-testid="access-dialog-close"><X size={14} /></button>
       </div>
       <div className="settings-body">
@@ -151,7 +151,7 @@ export function AgentAccessDialog({ dialog, tab, tabs, snap, controller, returnF
         </section>
 
         <section className="access-section" aria-labelledby={`${id}-links`} data-testid="access-links">
-          <h3 id={`${id}-links`}>{fmt("access.links.heading")}</h3>
+          <h3 id={`${id}-links`} className="access-heading" title={fmt("access.links.heading", { terminal: holderName })}>{fmt("access.links.heading", { terminal: holderName })}</h3>
           <p className="settings-row-desc">{fmt("access.links.desc")}</p>
           {!links.length && <p className="access-empty">{fmt("access.links.empty")}</p>}
           {links.map(l => {
@@ -167,23 +167,25 @@ export function AgentAccessDialog({ dialog, tab, tabs, snap, controller, returnF
               : l.health === "notConfirmed" ? fmt("access.link.notConfirmed", { target: targetHost }) : null;
             return <div key={`${l.target.host ?? ""}:${l.target.terminal}`} className="access-row" data-testid="access-link-row" data-terminal={l.target.terminal} data-health={removal ? "removal" : l.health}>
               <span className="access-row-text">
-                <span className="access-row-title">{name(l.target)}</span>
+                <span className="access-row-title" title={name(l.target)}>{name(l.target)}</span>
                 <span className="access-row-detail">{[remote && targetHost ? fmt("access.link.onHost", { host: targetHost }) : "", l.by ? by(l.by) : ""].filter(Boolean).join(" · ")}</span>
                 {reason && <span className="access-row-reason" data-testid="access-link-reason">{reason}</span>}
               </span>
-              <label className="access-answer">
-                <span>{fmt("access.link.answer.label")}</span>
-                <Switch checked={l.answerPrompts} disabled={busy || l.health !== "ok" || !!removal} label={fmt("access.link.answer.label")} testId="access-link-answer"
-                  onChange={v => controller.change({ op: "link-set-answer", target: l.target, answerPrompts: v })} />
-              </label>
-              <button className="btn btn-ghost" disabled={busy || (!!removal && !conflict)} data-testid="access-link-remove" onClick={() => controller.change({ op: "link-remove", target: l.target })}>{fmt("access.link.remove")}</button>
+              <span className="access-row-controls">
+                <label className="access-answer">
+                  <span>{fmt("access.link.answer.label")}</span>
+                  <Switch checked={l.answerPrompts} disabled={busy || l.health !== "ok" || !!removal} label={fmt("access.link.answer.label")} testId="access-link-answer"
+                    onChange={v => controller.change({ op: "link-set-answer", target: l.target, answerPrompts: v })} />
+                </label>
+                <button className="btn btn-ghost" disabled={busy || (!!removal && !conflict)} data-testid="access-link-remove" onClick={() => controller.change({ op: "link-remove", target: l.target })}>{fmt("access.link.remove")}</button>
+              </span>
             </div>;
           })}
           <button className="btn btn-ghost access-add" disabled={busy} data-testid="access-link-add" onClick={() => setPicker({ mode: "add" })}>{fmt("access.links.add")}</button>
         </section>
 
         <section className="access-section" aria-labelledby={`${id}-inbound`} data-testid="access-inbound">
-          <h3 id={`${id}-inbound`}>{fmt("access.inbound.heading")}</h3>
+          <h3 id={`${id}-inbound`} className="access-heading" title={fmt("access.inbound.heading", { terminal: holderName })}>{fmt("access.inbound.heading", { terminal: holderName })}</h3>
           <p className="settings-row-desc">{fmt("access.inbound.desc")}</p>
           {!inbound.length && <p className="access-empty">{fmt("access.inbound.empty")}</p>}
           {inbound.map(({ link: l, wire, health }) => {
@@ -199,16 +201,18 @@ export function AgentAccessDialog({ dialog, tab, tabs, snap, controller, returnF
             return <div key={`${l.holder.host ?? ""}:${l.holder.terminal}`} className="access-row" data-testid="access-inbound-row" data-terminal={l.holder.terminal} data-health={health}
               aria-describedby={reason ? whyId : undefined}>
               <span className="access-row-text">
-                <span className="access-row-title">{name(l.holder)}</span>
+                <span className="access-row-title" title={name(l.holder)}>{name(l.holder)}</span>
                 <span className="access-row-detail">{[remote && holderHost ? fmt("access.link.onHost", { host: holderHost }) : "", by(l.by)].filter(Boolean).join(" · ")}</span>
                 {reason && <span className="access-row-reason" id={whyId} data-testid="access-inbound-reason">{reason}</span>}
               </span>
-              <label className="access-answer">
-                <span>{fmt("access.link.answer.label")}</span>
-                <Switch checked={l.answerPrompts} disabled={off} label={fmt("access.link.answer.label")} testId="access-inbound-answer"
-                  onChange={v => controller.change({ op: "link-set-answer", target, answerPrompts: v }, l.holder.terminal, wire ?? undefined)} />
-              </label>
-              <button className="btn btn-ghost" disabled={off} data-testid="access-inbound-remove" onClick={() => controller.change({ op: "link-remove", target }, l.holder.terminal, wire ?? undefined)}>{fmt("access.link.remove")}</button>
+              <span className="access-row-controls">
+                <label className="access-answer">
+                  <span>{fmt("access.link.answer.label")}</span>
+                  <Switch checked={l.answerPrompts} disabled={off} label={fmt("access.link.answer.label")} testId="access-inbound-answer"
+                    onChange={v => controller.change({ op: "link-set-answer", target, answerPrompts: v }, l.holder.terminal, wire ?? undefined)} />
+                </label>
+                <button className="btn btn-ghost" disabled={off} data-testid="access-inbound-remove" onClick={() => controller.change({ op: "link-remove", target }, l.holder.terminal, wire ?? undefined)}>{fmt("access.link.remove")}</button>
+              </span>
             </div>;
           })}
         </section>

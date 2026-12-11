@@ -11,6 +11,7 @@ import { KEY_LOCAL, KEY_REMOTE, REMOTE, snapshot, tabOf, term, uuid } from "../r
 import type { CrossView } from "../hosts/rights";
 import { AgentAccessDialog } from "./AgentAccessDialog";
 import { focusables } from "./useModal";
+import { readFileSync } from "node:fs";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
@@ -54,6 +55,48 @@ describe("AgentAccessDialog", () => {
     expect(q("[data-testid=access-dialog]")?.textContent).toContain("Agent access for Alpha");
     expect(q("[data-testid=access-links]")?.textContent).toContain("This agent has no Links to other Terminals.");
     expect(q("[data-testid=access-requests]")?.textContent).toContain("No access requests.");
+  });
+
+  it("names both Link lists after the Terminal, says what a Link does, and keeps the two empty lines apart", () => {
+    expect(q("[data-testid=access-links] h3")?.textContent).toBe("Links from Alpha");
+    expect(q("[data-testid=access-inbound] h3")?.textContent).toBe("Links to Alpha");
+    expect(q("[data-testid=access-links]")?.textContent).toContain("A Link lets this agent message the other agent, read its conversation and wait for its reply.");
+    expect(q("[data-testid=access-links]")?.textContent).not.toContain("Who may use this Terminal");
+    expect(q("[data-testid=access-links] .access-empty")?.textContent).not.toBe(q("[data-testid=access-inbound] .access-empty")?.textContent);
+  });
+
+  it("the Control confirmation names the Ring actions", () => {
+    click(q("[data-testid=access-control-switch]"));
+    expect(q("[data-testid=access-confirm-control]")?.textContent).toContain("approve devices joining your Ring, and request device removal");
+    expect(q("[data-testid=access-confirm-control]")?.textContent).not.toContain("manage devices");
+  });
+
+  it("a Link row: the full name as its title, the controls grouped apart so a narrow dialog puts them below the name", () => {
+    const long = "Research handoff for the quarterly product accessibility audit — Reviewer final evidence";
+    tabs = tabs.map(t => t.title === "Beta" ? { ...t, customTitle: long } : t);
+    setRights(A, { links: [link(B)], inbound: [{ holder: { terminal: B }, answerPrompts: false, by: { kind: "desktop" }, atMs: 1 }] });
+    for (const row of [q("[data-testid=access-link-row]")!, q("[data-testid=access-inbound-row]")!]) {
+      const title = row.querySelector(".access-row-title")!;
+      expect(title.getAttribute("title")).toBe(title.textContent);
+      expect(title.textContent).toBe(long);
+      const controls = row.querySelector(".access-row-controls")!;
+      expect(controls.querySelector("input[role=switch]")).not.toBeNull();
+      expect(controls.querySelector("button")?.textContent).toBe("Remove Link");
+      expect(row.querySelector(".access-row-text")?.contains(controls)).toBe(false);
+    }
+  });
+
+  it("every switch is a real focusable input inside the styled toggle (the focus ring is drawn on its track)", () => {
+    setRights(A, { links: [link(B)] });
+    const switches = qa("input[role=switch]");
+    expect(switches.length).toBeGreaterThanOrEqual(2);
+    for (const sw of switches) {
+      expect(sw.tabIndex).toBe(0);
+      expect(sw.nextElementSibling?.classList.contains("settings-toggle-slider")).toBe(true);
+      expect(focusables(q("[data-testid=access-dialog]")!)).toContain(sw);
+    }
+    // happy-dom draws nothing: the stylesheet must give a focused switch the app's focus ring.
+    expect(readFileSync(`${process.cwd()}/src/App.css`, "utf8")).toMatch(/\.settings-toggle input:focus-visible \+ \.settings-toggle-slider \{[^}]*outline: 2px solid var\(--focus-ring\)/);
   });
 
   it("Control on asks first (cancel sends nothing); Control off does not ask", () => {
@@ -281,7 +324,7 @@ describe("AgentAccessDialog", () => {
     expect(row.textContent).toContain("Reason: review the diff");
     click(q("[data-testid=access-request-grant]"));
     expect(send).not.toHaveBeenCalled();
-    expect(q("[data-testid=access-confirm-grant]")?.textContent).toContain("Alpha can message Beta, read its conversation and wait for it. Answering Permission Prompts is not included.");
+    expect(q("[data-testid=access-confirm-grant]")?.textContent).toContain("Alpha can message Beta, read its conversation and wait for its reply. Answering Permission Prompts is not included.");
     click(q("[data-testid=access-confirm-grant-cancel]"));
     expect(send).not.toHaveBeenCalled();
     click(q("[data-testid=access-request-answer]"));

@@ -114,3 +114,45 @@ it("a Terminal row opens the Agent access menu without the naming items, by righ
   expect(container.querySelector<HTMLButtonElement>("[data-testid=access-menu-item]")!.disabled).toBe(true);
   expect(container.querySelector("[data-testid=access-menu-unavailable]")?.textContent).toBe("This Terminal is no longer available.");
 });
+it("an agent row shows a visible menu button that opens the same menu by mouse and by keyboard; a Shell row has none", () => {
+  const openAccess = vi.fn();
+  const shell = { ...row("sh"), kind: "shell" as const, title: "My Shell" };
+  render({ projectTerminals: [row("a"), shell], onAgentAccess: openAccess, accessUnavailableOf: () => null });
+  const buttons = container.querySelectorAll<HTMLButtonElement>("[data-testid=project-terminal-more]");
+  expect(buttons).toHaveLength(1);
+  const more = buttons[0];
+  expect(more.closest(".project-terminal-item")?.querySelector('[data-terminal-tab="a"]')).not.toBeNull();
+  expect(more.closest("[data-terminal-tab]")).toBeNull(); // never a button inside the row button
+  expect(more.getAttribute("aria-label")).toBe("More actions for Open a");
+  expect(more.getAttribute("aria-haspopup")).toBe("menu");
+  expect(more.getAttribute("aria-expanded")).toBe("false");
+  // Mouse.
+  act(() => more.click());
+  expect(container.querySelector("[role=menu]")?.textContent).toBe("Agent access…");
+  expect(more.getAttribute("aria-expanded")).toBe("true");
+  expect(document.activeElement).toBe(container.querySelector("[data-testid=access-menu-item]"));
+  expect(focus).not.toHaveBeenCalled();
+  // Escape closes it and gives focus back to the button.
+  act(() => { document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+  expect(container.querySelector("[role=menu]")).toBeNull();
+  expect(document.activeElement).toBe(more);
+  // Keyboard: the focused button activated with Enter (a button's click), then the item.
+  act(() => { more.focus(); more.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); more.click(); });
+  expect(container.querySelector("[role=menu]")).not.toBeNull();
+  act(() => container.querySelector<HTMLButtonElement>("[data-testid=access-menu-item]")!.click());
+  expect(openAccess).toHaveBeenCalledWith("a");
+  expect(container.querySelector("[role=menu]")).toBeNull();
+});
+it("pressing the menu button while its menu is open closes it and does not reopen it", () => {
+  render({ projectTerminals: [row("a")], onAgentAccess: vi.fn(), accessUnavailableOf: () => null });
+  const more = container.querySelector<HTMLButtonElement>("[data-testid=project-terminal-more]")!;
+  act(() => more.click());
+  expect(container.querySelector("[role=menu]")).not.toBeNull();
+  act(() => { more.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })); });
+  act(() => more.click());
+  expect(container.querySelector("[role=menu]")).toBeNull();
+});
+it("no menu button without Agent access wiring", () => {
+  render({ projectTerminals: [row("a")] });
+  expect(container.querySelector("[data-testid=project-terminal-more]")).toBeNull();
+});

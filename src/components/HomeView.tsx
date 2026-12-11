@@ -5,7 +5,7 @@ import { projectIconContrast, isProjectIconText } from "../projectIconContrast";
 import { dailyCostSeries, dailyTokensSeries, hasRecordedCost, projectUsage, type SeriesPoint } from "../hosts/projectUsage";
 import { useState, useEffect, useMemo, useCallback, useRef, useLayoutEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { FolderPlus, Plus, Trash2, GitBranch, Search, ArrowRight, ArrowUp, Pencil, Folder as FolderIcon, ChevronRight, X, FolderOpen, MessageSquare, Sparkles, AlertTriangle } from "lucide-react";
+import { FolderPlus, Plus, Trash2, GitBranch, Search, ArrowRight, ArrowUp, Pencil, Folder as FolderIcon, ChevronRight, X, FolderOpen, MessageSquare, Sparkles, AlertTriangle, MoreHorizontal } from "lucide-react";
 import { SkillsPanel } from "./SkillsPanel";
 import { ClaudeChatIcon } from "./ClaudeChatIcon";
 import { AGENTS, AgentIcon } from "../agents";
@@ -570,6 +570,7 @@ export function HomeView({ projectTerminals = [], onFocusTerminal, accessUnavail
   // The Terminal row menu (Agent access); closes when its row leaves the list.
   const [rowMenu, setRowMenu] = useState<{ tabId: string; anchor: HTMLElement; x: number; y: number } | null>(null);
   const closeRowMenu = useCallback(() => setRowMenu(null), []);
+  const moreWasOpen = useRef(false);
   const rowMenuTab = rowMenu && projectTerminals.some(r => r.tabId === rowMenu.tabId) ? rowMenu : null;
   useEffect(() => { if (rowMenu && !rowMenuTab) setRowMenu(null); }, [rowMenu, rowMenuTab]);
   // Scroll-driven collapse of the stats strip in the project detail view. Same UX the old
@@ -818,7 +819,10 @@ export function HomeView({ projectTerminals = [], onFocusTerminal, accessUnavail
                     setRowMenu({ tabId: row.tabId, anchor: e.currentTarget, x: rect.left, y: rect.bottom });
                   },
                 } : {};
-                return <button key={row.tabId} className="project-terminal-row" data-terminal-tab={row.tabId} {...menu}
+                // Agent rows also show the menu as a visible button: reachable without right click,
+                // hover or a ContextMenu key (keyboard, touch). A sibling, never inside the row button.
+                const more = !!onAgentAccess && row.kind !== "shell";
+                const rowButton = <button key={row.tabId} className={`project-terminal-row${more ? " project-terminal-row-with-more" : ""}`} data-terminal-tab={row.tabId} {...menu}
                   aria-label={fmt("home.terminals.focusA11y", { title: row.title, host })} onClick={() => onFocusTerminal?.(row.tabId)}>
                   {row.kind === "shell" ? <TerminalIcon size={16} /> : <AgentIcon agent={row.agent} size={16} />}
                   <span className="project-terminal-text"><span className="project-terminal-title">{row.title}</span>
@@ -828,6 +832,24 @@ export function HomeView({ projectTerminals = [], onFocusTerminal, accessUnavail
                     ? <span className="project-terminal-state project-terminal-state-asks" data-testid="project-terminal-asks">{state}</span>
                     : <span className="project-terminal-state">{state}</span>)}
                 </button>;
+                if (!more) return rowButton;
+                const open = rowMenuTab?.tabId === row.tabId;
+                return <div key={row.tabId} className="project-terminal-item">
+                  {rowButton}
+                  <button className="project-terminal-more" data-testid="project-terminal-more" aria-haspopup="menu" aria-expanded={open}
+                    aria-label={fmt("home.terminals.moreA11y", { title: row.title })}
+                    onMouseEnter={e => showTt(fmt("home.terminals.more"), e.currentTarget)} onMouseLeave={hideTt}
+                    // The open menu closes itself on any pointer down outside it; this press must not reopen it.
+                    onPointerDown={() => { moreWasOpen.current = open; }}
+                    onClick={e => {
+                      setTooltip(null);
+                      if (moreWasOpen.current) { moreWasOpen.current = false; return; }
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      setRowMenu({ tabId: row.tabId, anchor: e.currentTarget, x: rect.right - 280, y: rect.bottom + 4 });
+                    }}>
+                    <MoreHorizontal size={16} />
+                  </button>
+                </div>;
               })}
               {rowMenuTab && onAgentAccess && <TabNameMenu anchor={rowMenuTab.anchor} x={rowMenuTab.x} y={rowMenuTab.y} naming={false} onClose={closeRowMenu}
                 access={{ unavailable: accessUnavailableOf?.(rowMenuTab.tabId) ?? null, onOpen: () => { closeRowMenu(); onAgentAccess(rowMenuTab.tabId); } }} />}

@@ -13,6 +13,8 @@ export const S = {
   "home.history.heading": "Past sessions",
   "home.history.empty": "No past sessions yet.",
   "home.terminals.focusA11y": "Focus {title} on {host}",
+  "home.terminals.more": "More actions",
+  "home.terminals.moreA11y": "More actions for {title}",
   "home.terminals.lastKnown": "Last known · {host} offline",
   "home.terminals.statusUnavailable": "Process status unavailable",
   "home.terminals.unconfirmed": "Awaiting Host confirmation",

@@ -1226,6 +1226,8 @@ input, textarea, [contenteditable="true"], .xterm, .xterm *, .selectable { user-
 .settings-toggle-slider::before { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; background: var(--text-tertiary); border-radius: 50%; transition: transform 0.18s cubic-bezier(.4, 0, .2, 1), background 0.18s; }
 .settings-toggle input:checked + .settings-toggle-slider { background: var(--accent-terracotta); border-color: var(--accent-terracotta); }
 .settings-toggle input:checked + .settings-toggle-slider::before { transform: translateX(14px); background: #fff; }
+/* The input is invisible, so keyboard focus shows on the track (the app's focus-ring token). */
+.settings-toggle input:focus-visible + .settings-toggle-slider { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 /* Disabled toggle: dim the whole control so it reads as "not actionable" while keeping
    layout identical. Used when a setting depends on data we don't yet have (e.g. statusline
    hook not configured → rate-limit + session-row metrics toggles). */
@@ -2035,6 +2037,12 @@ input, textarea, [contenteditable="true"], .xterm, .xterm *, .selectable { user-
 .project-terminal-row { display: flex; align-items: center; gap: 12px; width: 100%; text-align: left; padding: 12px 14px; border: 1px solid var(--border-default); border-radius: 8px; background: var(--bg-surface); color: var(--text-primary); cursor: pointer; font: inherit; }
 .project-terminal-row:hover { background: var(--bg-hover); }
 .project-terminal-row:focus-visible { outline: 2px solid var(--accent-terracotta); outline-offset: 2px; }
+/* An agent row's visible menu button sits over the row's right edge (a sibling of the row button). */
+.project-terminal-item { position: relative; display: flex; }
+.project-terminal-row-with-more { padding-right: 48px; }
+.project-terminal-more { position: absolute; top: 50%; right: 10px; transform: translateY(-50%); width: 28px; height: 28px; padding: 0; border: none; border-radius: var(--radius-sm); background: transparent; color: var(--text-tertiary); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; transition: background 0.12s, color 0.12s; }
+.project-terminal-more:hover, .project-terminal-more[aria-expanded=true] { background: var(--bg-active); color: var(--text-primary); }
+.project-terminal-more:focus-visible { outline: 2px solid var(--accent-terracotta); outline-offset: 2px; }
 .project-terminal-text { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1; }
 .project-terminal-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
 .project-terminal-detail, .project-terminal-state, .project-terminals-empty { color: var(--text-secondary); font-size: 11px; }
@@ -2079,9 +2087,20 @@ input, textarea, [contenteditable="true"], .xterm, .xterm *, .selectable { user-
 .access-section h3 { margin: 0 0 4px; font-size: 12px; font-weight: 600; color: var(--text-primary); }
 .access-row, .access-request { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 8px 10px; margin-top: 6px; border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); background: var(--bg-elevated); }
 .access-request { flex-direction: column; align-items: stretch; gap: 4px; }
-.access-row-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
-.access-row-title { font-size: 12px; font-weight: 500; color: var(--text-primary); overflow-wrap: anywhere; }
-.access-row-detail { font-size: 11px; color: var(--text-tertiary); overflow-wrap: anywhere; }
+/* The name keeps at least 180px beside the controls; with less room the controls wrap below it.
+   Names break between words (a word longer than the line breaks only then) and stop after two
+   lines with an ellipsis; the full name is the title. */
+.access-row-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 180px; }
+.access-row-title { font-size: 12px; font-weight: 500; color: var(--text-primary); overflow-wrap: break-word; }
+.access-row .access-row-title, .access-dialog-title, .access-section h3.access-heading { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
+.access-dialog-title { min-width: 0; }
+.access-row-detail { font-size: 11px; color: var(--text-tertiary); overflow-wrap: break-word; }
+.access-row-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; margin-left: auto; }
+/* Narrow windows (as Settings rows, max-width 640px): the name always gets its own line. */
+@media (max-width: 640px) {
+  .access-row-text { flex-basis: 100%; }
+  .access-row-controls { margin-left: 0; }
+}
 .access-row-reason { font-size: 11px; color: var(--accent-coral); }
 .access-control-hosts { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
 .access-reason { white-space: pre-wrap; }
