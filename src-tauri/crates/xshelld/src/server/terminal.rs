@@ -236,6 +236,55 @@ pub(crate) struct Look {
     /// Whether the agent is known to work (`Some(true)`) or known not to (`Some(false)`).
     pub working: Option<bool>,
     pub relaunching: bool,
+    /// Why the readiness is not now, as far as the Terminal can tell (diagnostics only).
+    pub wait: Option<WaitReason>,
+    /// Input queued that the input thread has not written yet (`quiet_since` is `None`).
+    pub input_queued: bool,
+    /// Output read that the screen model has not taken yet (`quiet_since` is `None`).
+    pub output_unfed: bool,
+}
+
+/// Why a reply cannot be typed now, as the Terminal sees it ([`Terminal::readiness`]): the
+/// reply queue logs it when it changes (Lesani/xshell#169). Diagnostics only: nothing
+/// decides on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WaitReason {
+    /// The agent needs you: a needs-you status, a Permission Prompt current or on the screen.
+    Prompt,
+    /// A Relaunch is in progress.
+    Relaunching,
+    /// The Terminal ended or is closing.
+    Ended,
+    /// The agent is not run directly: no screen model.
+    NoScreen,
+    /// The agent has bracketed paste off.
+    NoBracketedPaste,
+    /// The screen does not end with a composer the recogniser knows (`composer_on`).
+    NoComposer,
+    /// The composer is recognised and holds something (a draft, a leftover paste), or a
+    /// character's start is held back.
+    Draft,
+    /// A stopped paste was left open (Windows, B1): waiting for an empty settled composer.
+    Blocked,
+    /// The platform gate (`Daemon::reply_gate`) says later.
+    Gate,
+}
+
+impl WaitReason {
+    /// The name the log uses.
+    pub fn name(self) -> &'static str {
+        match self {
+            WaitReason::Prompt => "needs-you",
+            WaitReason::Relaunching => "relaunching",
+            WaitReason::Ended => "ended",
+            WaitReason::NoScreen => "no-screen",
+            WaitReason::NoBracketedPaste => "no-bracketed-paste",
+            WaitReason::NoComposer => "no-composer",
+            WaitReason::Draft => "composer-not-empty",
+            WaitReason::Blocked => "blocked",
+            WaitReason::Gate => "gate",
+        }
+    }
 }
 
 /// What a reply's delivery was started on, checked again at its first write (screen held):
@@ -261,15 +310,30 @@ pub(crate) struct Attempt {
     /// When the last piece of the paste was written ([`stamp_of`], under the screen lock, so
     /// before any output it causes is fed); 0 before.
     pub pasted_at: AtomicU64,
+    /// The reply and its attempt number, for the log.
+    pub reply: Uuid,
+    pub attempt: u64,
+    /// When Enter was first refused for an unsettled answer to the paste ([`stamp_of`]); 0
+    /// while it never was. The log names the first refusal and the Enter after it.
+    pub enter_waited: AtomicU64,
 }
 
 impl Attempt {
+    #[cfg(test)]
     pub fn new(basis: Basis, expect: Expect) -> Attempt {
+        Attempt::of(basis, expect, Uuid::nil(), 0)
+    }
+
+    /// An attempt of `reply`, its `attempt`-th.
+    pub fn of(basis: Basis, expect: Expect, reply: Uuid, attempt: u64) -> Attempt {
         Attempt {
             basis,
             evidence: Evidence::new(expect),
             wrote: Arc::default(),
             pasted_at: AtomicU64::new(0),
+            reply,
+            attempt,
+            enter_waited: AtomicU64::new(0),
         }
     }
 }
@@ -381,7 +445,7 @@ pub(crate) type SubmitVet = Box<dyn FnMut(SubmitStep) -> Result<Duration, String
 /// before the write is tried again. Never an outcome.
 pub(crate) const MODE_STALE: &str = "input mode reading is stale";
 /// The gate's refusal of Enter while the agent's answer to the paste has not settled
-/// (`Terminal::settled`): Enter is tried again after [`SUBMIT_WAIT`], for at most
+/// (`Terminal::unsettled`): Enter is tried again after [`SUBMIT_WAIT`], for at most
 /// `Submit::settle_max`, then withheld. Never an outcome.
 pub(crate) const SETTLING: &str = "the screen has not settled since the paste";
 /// How long Enter waits for the screen to settle after the paste
@@ -1587,7 +1651,12 @@ pub(crate) fn spawn_with(
         terminal: id,
         run,
     });
-    let mut plan = xshell_core::plan_command_first(&d.ctx, &spec, hooks, first)?;
+    // Claude Code and Codex also get the xshell MCP server (slice 4), hooks or not.
+    let (mut plan, skipped) =
+        xshell_core::plan_command_agent(&d.ctx, &spec, hooks, d.surface.as_ref(), first)?;
+    if let Some(why) = skipped {
+        super::agent::surface_skipped(why);
+    }
     // Every Terminal, also a shell and an agent without hooks, can name itself to the agent
     // surface (ADR-0023).
     let caller_key = new_caller_key();
@@ -1917,6 +1986,7 @@ impl Terminal {
                 }
                 #[cfg(not(windows))]
                 Ok(n) => {
+                    d.test_point(self.id, TestPoint::OutputRead { len: n });
                     // Counted until the screen took it: a reply's first write waits for it.
                     self.unfed.fetch_add(1, Ordering::SeqCst);
                     self.on_output(d, &buf[..n]);
@@ -2254,19 +2324,33 @@ impl Terminal {
     /// no Permission Prompt current or on the screen), and its screen ends with its chat
     /// composer with bracketed paste on. The caller holds `screen`, `prompt` and `status`.
     fn reply_ready(screen: &Option<Screen>, p: &PromptCell, c: &StatusCell) -> Result<(), String> {
+        match Self::reply_wait(screen, p, c) {
+            None => Ok(()),
+            Some(WaitReason::Prompt) => Err(SUBMIT_NEEDS_YOU.into()),
+            Some(_) => Err(NOT_YET.into()),
+        }
+    }
+
+    /// [`Self::reply_ready`]'s reason: `None` when ready, else the first check that failed.
+    fn reply_wait(screen: &Option<Screen>, p: &PromptCell, c: &StatusCell) -> Option<WaitReason> {
         if p.is_current() || c.tracker.status() == Some(AgentStatus::NeedsYou) {
-            return Err(SUBMIT_NEEDS_YOU.into());
+            return Some(WaitReason::Prompt);
         }
         // An agent not run directly has no screen model: its composer cannot be seen.
-        let s = screen.as_ref().ok_or(NOT_YET)?;
+        let Some(s) = screen.as_ref() else {
+            return Some(WaitReason::NoScreen);
+        };
         let rows = s.model.rows();
         if extract(s.agent, &rows).is_some() {
-            return Err(SUBMIT_NEEDS_YOU.into());
+            return Some(WaitReason::Prompt);
         }
-        if !s.model.bracketed_paste() || !composer_on(s.agent, &s.model) {
-            return Err(NOT_YET.into());
+        if !s.model.bracketed_paste() {
+            return Some(WaitReason::NoBracketedPaste);
         }
-        Ok(())
+        if !composer_on(s.agent, &s.model) {
+            return Some(WaitReason::NoComposer);
+        }
+        None
     }
 
     /// Whether the process may get a reply: not ended or ending, not being relaunched.
@@ -2439,8 +2523,26 @@ impl Terminal {
                     return Err(CLOSE_UNVERIFIED.into());
                 }
             } else {
-                if step == SubmitStep::Enter && !self.settled(d, at, input.as_deref()) {
-                    return Err(SETTLING.into());
+                if step == SubmitStep::Enter {
+                    if let Some(why) = self.unsettled(d, at, input.as_deref()) {
+                        // Logged at the first refusal only: Enter is tried again every
+                        // `SUBMIT_WAIT`.
+                        let now = stamp_of(Instant::now());
+                        if at
+                            .enter_waited
+                            .compare_exchange(0, now, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                        {
+                            crate::log!(
+                                "INFO",
+                                "terminal {}: reply {} attempt {}: Enter waits: {why}",
+                                self.id,
+                                at.reply,
+                                at.attempt
+                            );
+                        }
+                        return Err(SETTLING.into());
+                    }
                 }
                 Self::reply_ready(&g, &p, &c)?;
                 // Windows: Claude Code said its session ended; nobody reads the console.
@@ -2512,6 +2614,31 @@ impl Terminal {
             at.pasted_at
                 .store(stamp_of(Instant::now()), Ordering::SeqCst);
         }
+        if check && matches!(r, Ok(n) if n > 0) {
+            if first && step != SubmitStep::Enter {
+                crate::log!(
+                    "INFO",
+                    "terminal {}: reply {} attempt {}: first write of the paste (reply revision {rev})",
+                    self.id,
+                    at.reply,
+                    at.attempt
+                );
+            } else if step == SubmitStep::Enter {
+                let waited = at.enter_waited.load(Ordering::SeqCst);
+                let ms = if waited == 0 {
+                    0
+                } else {
+                    stamp_of(Instant::now()).saturating_sub(waited) / 1_000_000
+                };
+                crate::log!(
+                    "INFO",
+                    "terminal {}: reply {} attempt {}: Enter written (waited {ms} ms for the paste to settle)",
+                    self.id,
+                    at.reply,
+                    at.attempt
+                );
+            }
+        }
         drop(fences);
         // One reading, one write: the next is read for again.
         if let Some(m) = mode {
@@ -2572,18 +2699,30 @@ impl Terminal {
     /// (the first letter only) or a held echo is not (fine-windows-replies A3, all
     /// platforms). Under the screen lock, with the key just read. The test switch
     /// (`Config::submit_settle` off) skips all of this.
-    fn settled(&self, d: &Daemon, at: &Attempt, input: Option<&str>) -> bool {
+    ///
+    /// `None` when settled, else the first part that is not (for the log).
+    fn unsettled(&self, d: &Daemon, at: &Attempt, input: Option<&str>) -> Option<&'static str> {
         if !d.cfg.submit_settle {
-            return true;
+            return None;
         }
         let pasted = at.pasted_at.load(Ordering::SeqCst);
         let changed = self.reply_changed_at.load(Ordering::SeqCst);
         let now = stamp_of(Instant::now());
-        self.all_fed()
-            && pasted != 0
-            && changed > pasted
-            && now.saturating_sub(changed) >= d.cfg.submit_settle_quiet.as_nanos() as u64
-            && at.evidence.shows(input)
+        if !self.all_fed() {
+            Some("output-unfed")
+        } else if pasted == 0 || changed <= pasted {
+            Some("no-echo-yet")
+        } else if now.saturating_sub(changed) < d.cfg.submit_settle_quiet.as_nanos() as u64 {
+            Some("reply-key-churn")
+        } else if !at.evidence.shows(input) {
+            Some(if input.is_none() {
+                "composer-unreadable"
+            } else {
+                "composer-does-not-show-the-reply"
+            })
+        } else {
+            None
+        }
     }
 
     /// The refusals of a reply that do not depend on the screen (`term.submit` admission):
@@ -2655,13 +2794,21 @@ impl Terminal {
     /// is never (`needs-you`); relaunching, no screen model, no composer or no bracketed
     /// paste is later. A filter only: each write checks again ([`Self::write_if_ready`]).
     pub fn readiness(&self, d: &Daemon) -> Readiness {
+        self.readiness_why(d).0
+    }
+
+    /// [`Self::readiness`], and why it is not now ([`WaitReason`], for the log).
+    pub fn readiness_why(&self, d: &Daemon) -> (Readiness, Option<WaitReason>) {
         {
             let l = self.life.lock().unwrap();
             if l.closing || l.exited.is_some() && !l.relaunching {
-                return Readiness::Never(ReturnReason::Ended);
+                return (
+                    Readiness::Never(ReturnReason::Ended),
+                    Some(WaitReason::Ended),
+                );
             }
             if l.relaunching {
-                return Readiness::Later(None);
+                return (Readiness::Later(None), Some(WaitReason::Relaunching));
             }
         }
         {
@@ -2675,13 +2822,18 @@ impl Terminal {
             if let (true, Some(s)) = (blocked != 0, g.as_ref()) {
                 self.sync_reply_key(s, &s.model.rows(), now);
             }
-            match Self::reply_ready(&g, &p, &c) {
-                Ok(()) => {}
-                Err(e) if e == SUBMIT_NEEDS_YOU => return Readiness::Never(ReturnReason::NeedsYou),
-                Err(_) => return Readiness::Later(None),
+            match Self::reply_wait(&g, &p, &c) {
+                None => {}
+                Some(WaitReason::Prompt) => {
+                    return (
+                        Readiness::Never(ReturnReason::NeedsYou),
+                        Some(WaitReason::Prompt),
+                    )
+                }
+                Some(why) => return (Readiness::Later(None), Some(why)),
             }
             if !Self::composer_empty(&g) {
-                return Readiness::Later(None);
+                return (Readiness::Later(None), Some(WaitReason::Draft));
             }
             // Blocked by a paste left open (B1): the composer reads empty now on a screen the
             // agent drew after the stop (output fed since), with all output fed, and what a
@@ -2698,12 +2850,17 @@ impl Terminal {
                 if !self.all_fed() || !quiet || !drawn {
                     // Looked at again then, also with nothing on the screen changing.
                     let at = moment_of(if quiet { now } else { since }) + UNBLOCK_QUIET;
-                    return Readiness::Later(Some(at));
+                    return (Readiness::Later(Some(at)), Some(WaitReason::Blocked));
                 }
                 self.reply_blocked.store(0, Ordering::SeqCst);
             }
         }
-        d.reply_gate.check(self)
+        let r = d.reply_gate.check(self);
+        let why = match r {
+            Readiness::Now => None,
+            _ => Some(WaitReason::Gate),
+        };
+        (r, why)
     }
 
     /// Whether the composer [`Self::reply_ready`] recognised holds nothing (`composer_empty_on`:
@@ -2721,7 +2878,7 @@ impl Terminal {
     /// ([`Self::readiness`]), then the screen, the input thread's progress and the status,
     /// each locked alone.
     pub fn look(&self, d: &Daemon) -> Look {
-        let readiness = self.readiness(d);
+        let (readiness, wait) = self.readiness_why(d);
         let relaunching = self.life.lock().unwrap().relaunching;
         let (input, rev, changed, unfed) = {
             let g = self.screen.lock().unwrap();
@@ -2767,6 +2924,9 @@ impl Terminal {
             pause: d.reply_pauses.load(Ordering::SeqCst) + self.pause_epoch.load(Ordering::SeqCst),
             working,
             relaunching,
+            wait,
+            input_queued: queued > written,
+            output_unfed: unfed != 0,
         }
     }
 

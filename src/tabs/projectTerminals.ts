@@ -7,6 +7,7 @@ import { sessionKeyOfTab } from "../hosts/projectKey";
 import { tabName } from "./tabName";
 import { asAgentStatus } from "./agentStatus";
 import type { AgentStatus } from "../hosts/types";
+import { accessMarks, type AccessMarks } from "../rights/model";
 
 export interface ProjectTerminal {
   tabId: string;
@@ -21,6 +22,8 @@ export interface ProjectTerminal {
   agentStatus: AgentStatus | null;
   sessionKey: string | null;
   groupName?: string;
+  // Agent access held or asked for, from the Terminal's record in the list (ADR-0023).
+  access?: AccessMarks;
 }
 
 // Presentation only: Tabs remain the inventory; snapshots qualify their currentness.
@@ -41,6 +44,7 @@ export function projectTerminals(tabs: Tab[], groups: Group[], hosts: RegistrySn
     return [{ tabId: tab.id, terminalKey: wireHost ? JSON.stringify([wireHost, tab.terminal]) : JSON.stringify(["in-process", tab.id]), projectKey,
       title: name.primary, detail: name.secondary, host: tab.host, agent: tab.agent ?? "claude", kind: tab.shellMode === "raw" ? "shell" : "agent", state,
       agentStatus: state === "live" ? asAgentStatus(info?.agentStatus) : null,
-      sessionKey: sessionKeyOfTab(tab), groupName: groups.find(g => g.id === tab.groupId)?.name }];
+      sessionKey: sessionKeyOfTab(tab), groupName: groups.find(g => g.id === tab.groupId)?.name,
+      access: state === "ended" || state === "closing" ? accessMarks(null) : accessMarks(info?.rights) }];
   });
 }

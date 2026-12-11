@@ -9,6 +9,7 @@ import { HostBadge } from "./HostBadge";
 import { isConnecting, useHostsSnapshot, statusLabel } from "../hosts/useHosts";
 import { isUsableStatus, registry, resolveHostAlias } from "../hosts/registry";
 import { fmt } from "../hosts/strings";
+import { fmt as accessFmt } from "../rights/strings";
 import logo from "../assets/logo.png";
 import type { ProjectInfo, ProjectSettings, SidebarItem, SidebarFolder } from "../types";
 import { lookupProjectValue, asProjectKey, keyBasename, keyOf, lookupKey, parseProjectKey, sameKey, type ProjectKey } from "../hosts/projectKey";
@@ -18,6 +19,8 @@ interface SidebarProps {
   projectIcons: Record<string, ProjectSettings>;
   selectedProject: ProjectInfo | null;
   activeCountByProject: Map<string, number>; // keyed by lookupKey(ProjectKey)
+  // Pending Agent access requests of the Project's Terminals (ADR-0023), keyed like activeCountByProject.
+  asksByProject?: Map<string, number>;
   sidebarLayout: SidebarItem[];
   onLayoutChange: (next: SidebarItem[]) => void;
   onSelectProject: (project: ProjectInfo) => void;
@@ -151,7 +154,7 @@ function targetsEqual(a: DropTarget, b: DropTarget): boolean {
   return false;
 }
 
-export function Sidebar({ projects, projectIcons, selectedProject, activeCountByProject, sidebarLayout, onLayoutChange, onSelectProject, onGoHome, onRemoveProject, onEditProject, onHoverProject, onOpenSettings, onAddProject, onCollapse, activeTabId, linkedProjectKey, showRateLimit, showRateLimitCodex, updateAvailable }: SidebarProps) {
+export function Sidebar({ projects, projectIcons, selectedProject, activeCountByProject, asksByProject, sidebarLayout, onLayoutChange, onSelectProject, onGoHome, onRemoveProject, onEditProject, onHoverProject, onOpenSettings, onAddProject, onCollapse, activeTabId, linkedProjectKey, showRateLimit, showRateLimitCodex, updateAvailable }: SidebarProps) {
   const [ctx, setCtx] = useState<CtxState>(null);
   const [tooltip, setTooltip] = useState<{ text: string; rect: DOMRect } | null>(null);
   const [drag, setDrag] = useState<DragState | null>(null);
@@ -429,6 +432,7 @@ export function Sidebar({ projects, projectIcons, selectedProject, activeCountBy
     const isLinked = isInTerminal && !!linkedProjectKey && sameKey(linkedProjectKey, path);
     const highlighted = isSelected || isLinked;
     const activeCount = activeCountByProject.get(pl) ?? [...activeCountByProject].find(([key]) => sameKey(key, path))?.[1] ?? 0;
+    const asks = asksByProject ? asksByProject.get(pl) ?? [...asksByProject].find(([key]) => sameKey(key, path))?.[1] ?? 0 : 0;
     // Remote Project: Host badge; dimmed with a status dot while its Host is not usable.
     const host = proj?.host ?? parseProjectKey(path).host;
     const hostName = host ? registry.hostName(host) : "";
@@ -437,9 +441,10 @@ export function Sidebar({ projects, projectIcons, selectedProject, activeCountBy
     // The corner mark of a Project whose Host is not usable: a turning ring while it connects.
     const connecting = stale && isConnecting(hostsSnap, host);
     const staleKind = hostStatus?.status ?? "reconnecting";
-    const tooltipText = !host ? displayName
+    const baseTooltip = !host ? displayName
       : stale ? `${fmt("sidebar.project.hostTooltip", { project: displayName, host: hostName })} · ${fmt("sidebar.project.staleTooltip", { host: hostName, status: statusLabel(hostStatus) })}`
       : fmt("sidebar.project.hostTooltip", { project: displayName, host: hostName });
+    const tooltipText = asks ? `${baseTooltip} · ${accessFmt("access.sidebar.asks", { n: asks })}` : baseTooltip;
     const isDragging = drag?.source.kind === "project" && lookupKey(drag.source.path) === pl;
     const isMergeTarget = drag?.target?.kind === "merge-with-project" && lookupKey(drag.target.path) === pl;
     // Drop-line indicators on the item itself — cleaner than explicit gap strips.
@@ -469,6 +474,7 @@ export function Sidebar({ projects, projectIcons, selectedProject, activeCountBy
         <ProjectSidebarIcon iconValue={customIcon} color={settings?.color} name={displayName} highlighted={highlighted} />
         {host && <HostBadge host={host} size="md" className="ds-host-badge" />}
         {stale && <div className={`ds-host-status ds-host-status-${connecting ? "reconnecting" : staleKind === "reconnecting" ? "offline" : staleKind}`} {...(connecting ? { "data-host-connecting": "" } : {})} />}
+        {asks > 0 && <div className="ds-access-badge" data-testid="sidebar-access-asks" role="img" aria-label={accessFmt("access.sidebar.asks", { n: asks })} />}
         {activeCount > 0 && <div className="ds-active-badge" title={`${activeCount} active session${activeCount > 1 ? "s" : ""}`}>{activeCount}</div>}
         <div className="ds-indicator" />
         {indicatorAfter && <div className="ds-drop-line ds-drop-line-after" />}

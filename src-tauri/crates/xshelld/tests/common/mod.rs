@@ -340,7 +340,7 @@ impl Fake {
     }
 
     /// argv blocks, one per launch, without the Agent Status hook arguments xshell adds
-    /// (`--settings <file>` for Claude, `-c <override>` for Codex; see [`Fake::raw_launches`]).
+    /// (`--settings <file>` and the xshell `--mcp-config=` word for Claude, `-c <override>` for Codex; see [`Fake::raw_launches`]).
     /// Everything from a `--` on (a first message) is kept as given.
     pub fn launches(&self) -> Vec<Vec<String>> {
         self.raw_launches()
@@ -354,6 +354,8 @@ impl Fake {
                         out.extend(it.by_ref());
                     } else if a == "--settings" || a == "-c" {
                         it.next();
+                    } else if a.starts_with("--mcp-config=") {
+                        // The xshell MCP server (slice 4), one word.
                     } else {
                         out.push(a);
                     }

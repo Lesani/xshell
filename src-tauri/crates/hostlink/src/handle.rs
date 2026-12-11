@@ -794,7 +794,11 @@ impl Shared {
         st.gen
     }
 
-    fn observe_identity(self: &Arc<Self>, gen: u64, key: xshell_protocol::ring::SignKey) -> bool {
+    pub(crate) fn observe_identity(
+        self: &Arc<Self>,
+        gen: u64,
+        key: xshell_protocol::ring::SignKey,
+    ) -> bool {
         let mut st = self.lock();
         if st.gen != gen || st.link_closed || st.link().is_none_or(|link| link.is_closed()) {
             return false;
@@ -2468,6 +2472,71 @@ impl HostHandle {
                                 }
                             })
                             .map(|v| opt_u32(&v, "pid")),
+                        )
+                    }),
+                )
+            })
+        };
+        if let Err(e) = sent {
+            once.call(Err(e));
+        }
+    }
+
+    /// `term.rights`: change Terminal `t`'s rights as a person on this Desktop (slice 4).
+    /// Answers its rights after the change. Refused without sending anything when the
+    /// Daemon of the current link does not advertise `agent.control`
+    /// ([`crate::errors::RIGHTS_UNSUPPORTED`]). The Daemon's refusals come back as
+    /// [`HostErrorCode::Remote`] with its `<code>: <message>` text
+    /// ([`crate::RightsError::from_host`] reads them).
+    pub fn term_rights(
+        &self,
+        t: Uuid,
+        change: xshell_protocol::agent_control::RightsChange,
+        w: Box<
+            dyn FnOnce(Result<xshell_protocol::agent_control::TerminalRights, HostError>) + Send,
+        >,
+    ) {
+        let once = Once::new(w);
+        let broker_mutation = self.generation_access.is_some();
+        let sent = {
+            // The capability and the link are checked and used under one lock: `adopt`
+            // replaces both together.
+            let st = self.sh.lock();
+            self.usable_link(&st).and_then(|(l, _)| {
+                if !st
+                    .status
+                    .daemon_capabilities
+                    .iter()
+                    .any(|c| c == xshell_protocol::cap::AGENT_CONTROL)
+                {
+                    return Err(HostError::invalid(format!(
+                        "{}: this Host's xshelld has no agent control; update it first",
+                        crate::errors::RIGHTS_UNSUPPORTED
+                    )));
+                }
+                let o = once.clone();
+                l.request(
+                    ClientMsg::TermRights {
+                        terminal: t,
+                        change: change.clone(),
+                    },
+                    self.sh.mc.term_timeout,
+                    Box::new(move |r: Reply| {
+                        o.call(
+                            r.map_err(|e| {
+                                if broker_mutation {
+                                    e.mutation_outcome()
+                                } else {
+                                    e.lost_after_send()
+                                }
+                            })
+                            .and_then(|v| {
+                                serde_json::from_value(v).map_err(|e| {
+                                    HostError::remote(format!(
+                                        "the Daemon's rights answer is unreadable: {e}"
+                                    ))
+                                })
+                            }),
                         )
                     }),
                 )
@@ -4197,11 +4266,15 @@ pub(crate) mod tests {
         (p, l, g)
     }
 
-    fn connect_capable(sh: &Arc<Shared>, list: Vec<TerminalInfo>, caps: &[&str]) -> Peer {
+    pub(crate) fn connect_capable(
+        sh: &Arc<Shared>,
+        list: Vec<TerminalInfo>,
+        caps: &[&str],
+    ) -> Peer {
         connect_full(sh, list, crate::link::LinkLimits::default(), caps).0
     }
 
-    fn connect_full(
+    pub(crate) fn connect_full(
         sh: &Arc<Shared>,
         list: Vec<TerminalInfo>,
         limits: crate::link::LinkLimits,
@@ -6162,6 +6235,108 @@ pub(crate) mod tests {
             Ok(json!({"pid": 9, "relaunched": true})),
         );
         assert_eq!(rx.recv_timeout(T5).unwrap(), Ok(Some(9)));
+    }
+
+    #[test]
+    fn term_rights_gated_without_agent_control() {
+        use xshell_protocol::agent_control::RightsChange;
+        let sh = shared();
+        let t = Uuid::new_v4();
+        let mut peer = connect_capable(&sh, vec![info(t)], &["term", "term.relaunch"]);
+        let h = handle(&sh);
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.term_rights(
+            t,
+            RightsChange::Control { on: true },
+            Box::new(move |r| tx.send(r).unwrap()),
+        );
+        let e = rx.recv_timeout(T5).unwrap().unwrap_err();
+        assert_eq!(e.code, HostErrorCode::Invalid);
+        assert_eq!(crate::RightsError::from_host(e).code, "update-needed");
+        assert_nothing_sent(&h, &mut peer, t);
+    }
+
+    #[test]
+    fn term_rights_wire_shape_and_reply() {
+        use xshell_protocol::agent_control::{RightsChange, TerminalRef};
+        let sh = shared();
+        let (t, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let req = Uuid::new_v4();
+        let mut peer = connect_capable(&sh, vec![info(t)], &["term", "agent.control"]);
+        let h = handle(&sh);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx2 = tx.clone();
+        h.term_rights(
+            t,
+            RightsChange::Grant {
+                request: req,
+                target: Some(TerminalRef::local(b)),
+                answer_prompts: false,
+            },
+            Box::new(move |r| tx.send(r).unwrap()),
+        );
+        let m = peer.expect("term.rights");
+        assert_eq!(
+            m,
+            json!({"t": "term.rights", "id": m["id"], "terminal": t,
+                   "change": {"op": "grant", "request": req, "target": {"terminal": b},
+                              "answerPrompts": false}})
+        );
+        let link = json!({"target": {"terminal": b}, "answerPrompts": false,
+                          "by": {"kind": "desktop"}, "atMs": 5});
+        peer.reply(m["id"].as_u64().unwrap(), Ok(json!({"links": [link]})));
+        let rights = rx.recv_timeout(T5).unwrap().unwrap();
+        assert_eq!(rights.links.len(), 1);
+        assert_eq!(rights.links[0].target, TerminalRef::local(b));
+
+        // A Daemon refusal keeps its code through to the frontend error.
+        h.term_rights(
+            t,
+            RightsChange::Control { on: true },
+            Box::new(move |r| tx2.send(r).unwrap()),
+        );
+        let m = peer.expect("term.rights");
+        peer.reply(
+            m["id"].as_u64().unwrap(),
+            Err("already_held: it already holds Control".into()),
+        );
+        let e = crate::RightsError::from_host(rx.recv_timeout(T5).unwrap().unwrap_err());
+        assert_eq!(
+            (e.code.as_str(), e.message.as_str()),
+            ("already_held", "it already holds Control")
+        );
+    }
+
+    #[test]
+    fn term_rights_connection_lost_after_send_is_indeterminate() {
+        use xshell_protocol::agent_control::RightsChange;
+        // Not sent (no link): offline, the change certainly did not happen.
+        let sh = shared();
+        let h = handle(&sh);
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.term_rights(
+            Uuid::new_v4(),
+            RightsChange::Control { on: true },
+            Box::new(move |r| tx.send(r).unwrap()),
+        );
+        let e = crate::RightsError::from_host(rx.recv_timeout(T5).unwrap().unwrap_err());
+        assert_eq!(e.code, "offline");
+        // Sent, then the peer read it and closed without answering: the Daemon may have
+        // applied it.
+        let sh = shared();
+        let t = Uuid::new_v4();
+        let mut peer = connect_capable(&sh, vec![info(t)], &["term", "agent.control"]);
+        let h = handle(&sh);
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.term_rights(
+            t,
+            RightsChange::Control { on: true },
+            Box::new(move |r| tx.send(r).unwrap()),
+        );
+        peer.expect("term.rights");
+        drop(peer);
+        let e = crate::RightsError::from_host(rx.recv_timeout(T5).unwrap().unwrap_err());
+        assert_eq!(e.code, "indeterminate", "{e:?}");
     }
 
     #[test]

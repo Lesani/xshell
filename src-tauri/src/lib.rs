@@ -527,6 +527,7 @@ const HOST_LINK_COMMANDS: &[&str] = &[
     "host_term_close",
     "host_term_update",
     "host_term_relaunch",
+    "host_term_rights",
     "host_upgrade",
     "host_install_command",
     "hosts_release_channel",
@@ -1243,6 +1244,7 @@ pub fn run() {
             hosts::commands::host_term_close,
             hosts::commands::host_term_update,
             hosts::commands::host_term_relaunch,
+            hosts::commands::host_term_rights,
             hosts::commands::host_upgrade,
             hosts::commands::host_install_command,
             hosts::commands::hosts_release_channel,
@@ -1642,7 +1644,7 @@ mod tests {
     #[test]
     fn host_link_and_desktop_lists_registered() {
         let registered = registered_commands();
-        assert_eq!(registered.len(), 121);
+        assert_eq!(registered.len(), 122);
         for c in DESKTOP_ONLY_COMMANDS
             .iter()
             .chain(TERMINAL_COMMANDS)

@@ -1,0 +1,15 @@
+{
+  "agent": "claude",
+  "version": "2.1.341",
+  "cols": 100,
+  "rows": 30,
+  "synthetic": false,
+  "source": "recorded 2026-12-10 on Linux with record.py: Claude Code 2.1.341 started as the Daemon starts it (TERM=xterm-256color, CLAUDE_CODE_NO_FLICKER=1, CLAUDE_CODE_FORCE_SYNC_OUTPUT=1, TZ=UTC, --model haiku, --setting-sources project,local, --dangerously-skip-permissions), in a throwaway project under /tmp; a turn that starts one subagent running `./busy.sh 40`; while it runs ↓ twice (the keyboard on the subagent panel), ↑ twice (back to the composer), then ctrl+r (history search) and Esc; cut `subagent-focus` (t=26.3 s, 10507 bytes) of claude-2.1.341-midturn-F-100x30.chunks.jsonl. ↓ moved the keyboard onto the subagent panel: `❯ ● main`, the footer `↑/↓ to select`, the caret hidden; the composer box still shows above it",
+  "expect": null,
+  "composer": false,
+  "recognisedBefore169": false,
+  "images": null,
+  "input": "",
+  "chunks": "claude-2.1.341-midturn-F-100x30.chunks.jsonl",
+  "offset": 10507
+}

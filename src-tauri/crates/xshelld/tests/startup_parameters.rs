@@ -339,7 +339,7 @@ setInterval(() => {}, 1 << 30);
         }
 
         /// argv blocks, one per launch, without the Agent Status hook arguments xshell adds
-        /// (`--settings <file>` for Claude, `-c <override>` for Codex). Everything from a
+        /// (`--settings <file>` and the xshell `--mcp-config=` word for Claude, `-c <override>` for Codex). Everything from a
         /// `--` on (a first message) is kept as given.
         pub fn launches(&self) -> Vec<Vec<String>> {
             self.raw_launches()
@@ -353,6 +353,8 @@ setInterval(() => {}, 1 << 30);
                             out.extend(it.by_ref());
                         } else if a == "--settings" || a == "-c" {
                             it.next();
+                        } else if a.starts_with("--mcp-config=") {
+                            // The xshell MCP server (slice 4), one word.
                         } else {
                             out.push(a);
                         }

@@ -24,8 +24,10 @@ operations:
   rights [--of T]                      Links and Control of a Terminal (yours by default)
   request link (--target FULL_ID | --target-hint TEXT) [--answer-prompts] [--reason TEXT]
   request control [--reason TEXT]      ask a person for a right
-  grant T REQUEST [--target T2] | decline T REQUEST   answer a request (the user only;
-                                       --target picks the Terminal the Link goes to)
+  grant T REQUEST [--target T2] [--answer-prompts] | decline T REQUEST
+                                       answer a request (the user only; --target picks
+                                       the Terminal the Link goes to; the Link may answer
+                                       Permission Prompts only with --answer-prompts)
   control T on|off                     give or take Control (the user only)
   terminals                            the Terminals you may see
   projects                             the Projects of this computer
@@ -257,10 +259,10 @@ pub fn parse(args: &[OsString], stdin: &mut dyn Read) -> Result<Parsed, String> 
             AgentOp::Request { right, reason }
         }
         "grant" | "decline" => {
-            let target = if name == "grant" {
-                a.value("--target")?.map(term)
+            let (target, answer_prompts) = if name == "grant" {
+                (a.value("--target")?.map(term), a.flag("--answer-prompts")?)
             } else {
-                None
+                (None, false)
             };
             let terminal = term(a.pos("the Terminal")?);
             let request = uuid(&a.pos("the request id")?, "request")?;
@@ -269,6 +271,7 @@ pub fn parse(args: &[OsString], stdin: &mut dyn Read) -> Result<Parsed, String> 
                     terminal,
                     request,
                     target,
+                    answer_prompts,
                 }
             } else {
                 AgentOp::Decline { terminal, request }

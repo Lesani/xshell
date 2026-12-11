@@ -46,6 +46,12 @@ pub const SENDS_PER_MINUTE: u32 = 20;
 pub const OPENS_PER_MINUTE: u32 = 10;
 /// `request` per hour of one calling Terminal.
 pub const REQUESTS_PER_HOUR: u32 = 5;
+/// A request nobody answers ends `expired` this long after it was made.
+pub const REQUEST_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+/// The most answered requests a Terminal's record keeps (`TerminalRights::answered`).
+pub const ANSWERED_MAX: usize = 8;
+/// An answered request is kept this long after its answer.
+pub const ANSWERED_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// A Terminal: its UUID, and the Host it lives on when that is not this one.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Hash, Debug)]
@@ -176,6 +182,32 @@ pub struct RightRequest {
     pub at_ms: u64,
 }
 
+/// How a request ended.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "kebab-case")]
+pub enum RequestState {
+    /// A person gave it (perhaps with another target, or without Answer prompts).
+    Given,
+    /// A person declined it.
+    Declined,
+    /// Nobody answered it within [`REQUEST_TTL_MS`].
+    Expired,
+}
+
+/// A request of this Terminal that has ended, kept so the agent can read how it ended: at
+/// most [`ANSWERED_MAX`], each for [`ANSWERED_TTL_MS`] after its answer.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct AnsweredRequest {
+    pub id: Uuid,
+    pub right: RequestedRight,
+    pub state: RequestState,
+    #[serde(default)]
+    pub at_ms: u64,
+    #[serde(default)]
+    pub answered_at_ms: u64,
+}
+
 /// A Terminal's rights, part of its record in its Daemon. Empty by default.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
 #[serde(rename_all = "camelCase")]
@@ -191,6 +223,9 @@ pub struct TerminalRights {
     /// Tombstones of inbound Links from other Hosts (review P1): kept, not shown as Links.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed: Vec<RemovedLink>,
+    /// Its recent requests that have ended, newest last (pending ones are in `requests`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answered: Vec<AnsweredRequest>,
 }
 
 impl TerminalRights {
@@ -200,6 +235,56 @@ impl TerminalRights {
             && !self.control
             && self.requests.is_empty()
             && self.removed.is_empty()
+            && self.answered.is_empty()
+    }
+
+    /// Ends the pending request `id` with `state` at `now_ms` and keeps it in `answered`.
+    /// `None` when there is no such request.
+    pub fn end_request(
+        &mut self,
+        id: Uuid,
+        state: RequestState,
+        now_ms: u64,
+    ) -> Option<RightRequest> {
+        let at = self.requests.iter().position(|r| r.id == id)?;
+        let req = self.requests.remove(at);
+        self.answered.push(AnsweredRequest {
+            id: req.id,
+            right: req.right.clone(),
+            state,
+            at_ms: req.at_ms,
+            answered_at_ms: now_ms,
+        });
+        self.prune(now_ms);
+        Some(req)
+    }
+
+    /// At `now_ms`: pending requests older than [`REQUEST_TTL_MS`] end `expired`; answered
+    /// ones older than [`ANSWERED_TTL_MS`] and all but the newest [`ANSWERED_MAX`] go.
+    /// `true` when something changed.
+    pub fn prune(&mut self, now_ms: u64) -> bool {
+        let before = (self.requests.len(), self.answered.len());
+        let (old, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.requests)
+            .into_iter()
+            .partition(|r| now_ms.saturating_sub(r.at_ms) >= REQUEST_TTL_MS);
+        self.requests = keep;
+        let mut expired = false;
+        for r in old {
+            expired = true;
+            self.answered.push(AnsweredRequest {
+                id: r.id,
+                right: r.right,
+                state: RequestState::Expired,
+                at_ms: r.at_ms,
+                answered_at_ms: r.at_ms.saturating_add(REQUEST_TTL_MS),
+            });
+        }
+        self.answered
+            .retain(|a| now_ms.saturating_sub(a.answered_at_ms) < ANSWERED_TTL_MS);
+        self.answered.sort_by_key(|a| a.answered_at_ms);
+        let extra = self.answered.len().saturating_sub(ANSWERED_MAX);
+        self.answered.drain(..extra);
+        expired || (self.requests.len(), self.answered.len()) != before
     }
 
     /// The Link this Terminal holds to `target`.
@@ -279,12 +364,16 @@ pub enum AgentOp {
     },
     /// Grant request `request` of `terminal` (the user only): its [`TerminalRights`]. For a
     /// Link, `target` is the Terminal the person picked (needed when the request names none;
-    /// it replaces the one the request named).
+    /// it replaces the one the request named), and `answer_prompts` the person's choice
+    /// (default off), which replaces what the request asked (D3).
+    #[serde(rename_all = "camelCase")]
     Grant {
         terminal: TerminalArg,
         request: Uuid,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<TerminalArg>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        answer_prompts: bool,
     },
     /// Decline it (the user only): its [`TerminalRights`].
     Decline {
@@ -440,11 +529,17 @@ pub enum RightsChange {
     Control {
         on: bool,
     },
+    #[serde(rename_all = "camelCase")]
     Grant {
         request: Uuid,
         /// For a requested Link: the target the person picked (see [`AgentOp::Grant`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<TerminalRef>,
+        /// For a requested Link: whether it may answer Permission Prompts, as the person
+        /// chose (default off). It replaces what the request asked; onto a Link that exists
+        /// already it only ever raises Answer prompts, never lowers them (D3).
+        #[serde(default)]
+        answer_prompts: bool,
     },
     Decline {
         request: Uuid,
@@ -896,6 +991,68 @@ impl From<AgentError> for String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn requests_end_given_declined_or_expired_and_the_history_is_bounded() {
+        use super::*;
+        let req = |at_ms| RightRequest {
+            id: Uuid::new_v4(),
+            right: RequestedRight::Control,
+            reason: None,
+            at_ms,
+        };
+        let mut r = TerminalRights::default();
+        let (a, b) = (req(10), req(20));
+        r.requests = vec![a.clone(), b.clone()];
+        assert_eq!(
+            r.end_request(a.id, RequestState::Declined, 100),
+            Some(a.clone())
+        );
+        assert_eq!(r.end_request(a.id, RequestState::Given, 101), None);
+        r.end_request(b.id, RequestState::Given, 200);
+        assert!(r.requests.is_empty());
+        assert_eq!(
+            r.answered
+                .iter()
+                .map(|x| (x.id, x.state, x.answered_at_ms))
+                .collect::<Vec<_>>(),
+            vec![
+                (a.id, RequestState::Declined, 100),
+                (b.id, RequestState::Given, 200)
+            ]
+        );
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["answered"][0]["state"], "declined");
+        assert_eq!(v["answered"][1]["answeredAtMs"], 200);
+        assert_eq!(serde_json::from_value::<TerminalRights>(v).unwrap(), r);
+        assert!(!r.is_empty());
+
+        // Unanswered for REQUEST_TTL_MS: expired.
+        let c = req(50);
+        r.requests.push(c.clone());
+        assert!(!r.prune(50 + REQUEST_TTL_MS - 1));
+        assert!(r.prune(50 + REQUEST_TTL_MS));
+        let last = r.answered.last().unwrap();
+        assert_eq!((last.id, last.state), (c.id, RequestState::Expired));
+        // ANSWERED_TTL_MS after its answer, an entry goes.
+        let mut r2 = r.clone();
+        assert!(r2.prune(100 + ANSWERED_TTL_MS));
+        assert!(!r2.answered.iter().any(|x| x.id == a.id));
+        assert!(r2.answered.iter().any(|x| x.id == b.id));
+        // At most ANSWERED_MAX, the newest kept.
+        let mut r3 = TerminalRights::default();
+        let ids: Vec<Uuid> = (0..ANSWERED_MAX as u64 + 3)
+            .map(|i| {
+                let q = req(i);
+                r3.requests.push(q.clone());
+                r3.end_request(q.id, RequestState::Declined, 10 + i);
+                q.id
+            })
+            .collect();
+        assert_eq!(r3.answered.len(), ANSWERED_MAX);
+        assert_eq!(r3.answered[0].id, ids[3]);
+        assert_eq!(r3.answered.last().unwrap().id, *ids.last().unwrap());
+    }
+
     use super::*;
     use serde_json::json;
 
@@ -926,17 +1083,37 @@ mod tests {
             terminal: arg("a"),
             request: t(9),
             target: Some(arg("b")),
+            answer_prompts: false,
         };
         let j = r#"{"op":"grant","args":{"terminal":{"terminal":"a"},"request":"00000000-0000-0000-0000-000000000009","target":{"terminal":"b"}}}"#;
+        assert_eq!(serde_json::to_string(&grant).unwrap(), j);
+        assert_eq!(serde_json::from_str::<AgentOp>(j).unwrap(), grant);
+        let grant = AgentOp::Grant {
+            terminal: arg("a"),
+            request: t(9),
+            target: Some(arg("b")),
+            answer_prompts: true,
+        };
+        let j = r#"{"op":"grant","args":{"terminal":{"terminal":"a"},"request":"00000000-0000-0000-0000-000000000009","target":{"terminal":"b"},"answerPrompts":true}}"#;
         assert_eq!(serde_json::to_string(&grant).unwrap(), j);
         assert_eq!(serde_json::from_str::<AgentOp>(j).unwrap(), grant);
         let change = RightsChange::Grant {
             request: t(1),
             target: Some(TerminalRef::local(t(2))),
+            answer_prompts: false,
         };
         assert_eq!(
             serde_json::to_value(&change).unwrap(),
-            json!({"op": "grant", "request": t(1), "target": {"terminal": t(2)}})
+            json!({"op": "grant", "request": t(1), "target": {"terminal": t(2)},
+                   "answerPrompts": false})
+        );
+        // Absent: off (D3), never what the request asked.
+        assert_eq!(
+            serde_json::from_value::<RightsChange>(
+                json!({"op": "grant", "request": t(1), "target": {"terminal": t(2)}})
+            )
+            .unwrap(),
+            change
         );
     }
 
@@ -977,6 +1154,7 @@ mod tests {
                     terminal: arg("a"),
                     request: t(9),
                     target: None,
+                    answer_prompts: false,
                 },
                 r#"{"op":"grant","args":{"terminal":{"terminal":"a"},"request":"00000000-0000-0000-0000-000000000009"}}"#,
             ),
@@ -1134,6 +1312,7 @@ mod tests {
                 at_ms: 3,
             }],
             removed: vec![],
+            answered: vec![],
         };
         let v = serde_json::to_value(&r).unwrap();
         assert_eq!(
@@ -1174,8 +1353,9 @@ mod tests {
                 RightsChange::Grant {
                     request: t(1),
                     target: None,
+                    answer_prompts: true,
                 },
-                json!({"op": "grant", "request": t(1)}),
+                json!({"op": "grant", "request": t(1), "answerPrompts": true}),
             ),
             (
                 RightsChange::Decline { request: t(1) },

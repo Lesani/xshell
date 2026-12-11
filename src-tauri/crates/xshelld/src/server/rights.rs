@@ -19,8 +19,8 @@ use std::sync::Arc;
 use uuid::Uuid;
 use xshell_core::launch::LaunchSpec;
 use xshell_protocol::agent_control::{
-    AgentError, ErrorCode, Grantor, InboundLink, Link, RequestedRight, RightsChange, TerminalRef,
-    TerminalRights, LINKS_MAX,
+    AgentError, ErrorCode, Grantor, InboundLink, Link, RequestState, RequestedRight, RightsChange,
+    TerminalRef, TerminalRights, LINKS_MAX,
 };
 
 /// Per-entry overhead of rights in the `terminals` list on top of their JSON.
@@ -315,13 +315,16 @@ impl<'a> Draft<'a> {
     }
 }
 
-/// What a granted request does, before it is removed from the requester's record.
+/// What a granted request does, before it is removed from the requester's record. For a
+/// Link, `answer_prompts` is what the person chose; what the request asked is ignored (D3).
+/// Onto a Link that exists already it only raises Answer prompts, never lowers them.
 fn grant_request(
     draft: &mut Draft<'_>,
     reg: &Registry,
     holder: &Arc<Terminal>,
     right: &RequestedRight,
     picked: Option<&TerminalRef>,
+    answer_prompts: bool,
     by: &Grantor,
 ) -> Result<(), AgentError> {
     match right {
@@ -329,11 +332,7 @@ fn grant_request(
             draft.of(holder).control = true;
             Ok(())
         }
-        RequestedRight::Link {
-            target,
-            answer_prompts,
-            ..
-        } => {
+        RequestedRight::Link { target, .. } => {
             // The target the person picked, else the one the request named (G2).
             let target = picked.or(target.as_ref()).ok_or_else(|| {
                 err(
@@ -348,7 +347,11 @@ fn grant_request(
                     "a Terminal cannot hold a Link to itself",
                 ));
             }
-            draft.link(holder, &target, *answer_prompts, by, true)
+            let had = draft
+                .of(holder)
+                .link_to(&TerminalRef::local(target.id))
+                .is_some_and(|l| l.answer_prompts);
+            draft.link(holder, &target, answer_prompts || had, by, true)
         }
     }
 }
@@ -407,11 +410,14 @@ pub(crate) fn change(
             draft.of(holder).control = on;
         }
         RightsChange::Grant { request, .. } | RightsChange::Decline { request } => {
-            let picked = match &c {
-                RightsChange::Grant { target, .. } => target.clone(),
-                _ => None,
+            let (granted, picked, answer_prompts) = match &c {
+                RightsChange::Grant {
+                    target,
+                    answer_prompts,
+                    ..
+                } => (true, target.clone(), *answer_prompts),
+                _ => (false, None, false),
             };
-            let granted = picked.is_some() || matches!(c, RightsChange::Grant { .. });
             let Some(req) = holder
                 .rights()
                 .requests
@@ -425,9 +431,23 @@ pub(crate) fn change(
                 ));
             };
             if granted {
-                grant_request(&mut draft, reg, holder, &req.right, picked.as_ref(), by)?;
+                grant_request(
+                    &mut draft,
+                    reg,
+                    holder,
+                    &req.right,
+                    picked.as_ref(),
+                    answer_prompts,
+                    by,
+                )?;
             }
-            draft.of(holder).requests.retain(|r| r.id != request);
+            // Kept, ended, so the agent can read how its request went.
+            let state = if granted {
+                RequestState::Given
+            } else {
+                RequestState::Declined
+            };
+            draft.of(holder).end_request(request, state, now_ms());
         }
         // Rights across Hosts (slice 5, Part B2): not served yet.
         RightsChange::InboundAdd { .. }
@@ -522,6 +542,27 @@ pub(crate) fn on_closed(reg: &Registry, id: Uuid) -> Undo {
     stage(edits)
 }
 
+/// Ends the requests nobody answered within `REQUEST_TTL_MS` (`expired`) and drops answered
+/// ones past their bound, in every record, saved like any rights change. Called hourly (a
+/// restore does the same in [`sweep_restored`]); a record changes only when something is due.
+pub(crate) fn sweep_requests(d: &Daemon, reg: &Registry) {
+    let now = now_ms();
+    let edits: Vec<_> = reg
+        .terminals
+        .values()
+        .filter_map(|t| {
+            let mut r = t.rights();
+            r.prune(now).then(|| (t.clone(), r))
+        })
+        .collect();
+    if edits.is_empty() {
+        return;
+    }
+    if let Err(e) = apply(d, reg, edits) {
+        crate::log!("WARN", "could not end expired requests: {}", e.message);
+    }
+}
+
 /// After a restore: both records of every local Link must be there. A Link whose other end
 /// was not restored (or is no agent Terminal) is dropped on both sides, and a shell keeps no
 /// rights. The target's record decides Answer prompts. Registry locked; `true` when
@@ -573,12 +614,17 @@ pub(crate) fn sweep_restored(reg: &Registry) -> bool {
                 )
             });
         }
-        if n != *r {
+        let links_dropped = n != *r;
+        // Requests that expired while the Daemon was down end now; the history keeps its bound.
+        let pruned = n.prune(now_ms());
+        if links_dropped {
             crate::log!(
                 "WARN",
                 "terminal {}: rights whose other end was not restored are dropped",
                 t.id
             );
+        }
+        if links_dropped || pruned {
             t.set_rights(n);
             changed = true;
         }

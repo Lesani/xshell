@@ -1473,6 +1473,7 @@ pub(crate) mod tests {
             next_conn: AtomicU64::new(1),
             hooks: None,
             browser: None,
+            surface: None,
             next_run: AtomicU64::new(1),
             escalations: Default::default(),
             ring: crate::server::ring::Ring::new(

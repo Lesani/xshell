@@ -2,6 +2,7 @@
 
 pub mod agent_context;
 pub mod agent_status;
+pub mod agent_surface;
 pub mod agents;
 pub mod antigravity;
 pub mod chat;
@@ -49,7 +50,7 @@ pub(crate) mod testutil;
 pub use ctx::HostCtx;
 pub use dispatch::{dispatch, METHODS};
 pub use launch::{
-    check_startup_parameters, first_message_args, plan_command, plan_command_first,
-    plan_command_with, relaunch_spec, CommandPlan, LaunchSpec, RelaunchChange,
-    FIRST_MESSAGE_MAX_BYTES,
+    check_startup_parameters, first_message_args, plan_command, plan_command_agent,
+    plan_command_first, plan_command_with, relaunch_spec, AgentSurface, CommandPlan, LaunchSpec,
+    RelaunchChange, SurfaceSkipped, FIRST_MESSAGE_MAX_BYTES,
 };

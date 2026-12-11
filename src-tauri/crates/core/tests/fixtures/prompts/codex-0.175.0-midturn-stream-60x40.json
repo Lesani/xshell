@@ -1,0 +1,15 @@
+{
+  "agent": "codex",
+  "version": "0.175.0",
+  "cols": 60,
+  "rows": 40,
+  "synthetic": false,
+  "source": "recorded 2026-12-10 on Linux with record.py: codex-cli 0.175.0 started as the Daemon starts it (TERM=xterm-256color, the Daemon's tui.notification* flags, notify=[\"true\"], check_for_update_on_startup=false, -m gpt-6-luna, --dangerously-bypass-approvals-and-sandbox), in a throwaway project under /tmp; a turn that writes the numbers 1 to 300; cut `midturn-stream` (t=23.7 s, 35406 bytes) of codex-0.175.0-midturn-S-60x40.chunks.jsonl. an answer streaming",
+  "expect": null,
+  "composer": true,
+  "recognisedBefore169": false,
+  "images": 0,
+  "input": "",
+  "chunks": "codex-0.175.0-midturn-S-60x40.chunks.jsonl",
+  "offset": 35406
+}

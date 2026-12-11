@@ -1,0 +1,15 @@
+{
+  "agent": "codex",
+  "version": "0.175.0",
+  "cols": 50,
+  "rows": 40,
+  "synthetic": false,
+  "source": "recorded 2026-12-10 on Linux with record.py: codex-cli 0.175.0 started as the Daemon starts it (TERM=xterm-256color, the Daemon's tui.notification* flags, notify=[\"true\"], check_for_update_on_startup=false, -m gpt-6-luna, --dangerously-bypass-approvals-and-sandbox), in a throwaway project under /tmp; a turn that makes a three-step todo list and runs `./busy.sh 20` per step; mid-turn `steer one` pasted (bracketed) then Enter, `steer two` likewise, `steer three` then Tab, `/` typed and erased; cut `midturn-pasted` (t=27.5 s, 40714 bytes) of codex-0.175.0-midturn-A-50x40.chunks.jsonl. the hint row becomes `tab to queue message`",
+  "expect": null,
+  "composer": true,
+  "recognisedBefore169": false,
+  "images": 0,
+  "input": "steer one",
+  "chunks": "codex-0.175.0-midturn-A-50x40.chunks.jsonl",
+  "offset": 40714
+}
