@@ -530,6 +530,7 @@ const HOST_LINK_COMMANDS: &[&str] = &[
     "host_term_rights",
     "host_link_across",
     "host_control_across",
+    "host_control_report",
     "cross_host_pending",
     "host_upgrade",
     "host_install_command",
@@ -1251,6 +1252,7 @@ pub fn run() {
             hosts::commands::host_term_rights,
             hosts::cross::host_link_across,
             hosts::cross::host_control_across,
+            hosts::cross::host_control_report,
             hosts::cross::cross_host_pending,
             hosts::commands::host_upgrade,
             hosts::commands::host_install_command,
@@ -1651,7 +1653,7 @@ mod tests {
     #[test]
     fn host_link_and_desktop_lists_registered() {
         let registered = registered_commands();
-        assert_eq!(registered.len(), 125);
+        assert_eq!(registered.len(), 126);
         for c in DESKTOP_ONLY_COMMANDS
             .iter()
             .chain(TERMINAL_COMMANDS)

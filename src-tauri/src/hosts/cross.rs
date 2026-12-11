@@ -1,8 +1,9 @@
 //! Rights across Hosts (slice 5 Part C, Lesani/xshell#177): Tauri glue over
 //! [`xshell_hostlink::cross_host`]. The sequences block on Host replies, so commands run them
-//! on the blocking pool; a background thread delivers what waits for Hosts that are back
-//! (Control removals and Link removals, durable in `cross-host.json` in the app data
-//! directory) and runs the delete-only reconcile. Every change of the file is announced to
+//! on the blocking pool. A background thread starts, every few seconds, one delivery per
+//! Host something is owed to (Control changes and Link removals, durable in
+//! `cross-host.json` in the app data directory), so one slow Host never holds up another;
+//! a second thread runs the delete-only reconcile. Every change of the file is announced to
 //! the frontend as `cross-host:changed`.
 
 use std::sync::Arc;
@@ -11,7 +12,8 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter as _, Manager as _, State};
 use uuid::Uuid;
 use xshell_hostlink::cross_host::{
-    ControlReport, CrossHost, CrossView, HostPort, LinkChange, LinkDone, LinkEnds, PortHost, Store,
+    ControlReport, CrossHost, CrossView, HostPort, LinkChange, LinkDone, LinkEnds, PortHost,
+    RemoteControl, RightsRead, Store,
 };
 use xshell_hostlink::{Manager, RightsError};
 use xshell_protocol::agent_control::{RightsChange, TerminalRights};
@@ -22,8 +24,8 @@ use xshell_protocol::peer::ControlChange;
 const CALL_BOUND: Duration = Duration::from_secs(120);
 /// How often the background thread looks for Hosts that are back.
 const DELIVER_EVERY: Duration = Duration::from_secs(5);
-/// Every this many delivery rounds, the reconcile runs.
-const RECONCILE_ROUNDS: u32 = 12;
+/// How often the delete-only reconcile runs.
+const RECONCILE_EVERY: Duration = Duration::from_secs(60);
 
 pub const EVENT: &str = "cross-host:changed";
 
@@ -89,15 +91,15 @@ impl HostPort for ManagerPort {
         }
         Ok(())
     }
-    fn terminals(&self, id: &str) -> Option<Vec<(Uuid, TerminalRights)>> {
-        Some(
-            self.0
-                .access(id)?
-                .terminals()?
-                .into_iter()
-                .map(|t| (t.terminal, t.rights.unwrap_or_default()))
-                .collect(),
-        )
+    /// WAITING ON (A): the Daemon's authoritative read of one Terminal's rights is not
+    /// committed yet. Until it is, nothing is decided on a cached list: every decision that
+    /// needs a read reports that the Host needs an update.
+    fn read_rights(&self, id: &str, _terminal: Uuid) -> Result<Option<RightsRead>, RightsError> {
+        self.ready(id)?;
+        Err(RightsError {
+            code: RightsError::UPDATE_NEEDED.into(),
+            message: format!("{id} cannot report a Terminal's rights authoritatively yet"),
+        })
     }
     fn term_rights(
         &self,
@@ -141,34 +143,36 @@ pub fn setup(app: &AppHandle) {
     };
     let cross = Arc::new(CrossHost::new(ManagerPort(manager), store));
     app.manage(CrossHosts(cross.clone()));
-    let app = app.clone();
+    {
+        let app = app.clone();
+        cross.on_change(move || {
+            let _ = app.emit(EVENT, ());
+        });
+    }
+    let deliver = cross.clone();
     let spawned = std::thread::Builder::new()
         .name("cross-host".into())
-        .spawn(move || {
-            let mut round = 0u32;
-            loop {
-                std::thread::sleep(DELIVER_EVERY);
-                match cross.deliver_pending() {
-                    Ok(true) => {
-                        let _ = app.emit(EVENT, ());
-                    }
-                    Ok(false) => {}
-                    Err(e) => crate::log!("WARN", "xshell: rights across Hosts: {}", e.message),
-                }
-                round = round.wrapping_add(1);
-                if round.is_multiple_of(RECONCILE_ROUNDS) {
-                    let n = cross.reconcile();
-                    if n > 0 {
-                        crate::log!(
-                            "INFO",
-                            "xshell: removed {n} Control record(s) across Hosts their holder's Host no longer has"
-                        );
-                    }
-                }
-            }
+        .spawn(move || loop {
+            std::thread::sleep(DELIVER_EVERY);
+            deliver.spawn_deliveries();
         });
     if let Err(e) = spawned {
         crate::log!("WARN", "xshell: cannot start the cross-host thread: {e}");
+    }
+    let spawned = std::thread::Builder::new()
+        .name("cross-host-reconcile".into())
+        .spawn(move || loop {
+            std::thread::sleep(RECONCILE_EVERY);
+            let n = cross.reconcile();
+            if n > 0 {
+                crate::log!(
+                    "INFO",
+                    "xshell: removed {n} Control record(s) across Hosts their holder's Host no longer holds"
+                );
+            }
+        });
+    if let Err(e) = spawned {
+        crate::log!("WARN", "xshell: cannot start the reconcile thread: {e}");
     }
 }
 
@@ -210,15 +214,33 @@ pub async fn host_control_across(
     host: String,
     terminal: String,
     on: bool,
+    request: Option<Uuid>,
 ) -> Result<ControlReport, RightsError> {
-    let t = Uuid::parse_str(&terminal).map_err(|_| RightsError {
-        code: "invalid".into(),
-        message: format!("invalid terminal id {terminal:?}"),
-    })?;
+    let t = terminal_id(&terminal)?;
     let cross = state.0.clone();
-    let r = blocking(move || cross.control(&host, t, on)).await;
+    let r = blocking(move || cross.control(&host, t, on, request)).await;
     let _ = app.emit(EVENT, ());
     r
+}
+
+fn terminal_id(terminal: &str) -> Result<Uuid, RightsError> {
+    Uuid::parse_str(terminal).map_err(|_| RightsError {
+        code: "invalid".into(),
+        message: format!("invalid terminal id {terminal:?}"),
+    })
+}
+
+/// Each other Host's own report of a Terminal's Control there (`ring.control list`), whoever
+/// gave it: Control that survives shows even on a Desktop that never gave it.
+#[tauri::command]
+pub async fn host_control_report(
+    state: State<'_, CrossHosts>,
+    host: String,
+    terminal: String,
+) -> Result<Vec<RemoteControl>, RightsError> {
+    let t = terminal_id(&terminal)?;
+    let cross = state.0.clone();
+    blocking(move || cross.control_report(&host, t)).await
 }
 
 /// What waits for Hosts: Control changes and Link removals not yet confirmed everywhere.
@@ -248,19 +270,23 @@ mod tests {
             c,
             LinkChange::Add {
                 answer_prompts: true,
-                request: Some(Uuid::from_u128(9))
+                request: Some(Uuid::from_u128(9)),
+                rev: None,
             }
         );
-        let c: LinkChange =
-            serde_json::from_value(serde_json::json!({"op": "set-answer", "answerPrompts": false}))
-                .unwrap();
+        let c: LinkChange = serde_json::from_value(
+            serde_json::json!({"op": "set-answer", "answerPrompts": false, "rev": 3}),
+        )
+        .unwrap();
         assert_eq!(
             c,
             LinkChange::SetAnswer {
-                answer_prompts: false
+                answer_prompts: false,
+                rev: Some(3),
             }
         );
-        let c: LinkChange = serde_json::from_value(serde_json::json!({"op": "remove"})).unwrap();
-        assert_eq!(c, LinkChange::Remove);
+        let c: LinkChange =
+            serde_json::from_value(serde_json::json!({"op": "remove", "rev": 2})).unwrap();
+        assert_eq!(c, LinkChange::Remove { rev: Some(2) });
     }
 }
