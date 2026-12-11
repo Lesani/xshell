@@ -341,6 +341,39 @@ describe("a remote Host (D5)", () => {
     expect(send).toHaveBeenCalledTimes(1);
     expect(lastCall()).toEqual(["host_link_across", { ends: { holderHost: "local", holder: A, targetHost: REMOTE, target: B }, change: { op: "add", answerPrompts: false, request: R, rev: 1 } }]);
   });
+  it("the confirmation binds the Link's revision: a replaced Link refuses OK; a changed confirmation gets a new token (final review, finding 5)", () => {
+    const inb = (rev: number, answerPrompts = false) => ({ holder: { host: KEY_LOCAL, terminal: A }, answerPrompts, by: { kind: "desktop" as const }, atMs: 1, rev });
+    const holderTerm = term(1, { name: "A", rights: { requests: [linkRequest({ target: { host: KEY_REMOTE, terminal: B } })] } });
+    snap = snapshot([holderTerm], [term(2, { name: "B", rights: { inbound: [inb(1)] } })]);
+    tabs = [tabOf(snap.live.local![0])];
+    ctl = new AgentAccessController(() => tabs, () => snap, send);
+    ctl.open(tabs[0]);
+    const pick = { target: { host: KEY_REMOTE, terminal: B }, holderName: "A", targetName: "B", answerPrompts: false, existing: { answerPrompts: false } };
+    ctl.requestGrant(R, pick);
+    const c = ctl.getSnapshot().dialog!.confirm!;
+    expect(c).toMatchObject({ kind: "grant-link", rev: 1 });
+    // Another Desktop removed the Link and gave it again with the same Answer prompts.
+    snap = snapshot([holderTerm], [term(2, { name: "B", rights: { inbound: [inb(3)] } })]);
+    void ctl.confirm(c.token);
+    expect(send).not.toHaveBeenCalled();
+    expect(ctl.getSnapshot().dialog?.confirm).toBeNull();
+    expect(ctl.getSnapshot().dialog?.error).toBe("Agent access changed. Review it before trying again.");
+    // Answer prompts changed there: the confirmation is shown again under a new token; the old
+    // OK answers nothing.
+    ctl.requestGrant(R, pick);
+    const first = ctl.getSnapshot().dialog!.confirm!;
+    snap = snapshot([holderTerm], [term(2, { name: "B", rights: { inbound: [inb(4, true)] } })]);
+    void ctl.confirm(first.token);
+    const again = ctl.getSnapshot().dialog!.confirm!;
+    expect(again).toMatchObject({ kind: "grant-link", existing: { answerPrompts: true } });
+    expect(again.token).not.toBe(first.token);
+    void ctl.confirm(first.token);
+    expect(send).not.toHaveBeenCalled();
+    // Its own OK sends the revision it shows now.
+    expect(again).toMatchObject({ rev: 4 });
+    void ctl.confirm(again.token);
+    expect(lastCall()).toEqual(["host_link_across", { ends: { holderHost: "local", holder: A, targetHost: REMOTE, target: B }, change: { op: "add", answerPrompts: false, request: R, rev: 4 } }]);
+  });
 });
 
 describe("Links and Control across Hosts", () => {

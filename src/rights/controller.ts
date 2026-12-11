@@ -45,7 +45,7 @@ export type AccessConfirm = { token: number } & (
   | { kind: "link-add"; target: TerminalRef; holderName: string; targetName: string; holderHost: string; targetHost: string; rev?: number }
   | { kind: "grant-control"; request: string }
   | { kind: "ring-remove"; request: string; device: string }
-  | { kind: "grant-link"; request: string; target: TerminalRef; answerPrompts: boolean; holderName: string; targetName: string; existing?: { answerPrompts: boolean } });
+  | { kind: "grant-link"; request: string; target: TerminalRef; answerPrompts: boolean; holderName: string; targetName: string; existing?: { answerPrompts: boolean }; rev?: number });
 
 // What opens a confirmation (the controller adds the token).
 type Distribute<T> = T extends unknown ? Omit<T, "token"> : never;
@@ -367,7 +367,12 @@ export class AgentAccessController {
     if (!req) { this.patch({ error: fmt("access.err.requestGone") }); return; }
     if (req.right.kind === "control") { this.ask({ kind: "grant-control", request }); return; }
     if (req.right.kind !== "link" || !pick) return; // a Ring removal goes through grantRingRemove; an unknown kind is never granted
-    this.ask({ kind: "grant-link", request, ...pick });
+    // A target on another Host: the holder's slot revision there as this confirmation shows it
+    // (final review, finding 5); OK sends exactly that one.
+    const snap = this.snapshot();
+    const wire = wireOfRef(snap, d.wire, pick.target);
+    const rev = wire && wire !== d.wire ? slotRev(snap, d.wire, d.terminal, wire, pick.target.terminal) : undefined;
+    this.ask({ kind: "grant-link", request, ...pick, ...(rev === undefined ? {} : { rev }) });
   };
 
   // Approve a `ring-remove` request: always confirmed first (destructive; Cancel has the focus).
@@ -427,12 +432,20 @@ export class AgentAccessController {
     const target = c.target;
     const candidate = linkCandidates(holder, this.tabs(), snap, "grant").flatMap(g => g.candidates).find(x => refIs(snap, d.wire, target, x.wire, x.terminal));
     if (!candidate || candidate.disabled) { this.patch({ confirm: null, error: fmt("access.err.unknownTerminal") }); return; }
-    // The Link changed since the confirmation opened: show what the grant does now, send nothing.
+    // The Link changed since the confirmation opened: show what the grant does now (a new
+    // confirmation, its own token), send nothing.
     if (candidate.existing?.answerPrompts !== c.existing?.answerPrompts) {
-      const { existing: _was, ...rest } = c;
-      this.patch({ confirm: { ...rest, ...(candidate.existing ? { existing: candidate.existing } : {}) } }); return;
+      const { existing: _was, token: _token, rev: _rev, ...rest } = c;
+      const rev = candidate.wire !== d.wire ? slotRev(snap, d.wire, d.terminal, candidate.wire, candidate.terminal) : undefined;
+      this.ask({ ...rest, ...(candidate.existing ? { existing: candidate.existing } : {}), ...(rev === undefined ? {} : { rev }) }); return;
     }
-    if (candidate.wire !== d.wire) return this.grantAcross(c.request, candidate.wire, candidate.terminal, c.answerPrompts, candidate.existing);
+    if (candidate.wire !== d.wire) {
+      // Another Desktop replaced the Link (even with the same Answer prompts) since the
+      // confirmation opened: refused, nothing sent.
+      const now = slotRev(snap, d.wire, d.terminal, candidate.wire, candidate.terminal);
+      if (now !== c.rev) { this.patch({ confirm: null, error: fmt("access.err.conflict") }); return; }
+      return this.grantAcross(c.request, candidate.wire, candidate.terminal, c.answerPrompts, c.rev);
+    }
     return this.submit(d.terminal, { op: "grant", request: c.request, target: candidate.ref, answerPrompts: c.answerPrompts });
   };
 
@@ -440,7 +453,7 @@ export class AgentAccessController {
   // Desktop reads the target's Host first: a new Link is given; onto a Link that is there it
   // raises Answer prompts if the person chose it; then the holder's Host records the request as
   // given (never on a cached Link alone).
-  private async grantAcross(request: string, wire: HostId, terminal: string, answerPrompts: boolean, _existing?: { answerPrompts: boolean }) {
+  private async grantAcross(request: string, wire: HostId, terminal: string, answerPrompts: boolean, rev: number | undefined) {
     const d = this.state.dialog!;
     const ends: LinkEnds = { holderHost: d.wire, holder: d.terminal, targetHost: wire, target: terminal };
     const holder = { host: d.wire, wire: d.wire, terminal: d.terminal };
@@ -448,7 +461,6 @@ export class AgentAccessController {
     const ref = { host: hostKeyOf(this.snapshot(), wire) ?? undefined, terminal };
     const change: RightsChange = { op: "grant", request, target: ref, answerPrompts };
     const linked = (s: RegistrySnapshot) => !!existingLink(holder, s, wire, terminal) && given(s);
-    const rev = slotRev(this.snapshot(), d.wire, d.terminal, wire, terminal);
     return this.submitAcross({ ends, change: { op: "add", answerPrompts, request, ...(rev === undefined ? {} : { rev }) }, check: linked }, change, true);
   }
 
