@@ -6816,6 +6816,50 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn term_control_sent_gated_on_the_debt_capability_and_wire_shape() {
+        let sh = shared();
+        let t = Uuid::new_v4();
+        let mut old = connect_capable(
+            &sh,
+            vec![info(t)],
+            &["term", "agent.control", "agent.peer", "term.rights.read"],
+        );
+        let h = handle(&sh);
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.term_control_sent(t, "gkey".into(), 4, Box::new(move |r| tx.send(r).unwrap()));
+        let e = crate::RightsError::from_host(rx.recv_timeout(T5).unwrap().unwrap_err());
+        assert_eq!(e.code, "update-needed");
+        assert_nothing_sent(&h, &mut old, t);
+
+        let sh = shared();
+        let mut peer = connect_capable(
+            &sh,
+            vec![info(t)],
+            &[
+                "term",
+                "agent.control",
+                "agent.peer",
+                "term.rights.read",
+                "term.control.debt",
+            ],
+        );
+        let h = handle(&sh);
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.term_control_sent(t, "gkey".into(), 4, Box::new(move |r| tx.send(r).unwrap()));
+        let m = peer.expect("term.control.sent");
+        assert_eq!(
+            m,
+            json!({"t": "term.control.sent", "id": m["id"], "terminal": t,
+                   "host": "gkey", "generation": 4})
+        );
+        peer.reply(m["id"].as_u64().unwrap(), Ok(json!({"registered": true})));
+        assert_eq!(
+            rx.recv_timeout(T5).unwrap().unwrap(),
+            json!({"registered": true})
+        );
+    }
+
+    #[test]
     fn term_rights_connection_lost_after_send_is_indeterminate() {
         use xshell_protocol::agent_control::RightsChange;
         // Not sent (no link): offline, the change certainly did not happen.

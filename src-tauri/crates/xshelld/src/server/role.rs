@@ -962,7 +962,7 @@ pub(crate) mod tests {
             let wire = serde_json::to_value(&m).unwrap();
             assert_eq!(wire["t"], msg_name(&m), "{wire}");
         }
-        assert_eq!(seen.len(), 51, "a variant has no sample");
+        assert_eq!(seen.len(), 52, "a variant has no sample");
     }
 
     #[test]
