@@ -1,10 +1,12 @@
 //! Rights across Hosts (slice 5 Part C, Lesani/xshell#177): Tauri glue over
 //! [`xshell_hostlink::cross_host`]. The sequences block on Host replies, so commands run them
 //! on the blocking pool. A background thread starts, every few seconds, one delivery per
-//! Host something is owed to (Sets of this Desktop not yet taken and Link removals, durable
-//! in `cross-host.json` in the app data directory), so one slow Host never holds up another;
-//! a second thread delivers the removals of Control the holders' Hosts owe (whoever turned
-//! Control off) and runs the delete-only reconcile. Every change of the file is announced to
+//! Host a Link removal is owed to (durable in `cross-host.json` in the app data directory),
+//! so one slow Host never holds up another; a second thread, every 15 s, spreads the Control
+//! generation each holder's Host has in force to every Host that does not report it and
+//! delivers the removals of Control the holders' Hosts owe (whoever turned Control on or
+//! off: this Desktop, another, a Mobile), and runs the delete-only reconcile. Without an app
+//! data directory a change that may need the file is refused. Every change is announced to
 //! the frontend as `cross-host:changed`.
 
 use std::sync::Arc;
@@ -25,7 +27,8 @@ use xshell_protocol::peer::ControlChange;
 const CALL_BOUND: Duration = Duration::from_secs(120);
 /// How often the background thread looks for Hosts that are back.
 const DELIVER_EVERY: Duration = Duration::from_secs(5);
-/// How often the removals of Control the holders' Hosts owe are looked for.
+/// How often Control in force is spread and the removals of Control the holders' Hosts owe
+/// are delivered.
 const HELD_EVERY: Duration = Duration::from_secs(15);
 /// How often the delete-only reconcile runs (every this many [`HELD_EVERY`] rounds).
 const RECONCILE_ROUNDS: u32 = 4;
@@ -150,6 +153,20 @@ impl HostPort for ManagerPort {
         let host = host.to_string();
         wait(|w| access.term_control_removed(terminal, host, generation, w))
     }
+    fn control_sent(
+        &self,
+        id: &str,
+        terminal: Uuid,
+        host: &str,
+        generation: u64,
+    ) -> Result<(), RightsError> {
+        let access = self.0.access(id).ok_or_else(|| RightsError {
+            code: "unknown-host".into(),
+            message: format!("unknown host {id}"),
+        })?;
+        let host = host.to_string();
+        wait(|w| access.term_control_sent(terminal, host, generation, w))
+    }
     /// The agent Terminals in the Host's list: only which Terminals to read.
     fn terminals(&self, id: &str) -> Vec<Uuid> {
         self.0
@@ -173,9 +190,9 @@ pub fn setup(app: &AppHandle) {
         Err(e) => {
             crate::log!(
                 "WARN",
-                "xshell: no app data dir; pending removals across Hosts are kept in memory only: {e}"
+                "xshell: no app data dir; Link removals across Hosts that may need to wait are refused: {e}"
             );
-            // The dialog says so (`access.store.error`).
+            // The dialog says so (`access.store.error`), and such changes are refused.
             Store::unsaved(format!("no app data directory: {e}"))
         }
     };

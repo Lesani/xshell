@@ -18,7 +18,7 @@ const A = uuid(1), B = uuid(2), C = uuid(3), R = uuid(9);
 let snap: RegistrySnapshot, tabs: Tab[], ctl: AgentAccessController, send: ReturnType<typeof vi.fn>;
 let root: Root, container: HTMLDivElement;
 
-let cross: CrossView = { control: [], removals: [] };
+let cross: CrossView = { removals: [] };
 function Harness({ n: _n }: { n: number }) {
   const state = useSyncExternalStore(ctl.subscribe, ctl.getSnapshot);
   const tab = state.dialog ? ctl.currentTab() : undefined;
@@ -38,7 +38,7 @@ const link = (terminal: string, answerPrompts = false) => ({ target: { terminal 
 
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  cross = { control: [], removals: [] };
+  cross = { removals: [] };
   snap = snapshot([term(1, { name: "Alpha" }), term(2, { name: "Beta" }), term(3, { name: "Gamma", agent: "codex" }), term(4, { name: "Sh", shell: true })], [term(6, { name: "Far" })]);
   tabs = snap.live.local!.map(t => tabOf(t));
   send = vi.fn(() => new Promise(() => {}));
@@ -81,32 +81,35 @@ describe("AgentAccessDialog", () => {
 
   it("Control not taken everywhere: a line per Host (pending, stale); a removal not yet confirmed is owed in its own section", () => {
     const H = { host: KEY_LOCAL, terminal: A };
-    cross = { control: [{ holder: H, on: true, hosts: [{ key: KEY_REMOTE, host: REMOTE, name: "Studio", state: "pending" }] }], removals: [] };
+    // Its Host has Control on at generation 4; Studio does not report it yet (any Desktop spreads
+    // it at its next tick), Lab does.
+    const held = { on: true, generation: 4, owed: [] };
+    cross = { removals: [], held, remote: [{ key: KEY_REMOTE, host: REMOTE, name: "Studio", generation: null }, { key: "k3", host: "r_3", name: "Lab", generation: 4 }] };
     setRights(A, { control: true });
     const line = () => qa("[data-testid=access-control-host]");
     expect(line().map(l => [l.dataset.state, l.textContent])).toEqual([["pending", "Turning on Control on Studio has not been confirmed."]]);
-    cross = { control: [{ holder: H, on: true, hosts: [{ key: KEY_REMOTE, name: "Studio", state: "stale" }] }], removals: [] };
+    cross = { removals: [], held, remote: [{ key: KEY_REMOTE, host: REMOTE, name: "Studio", generation: null, blocked: true }] };
     render();
     expect(line()[0].textContent).toBe("A newer Control change on Studio blocked this one. Review Agent access before trying again.");
     // Control off: the removal its Host still owes Studio (whoever turned it off).
-    cross = { control: [], removals: [], held: { on: false, generation: 3, owed: [{ key: KEY_REMOTE, name: "Studio", state: "pending" }] } };
+    cross = { removals: [], held: { on: false, generation: 3, owed: [{ key: KEY_REMOTE, name: "Studio", state: "pending" }] } };
     setRights(A, {});
     expect(line()).toEqual([]);
     const debt = q("[data-testid=access-debt]")!;
     expect(debt.textContent).toContain("Removals not yet confirmed");
     expect(qa("[data-testid=access-debt-control]").map(l => l.textContent)).toEqual(["Control on StudioThe agent still has Control on Studio until xshell can reach that Host and remove it."]);
     // Control on again while the earlier removal is still owed: the debt stays shown.
-    cross = { control: [], removals: [], held: { on: true, generation: 4, owed: [{ key: KEY_REMOTE, name: "Studio", state: "pending" }] } };
+    cross = { removals: [], held: { on: true, generation: 4, owed: [{ key: KEY_REMOTE, name: "Studio", state: "pending" }] } };
     setRights(A, { control: true });
     expect(qa("[data-testid=access-debt-control]")).toHaveLength(1);
-    cross = { control: [], removals: [] };
+    cross = { removals: [] };
     render();
     expect(q("[data-testid=access-control-hosts]")).toBeNull();
     expect(q("[data-testid=access-debt]")).toBeNull();
   });
 
   it("Control another Host still reports shows from that Host's report, without this Desktop's record", () => {
-    cross = { control: [], removals: [], remote: [{ key: KEY_REMOTE, host: REMOTE, name: "Studio", generation: 4 }, { key: "k3", host: "r_3", name: "Lab", generation: null }, { key: "k4", host: "r_4", name: "Box" }] };
+    cross = { removals: [], remote: [{ key: KEY_REMOTE, host: REMOTE, name: "Studio", generation: 4 }, { key: "k3", host: "r_3", name: "Lab", generation: null }, { key: "k4", host: "r_4", name: "Box" }] };
     render();
     expect(qa("[data-testid=access-control-remote]").map(l => l.textContent)).toEqual(["The agent still has Control on Studio."]);
     // While Control is on here it is expected there: no warning.
@@ -115,7 +118,7 @@ describe("AgentAccessDialog", () => {
   });
 
   it("a storage problem of the Desktop's record is shown", () => {
-    cross = { control: [], removals: [], error: "cannot save cross-host.json: disk full" };
+    cross = { removals: [], error: "cannot save cross-host.json: disk full" };
     render();
     expect(q("[data-testid=access-store-error]")?.textContent).toBe("xshell couldn’t save its list of pending changes. Some changes may not be retried: cannot save cross-host.json: disk full");
   });
@@ -136,7 +139,7 @@ describe("AgentAccessDialog", () => {
 
   it("a Link removal waiting for the target's Host is shown on its row and stays owed when the row is gone", () => {
     const far = { target: { host: KEY_REMOTE, terminal: uuid(6) }, answerPrompts: false, by: { kind: "desktop" as const }, atMs: 1 };
-    cross = { control: [], removals: [{ holder: { host: KEY_LOCAL, terminal: A }, target: far.target, targetName: "Studio", atMs: 1, state: "pending" }] };
+    cross = { removals: [{ holder: { host: KEY_LOCAL, terminal: A }, target: far.target, targetName: "Studio", atMs: 1, state: "pending" }] };
     setRights(A, { links: [far] });
     const row = q("[data-testid=access-link-row]")!;
     expect(row.dataset.health).toBe("removal");
@@ -150,14 +153,14 @@ describe("AgentAccessDialog", () => {
     expect(debt[0].textContent).toContain("Link to Far");
     expect(debt[0].textContent).toContain("The agent still has this Link on Studio until xshell can reach that Host and remove it.");
     // A removal that met someone else's change asks for a review.
-    cross = { control: [], removals: [{ ...cross.removals[0], state: "conflict" }] };
+    cross = { removals: [{ ...cross.removals[0], state: "conflict" }] };
     render();
     expect(q("[data-testid=access-debt-link]")!.textContent).toContain("Agent access changed. Review it before trying again.");
   });
 
   it("a queued removal whose Link changed since is a conflict on its row, and Remove sends the Link as it is now", () => {
     const far = { target: { host: KEY_REMOTE, terminal: uuid(6) }, answerPrompts: false, by: { kind: "desktop" as const }, atMs: 1 };
-    cross = { control: [], removals: [{ holder: { host: KEY_LOCAL, terminal: A }, target: far.target, targetName: "Studio", atMs: 1, state: "conflict" }] };
+    cross = { removals: [{ holder: { host: KEY_LOCAL, terminal: A }, target: far.target, targetName: "Studio", atMs: 1, state: "conflict" }] };
     setRights(A, { links: [far] });
     const row = q("[data-testid=access-link-row]")!;
     expect(row.querySelector("[data-testid=access-link-reason]")?.textContent).toBe("Agent access changed. Review it before trying again.");

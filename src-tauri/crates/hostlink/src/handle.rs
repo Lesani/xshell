@@ -2766,6 +2766,33 @@ impl HostHandle {
         );
     }
 
+    /// `term.control.sent` (slice 5, last review B): before this Host's Control generation of
+    /// `terminal` is sent to Host `host`, this Host checks Control is on at exactly that
+    /// generation and `host` is a member it owes removals to. Gated like
+    /// [`Self::term_control_removed`].
+    pub fn term_control_sent(
+        &self,
+        terminal: Uuid,
+        host: String,
+        generation: u64,
+        w: Box<dyn FnOnce(Result<Value, HostError>) + Send>,
+    ) {
+        self.gated(
+            ClientMsg::TermControlSent {
+                terminal,
+                host,
+                generation,
+            },
+            &[xshell_protocol::cap::TERM_CONTROL_DEBT],
+            &format!(
+                "{}: this Host's xshelld cannot keep Control removals across Hosts; update it first",
+                crate::errors::RIGHTS_UNSUPPORTED
+            ),
+            None,
+            w,
+        );
+    }
+
     /// `desktop.origin` (slice 6, R2): whether local process `pid` runs inside one of this
     /// Host's Terminals. Answers `Ok(true)`/`Ok(false)`; an error when it cannot be told or
     /// the Daemon has no agent control. Asked of the local Host only, by the Host broker.

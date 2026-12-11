@@ -44,13 +44,12 @@ export type HostControlState = "done" | "pending" | "stale";
 export interface HostControl { key: string; host?: HostId; name: string; state: HostControlState; surviving?: number }
 export interface ControlReport { on: boolean; generation: number; hosts: HostControl[] }
 
-// What waits for Hosts (durable in the Desktop): this Desktop's Control on not yet taken
-// everywhere (only the Hosts not done are listed) and Link removals. `error`: the file could not
-// be read or saved, so what is owed may not be kept.
+// What waits for Hosts (durable in the Desktop): Link removals. `error`: the file could not be
+// read or saved (or there is none), so what is owed may not be kept. Control across Hosts is kept
+// by the holder's Host alone (`held`, `remote`).
 export type RemovalState = "pending" | "conflict" | "failed";
 export interface RemovalView { holder: TerminalRef; target: TerminalRef; targetName: string; atMs: number; state: RemovalState; error?: string }
 export interface CrossView {
-  control: { holder: TerminalRef; on: boolean; hosts: HostControl[] }[];
   removals: RemovalView[];
   error?: string;
   // Frontend only: the dialog Terminal's Control as its Host keeps it, and the other Hosts' own
@@ -63,11 +62,13 @@ export interface CrossView {
 export interface HeldView { on: boolean; generation: number; owed: HostControl[] }
 // `held` absent: the holder's Host could not be read.
 export interface ControlStatus { held?: HeldView; hosts: RemoteControl[] }
-export const NO_CROSS: CrossView = { control: [], removals: [] };
+export const NO_CROSS: CrossView = { removals: [] };
 
 // One other Host's own report of a Terminal's Control there, whoever gave it. `generation`
-// absent: the Host could not be asked; `null`: it holds no Control there.
-export interface RemoteControl { key: string; host: HostId; name: string; generation?: number | null }
+// absent: the Host could not be asked; `null`: it holds no Control there. `blocked`: it will not
+// take the generation the holder's Host has in force (it removed that one or a newer one, or the
+// holder was closed there).
+export interface RemoteControl { key: string; host: HostId; name: string; generation?: number | null; blocked?: boolean }
 export const CROSS_HOST_EVENT = "cross-host:changed";
 
 // The target's Host first, then the holder's; rejects like `changeRights`, plus `half-linked`

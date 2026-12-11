@@ -236,6 +236,7 @@ fn what(msg: &ClientMsg) -> &'static str {
         ClientMsg::RingControl { .. } => "ring.control",
         ClientMsg::TermRightsRead { .. } => "term.rights.read",
         ClientMsg::TermControlRemoved { .. } => "term.control.removed",
+        ClientMsg::TermControlSent { .. } => "term.control.sent",
         ClientMsg::DesktopOrigin { .. } => "desktop.origin",
         ClientMsg::DesktopRingAdminResult { .. } => "desktop.ring-admin-result",
         ClientMsg::DesktopRingAdminCheck { .. } => "desktop.ring-admin-check",

@@ -108,6 +108,7 @@ pub(crate) fn msg_name(msg: &ClientMsg) -> &'static str {
         ClientMsg::TermRights { .. } => "term.rights",
         ClientMsg::TermRightsRead { .. } => "term.rights.read",
         ClientMsg::TermControlRemoved { .. } => "term.control.removed",
+        ClientMsg::TermControlSent { .. } => "term.control.sent",
         ClientMsg::PeerOp { .. } => "peer.op",
         ClientMsg::PeerForget { .. } => "peer.forget",
         ClientMsg::PeerLinks { .. } => "peer.links",
@@ -371,6 +372,7 @@ pub(crate) fn check(role: Role, ctx: &HostCtx, msg: &ClientMsg) -> Result<(), St
         // Delivering Control removals across Hosts is a computer Desktop's (final review,
         // finding 2): a Mobile turning Control off leaves the debt for one.
         ClientMsg::TermControlRemoved { .. } => Err(forbidden("term.control.removed")),
+        ClientMsg::TermControlSent { .. } => Err(forbidden("term.control.sent")),
         // Daemons meet as Peers (slice 5): only a Peer connection carries `peer.*`, and
         // Control across Hosts is a person's at a computer Desktop.
         ClientMsg::PeerOp { .. } => Err(forbidden("peer.op")),
@@ -865,6 +867,11 @@ pub(crate) mod tests {
                 host: "k".into(),
                 generation: 1,
             },
+            ClientMsg::TermControlSent {
+                terminal: t,
+                host: "k".into(),
+                generation: 1,
+            },
             ClientMsg::PeerOp {
                 caller: None,
                 write: None,
@@ -946,6 +953,7 @@ pub(crate) mod tests {
                 ClientMsg::DesktopRingAdminResult { .. } => 48,
                 ClientMsg::DesktopRingAdminCheck { .. } => 49,
                 ClientMsg::TermControlRemoved { .. } => 50,
+                ClientMsg::TermControlSent { .. } => 51,
             };
             assert!(seen.insert(kind), "two samples of {}", msg_name(&m));
             let e = check(Role::Peer, &ctx, &m).unwrap_err();

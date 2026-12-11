@@ -196,17 +196,18 @@ describe("Links across Hosts in the dialog", () => {
     const snap = snapshot([holderInfo], []);
     const studio = { key: KEY_REMOTE, host: REMOTE, name: "Studio", state: "pending" as const };
     const cross = {
-      control: [{ holder: H, on: true, hosts: [studio] },
-        { holder: { host: KEY_LOCAL, terminal: uuid(2) }, on: true, hosts: [{ key: KEY_REMOTE, name: "Studio", state: "pending" as const }] }],
       removals: [{ holder: H, target: { host: KEY_REMOTE, terminal: uuid(6) }, targetName: "Studio", atMs: 1, state: "pending" as const }],
+      remote: [{ key: KEY_REMOTE, host: REMOTE, name: "Studio", generation: 1 }, { key: "k3", host: "r_3", name: "Lab", generation: 3, blocked: true }, { key: "k4", host: "r_4", name: "Box", generation: 2 }],
     };
-    // This Desktop's Control on, not yet taken by Studio.
-    expect(controlPending(holder, snap, cross)).toEqual({ on: true, hosts: [studio], owed: [] });
-    // Its Host has Control off and owes Studio the removal (a Mobile turned it off): the record of
-    // this Desktop's earlier on no longer counts.
+    // Its Host has Control on at generation 2 (whoever turned it on): Studio does not report it
+    // yet, Lab will not take it, Box has it.
+    expect(controlPending(holder, snap, { ...cross, held: { on: true, generation: 2, owed: [] } })).toEqual({ on: true, hosts: [studio, { key: "k3", host: "r_3", name: "Lab", state: "stale" }], owed: [] });
+    // Its Host has Control off and owes Studio the removal (a Mobile turned it off).
     expect(controlPending(holder, snap, { ...cross, held: { on: false, generation: 2, owed: [studio] } })).toEqual({ on: false, hosts: [], owed: [studio] });
     expect(removalsPending(holder, snap, cross)).toHaveLength(1);
-    expect(controlPending(holder, snap, { control: [], removals: [] })).toBeNull();
+    // Its Host could not be read: nothing claimed either way.
+    expect(controlPending(holder, snap, cross)).toBeNull();
+    expect(controlPending(holder, snap, { removals: [] })).toBeNull();
   });
   it("the slot revision a change names comes from the target's Host's list; none without a list", () => {
     const snap = snapshot([holderInfo], [
@@ -221,7 +222,7 @@ describe("Links across Hosts in the dialog", () => {
   });
   it("Control a Host still reports counts only while Control is off here and the Host answered", () => {
     const remote = [{ key: "a", host: "r_a", name: "A", generation: 3 }, { key: "b", host: "r_b", name: "B", generation: null }, { key: "c", host: "r_c", name: "C" }];
-    expect(survivingControl(false, { control: [], removals: [], remote }).map(r => r.key)).toEqual(["a"]);
-    expect(survivingControl(true, { control: [], removals: [], remote })).toEqual([]);
+    expect(survivingControl(false, { removals: [], remote }).map(r => r.key)).toEqual(["a"]);
+    expect(survivingControl(true, { removals: [], remote })).toEqual([]);
   });
 });

@@ -2043,6 +2043,61 @@ fn control_removals_are_owed_by_the_holders_host_until_acknowledged() {
         .any(|c| c == xshell_protocol::cap::TERM_CONTROL_DEBT));
 }
 
+/// Last review, B: before a Desktop sends `ring.control set` to another Host it registers the
+/// destination on the holder's Host. Answered only while Control is on at exactly that
+/// generation and the destination is a Daemon member here; a Mobile and an unknown Host are
+/// refused; the registered Host is owed the removal at the next Off.
+#[test]
+fn control_sent_is_answered_only_for_the_generation_in_force() {
+    let f = fake(|_| {});
+    let mut desk = Client::in_process(&f.s.srv, Role::Desktop);
+    let g = agent(&f.s.h, &f.s.srv, &mut desk, "g");
+    wait_bound(&mut desk, g.id);
+    let host = f.host();
+    let sent = |c: &mut Client, host: &str, generation| {
+        c.request(&ClientMsg::TermControlSent {
+            terminal: g.id,
+            host: host.into(),
+            generation,
+        })
+    };
+    // Control off: refused.
+    let e = sent(&mut desk, &host, 1).unwrap_err();
+    assert_eq!(code(&e), "conflict", "{e}");
+    desk.request(&ClientMsg::TermRights {
+        terminal: g.id,
+        change: RightsChange::Control { on: true },
+    })
+    .unwrap();
+    let g1 = read(&mut desk, g.id)["heldControl"]["generation"]
+        .as_u64()
+        .unwrap();
+    let e = sent(&mut desk, &host, g1 - 1).unwrap_err();
+    assert_eq!(code(&e), "conflict", "{e}");
+    // A Host that is no Daemon member here.
+    let stranger = contract::keys().sign_key().to_b64();
+    let e = sent(&mut desk, &stranger, g1).unwrap_err();
+    assert_eq!(code(&e), "unknown_host", "{e}");
+    let mut mobile = Client::in_process_raw(&f.s.srv, Role::Mobile);
+    mobile.hello_with(range(1, 1), &["call", "term", "term.rights.mobile"]);
+    assert!(sent(&mut mobile, &host, g1).is_err());
+    assert_eq!(
+        sent(&mut desk, &host, g1).unwrap(),
+        json!({"registered": true})
+    );
+    desk.request(&ClientMsg::TermRights {
+        terminal: g.id,
+        change: RightsChange::Control { on: false },
+    })
+    .unwrap();
+    assert_eq!(
+        read(&mut desk, g.id)["heldControl"]["owed"],
+        json!([{"host": host, "generation": g1}])
+    );
+    let e = sent(&mut desk, &host, g1).unwrap_err();
+    assert_eq!(code(&e), "conflict", "{e}");
+}
+
 /// Final review, checks: `ring.control list` is not served before the Daemon is bound to a
 /// Ring (as the read says `bound: false`).
 #[test]

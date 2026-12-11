@@ -1,5 +1,5 @@
-// What waits for Hosts (slice 5): the Desktop's durable record of its Control on not yet taken
-// everywhere and Link removals (`cross_host_pending`), and the dialog Terminal's Control as its
+// What waits for Hosts (slice 5): the Desktop's durable record of Link removals
+// (`cross_host_pending`), and the dialog Terminal's Control as its
 // Host keeps it (the removals it owes, whoever turned Control off) with the other Hosts' own
 // reports (`host_control_report`: Control that survives shows even on a Desktop that never gave
 // it). Fetched again whenever the backend announces a change

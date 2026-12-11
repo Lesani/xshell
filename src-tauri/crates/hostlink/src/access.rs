@@ -197,6 +197,19 @@ impl HostAccess {
         });
         delegate!(self, term_control_removed, terminal, host, generation, w)
     }
+    /// `term.control.sent` on the direct link or through the broker owner: `Ok(())` when the
+    /// holder's Host registered the destination; refusals read like [`Self::term_rights`]'s.
+    pub fn term_control_sent(
+        &self,
+        terminal: Uuid,
+        host: String,
+        generation: u64,
+        w: Box<dyn FnOnce(Result<(), RightsError>) + Send>,
+    ) {
+        let w: Box<dyn FnOnce(Result<Value, HostError>) + Send> =
+            Box::new(move |r| w(r.map_err(RightsError::from_host).map(|_| ())));
+        delegate!(self, term_control_sent, terminal, host, generation, w)
+    }
     pub fn upgrade(&self, w: Waiter) {
         delegate!(self, upgrade, w)
     }

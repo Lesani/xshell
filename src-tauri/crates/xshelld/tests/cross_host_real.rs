@@ -115,6 +115,8 @@ fn agent(h: &TestHome, desk: &mut Client, name: &str) -> (Uuid, FakeReaper) {
 /// The Desktop's view of the two Daemons: one Desktop client per Host.
 struct Port {
     hosts: Vec<(PortHost, Mutex<Client>)>,
+    /// The agent Terminals each Host lists, as the tick reads them: (Host id, Terminal).
+    listed: Mutex<Vec<(String, Uuid)>>,
 }
 
 fn rights_error(e: String) -> RightsError {
@@ -186,8 +188,31 @@ impl HostPort for Port {
         )
         .map(|v| v["cleared"].as_bool().unwrap_or(false))
     }
-    fn terminals(&self, _id: &str) -> Vec<Uuid> {
-        Vec::new()
+    fn control_sent(
+        &self,
+        id: &str,
+        terminal: Uuid,
+        host: &str,
+        generation: u64,
+    ) -> Result<(), RightsError> {
+        self.call(
+            id,
+            &ClientMsg::TermControlSent {
+                terminal,
+                host: host.into(),
+                generation,
+            },
+        )
+        .map(|_| ())
+    }
+    fn terminals(&self, id: &str) -> Vec<Uuid> {
+        self.listed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(h, _)| h == id)
+            .map(|(_, t)| *t)
+            .collect()
     }
 }
 
@@ -205,6 +230,7 @@ fn port(t: &Two) -> Port {
     };
     Port {
         hosts: vec![host("a", &t.ka, &t.a), host("b", &t.kb, &t.b)],
+        listed: Mutex::new(Vec::new()),
     }
 }
 
@@ -354,4 +380,51 @@ fn control_across_hosts_on_and_off_on_real_daemons() {
         .iter()
         .any(|c| c.holder == holder && c.generation == again.generation));
     x.control("a", t1, false, None).unwrap();
+}
+
+/// Last review, B, on real Daemons: a Mobile turns Control of A:T1 on (on A only). A Desktop
+/// that never touched it spreads A's generation to B at its next tick (registered on A
+/// first); a Mobile's Off is owed to B by A and delivered by the next tick.
+#[test]
+fn a_mobiles_control_on_reaches_the_other_host_at_the_next_tick_on_real_daemons() {
+    let t = two();
+    let mut da = Client::in_process(&t.a, Role::Desktop);
+    let (t1, _ra) = agent(&t.ha, &mut da, "holder");
+    let x = CrossHost::new(port(&t), Store::memory());
+    x.port.listed.lock().unwrap().push(("a".into(), t1));
+    let holder = TerminalRef {
+        host: Some(t.ka.to_b64()),
+        terminal: t1,
+    };
+    let mut mobile = Client::in_process_raw(&t.a, Role::Mobile);
+    mobile.hello_with(range(1, 1), &["call", "term", "term.rights.mobile"]);
+    let mobile_control = |m: &mut Client, on| {
+        m.request(&ClientMsg::TermRights {
+            terminal: t1,
+            change: RightsChange::Control { on },
+        })
+        .unwrap();
+    };
+    mobile_control(&mut mobile, true);
+    let generation = read(&x.port, "a", t1).held.unwrap().generation;
+    let on_b = |x: &CrossHost<Port>| -> Option<u64> {
+        let l: ControlHolders =
+            serde_json::from_value(x.port.ring_control("b", ControlChange::List).unwrap()).unwrap();
+        l.holders
+            .into_iter()
+            .find(|c| c.holder == holder)
+            .map(|c| c.generation)
+    };
+    assert_eq!(on_b(&x), None);
+    // A's membership of B may still be binding: a tick or a few.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while on_b(&x) != Some(generation) {
+        assert!(Instant::now() < deadline, "B never got it");
+        x.deliver_held();
+        std::thread::sleep(ms(100));
+    }
+    mobile_control(&mut mobile, false);
+    assert_eq!(x.deliver_held(), 1);
+    assert_eq!(on_b(&x), None);
+    assert!(read(&x.port, "a", t1).held.unwrap().owed.is_empty());
 }

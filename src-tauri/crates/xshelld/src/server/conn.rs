@@ -1719,6 +1719,22 @@ impl Conn {
                 });
                 reply(&self.ob, id, r.map_err(|e| e.wire()));
             }
+            // A Desktop is about to send this Host's Control generation to Host `host` (last
+            // review, B): a person's, checked against Control here under the registry lock.
+            ClientMsg::TermControlSent {
+                terminal,
+                host,
+                generation,
+            } => {
+                let person = {
+                    let reg = d.reg.lock().unwrap();
+                    super::rights_person::check(&d, &reg, self.ingress, self.peer_pid)
+                };
+                let r = person.and_then(|()| {
+                    super::peer_rights::control_sent(&d, terminal, &host, generation)
+                });
+                reply(&self.ob, id, r.map_err(|e| e.wire()));
+            }
             ClientMsg::DesktopRingAdminResult { op, outcome } => {
                 let r = super::ring_admin::result(&d, self.id, op, outcome).map(|()| Value::Null);
                 reply(&self.ob, id, r);

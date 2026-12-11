@@ -152,6 +152,13 @@ pub(crate) enum BrokerOperation {
         host: String,
         generation: u64,
     },
+    /// `term.control.sent`: a Set of Control across Hosts is about to go to `host` (slice 5,
+    /// last review B). Person-only; like [`BrokerOperation::ControlRemoved`].
+    ControlSent {
+        terminal: Uuid,
+        host: String,
+        generation: u64,
+    },
     /// `term.attended` of the follower process `attendant`. Sent only to an owner whose
     /// welcome lists [`FEATURE_ATTENDED`]: an older owner does not know the operation.
     Attended {
@@ -1383,6 +1390,22 @@ impl Session {
                 };
                 self.person_gate(broker, id, true, Box::new(forward));
             }
+            BrokerOperation::ControlSent {
+                terminal,
+                host,
+                generation,
+            } => {
+                let session = self.clone();
+                let forward = move || {
+                    h.term_control_sent(
+                        terminal,
+                        host,
+                        generation,
+                        Box::new(move |r| session.finish(id, r)),
+                    )
+                };
+                self.person_gate(broker, id, true, Box::new(forward));
+            }
             BrokerOperation::Kick => match raw.kick_admitted() {
                 Ok(()) => {
                     raw.kick();
@@ -1733,7 +1756,11 @@ impl BrokerClient {
                     crate::errors::RIGHTS_UNSUPPORTED
                 )));
             }
-            if matches!(operation, BrokerOperation::ControlRemoved { .. }) && !st.control_debt {
+            if matches!(
+                operation,
+                BrokerOperation::ControlRemoved { .. } | BrokerOperation::ControlSent { .. }
+            ) && !st.control_debt
+            {
                 return Err(HostError::invalid(format!(
                     "{}: the xshell window that holds this Host's connection is older; \
                      update xshell",
@@ -2559,6 +2586,24 @@ impl BrokerHostProxy {
         self.client.request(
             self,
             BrokerOperation::ControlRemoved {
+                terminal,
+                host,
+                generation,
+            },
+            None,
+            w,
+        );
+    }
+    pub fn term_control_sent(
+        &self,
+        terminal: Uuid,
+        host: String,
+        generation: u64,
+        w: Box<dyn FnOnce(Result<Value, HostError>) + Send>,
+    ) {
+        self.client.request(
+            self,
+            BrokerOperation::ControlSent {
                 terminal,
                 host,
                 generation,

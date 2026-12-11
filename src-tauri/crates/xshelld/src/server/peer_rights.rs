@@ -913,6 +913,52 @@ pub(crate) fn control_removed(
     to_value(serde_json::json!({ "cleared": covered }))
 }
 
+/// `term.control.sent` (last review, B): a Desktop is about to send `ring.control set` of
+/// `terminal`'s Control at `generation` to Host `host`. Answered only while Control is on here
+/// at exactly that generation and `host` is a Daemon member here (a Set never goes out for a
+/// generation this Host no longer has in force). Every member is owed the removal at the
+/// next Off ([`held_change`]) and the cleanup at Close ([`owe_before_close`]), so `host` is
+/// owed both from this answer on. A Host this Host does not count as a member yet is refused
+/// (`unknown_host`): it cannot tell one it has not learned of from one that left, and a
+/// membership update would drop a record of it again; the Desktop asks again later.
+pub(crate) fn control_sent(
+    d: &Daemon,
+    terminal: Uuid,
+    host: &str,
+    generation: u64,
+) -> Result<serde_json::Value, AgentError> {
+    let reg = d.reg.lock().unwrap();
+    let Some(t) = reg.terminals.get(&terminal) else {
+        return Err(err(
+            ErrorCode::UnknownTerminal,
+            format!("unknown terminal {terminal}"),
+        ));
+    };
+    if !reg.peer.bound {
+        return Err(not_bound());
+    }
+    SignKey::parse(host).map_err(|_| err(ErrorCode::BadRequest, "host is no Host key"))?;
+    if d.ring.sign_key_if_any().as_deref() == Some(host) {
+        return Err(err(ErrorCode::BadRequest, "host is this Host"));
+    }
+    if !reg.peer.member(host) {
+        return Err(err(
+            ErrorCode::UnknownHost,
+            "that Host is no Daemon of this Ring here yet; try again shortly",
+        ));
+    }
+    let issued = reg.peer.held.get(&terminal).map_or(0, |h| h.generation);
+    if !t.rights().control || generation == 0 || issued != generation {
+        return Err(err(
+            ErrorCode::Conflict,
+            format!(
+                "Control of {terminal} is not on here at generation {generation}; read it again"
+            ),
+        ));
+    }
+    to_value(serde_json::json!({ "registered": true }))
+}
+
 // ── Membership and the Ring ─────────────────────────────────────────────────
 
 /// Whether `rights` name Host `host` (as a remote holder, target or tombstone).

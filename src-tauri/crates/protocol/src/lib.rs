@@ -257,7 +257,8 @@ pub mod cap {
     /// for any Terminal, a Mobile for the Terminals it sees (without requests).
     pub const TERM_RIGHTS_READ: &str = "term.rights.read";
     /// Control removals owed by the holder's Host (slice 5, final review): the
-    /// `heldControl` of a Desktop's `term.rights.read` and `term.control.removed`.
+    /// `heldControl` of a Desktop's `term.rights.read`, `term.control.removed` and
+    /// `term.control.sent`.
     pub const TERM_CONTROL_DEBT: &str = "term.control.debt";
     /// Ring administration by agents (slice 6, #178): a Daemon that lists it serves the
     /// `ring-*` operations of the agent surface and asks a local Desktop that lists it

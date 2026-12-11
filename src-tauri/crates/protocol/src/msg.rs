@@ -494,6 +494,17 @@ pub enum ClientMsg {
         host: String,
         generation: u64,
     },
+    /// On the holder's Host H, before a Desktop sends `ring.control set` of Terminal
+    /// `terminal`'s Control at `generation` to Host `host`: refused unless Control is on here
+    /// at exactly that generation and `host` is a Daemon member here, so a later Off or Close
+    /// owes `host` its removal (capability [`crate::cap::TERM_CONTROL_DEBT`]). Desktop only,
+    /// person-only. Answers `{"registered": true}`.
+    #[serde(rename = "term.control.sent")]
+    TermControlSent {
+        terminal: Uuid,
+        host: String,
+        generation: u64,
+    },
     /// An agent operation a Daemon H forwards to this Daemon G for one of H's Terminals
     /// (ADR-0023 "Daemons meet as Peers", capability [`crate::cap::AGENT_PEER`]): sent only on
     /// a Peer connection, a Relay session H opened to G. H is the session's Roster member,
@@ -1408,6 +1419,7 @@ const CLIENT_TYPES: &[&str] = &[
     "ring.control",
     "term.rights.read",
     "term.control.removed",
+    "term.control.sent",
     "desktop.origin",
     "desktop.ring-admin-result",
     "desktop.ring-admin-check",

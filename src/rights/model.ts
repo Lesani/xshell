@@ -302,16 +302,19 @@ export function inboundLinks(target: AccessTerminal, snap: RegistrySnapshot): In
 
 // ── Control and removals waiting for Hosts ──
 
-// Where this Terminal's Control across Hosts waits: `hosts` = the Hosts this Desktop's Control on
-// has not reached yet (its durable record); `owed` = the removals its Host still owes other Hosts
-// (the holder's Host keeps them, whoever turned Control off; also while Control is on again): the
-// stated gap of ADR-0023 until they arrive.
-export function controlPending(holder: AccessTerminal, snap: RegistrySnapshot, cross: CrossView): { on: boolean; hosts: HostControl[]; owed: HostControl[] } | null {
-  const me = refOn(snap, holder.wire, holder.terminal);
-  const e = me ? cross.control.find(c => sameRef(c.holder, me)) : undefined;
-  const owed = cross.held?.owed ?? [];
-  const on = cross.held?.on ?? !!e;
-  const hosts = on ? e?.hosts ?? [] : [];
+// Where this Terminal's Control across Hosts waits, all of it from its Host (the single source of
+// truth) and the other Hosts' own reports: `hosts` = while Control is on, the Hosts that do not
+// report the generation its Host has in force yet (any connected Desktop spreads it at its next
+// tick; `stale` when that Host will not take it); `owed` = the removals its Host still owes other
+// Hosts (whoever turned Control off; also while Control is on again): the stated gap of ADR-0023
+// until they arrive.
+export function controlPending(_holder: AccessTerminal, _snap: RegistrySnapshot, cross: CrossView): { on: boolean; hosts: HostControl[]; owed: HostControl[] } | null {
+  const held = cross.held;
+  const owed = held?.owed ?? [];
+  const on = !!held?.on;
+  const hosts: HostControl[] = held && on
+    ? (cross.remote ?? []).filter(r => r.generation !== held.generation).map(r => ({ key: r.key, host: r.host, name: r.name, state: r.blocked ? "stale" as const : "pending" as const }))
+    : [];
   return hosts.length || owed.length ? { on, hosts, owed } : null;
 }
 

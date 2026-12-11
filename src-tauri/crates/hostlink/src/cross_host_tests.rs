@@ -267,13 +267,6 @@ impl Ring {
     fn give_control(&self, host: &str, holder: &TerminalRef, record: ControlRecord) {
         self.with(host, |d| d.control.insert(holder_key(holder), record));
     }
-    /// Control on H for `t` (as a person elsewhere turned it on).
-    fn person_on(&self, t: Uuid) {
-        self.with("h", |d| {
-            d.terminals.get_mut(&t).unwrap().control = true;
-            d.held.entry(t).or_default().generation = 1;
-        });
-    }
     fn held(&self, host: &str, t: Uuid) -> HeldControl {
         self.with(host, |d| d.held.get(&t).cloned().unwrap_or_default())
     }
@@ -367,7 +360,12 @@ impl HostPort for Arc<Ring> {
                 c.generation = c.generation.max(c.removed_generation) + 1;
             } else if was && !now {
                 c.removed_generation = c.generation;
-                for k in &others {
+                let members = d.members.clone();
+                let c = d.held.entry(terminal).or_default();
+                for k in others
+                    .iter()
+                    .filter(|k| members.as_ref().is_none_or(|m| m.contains(k)))
+                {
                     c.owed.retain(|o| &o.host != k);
                     c.owed.push(OwedRemoval {
                         host: k.clone(),
@@ -406,6 +404,44 @@ impl HostPort for Arc<Ring> {
                 .retain(|o| !(o.host == host && o.generation <= generation));
             c.owed.len() < n
         }))
+    }
+    /// H's rules for `term.control.sent`: Control on at exactly that generation, and `host`
+    /// a member it counts (`members`; `None`: every key).
+    fn control_sent(
+        &self,
+        id: &str,
+        terminal: Uuid,
+        host: &str,
+        generation: u64,
+    ) -> Result<(), RightsError> {
+        self.ready(id)?;
+        self.log
+            .lock()
+            .unwrap()
+            .push((id.to_string(), "control-sent".into(), None));
+        match self.take_fault(id, "control-sent") {
+            Some(Fault::Refuse(code)) => return Err(e(code)),
+            Some(Fault::Before(f)) => f(self),
+            _ => {}
+        }
+        self.with(id, |d| {
+            if d.members
+                .as_ref()
+                .is_some_and(|m| !m.iter().any(|k| k == host))
+            {
+                return Err(e("unknown_host"));
+            }
+            let on = d
+                .terminals
+                .get(&terminal)
+                .ok_or_else(|| e("unknown_terminal"))?
+                .control;
+            let issued = d.held.get(&terminal).map_or(0, |c| c.generation);
+            if !on || generation == 0 || issued != generation {
+                return Err(e("conflict"));
+            }
+            Ok(())
+        })
     }
     fn terminals(&self, id: &str) -> Vec<Uuid> {
         self.with(id, |d| d.terminals.keys().copied().collect())
@@ -754,6 +790,15 @@ fn a_lost_answer_never_takes_someone_elses_grant_for_ours() {
             generation: u64,
         ) -> Result<bool, RightsError> {
             self.0.control_removed(id, t, host, generation)
+        }
+        fn control_sent(
+            &self,
+            id: &str,
+            t: Uuid,
+            host: &str,
+            generation: u64,
+        ) -> Result<(), RightsError> {
+            self.0.control_sent(id, t, host, generation)
         }
         fn terminals(&self, id: &str) -> Vec<Uuid> {
             self.0.terminals(id)
@@ -1306,31 +1351,41 @@ fn control_on_sends_the_generation_the_holders_host_issued() {
     assert_eq!(state(&report, "key-g"), HostState::Done);
     assert_eq!(state(&report, "key-f"), HostState::Pending);
     assert_eq!(ring.record("g", &h).active, Some(8));
-    // Control on H comes first, the Sets after; nothing is listed to pick a generation.
-    assert_eq!(ring.ops(), ["h:control", "g:control-set"]);
-    assert_eq!(x.view().control[0].hosts[0].host.as_deref(), Some("f"));
-    ring.set_online("f", true);
-    assert!(x.deliver_pending());
-    assert_eq!(ring.record("f", &h).active, Some(8));
-    assert!(x.view().control.is_empty());
+    // Control on H first, then the destination is registered on H, then the Set.
+    assert_eq!(ring.ops(), ["h:control", "h:control-sent", "g:control-set"]);
+    // Nothing of it is kept here: the next tick spreads H's generation once f is back.
     assert!(!x.store.state().has_pending());
+    ring.set_online("f", true);
+    assert_eq!(x.deliver_held(), 1);
+    assert_eq!(ring.record("f", &h).active, Some(8));
+    // Every Host reports it now: a further tick sends nothing.
+    let before = ring.ops().len();
+    assert_eq!(x.deliver_held(), 0);
+    assert_eq!(ring.ops().len(), before, "{:?}", ring.ops());
 }
 
+/// Last review, B: H is the single source of truth. A Mobile turns Control off and on again
+/// (generation 2) while f is away: f never gets generation 1; the tick delivers the removal
+/// H owes f first, then generation 2.
 #[test]
-fn a_waiting_set_is_sent_only_while_the_holders_host_keeps_that_generation() {
+fn a_host_that_was_away_gets_only_the_generation_in_force_after_the_owed_removal() {
     let (ring, t1, h) = three();
     ring.set_online("f", false);
     let x = cross(&ring);
     x.control("h", t1, true, None).unwrap();
-    // A Mobile turns Control off, then on again (generation 2) while f is away.
     person_on_holder(&ring, "h", t1, false);
     person_on_holder(&ring, "h", t1, true);
     ring.set_online("f", true);
-    x.deliver_pending();
-    // This Desktop's Set of generation 1 is superseded: never sent.
-    assert!(!ring.ops().contains(&"f:control-set".to_string()));
-    assert_eq!(ring.record("f", &h).active, None);
-    assert!(!x.store.state().has_pending());
+    x.deliver_held();
+    let f_ops: Vec<String> = ring
+        .ops()
+        .into_iter()
+        .filter(|o| o.starts_with("f:"))
+        .collect();
+    assert_eq!(f_ops, ["f:control-remove", "f:control-set"]);
+    let rec = ring.record("f", &h);
+    assert_eq!((rec.active, rec.removed), (Some(2), 1));
+    assert!(owed(&ring, t1).is_empty());
 }
 
 #[test]
@@ -1367,6 +1422,134 @@ fn a_holders_host_without_the_debt_capability_takes_no_control_change_across_hos
     }
     assert!(ring.ops().is_empty(), "{:?}", ring.ops());
     assert!(!x.store.state().has_pending());
+}
+
+/// Last review, B: a Mobile turns Control on (on H only; it writes nothing across Hosts). Any
+/// connected Desktop's next tick spreads H's generation to every other Host.
+#[test]
+fn a_mobiles_control_on_reaches_every_host_within_a_tick() {
+    let (ring, t1, h) = three();
+    person_on_holder(&ring, "h", t1, true);
+    let generation = ring.held("h", t1).generation;
+    assert_eq!(ring.record("g", &h).active, None);
+    // A Desktop that never touched this Terminal.
+    let x = cross(&ring);
+    assert_eq!(x.deliver_held(), 2);
+    assert_eq!(ring.record("f", &h).active, Some(generation));
+    assert_eq!(ring.record("g", &h).active, Some(generation));
+    // Each Set was registered on H first.
+    let ops = ring.ops();
+    for g in ["f", "g"] {
+        let set = ops
+            .iter()
+            .position(|o| *o == format!("{g}:control-set"))
+            .unwrap();
+        assert!(
+            ops[..set].contains(&"h:control-sent".to_string()),
+            "{ops:?}"
+        );
+    }
+}
+
+/// Last review, B: H does not count g as a member yet when Control is turned on, so it
+/// refuses the registration and g gets no Set; once H counts g, the tick registers g and
+/// sends it. An Off from any client (a Mobile here) is then owed to g like to f, and
+/// delivered.
+#[test]
+fn an_off_is_owed_to_every_registered_host_including_one_h_learned_of_late() {
+    let (ring, t1, h) = three();
+    ring.with("h", |d| d.members = Some(vec!["key-f".into()]));
+    let x = cross(&ring);
+    let report = x.control("h", t1, true, None).unwrap();
+    assert_eq!(state(&report, "key-f"), HostState::Done);
+    assert_eq!(state(&report, "key-g"), HostState::Pending);
+    assert!(!ring.ops().contains(&"g:control-set".to_string()));
+    assert_eq!(ring.record("g", &h).active, None);
+    // H learns of g.
+    ring.with("h", |d| {
+        d.members = Some(vec!["key-f".into(), "key-g".into()])
+    });
+    assert_eq!(x.deliver_held(), 1);
+    assert_eq!(ring.record("g", &h).active, Some(1));
+    person_on_holder(&ring, "h", t1, false);
+    let mut debt = owed(&ring, t1);
+    debt.sort();
+    assert_eq!(debt, [("key-f".to_string(), 1), ("key-g".to_string(), 1)]);
+    assert_eq!(x.deliver_held(), 2);
+    assert_eq!(ring.record("f", &h).active, None);
+    assert_eq!(ring.record("g", &h).active, None);
+    assert!(owed(&ring, t1).is_empty());
+}
+
+/// Last review, B: H turns Control off between the Desktop's read and the Set. The
+/// registration on H is refused (not at that generation any more), and no Set goes out.
+#[test]
+fn a_set_is_never_sent_for_a_generation_h_no_longer_has_in_force() {
+    let (ring, t1, h) = three();
+    person_on_holder(&ring, "h", t1, true);
+    fn off_on_h(ring: &Ring) {
+        ring.with("h", |d| {
+            let t = Uuid::from_u128(1);
+            d.terminals.get_mut(&t).unwrap().control = false;
+            let c = d.held.entry(t).or_default();
+            c.removed_generation = c.generation;
+            for k in ["key-f", "key-g"] {
+                c.owed.push(OwedRemoval {
+                    host: k.into(),
+                    generation: c.generation,
+                });
+            }
+        });
+    }
+    ring.fault("h", "control-sent", Fault::Before(off_on_h));
+    let x = cross(&ring);
+    x.deliver_held();
+    assert_eq!(
+        ring.ops()
+            .iter()
+            .filter(|o| o.ends_with(":control-set"))
+            .count(),
+        // The other Host's registration came after the Off too: refused as well.
+        0,
+        "{:?}",
+        ring.ops()
+    );
+    assert_eq!(ring.record("f", &h).active, None);
+    assert_eq!(ring.record("g", &h).active, None);
+}
+
+/// Last review, B: two Desktops spreading and delivering at once is harmless: every Host
+/// ends with H's generation (a repeated Set is `unchanged`), and after an Off with no Host
+/// left holding it and nothing owed.
+#[test]
+fn two_desktops_spreading_at_once_is_harmless() {
+    let (ring, t1, h) = three();
+    for g in ["f", "g"] {
+        ring.with(g, |d| d.delay = Duration::from_millis(30));
+    }
+    person_on_holder(&ring, "h", t1, true);
+    let (a, b) = (Arc::new(cross(&ring)), Arc::new(cross(&ring)));
+    let both = |a: &Arc<CrossHost<Arc<Ring>>>, b: &Arc<CrossHost<Arc<Ring>>>| {
+        let jobs: Vec<_> = [a.clone(), b.clone()]
+            .into_iter()
+            .map(|x| std::thread::spawn(move || x.deliver_held()))
+            .collect();
+        for j in jobs {
+            j.join().unwrap();
+        }
+    };
+    both(&a, &b);
+    for g in ["f", "g"] {
+        let rec = ring.record(g, &h);
+        assert_eq!((rec.active, rec.removed), (Some(1), 0), "{g}");
+    }
+    person_on_holder(&ring, "h", t1, false);
+    both(&a, &b);
+    for g in ["f", "g"] {
+        let rec = ring.record(g, &h);
+        assert_eq!((rec.active, rec.removed), (None, 1), "{g}");
+    }
+    assert!(owed(&ring, t1).is_empty());
 }
 
 #[test]
@@ -1458,7 +1641,7 @@ fn on_again_before_an_owed_removal_arrives_never_drops_it() {
         "kept across the re-enable"
     );
     ring.set_online("g", true);
-    b.deliver_pending();
+    b.deliver_held();
     let g_ops: Vec<String> = ring
         .ops()
         .into_iter()
@@ -1547,8 +1730,13 @@ fn control_on_where_the_holder_was_closed_is_stale_and_waits_for_the_person() {
     let report = x.control("h", t1, true, None).unwrap();
     assert_eq!(state(&report, "key-g"), HostState::Stale);
     assert_eq!(state(&report, "key-f"), HostState::Done);
-    // Shown, but not sent again by itself.
-    assert_eq!(x.view().control[0].hosts[0].state, HostState::Stale);
+    // Shown by g's own report, and never sent again by the tick.
+    let st = x.control_report("h", t1).unwrap();
+    assert!(st.hosts.iter().any(|r| r.key == "key-g" && r.blocked));
+    let sets = |ring: &Arc<Ring>| ring.ops().iter().filter(|o| *o == "g:control-set").count();
+    let before = sets(&ring);
+    x.deliver_held();
+    assert_eq!(sets(&ring), before);
     assert!(!x.store.state().has_pending());
 }
 
@@ -1572,9 +1760,9 @@ fn on_again_delivers_the_owed_removal_first_and_keeps_it_until_acknowledged() {
     ring.set_online("f", true);
     // f refuses the owed removal: it stays owed, and the new Set is not sent before it.
     ring.fault("f", "control-remove", Fault::Refuse("failed"));
-    x.deliver_pending();
+    x.deliver_held();
     assert_eq!(owed(&ring, t1), [("key-f".to_string(), 1)]);
-    x.deliver_pending();
+    x.deliver_held();
     let f_ops: Vec<String> = ring
         .ops()
         .into_iter()
@@ -1669,12 +1857,17 @@ fn reconcile_removes_only_on_an_explicit_current_negative_from_the_holder_host()
 
 // ── The durable file ──
 
-fn pending_set(generation: u64) -> PendingSet {
-    PendingSet {
+fn owed_removal(n: u64) -> LinkRemoval {
+    LinkRemoval {
         holder: holder(Uuid::from_u128(1)),
-        generation,
+        target: target(Uuid::from_u128(1000 + n as u128)),
+        write: PeerWrite {
+            id: Uuid::from_u128(n as u128),
+            expect: n,
+        },
         at_ms: 1,
-        hosts: BTreeMap::from([("key-g".to_string(), HostState::Pending)]),
+        state: RemovalState::Pending,
+        error: None,
     }
 }
 
@@ -1683,11 +1876,17 @@ fn store_file_survives_and_is_removed_when_empty() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("sub").join("cross-host.json");
     let s = Store::open(path.clone());
-    s.update(|st| st.sets.push(pending_set(3))).unwrap();
-    assert_eq!(Store::open(path.clone()).state().sets[0].generation, 3);
-    s.update(|st| st.sets.clear()).unwrap();
+    s.update(|st| st.removals.push(owed_removal(3))).unwrap();
+    assert_eq!(
+        Store::open(path.clone()).state().removals[0].write.expect,
+        3
+    );
+    s.update(|st| st.removals.clear()).unwrap();
     assert!(!path.exists());
     assert_eq!(s.error(), None);
+    // A file of an earlier build with waiting Sets: read, the Sets ignored.
+    std::fs::write(&path, br#"{"sets":[{"holder":{"terminal":"00000000-0000-0000-0000-000000000001"},"generation":1,"atMs":1}],"removals":[]}"#).unwrap();
+    assert_eq!(Store::open(path.clone()).state(), CrossState::default());
 }
 
 #[test]
@@ -1702,7 +1901,7 @@ fn writes_from_two_windows_are_serialized_and_none_is_lost() {
         .map(|(w, s)| {
             std::thread::spawn(move || {
                 for i in 0..25 {
-                    s.update(|st| st.sets.push(pending_set((w * 100 + i) as u64)))
+                    s.update(|st| st.removals.push(owed_removal((w * 100 + i) as u64)))
                         .unwrap();
                 }
             })
@@ -1711,7 +1910,7 @@ fn writes_from_two_windows_are_serialized_and_none_is_lost() {
     for j in jobs {
         j.join().unwrap();
     }
-    assert_eq!(Store::open(path.clone()).state().sets.len(), 50);
+    assert_eq!(Store::open(path.clone()).state().removals.len(), 50);
     // No lock or temp file is left behind.
     let names: Vec<String> = std::fs::read_dir(dir.path())
         .unwrap()
@@ -1740,35 +1939,73 @@ fn an_unreadable_file_is_kept_aside_and_reported() {
     assert!(x.view().error.is_some());
 }
 
+/// A removal that has to wait cannot be kept (the file's place cannot be written): reported,
+/// and the change fails rather than claiming it is owed. Control needs nothing of the file.
 #[test]
-fn a_failed_save_is_reported_and_nothing_is_sent() {
+fn a_failed_save_is_reported_and_nothing_is_claimed() {
     let dir = tempfile::tempdir().unwrap();
     // The file's place is a directory: it can never be written.
     let path = dir.path().join("cross-host.json");
     std::fs::create_dir(&path).unwrap();
-    let (ring, t1, _) = three();
-    let x = CrossHost::with_clock(ring.clone(), Store::open(path), || NOW);
-    // Control on: its fan-out intent cannot be kept, so Control is not turned on (finding 7).
-    let err = x.control("h", t1, true, None).unwrap_err();
-    assert_eq!(err.code, "save_failed");
-    assert!(ring.ops().is_empty(), "{:?}", ring.ops());
-    assert!(!ring.rights("h", t1).control);
+    let s = two();
+    let x = CrossHost::with_clock(s.ring.clone(), Store::open(path), || NOW);
+    x.link(&s.ends, ADD).unwrap();
+    s.ring.set_online("g", false);
+    assert_eq!(x.link(&s.ends, remove(1)).unwrap_err().code, "save_failed");
     assert!(x.view().error.is_some());
-    // Control off needs nothing of the file (H keeps the debt): it goes through.
-    ring.person_on(t1);
+    // Control on and off go through: H keeps the generation and the debt.
+    let (ring, t1, h) = three();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cross-host.json");
+    std::fs::create_dir(&path).unwrap();
+    let x = CrossHost::with_clock(ring.clone(), Store::open(path), || NOW);
+    x.control("h", t1, true, None).unwrap();
+    assert_eq!(ring.record("g", &h).active, Some(1));
     x.control("h", t1, false, None).unwrap();
     assert!(!ring.rights("h", t1).control);
+}
+
+/// Last review, B (3): without an app-data directory every change that may need the file
+/// is refused before anything is sent (fail closed), with the reason the dialog shows.
+#[test]
+fn without_a_store_a_removal_across_hosts_is_refused_before_anything_is_sent() {
+    let s = two();
+    let x = CrossHost::with_clock(
+        s.ring.clone(),
+        Store::unsaved("no app data directory: test".into()),
+        || NOW,
+    );
+    x.link(&s.ends, ADD).unwrap();
+    let before = s.ring.ops().len();
+    let e = x.link(&s.ends, remove(1)).unwrap_err();
+    assert_eq!(e.code, "save_failed");
+    assert!(e.message.contains("no app data directory"), "{e:?}");
+    assert_eq!(s.ring.ops().len(), before, "nothing sent");
+    assert_eq!(s.ring.rights("g", s.t2).inbound.len(), 1);
+    assert!(x.view().error.is_some());
 }
 
 // ── Delivery per Host ──
 
 #[test]
 fn deliveries_run_per_host_so_a_slow_host_does_not_block_the_others() {
-    let (ring, t1, h) = three();
-    ring.set_online("f", false);
-    ring.set_online("g", false);
+    let ring = Ring::new(&["f", "g", "h"]);
+    let (t1, t2, t3) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+    ring.add_terminal("h", t1);
+    ring.add_terminal("g", t2);
+    ring.add_terminal("f", t3);
     let x = Arc::new(cross(&ring));
-    x.control("h", t1, true, None).unwrap();
+    let ends = |host: &str, t: Uuid| LinkEnds {
+        holder_host: "h".into(),
+        holder: t1,
+        target_host: host.into(),
+        target: t,
+    };
+    for (host, t) in [("g", t2), ("f", t3)] {
+        x.link(&ends(host, t), ADD).unwrap();
+        ring.set_online(host, false);
+        assert!(x.link(&ends(host, t), remove(1)).unwrap().pending);
+    }
     ring.with("f", |d| d.delay = Duration::from_millis(1500));
     ring.set_online("f", true);
     ring.set_online("g", true);
@@ -1776,21 +2013,25 @@ fn deliveries_run_per_host_so_a_slow_host_does_not_block_the_others() {
     x.spawn_deliveries();
     // A second round while f is still in flight starts nothing new for f.
     x.spawn_deliveries();
-    while ring.record("g", &h).active.is_none() {
+    while !ring.rights("g", t2).inbound.is_empty() {
         assert!(
             start.elapsed() < Duration::from_millis(1000),
             "g waited for f"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(ring.record("f", &h).active, None, "f is still slow");
+    assert_eq!(ring.rights("f", t3).inbound.len(), 1, "f is still slow");
     while x.store.state().has_pending() {
-        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(start.elapsed() < Duration::from_secs(20));
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(ring.record("f", &h).active, Some(1));
-    let f_sets = ring.ops().iter().filter(|o| *o == "f:control-set").count();
-    assert_eq!(f_sets, 1);
+    assert!(ring.rights("f", t3).inbound.is_empty());
+    let f_removes = ring
+        .ops()
+        .iter()
+        .filter(|o| *o == "f:inbound-remove")
+        .count();
+    assert_eq!(f_removes, 1);
 }
 
 #[test]
