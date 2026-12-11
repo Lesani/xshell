@@ -2020,6 +2020,11 @@ impl Ops<'_> {
                 Some(_) => {}
             }
         }
+        // The closed-holder barrier on this path too (final review, finding 3), under the
+        // registry lock `peer.forget` takes.
+        if adding && reg.peer.is_closed(&holder) {
+            return Err(super::peer_rights::closed_holder());
+        }
         if adding && !is_agent(&t.spec()) {
             return Err(err(
                 ErrorCode::NotAgent,

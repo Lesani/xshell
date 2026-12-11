@@ -1749,6 +1749,53 @@ fn a_closed_holder_this_host_never_saw_gets_no_right() {
     );
 }
 
+/// Last review, C: a Terminal of the Peer's Host holding Control here cannot give a Link to
+/// a holder its Host said was closed (`peer.link-add` naming the holder), also one this Host
+/// never saw; the barrier is checked under the registry lock like the person's paths.
+#[test]
+fn a_peer_link_add_naming_a_closed_holder_is_refused() {
+    let mut f = fake(|_| {});
+    let mut desk = Client::in_process(&f.s.srv, Role::Desktop);
+    let g = agent(&f.s.h, &f.s.srv, &mut desk, "g");
+    wait_bound(&mut desk, g.id);
+    let mut p = f.client();
+    let (me, x) = (Uuid::new_v4(), Uuid::new_v4());
+    let r = f.control(ControlChange::Set {
+        holder: f.holder(me),
+        generation: 5,
+    });
+    assert_eq!(r["outcome"], json!("applied"), "{r}");
+    p.request(&ClientMsg::PeerForget {
+        terminals: vec![x],
+        control: true,
+        links: true,
+    })
+    .unwrap();
+    let add = AgentOp::LinkAdd {
+        holder: Some(TerminalArg {
+            host: Some(f.host()),
+            terminal: x.to_string(),
+        }),
+        target: arg(g.id),
+        answer_prompts: false,
+    };
+    let e = op_at(&mut p, Some(me), Some(5), Some(write(0)), add).unwrap_err();
+    assert_eq!(code(&e), "no_right", "{e}");
+    assert!(rights_of(&f.s.srv, g.id).inbound.is_empty());
+    // A holder never closed still gets it.
+    let y = Uuid::new_v4();
+    let add = AgentOp::LinkAdd {
+        holder: Some(TerminalArg {
+            host: Some(f.host()),
+            terminal: y.to_string(),
+        }),
+        target: arg(g.id),
+        answer_prompts: false,
+    };
+    op_at(&mut p, Some(me), Some(5), Some(write(0)), add).unwrap();
+    assert_eq!(rights_of(&f.s.srv, g.id).inbound.len(), 1);
+}
+
 /// Final review, finding 3, the closing side: a Terminal whose cleanup cannot be recorded
 /// is not closed (capacity here; a save failure is refused the same way).
 #[test]

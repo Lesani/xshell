@@ -312,7 +312,7 @@ pub(crate) fn remote_holder(
     Ok(())
 }
 
-fn closed_holder() -> AgentError {
+pub(crate) fn closed_holder() -> AgentError {
     err(
         ErrorCode::NoRight,
         "that Terminal was closed on its Host: it gets no right here again",
