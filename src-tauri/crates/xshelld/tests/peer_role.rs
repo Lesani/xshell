@@ -221,6 +221,19 @@ fn peer_allowlist_over_wire() {
     // The three it may send reach the rights engine (a stub until Part B2).
     for m in [
         peer_op(Uuid::new_v4()),
+        // The remote open (review P6) reaches it like any other operation.
+        ClientMsg::PeerOp {
+            caller: Some(caller(Uuid::new_v4())),
+            write: None,
+            op: AgentOp::OpenOn {
+                host: s.daemon.to_b64(),
+                agent: "claude".into(),
+                project: project.to_string_lossy().into_owned(),
+                params: vec![],
+                first_message: None,
+                skip_permissions: None,
+            },
+        },
         ClientMsg::PeerForget {
             terminals: vec![Uuid::new_v4()],
             control: true,
@@ -389,8 +402,10 @@ fn session_cut_cancels_the_serving_workers() {
     let cut = Instant::now();
     session.abort("cut");
     wait_until("the worker was cancelled", T, || s.srv.peer_workers() == 0);
+    // Well under the 30 s the test worker would otherwise wait (3 s was too tight for a
+    // loaded crate-wide run: 4.0 s once).
     assert!(
-        cut.elapsed() < Duration::from_secs(3),
+        cut.elapsed() < Duration::from_secs(10),
         "{:?}",
         cut.elapsed()
     );
