@@ -29,10 +29,11 @@ operations:
                                        the Terminal the Link goes to; the Link may answer
                                        Permission Prompts only with --answer-prompts)
   control T on|off                     give or take Control (the user only)
-  terminals                            the Terminals you may see
-  projects                             the Projects of this computer
+  terminals                            the Terminals you may see, on every Host of the Ring
+  projects                             the Projects of this computer and the Ring's
   open --agent A --project DIR [--param P]... [--first-message TEXT |
-       --first-message-file FILE] [--shell] [--skip-permissions]
+       --first-message-file FILE] [--shell] [--skip-permissions] [--host HOST]
+                                       (--host: another Host of the Ring, by name or key)
   close T
   name T NAME | name T --clear
   relaunch T [--param P]... [--skip-permissions on|off]
@@ -43,7 +44,8 @@ operations:
   link add [--holder H] --target T [--answer-prompts]
   link remove [--holder H] --target T
 
-T is a Terminal's id or a unique prefix of at least 8 hex digits.
+T is a Terminal's id or a unique prefix of at least 8 hex digits; on another Host
+HOST:T (HOST: its name or key, as terminals shows it).
 --json prints one JSON object: {\"ok\":true,\"result\":...} or {\"ok\":false,\"error\":{...}}.
 The socket is --socket, then $XSHELL_EVENT_SOCKET, then the Daemon's default.
 
@@ -169,8 +171,9 @@ impl Args {
     }
 }
 
+/// `<terminal>`, or `<host>:<terminal>` on another Host.
 fn term(s: String) -> TerminalArg {
-    TerminalArg::new(s)
+    TerminalArg::qualified(&s)
 }
 
 fn uuid(s: &str, what: &str) -> Result<Uuid, String> {
@@ -298,13 +301,33 @@ pub fn parse(args: &[OsString], stdin: &mut dyn Read) -> Result<Parsed, String> 
                 (None, Some(f)) => Some(read_file(&f)?),
                 (None, None) => None,
             };
-            AgentOp::Open {
-                agent: a.required("--agent")?,
-                project: project_path(&a.required("--project")?)?,
-                params: a.values("--param")?,
-                first_message,
-                shell: a.flag("--shell")?,
-                skip_permissions: a.flag("--skip-permissions")?.then_some(true),
+            match a.value("--host")? {
+                // Another Host (its key or Roster name): the Project is a path there.
+                Some(host) => {
+                    let project = a.required("--project")?;
+                    if !Path::new(&project).is_absolute() && !project.starts_with('/') {
+                        return Err("--project with --host is an absolute path on that Host".into());
+                    }
+                    if a.flag("--shell")? {
+                        return Err("a shell is never opened on another Host".into());
+                    }
+                    AgentOp::OpenOn {
+                        host,
+                        agent: a.required("--agent")?,
+                        project,
+                        params: a.values("--param")?,
+                        first_message,
+                        skip_permissions: a.flag("--skip-permissions")?.then_some(true),
+                    }
+                }
+                None => AgentOp::Open {
+                    agent: a.required("--agent")?,
+                    project: project_path(&a.required("--project")?)?,
+                    params: a.values("--param")?,
+                    first_message,
+                    shell: a.flag("--shell")?,
+                    skip_permissions: a.flag("--skip-permissions")?.then_some(true),
+                },
             }
         }
         "close" => AgentOp::Close {

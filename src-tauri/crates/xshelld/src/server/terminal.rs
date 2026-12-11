@@ -5248,7 +5248,7 @@ mod status_tests {
         let check = WriteCheck {
             target: t.id,
             target_run: t.run,
-            sender: None,
+            sender: crate::server::rights_fence::Sender::User,
             answer: false,
             reply: Some(reply),
         };

@@ -193,19 +193,22 @@ fn only_agent_terminals_hold_rights() {
         host: Some("k".into()),
         terminal: Uuid::new_v4(),
     };
-    assert_eq!(
-        code(
-            &e.rights(
-                a,
-                RightsChange::LinkAdd {
-                    target: remote,
-                    answer_prompts: false
-                }
-            )
-            .unwrap_err()
-        ),
-        "remote_unsupported"
-    );
+    // Slice 5: on the holder's Host a Link to another Host's Terminal is a display copy
+    // only (the target's Host keeps the record that authorizes); no inbound record here.
+    let r = e
+        .rights(
+            a,
+            RightsChange::LinkAdd {
+                target: remote.clone(),
+                answer_prompts: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(r.links[0].target, remote);
+    let r = e
+        .rights(a, RightsChange::LinkRemove { target: remote })
+        .unwrap();
+    assert!(r.links.is_empty());
     let r = e.rights(a, RightsChange::Control { on: true }).unwrap();
     assert!(r.control);
     assert!(e.listed(a, |r| r.control).control);

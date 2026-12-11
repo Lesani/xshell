@@ -32,6 +32,8 @@ fn err(code: ErrorCode, message: impl Into<String>) -> AgentError {
 struct Count {
     all: usize,
     per: HashMap<Uuid, usize>,
+    /// Waits per Peer Host.
+    hosts: HashMap<Uuid, usize>,
     /// Bumped by every notification.
     gen: u64,
 }
@@ -72,6 +74,21 @@ impl Waits {
         Ok(Slot { w: self, who })
     }
 
+    /// A wait of a Peer Host's caller, counted against `max` per Host (the caller's own
+    /// slot holds its place in the Daemon's total).
+    fn enter_host(&self, host: Uuid, max: usize) -> Result<HostSlot<'_>, AgentError> {
+        let mut n = self.n.lock().unwrap();
+        let mine = n.hosts.entry(host).or_default();
+        if *mine >= max {
+            return Err(err(
+                ErrorCode::LimitReached,
+                format!("another Host's Terminals wait at most {max} times at once here"),
+            ));
+        }
+        *mine += 1;
+        Ok(HostSlot { w: self, host })
+    }
+
     /// Sleep until a notification after `gen`, or `until`.
     fn sleep(&self, gen: u64, until: Instant) -> u64 {
         let mut n = self.n.lock().unwrap();
@@ -105,6 +122,23 @@ impl Drop for Slot<'_> {
                 if *c == 0 {
                     n.per.remove(&w);
                 }
+            }
+        }
+    }
+}
+
+struct HostSlot<'a> {
+    w: &'a Waits,
+    host: Uuid,
+}
+
+impl Drop for HostSlot<'_> {
+    fn drop(&mut self) {
+        let mut n = self.w.n.lock().unwrap();
+        if let Some(c) = n.hosts.get_mut(&self.host) {
+            *c -= 1;
+            if *c == 0 {
+                n.hosts.remove(&self.host);
             }
         }
     }
@@ -149,7 +183,15 @@ pub(crate) fn wait(
     };
     // The run the wait is about: the resume's, else the message's, else the current one.
     let run = run.or(record.as_ref().map(|r| r.run)).unwrap_or(t.run);
-    let _slot = d.agent_ops.waits.enter(caller.terminal().map(|c| c.id))?;
+    let _slot = d.agent_ops.waits.enter(caller.limit_key())?;
+    // A Peer Host's callers together wait at most PEER_WAITS_PER_HOST times at once.
+    let _host_slot = match caller {
+        Caller::Peer { host, .. } => Some(d.agent_ops.waits.enter_host(
+            super::rights_caller::peer_key(host, None),
+            xshell_protocol::peer::PEER_WAITS_PER_HOST,
+        )?),
+        _ => None,
+    };
     let timeout = Duration::from_secs(timeout_s.unwrap_or(WAIT_DEFAULT_S).min(WAIT_MAX_S));
     let deadline = Instant::now() + timeout;
     let mut floor = after;
@@ -281,6 +323,15 @@ pub(crate) fn wait(
 fn still_may(caller: &Caller, t: &Terminal) -> bool {
     match caller {
         Caller::User { .. } => true,
+        // A Peer's Link in the target's record, or its Control across Hosts now (E6: the
+        // records of a Host that left the Ring are gone).
+        Caller::Peer { control, .. } => {
+            super::rights::is_agent(&t.spec())
+                && (caller
+                    .peer_ref()
+                    .is_some_and(|h| t.rights().inbound_from(&h).is_some())
+                    || control.is_some())
+        }
         Caller::Terminal { t: me, .. } => {
             t.rights()
                 .inbound_from(&xshell_protocol::agent_control::TerminalRef::local(me.id))

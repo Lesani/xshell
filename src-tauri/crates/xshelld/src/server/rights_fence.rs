@@ -61,8 +61,7 @@ pub(crate) struct WriteCheck {
     pub target: Uuid,
     /// The target's run the write was admitted for: a Relaunch in between cancels it.
     pub target_run: u64,
-    /// The sending Terminal and its run; `None`: the user.
-    pub sender: Option<(Uuid, u64)>,
+    pub sender: Sender,
     /// It answers a Permission Prompt: a Link with Answer prompts is needed (Control is not
     /// enough).
     pub answer: bool,
@@ -70,10 +69,24 @@ pub(crate) struct WriteCheck {
     pub reply: Option<Uuid>,
 }
 
+/// Who sends a guarded write.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Sender {
+    /// The user on this Host.
+    User,
+    /// A Terminal on this Host, in its run.
+    Local(Uuid, u64),
+    /// A Terminal on another Host (slice 5): its Link in the target's record, or its Control
+    /// across Hosts in this Host's record, at each write.
+    Peer(TerminalRef),
+}
+
 /// The records a [`WriteCheck`] is checked against, resolved under the registry lock.
 pub(crate) struct Resolved {
     target: Option<Arc<Terminal>>,
     sender: Option<Arc<Terminal>>,
+    /// A Peer sender's Control across Hosts, as this Host's record has it.
+    peer_control: bool,
     epoch: u64,
 }
 
@@ -82,9 +95,14 @@ impl WriteCheck {
     pub fn resolve(&self, fence: &Fence, reg: &Registry) -> Resolved {
         Resolved {
             target: reg.terminals.get(&self.target).cloned(),
-            sender: self
-                .sender
-                .and_then(|(id, _)| reg.terminals.get(&id).cloned()),
+            sender: match &self.sender {
+                Sender::Local(id, _) => reg.terminals.get(id).cloned(),
+                _ => None,
+            },
+            peer_control: match &self.sender {
+                Sender::Peer(holder) => reg.peer.active(holder).is_some(),
+                _ => false,
+            },
             epoch: fence.epoch(),
         }
     }
@@ -105,8 +123,17 @@ impl WriteCheck {
         if on.run != self.target_run {
             return Ok(false);
         }
-        let Some((sender_id, sender_run)) = self.sender else {
-            return Ok(true);
+        let (sender_id, sender_run) = match &self.sender {
+            Sender::User => return Ok(true),
+            Sender::Local(id, run) => (*id, *run),
+            Sender::Peer(holder) => {
+                let link = on.rights().inbound_from(holder).cloned();
+                return Ok(match link {
+                    Some(l) if l.answer_prompts => true,
+                    Some(_) if !self.answer => true,
+                    _ => !self.answer && r.peer_control,
+                });
+            }
         };
         // The sender is the listed Terminal in the run that sent it, not being closed.
         let Some(sender) = &r.sender else {

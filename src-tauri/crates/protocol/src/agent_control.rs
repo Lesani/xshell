@@ -342,6 +342,18 @@ impl TerminalArg {
             terminal: terminal.into(),
         }
     }
+
+    /// A Terminal as a person or an agent writes it: `<terminal>`, or `<host>:<terminal>`
+    /// for one on another Host (`<host>`: its sign key or its Roster name).
+    pub fn qualified(s: &str) -> TerminalArg {
+        match s.trim().rsplit_once(':') {
+            Some((host, terminal)) if !host.trim().is_empty() => TerminalArg {
+                host: Some(host.trim().to_string()),
+                terminal: terminal.trim().to_string(),
+            },
+            _ => TerminalArg::new(s.trim()),
+        }
+    }
 }
 
 /// One operation of the agent surface (`agent.op`): `op` names it, `args` carries its
@@ -1058,6 +1070,15 @@ mod tests {
 
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_terminal_on_another_host_is_written_host_colon_id() {
+        assert_eq!(TerminalArg::qualified("a41d0000"), TerminalArg::new("a41d0000"));
+        let q = TerminalArg::qualified("build-box:a41d0000");
+        assert_eq!(q.host.as_deref(), Some("build-box"));
+        assert_eq!(q.terminal, "a41d0000");
+        assert_eq!(TerminalArg::qualified(":a41d").host, None);
+    }
 
     fn t(n: u128) -> Uuid {
         Uuid::from_u128(n)

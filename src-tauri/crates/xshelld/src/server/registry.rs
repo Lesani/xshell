@@ -170,6 +170,9 @@ pub(crate) struct Registry {
     /// How many stops or updates are resolving the waiting session reports
     /// (`session_link::settle_all`): while any is, new reports are refused.
     pub links_closed: u32,
+    /// Rights across Hosts kept outside the Terminal records (slice 5): Control of other
+    /// Hosts' Terminals as this Host knows it, and cleanup owed to other Hosts.
+    pub peer: super::peer_rights::PeerState,
 }
 
 pub(crate) fn now_ms() -> u64 {
@@ -831,6 +834,8 @@ impl Daemon {
             self.last_lines.request(t.id);
         }
         warn_restored_duplicates(&reg);
+        // Rights across Hosts, and the cleanup their saved removals owe (saved below).
+        super::peer_rights::restore(self, &mut reg);
         // A Link whose other end did not come back ends on both sides (saved below).
         super::rights::sweep_restored(&reg);
         if had > 0 || self.cfg.paths.state.exists() {

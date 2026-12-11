@@ -66,10 +66,12 @@ impl PeerGate {
         &self.cut
     }
 
-    /// Ends it. Never call it holding [`PeerGate::enter`] or the registry lock.
+    /// Ends it: no effect or answer starts after the flag, and this returns once the one in
+    /// progress (if any) is done. Never call it holding [`PeerGate::enter`] or the registry
+    /// lock.
     pub fn cut(&self) {
-        let _g = self.lock.write().unwrap_or_else(|e| e.into_inner());
         self.cut.store(true, Ordering::SeqCst);
+        drop(self.lock.write().unwrap_or_else(|e| e.into_inner()));
     }
 
     /// Held across one effect or one answer; `None` once cut. Not re-entrant: never nest it.

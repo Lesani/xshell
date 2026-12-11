@@ -1777,6 +1777,7 @@ pub(super) fn close_listed(
     t: Arc<Terminal>,
 ) -> Result<Value, String> {
     let terminal = t.id;
+    let rights = t.rights();
     // The Links it ends: no write they allowed is left once this is answered.
     let fence = d.agent_ops.fence.change();
     if t.is_exited() {
@@ -1792,6 +1793,7 @@ pub(super) fn close_listed(
             }
             r => {
                 drop(fence);
+                super::peer_rights::owe(d, reg, terminal, &rights);
                 d.touch_idle(reg);
                 d.broadcast_terminals(reg);
                 d.replies.closed(terminal);
@@ -1811,6 +1813,7 @@ pub(super) fn close_listed(
             }
             r => {
                 drop(fence);
+                super::peer_rights::owe(d, reg, terminal, &rights);
                 if !undo.is_empty() {
                     d.broadcast_terminals(reg);
                 }

@@ -39,7 +39,9 @@ mod peer;
 mod peer_dial;
 #[cfg(test)]
 mod peer_e6_tests;
+mod peer_forward;
 mod peer_ops;
+mod peer_rights;
 mod peer_serve;
 #[cfg(any(unix, windows))]
 pub(crate) mod standalone_journal;
@@ -301,6 +303,9 @@ pub struct Config {
     /// Frames per minute one Peer connection may send, whatever they are (counted before
     /// they are decoded; past it the connection is closed `rate_limited`).
     pub peer_frames_per_minute: u32,
+    /// How often cleanup owed to other Hosts (a closed Terminal's Links and Control there)
+    /// is offered again to those that are online (E5).
+    pub peer_owed_retry: Duration,
     /// Bytes per minute one Peer connection may send (likewise).
     pub peer_bytes_per_minute: usize,
     /// A stage (`daemon.stage-*`) that gets nothing for this long is removed.
@@ -837,6 +842,7 @@ impl Config {
             peer_workers: 4 * xshell_protocol::peer::PEER_INFLIGHT_MAX,
             peer_ops_per_minute: xshell_protocol::peer::PEER_OPS_PER_MINUTE,
             peer_frames_per_minute: 2 * xshell_protocol::peer::PEER_OPS_PER_MINUTE,
+            peer_owed_retry: Duration::from_secs(30),
             peer_bytes_per_minute: 32 * 1024 * 1024,
             stage_idle: Duration::from_secs(120),
             get_base: std::env::var(crate::GET_URL_ENV)
@@ -1155,6 +1161,8 @@ impl Server {
         // A member of a Ring connects to its Relay; the Relay socket is not a connection for
         // idle tracking.
         d.ring.resume();
+        // Cleanup owed to other Hosts is delivered once they are online (E5).
+        peer_rights::start_delivery(&d, d.cfg.peer_owed_retry);
         // Removal detection and unfinished standalone pairing are finished in the background.
         #[cfg(any(unix, windows))]
         ring::start_membership_maintenance(&d, expiry_span);
