@@ -941,6 +941,10 @@ impl Daemon {
         }
         // First: no reply write from here on (a thaw cannot undo it, `fence_replies`).
         self.fence_replies(true);
+        // No Peer request is admitted from now on, and every one being served is cut, its
+        // session ended from this side without waiting on a write (review of B1, finding 6).
+        self.peer_budget.stop();
+        self.agent_ops.waits.notify();
         // No registry/Ring/handler lock is held while cancellation drains workers. The
         // endpoint and all admitted requests end before the elected owner can transfer.
         #[cfg(any(unix, windows))]
@@ -977,7 +981,8 @@ impl Daemon {
             // The writer took the last frame; give it and a Relay session a moment.
             std::thread::sleep(Duration::from_millis(100));
         }
-        // This Host's links to other Hosts end first: nothing more is forwarded.
+        // This Host's links to other Hosts end first: nothing more is forwarded. Cut, never
+        // closed in order: a close could wait behind a blocked write or a full Relay queue.
         self.peers.stop();
         // The goodbye runs alongside ending the Terminals and is over before the lock is
         // released, so an upgraded successor connects only after it.

@@ -617,7 +617,8 @@ impl Peers {
         }
     }
 
-    /// Ends every link; no dial starts afterwards.
+    /// Ends every link at once (each is cut, without waiting behind its writer or the Relay
+    /// queue); no dial starts afterwards.
     pub fn stop(&self) {
         let links: Vec<Arc<PeerLink>> = {
             let mut st = self.inner.lock();
@@ -633,7 +634,8 @@ impl Peers {
         };
         self.inner.cv.notify_all();
         for l in links {
-            l.close("xshelld is exiting");
+            // The link's cut aborts its session (`SessionStream::abort`, never blocking).
+            l.link.close();
         }
     }
 

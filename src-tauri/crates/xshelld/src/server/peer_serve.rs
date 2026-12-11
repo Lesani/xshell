@@ -125,10 +125,14 @@ impl Budget {
 
     /// A new Peer session's gate (`stream`: the session, kept to end it from this side).
     pub fn gate(&self, conn: ConnId, stream: SessionStream) -> Arc<PeerGate> {
+        self.gate_inner(conn, Some(stream))
+    }
+
+    fn gate_inner(&self, conn: ConnId, stream: Option<SessionStream>) -> Arc<PeerGate> {
         let mut st = self.lock();
         let stopped = st.stopped;
         let g = st.gates.entry(conn).or_default().clone();
-        *g.stream.lock().unwrap_or_else(|e| e.into_inner()) = Some(stream);
+        *g.stream.lock().unwrap_or_else(|e| e.into_inner()) = stream;
         drop(st);
         if stopped {
             g.cut();
@@ -159,10 +163,6 @@ impl Budget {
             g.cut();
             g.abort("xshelld is exiting");
         }
-    }
-
-    pub fn is_stopped(&self) -> bool {
-        self.lock().stopped
     }
 
     /// Ends every Peer session served now, from this side (a hard cut; tests).
@@ -553,5 +553,25 @@ impl PeerServe {
 fn answer(gate: &PeerGate, ob: &Outbox, id: Option<u64>, r: Result<Value, AgentError>) {
     if let Some(_open) = gate.enter() {
         super::conn::reply(ob, id, r.map_err(|e| e.wire()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Review of B1, finding 6: once the Daemon begins to exit, every Peer gate is cut and a
+    /// session that arrives afterwards is born cut (never admitted).
+    #[test]
+    fn exit_cuts_every_gate_and_admits_no_new_one() {
+        let b = Budget::default();
+        let early = Arc::new(PeerGate::default());
+        b.lock().gates.insert(1, early.clone());
+        assert!(early.enter().is_some());
+        b.stop();
+        assert!(early.is_cut());
+        assert!(early.enter().is_none());
+        // A session that arrives afterwards: its gate is cut before anything reads it.
+        assert!(b.gate_inner(2, None).is_cut());
     }
 }
