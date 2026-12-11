@@ -103,6 +103,8 @@ fn bridge(d: Arc<Daemon>, inc: Incoming) -> io::Result<()> {
     let to_session = inc.stream;
     let (w, r, cut) = (ours.try_clone()?, ours.try_clone()?, ours);
     let watched = to_session.try_clone();
+    // A Peer's gate is cut by the session's end itself (review of B1, finding 1).
+    let gate = (role == Role::Peer).then(|| d.peer_budget.gate(id, to_session.try_clone()));
     let started = std::thread::Builder::new()
         .name(format!("conn-{id}-r"))
         .spawn({
@@ -164,6 +166,7 @@ fn bridge(d: Arc<Daemon>, inc: Incoming) -> io::Result<()> {
                 let _ = r.shutdown(Shutdown::Both);
             })
     });
+    let cut_d = d.clone();
     let started = started.and_then(|_| {
         std::thread::Builder::new()
             .name(format!("relay-{id}-cut"))
@@ -171,13 +174,21 @@ fn bridge(d: Arc<Daemon>, inc: Incoming) -> io::Result<()> {
                 // A killed session ends the pair at once: a write blocked on a connection
                 // that stopped reading fails, and `conn` sees the end. An orderly close
                 // drains first: the inbound thread delivers the last bytes, then ends it.
+                // A Peer's requests stop at any end, buffered ones included: nothing they
+                // do could be answered.
                 while !watched.wait_closed(Duration::from_secs(3600)) {}
-                if watched.is_killed() {
+                if let Some(g) = &gate {
+                    g.cut();
+                    cut_d.agent_ops.waits.notify();
+                    cut_d.peer_budget.forget_gate(id);
+                }
+                if watched.is_killed() || gate.is_some() {
                     let _ = cut.shutdown(Shutdown::Both);
                 }
             })
     });
     if let Err(e) = started {
+        d.peer_budget.forget_gate(id);
         to_session.close("cannot serve");
         return Err(e);
     }

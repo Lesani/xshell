@@ -22,7 +22,7 @@
 
 use super::registry::Daemon;
 use serde_json::Value;
-use std::sync::atomic::AtomicBool;
+use super::peer_serve::PeerGate;
 use std::sync::Arc;
 use uuid::Uuid;
 use xshell_protocol::agent_control::{AgentError, AgentOp, ErrorCode};
@@ -44,7 +44,8 @@ pub(crate) fn serve_peer(
     _caller: Option<PeerCaller>,
     _write: Option<PeerWrite>,
     op: AgentOp,
-    _cancel: &AtomicBool,
+    _gate: &PeerGate,
+    _target: &mut String,
 ) -> Result<Value, AgentError> {
     Err(unsupported(&format!("peer.op {}", op.name())))
 }
@@ -56,7 +57,7 @@ pub(crate) fn serve_forget(
     _terminals: Vec<Uuid>,
     _control: bool,
     _links: bool,
-    _cancel: &AtomicBool,
+    _gate: &PeerGate,
 ) -> Result<Value, AgentError> {
     Err(unsupported("peer.forget"))
 }
@@ -66,7 +67,7 @@ pub(crate) fn serve_links(
     _d: &Arc<Daemon>,
     _host: &Member,
     _holders: Vec<Uuid>,
-    _cancel: &AtomicBool,
+    _gate: &PeerGate,
 ) -> Result<Value, AgentError> {
     Err(unsupported("peer.links"))
 }
@@ -87,3 +88,12 @@ pub(crate) fn ring_control(
 /// it no longer authorizes). Peer links and sessions of removed Hosts are already dropped
 /// when this runs; Part B2 drops their rights here.
 pub(crate) fn on_membership(_d: &Arc<Daemon>, _epoch: Option<u64>, _chain: &RosterChain) {}
+
+/// A name a Peer or a Roster gives, fit for a log line or a sender line: at most 64
+/// characters, no quotes and no control characters.
+pub(crate) fn clean_name(s: &str) -> String {
+    s.chars()
+        .filter(|c| *c != '"' && !c.is_control())
+        .take(xshell_protocol::agent_control::SENDER_NAME_MAX_CHARS)
+        .collect()
+}

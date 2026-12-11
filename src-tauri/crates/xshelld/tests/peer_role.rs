@@ -416,6 +416,65 @@ fn session_cut_cancels_the_serving_workers() {
     assert!(!session.is_killed());
 }
 
+/// Review of B1, findings 1 and 8: a receiver-side hard cut (this Host ends the session, as
+/// a revocation does) cancels a worker in flight at once, while the reader is still busy,
+/// and a request read before the cut but not yet admitted is never dispatched or answered.
+#[test]
+fn receiver_hard_cut_fences_buffered_requests_and_cancels_at_once() {
+    let (waiting, buffered) = (Uuid::new_v4(), Uuid::new_v4());
+    let release = Arc::new(AtomicBool::new(false));
+    let in_admit = Arc::new(AtomicBool::new(false));
+    let dispatched = Arc::new(AtomicBool::new(false));
+    let (r2, a2, d2) = (release.clone(), in_admit.clone(), dispatched.clone());
+    let (s, _, peer) = peer_setup(move |c| {
+        fast(c);
+        c.test_hook = Some(TestHook(Arc::new(move |t, point| {
+            if point == TestPoint::PeerAdmit && t == buffered {
+                a2.store(true, Ordering::SeqCst);
+                while !r2.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            if point == TestPoint::PeerWorker && t == buffered {
+                d2.store(true, Ordering::SeqCst);
+            }
+            point == TestPoint::PeerWorker && t == waiting
+        })));
+    });
+    let (mut p, session) = peer_client(&peer.sessions, &s.daemon, PEER);
+    let first = p.request_id();
+    p.send(&peer_op(waiting), Some(first));
+    wait_until("one worker", T, || s.srv.peer_workers() == 1);
+    let second = p.request_id();
+    p.send(&peer_op(buffered), Some(second));
+    wait_until("the reader holds the second request", T, || {
+        in_admit.load(Ordering::SeqCst)
+    });
+    let cut = Instant::now();
+    s.srv.peer_abort_inbound();
+    // Cancelled by the session's end itself, though the reader has not looked yet.
+    wait_until("the worker was cancelled", Duration::from_secs(3), || {
+        s.srv.peer_workers() == 0
+    });
+    assert!(cut.elapsed() < Duration::from_secs(3), "{:?}", cut.elapsed());
+    release.store(true, Ordering::SeqCst);
+    wait_until("the connection ended", T, || s.srv.peer_connections() == 0);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !dispatched.load(Ordering::SeqCst),
+        "a request buffered before the cut was dispatched"
+    );
+    assert_eq!(s.srv.peer_workers(), 0);
+    // Nothing was answered: the session ended without a `res`.
+    assert!(session.wait_closed(T));
+    p.drain_for(Duration::from_millis(200));
+    assert!(
+        !p.summary().iter().any(|m| m.starts_with("Res(")),
+        "{:?}",
+        p.summary()
+    );
+}
+
 // ---------------------------------------------------------------------------------------
 // Two real Daemons in one Ring on a local workerd Relay.
 

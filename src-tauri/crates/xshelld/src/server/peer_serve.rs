@@ -27,18 +27,68 @@ use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 use xshell_protocol::agent_control::{AgentError, AgentOp, ErrorCode};
 use xshell_protocol::frame::{Frame, FrameDecoder};
 use xshell_protocol::msg::{decode_inbound, ClientMsg, DecodeError, Inbound};
 use xshell_protocol::peer::{PeerCaller, PeerWrite, PEER_FRAME_MAX, PEER_TERMINALS_MAX};
+use xshell_protocol::ring::relay::sessions::SessionStream;
 use xshell_protocol::ring::{Member, SignKey};
 
 /// The first 8 characters of a sign key, for logs.
 pub(crate) fn key8(k: &SignKey) -> String {
     k.to_b64().chars().take(8).collect()
+}
+
+/// The fence between the end of a Peer session and what its requests do (review of B1,
+/// finding 1). The session's end cuts it directly (the bridge's watcher, the serving loop's
+/// end, the Daemon's exit), not only once the reader notices. Every effect of a Peer request
+/// and every answer is made holding [`PeerGate::enter`]; [`PeerGate::cut`] takes the other
+/// side, so once it returns no effect or answer of that connection starts, and every one that
+/// had started is done. A request read after the cut (buffered before it) is never admitted.
+#[derive(Default)]
+pub(crate) struct PeerGate {
+    cut: AtomicBool,
+    lock: RwLock<()>,
+    /// The session, to end it from this side (exit, tests).
+    stream: Mutex<Option<SessionStream>>,
+}
+
+impl PeerGate {
+    pub fn is_cut(&self) -> bool {
+        self.cut.load(Ordering::SeqCst)
+    }
+
+    /// The cut as a cancel flag (a `wait` looks at it).
+    pub fn flag(&self) -> &AtomicBool {
+        &self.cut
+    }
+
+    /// Ends it. Never call it holding [`PeerGate::enter`] or the registry lock.
+    pub fn cut(&self) {
+        let _g = self.lock.write().unwrap_or_else(|e| e.into_inner());
+        self.cut.store(true, Ordering::SeqCst);
+    }
+
+    /// Held across one effect or one answer; `None` once cut. Not re-entrant: never nest it.
+    pub fn enter(&self) -> Option<RwLockReadGuard<'_, ()>> {
+        let g = self.lock.read().unwrap_or_else(|e| e.into_inner());
+        (!self.is_cut()).then_some(g)
+    }
+
+    /// Ends the session from this side at once, without waiting behind a blocked write.
+    fn abort(&self, why: &str) {
+        let s = self
+            .stream
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(s) = s {
+            s.abort(why);
+        }
+    }
 }
 
 /// The workers serving Peer connections: in all and per Peer Host, and each Host's recent
@@ -54,6 +104,10 @@ struct BudgetSt {
     per_host: HashMap<SignKey, usize>,
     recent: HashMap<SignKey, VecDeque<Instant>>,
     connections: usize,
+    /// Each Peer connection's gate, from the bridge (or the serving loop) until it ends.
+    gates: HashMap<ConnId, Arc<PeerGate>>,
+    /// The Daemon is exiting: no Peer connection is admitted; new gates are born cut.
+    stopped: bool,
 }
 
 impl Budget {
@@ -67,6 +121,56 @@ impl Budget {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, BudgetSt> {
         self.st.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A new Peer session's gate (`stream`: the session, kept to end it from this side).
+    pub fn gate(&self, conn: ConnId, stream: SessionStream) -> Arc<PeerGate> {
+        let mut st = self.lock();
+        let stopped = st.stopped;
+        let g = st.gates.entry(conn).or_default().clone();
+        *g.stream.lock().unwrap_or_else(|e| e.into_inner()) = Some(stream);
+        drop(st);
+        if stopped {
+            g.cut();
+        }
+        g
+    }
+
+    /// Connection `conn`'s gate, if its session still runs: the bridge makes it, the
+    /// session's end forgets it.
+    fn existing(&self, conn: ConnId) -> Option<Arc<PeerGate>> {
+        self.lock().gates.get(&conn).cloned()
+    }
+
+    pub fn forget_gate(&self, conn: ConnId) {
+        self.lock().gates.remove(&conn);
+    }
+
+    /// The Daemon begins to exit (review of B1, finding 6): no Peer connection is admitted
+    /// any more, every gate is cut and every Peer session ended from this side, without
+    /// waiting behind a blocked write or a full Relay queue.
+    pub fn stop(&self) {
+        let gates: Vec<Arc<PeerGate>> = {
+            let mut st = self.lock();
+            st.stopped = true;
+            st.gates.values().cloned().collect()
+        };
+        for g in gates {
+            g.cut();
+            g.abort("xshelld is exiting");
+        }
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.lock().stopped
+    }
+
+    /// Ends every Peer session served now, from this side (a hard cut; tests).
+    pub fn abort_all(&self) {
+        let gates: Vec<Arc<PeerGate>> = self.lock().gates.values().cloned().collect();
+        for g in gates {
+            g.abort("cut");
+        }
     }
 }
 
@@ -195,12 +299,15 @@ pub(crate) struct PeerServe {
 }
 
 impl PeerServe {
-    /// Reads requests until the connection ends, idles out, or breaks a rule; then cancels
-    /// every worker it started. The caller closes the Outbox.
+    /// Reads requests until the connection ends, idles out, or breaks a rule; then cuts its
+    /// gate (every worker it started is cancelled). The caller closes the Outbox.
     pub fn serve(self, reader: &mut impl Read) {
         let me = Arc::new(self);
+        // Made by the bridge before this connection was served; gone: the session ended.
+        let Some(gate) = me.d.peer_budget.existing(me.conn) else {
+            return;
+        };
         me.d.peer_budget.lock().connections += 1;
-        let cancel = Arc::new(AtomicBool::new(false));
         let inflight = Arc::new(AtomicUsize::new(0));
         let mut frames = FrameDecoder::with_max(PEER_FRAME_MAX as u32);
         let mut buf = vec![0u8; 16 * 1024];
@@ -213,7 +320,7 @@ impl PeerServe {
             key8(&me.member.sign_key)
         );
         'conn: loop {
-            if !me.ob.is_open() {
+            if !me.ob.is_open() || gate.is_cut() {
                 break;
             }
             let n = match reader.read(&mut buf) {
@@ -239,6 +346,10 @@ impl PeerServe {
             idle = Instant::now();
             frames.feed(&buf[..n]);
             loop {
+                // What was buffered before the session ended is never served.
+                if gate.is_cut() {
+                    break 'conn;
+                }
                 let j = match frames.next_frame() {
                     Ok(Some(Frame::Json(j))) => j,
                     Ok(Some(Frame::Unknown { .. })) => continue,
@@ -266,7 +377,7 @@ impl PeerServe {
                     }
                 };
                 match decode_inbound(&j) {
-                    Ok(Inbound { id, msg }) => me.on_msg(id, msg, &inflight, &cancel),
+                    Ok(Inbound { id, msg }) => me.on_msg(id, msg, &inflight, &gate),
                     Err(DecodeError::Malformed(e)) => {
                         crate::log!(
                             "INFO",
@@ -278,6 +389,7 @@ impl PeerServe {
                     Err(
                         e @ (DecodeError::UnknownType { id, .. } | DecodeError::Invalid { id, .. }),
                     ) => answer(
+                        &gate,
                         &me.ob,
                         id,
                         Err(AgentError::new(ErrorCode::BadRequest, e.to_string())),
@@ -285,9 +397,10 @@ impl PeerServe {
                 }
             }
         }
-        // Whatever runs ends now: a wait sees `cancel` at its next wake-up.
-        cancel.store(true, Ordering::SeqCst);
+        // Whatever runs ends now: a wait sees the cut at its next wake-up.
+        gate.cut();
         me.d.agent_ops.waits.notify();
+        me.d.peer_budget.forget_gate(me.conn);
         let mut st = me.d.peer_budget.lock();
         st.connections = st.connections.saturating_sub(1);
     }
@@ -299,7 +412,7 @@ impl PeerServe {
         id: Option<u64>,
         msg: ClientMsg,
         inflight: &Arc<AtomicUsize>,
-        cancel: &Arc<AtomicBool>,
+        gate: &Arc<PeerGate>,
     ) {
         let req = match msg {
             ClientMsg::PeerOp { caller, write, op } => Req::Op { caller, write, op },
@@ -318,6 +431,7 @@ impl PeerServe {
                     .err()
                     .unwrap_or_default();
                 return answer(
+                    gate,
                     &self.ob,
                     id,
                     Err(AgentError::new(
@@ -338,6 +452,7 @@ impl PeerServe {
         };
         if names > PEER_TERMINALS_MAX {
             return answer(
+                gate,
                 &self.ob,
                 Some(id),
                 Err(AgentError::new(
@@ -346,22 +461,34 @@ impl PeerServe {
                 )),
             );
         }
+        self.d.test_point(
+            req.caller().map_or(Uuid::nil(), |c| c.terminal),
+            TestPoint::PeerAdmit,
+        );
+        // Admission: never once the session ended (finding 1).
+        if gate.is_cut() {
+            return;
+        }
         let slot = match admit(&self.d, &self.member.sign_key, inflight) {
             Ok(s) => s,
-            Err(e) => return answer(&self.ob, Some(id), Err(e)),
+            Err(e) => return answer(gate, &self.ob, Some(id), Err(e)),
         };
-        let (me, cancel) = (self.clone(), cancel.clone());
+        let (me, worker_gate) = (self.clone(), gate.clone());
         let spawned = std::thread::Builder::new()
             .name(format!("peer-{}-{id}", self.conn))
             .spawn(move || {
                 let _slot = slot;
-                let r = me.run(req, &cancel);
-                if !cancel.load(Ordering::SeqCst) {
-                    answer(&me.ob, Some(id), r);
+                let gate = worker_gate;
+                // Worker entry: the session may have ended since admission.
+                if gate.is_cut() {
+                    return;
                 }
+                let r = me.run(req, &gate);
+                answer(&gate, &me.ob, Some(id), r);
             });
         if spawned.is_err() {
             answer(
+                gate,
                 &self.ob,
                 Some(id),
                 Err(AgentError::new(
@@ -373,7 +500,7 @@ impl PeerServe {
     }
 
     /// One request, done and logged.
-    fn run(&self, req: Req, cancel: &AtomicBool) -> Result<Value, AgentError> {
+    fn run(&self, req: Req, gate: &PeerGate) -> Result<Value, AgentError> {
         let t0 = Instant::now();
         let (name, caller) = (
             req.name(),
@@ -384,9 +511,10 @@ impl PeerServe {
             req.caller().map_or(Uuid::nil(), |c| c.terminal),
             TestPoint::PeerWorker,
         );
+        let mut target = "-".to_string();
         let r = if test_wait {
             let until = Instant::now() + Duration::from_secs(30);
-            while !cancel.load(Ordering::SeqCst) && Instant::now() < until {
+            while !gate.is_cut() && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(AgentError::new(ErrorCode::Failed, "cancelled"))
@@ -394,14 +522,14 @@ impl PeerServe {
             let (d, host) = (&self.d, &self.member);
             match req {
                 Req::Op { caller, write, op } => {
-                    super::peer_ops::serve_peer(d, host, caller, write, op, cancel)
+                    super::peer_ops::serve_peer(d, host, caller, write, op, gate, &mut target)
                 }
                 Req::Forget {
                     terminals,
                     control,
                     links,
-                } => super::peer_ops::serve_forget(d, host, terminals, control, links, cancel),
-                Req::Links { holders } => super::peer_ops::serve_links(d, host, holders, cancel),
+                } => super::peer_ops::serve_forget(d, host, terminals, control, links, gate),
+                Req::Links { holders } => super::peer_ops::serve_links(d, host, holders, gate),
             }
         };
         let outcome = match &r {
@@ -410,8 +538,8 @@ impl PeerServe {
         };
         crate::log!(
             "INFO",
-            "agent-op peer={}({}) caller={}:{caller} op={name} outcome={outcome} ms={}",
-            self.member.name,
+            "agent-op peer={}({}) caller={}:{caller} op={name} target={target} outcome={outcome} ms={}",
+            super::peer_ops::clean_name(&self.member.name),
             key8(&self.member.sign_key),
             key8(&self.member.sign_key),
             t0.elapsed().as_millis()
@@ -420,6 +548,10 @@ impl PeerServe {
     }
 }
 
-fn answer(ob: &Outbox, id: Option<u64>, r: Result<Value, AgentError>) {
-    super::conn::reply(ob, id, r.map_err(|e| e.wire()));
+/// Answers a request, unless the session ended (finding 1: the answer is fenced like an
+/// effect).
+fn answer(gate: &PeerGate, ob: &Outbox, id: Option<u64>, r: Result<Value, AgentError>) {
+    if let Some(_open) = gate.enter() {
+        super::conn::reply(ob, id, r.map_err(|e| e.wire()));
+    }
 }

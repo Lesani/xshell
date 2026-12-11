@@ -491,6 +491,9 @@ pub enum TestPoint {
     /// operation would (at most 30 s; then it answers `failed: cancelled`): what a test of
     /// the cut (E9) needs before the rights engine serves anything that long.
     PeerWorker,
+    /// A Peer connection's reader decoded a request and is about to admit it (no lock held,
+    /// may block: the requests after it stay buffered). `terminal`: the caller's Terminal.
+    PeerAdmit,
     /// A Terminal's PTY is open and its input thread will get a descriptor for replies'
     /// non-blocking writes (registry locked: do not block). Returning `true` leaves it
     /// without one.
@@ -1400,6 +1403,13 @@ impl ServerHandle {
             .hosts()
             .iter()
             .any(|h| h.online && h.key.to_b64() == host)
+    }
+
+    /// Test hook: ends every Peer session this Host serves, from this side and at once (a
+    /// receiver-side hard cut, as a revocation kills them).
+    #[doc(hidden)]
+    pub fn peer_abort_inbound(&self) {
+        self.d.peer_budget.abort_all();
     }
 
     /// Test hook: the Hosts this Host holds a live Peer link to.
