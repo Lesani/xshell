@@ -303,13 +303,28 @@ impl Surface {
             idle = Instant::now();
             frames.feed(&buf[..n]);
             loop {
-                let j = match frames.next_frame() {
+                let mut j = match frames.next_frame() {
                     Ok(Some(Frame::Json(j))) => j,
                     Ok(Some(Frame::Unknown { .. })) => continue,
                     Ok(None) => break,
                     Ok(Some(Frame::Output { .. })) | Err(_) => break 'conn,
                 };
-                match decode_inbound(&j) {
+                let decoded = decode_inbound(&j);
+                // Device Code words: the wire copies go once decoded (R6, Sol F6).
+                if matches!(
+                    &decoded,
+                    Ok(Inbound {
+                        msg: ClientMsg::AgentOp {
+                            op: AgentOp::RingApprove { .. },
+                            ..
+                        },
+                        ..
+                    }) | Err(xshell_protocol::msg::DecodeError::Invalid { .. })
+                ) {
+                    xshell_protocol::ring_admin::wipe(&mut j);
+                    xshell_protocol::ring_admin::wipe(&mut buf[..n]);
+                }
+                match decoded {
                     Ok(Inbound {
                         id,
                         msg: ClientMsg::AgentOp { caller, op },
@@ -1728,8 +1743,8 @@ impl Ops<'_> {
             xshell_protocol::ring_admin::RingAdminOutcome::Status { status } => {
                 super::ring_admin::value(*status)
             }
-            xshell_protocol::ring_admin::RingAdminOutcome::Refused { code, detail } => {
-                Err(super::ring_admin::refused(&code, detail))
+            xshell_protocol::ring_admin::RingAdminOutcome::Refused { code, .. } => {
+                Err(super::ring_admin::refused(&code))
             }
             _ => Err(err(
                 ErrorCode::Failed,
@@ -1782,11 +1797,11 @@ impl Ops<'_> {
             xshell_protocol::ring_admin::RingAdminOutcome::Approved(a) => {
                 super::ring_admin::value(a)
             }
-            xshell_protocol::ring_admin::RingAdminOutcome::Refused { code, detail } => {
+            xshell_protocol::ring_admin::RingAdminOutcome::Refused { code, .. } => {
                 if code == "code_refused" {
                     ra.approve_failed(who);
                 }
-                Err(super::ring_admin::refused(&code, detail))
+                Err(super::ring_admin::refused(&code))
             }
             _ => Err(err(
                 ErrorCode::Failed,
@@ -1835,8 +1850,8 @@ impl Ops<'_> {
             &|_| Ok(()),
         )? {
             xshell_protocol::ring_admin::RingAdminOutcome::Status { status } => *status,
-            xshell_protocol::ring_admin::RingAdminOutcome::Refused { code, detail } => {
-                return Err(super::ring_admin::refused(&code, detail))
+            xshell_protocol::ring_admin::RingAdminOutcome::Refused { code, .. } => {
+                return Err(super::ring_admin::refused(&code))
             }
             _ => {
                 return Err(err(
@@ -1895,8 +1910,8 @@ impl Ops<'_> {
             xshell_protocol::ring_admin::RingAdminOutcome::Updates(u) => {
                 super::ring_admin::value(u)
             }
-            xshell_protocol::ring_admin::RingAdminOutcome::Refused { code, detail } => {
-                Err(super::ring_admin::refused(&code, detail))
+            xshell_protocol::ring_admin::RingAdminOutcome::Refused { code, .. } => {
+                Err(super::ring_admin::refused(&code))
             }
             _ => Err(err(
                 ErrorCode::Failed,

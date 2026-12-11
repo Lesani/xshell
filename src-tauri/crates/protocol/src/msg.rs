@@ -1611,14 +1611,42 @@ fn split(json: &[u8]) -> Result<(Value, String, Option<u64>), DecodeError> {
     Ok((v, t, id))
 }
 
+/// Whether message `t` (its JSON `v`) may carry Device Code words: `desktop.ring-admin`, and
+/// `agent.op` `ring-approve` (slice 6, R6).
+pub fn secret_bearing(t: &str, v: &Value) -> bool {
+    t == "desktop.ring-admin"
+        || (t == "agent.op" && v.get("op").and_then(Value::as_str) == Some("ring-approve"))
+}
+
+/// Wipe every string in `v` (object keys stay): what a secret-bearing message decoded into
+/// before it is dropped.
+fn wipe_value(v: &mut Value) {
+    match v {
+        Value::String(s) => crate::ring_admin::wipe_string(s),
+        Value::Array(a) => a.iter_mut().for_each(wipe_value),
+        Value::Object(o) => o.values_mut().for_each(wipe_value),
+        _ => {}
+    }
+}
+
 fn typed<T: serde::de::DeserializeOwned>(
-    v: Value,
+    mut v: Value,
     t: String,
     id: Option<u64>,
     known: &[&str],
 ) -> Result<T, DecodeError> {
     if !known.contains(&t.as_str()) {
         return Err(DecodeError::UnknownType { id, t });
+    }
+    if secret_bearing(&t, &v) {
+        // A fixed error that never quotes a field (Sol F6), and the parsed copy wiped.
+        let r = T::deserialize(&v).map_err(|_| DecodeError::Invalid {
+            id,
+            t,
+            error: "invalid fields".into(),
+        });
+        wipe_value(&mut v);
+        return r;
     }
     serde_json::from_value(v).map_err(|e| DecodeError::Invalid {
         id,
@@ -4265,5 +4293,31 @@ mod agent_control_tests {
             TerminalRef::local(Uuid::from_u128(2))
         );
         assert!(TerminalRights::default().is_empty());
+    }
+
+    /// Slice 6, Sol F6: a malformed secret-bearing message is refused with a fixed error
+    /// that quotes no field (serde would echo an unknown variant's text).
+    #[test]
+    fn secret_bearing_decode_errors_quote_nothing() {
+        let words = "alpha bravo charlie delta";
+        for raw in [
+            serde_json::json!({"t": "agent.op", "id": 1, "op": "ring-approve",
+                "args": {"code": "x", "expect": words}}),
+            serde_json::json!({"t": "desktop.ring-admin", "op": "00000000-0000-0000-0000-000000000000",
+                "request": {"kind": "approve", "code": "x", "expect": words}, "auth": words}),
+        ] {
+            let b = raw.to_string();
+            let e = if raw["t"] == "agent.op" {
+                decode_inbound(b.as_bytes()).map(|_| ()).unwrap_err()
+            } else {
+                decode_server(b.as_bytes()).map(|_| ()).unwrap_err()
+            };
+            let text = e.to_string();
+            assert!(!text.contains("alpha"), "{text}");
+            assert!(text.ends_with("invalid fields"), "{text}");
+        }
+        // Other messages keep serde's explanation.
+        let e = decode_inbound(br#"{"t":"term.resize","id":6,"terminal":"bad"}"#).unwrap_err();
+        assert!(!e.to_string().ends_with("invalid fields"));
     }
 }

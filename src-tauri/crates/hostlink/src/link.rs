@@ -610,7 +610,17 @@ impl Link {
         match f {
             Frame::Output { terminal, data } => ev.output(terminal, &data),
             Frame::Unknown { .. } => {}
-            Frame::Json(j) => match decode_server(&j) {
+            Frame::Json(mut j) => match {
+                let m = decode_server(&j);
+                // Device Code words: the frame's copy goes once decoded (R6, Sol F6).
+                if matches!(
+                    m,
+                    Ok(ServerMsg::DesktopRingAdmin { .. }) | Err(DecodeError::Invalid { .. })
+                ) {
+                    xshell_protocol::ring_admin::wipe(&mut j);
+                }
+                m
+            } {
                 Ok(ServerMsg::Res(r)) => self.complete(r.id, r.outcome.into_result()),
                 Ok(ServerMsg::Terminals { list }) => ev.terminals(list),
                 Ok(ServerMsg::TermExit { terminal, code }) => ev.term_exit(terminal, code),

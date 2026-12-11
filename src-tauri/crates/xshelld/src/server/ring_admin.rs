@@ -380,11 +380,11 @@ pub(crate) fn ask(
             RingAdminOutcome::Refused { code, .. } => code.as_str(),
             _ => "ok",
         };
-        audit(op, kind, conn, code, t0);
+        audit(op, kind, conn, desktop_code(code), t0);
         return Ok(outcome);
     }
     if last_unavailable {
-        return Err(refused("unavailable", None));
+        return Err(refused("unavailable"));
     }
     Err(no_desktop())
 }
@@ -397,10 +397,45 @@ fn audit(op: Uuid, kind: &str, conn: ConnId, outcome: &str, t0: Instant) {
     );
 }
 
-/// An error for the Desktop's refusal `code` (`detail` never quotes input).
-pub(crate) fn refused(code: &str, detail: Option<String>) -> AgentError {
-    let d = |s: &str| detail.clone().unwrap_or_else(|| s.to_string());
-    match code {
+/// The refusal codes a Desktop may answer; anything else is `other` (Sol F6).
+const DESKTOP_CODES: &[&str] = &[
+    "busy",
+    "other_window",
+    "finishing",
+    "not_owner",
+    "not_in_ring",
+    "offline",
+    "relay_busy",
+    "uncertain",
+    "conflict",
+    "bad_code",
+    "code_refused",
+    "wrong_kind",
+    "would_replace",
+    "unknown_member",
+    "own_host",
+    "member_changed",
+    "expired",
+    "no_right",
+    "caller_stale_run",
+    "unavailable",
+    "unauthenticated",
+];
+
+/// A Desktop's refusal code as logged and mapped: one of [`DESKTOP_CODES`], or `other`.
+pub(crate) fn desktop_code(code: &str) -> &'static str {
+    DESKTOP_CODES
+        .iter()
+        .find(|c| **c == code)
+        .copied()
+        .unwrap_or("other")
+}
+
+/// An error for the Desktop's refusal `code`: a fixed text per allowed code; the Desktop's
+/// own detail text is never passed on or logged (R6, Sol F6).
+pub(crate) fn refused(code: &str) -> AgentError {
+    let d = |s: &str| s.to_string();
+    match desktop_code(code) {
         "busy" | "other_window" | "finishing" => err(
             ErrorCode::DesktopBusy,
             d("the xshell app is busy with another change to the Ring; try again shortly"),
@@ -837,7 +872,7 @@ fn carry_out(d: &Arc<Daemon>, c: &GrantClaim) -> Result<(), AgentError> {
             crate::log!("INFO", "ring-removal {removal} removed version={version}");
             Ok(())
         }
-        Ok(RingAdminOutcome::Refused { code, detail }) => Err(refused(&code, detail)),
+        Ok(RingAdminOutcome::Refused { code, .. }) => Err(refused(&code)),
         Ok(_) => Err(err(
             ErrorCode::Failed,
             "the xshell app answered something else",
@@ -1224,4 +1259,22 @@ pub(crate) fn wait_removal(
 /// The JSON of an outcome.
 pub(crate) fn value<T: serde::Serialize>(v: T) -> Result<Value, AgentError> {
     serde_json::to_value(v).map_err(|e| err(ErrorCode::Failed, e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Sol F6: a Desktop's refusal is mapped from an allowlist with fixed texts; an unknown
+    /// code (which might quote anything) is `other`, and no detail is passed on.
+    #[test]
+    fn desktop_refusals_are_allowlisted_and_never_quoted() {
+        assert_eq!(desktop_code("code_refused"), "code_refused");
+        assert_eq!(desktop_code("alpha bravo charlie"), "other");
+        let e = refused("alpha bravo charlie");
+        assert_eq!(e.code, ErrorCode::Failed);
+        assert!(!e.message.contains("alpha"), "{}", e.message);
+        let e = refused("code_refused");
+        assert_eq!(e.code, ErrorCode::CodeRefused);
+    }
 }
