@@ -1284,7 +1284,13 @@ impl Ops<'_> {
         }
         let from = self.sender();
         let full = format!("{}\n{text}", from.line());
-        let mark = self.d.attribution.typed_as(&full, from.clone());
+        let spec = t.spec();
+        let mark = self.d.attribution.typed_as(
+            &full,
+            from.clone(),
+            xshell_core::chat::stream_session(&spec).map(str::to_string),
+            xshell_core::chat::session_file_within(&self.d.ctx, &spec, 100_000),
+        );
         let reply = Uuid::new_v4();
         let run = t.run;
         let check = super::rights_fence::WriteCheck {

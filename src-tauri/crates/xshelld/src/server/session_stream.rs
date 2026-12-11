@@ -462,9 +462,16 @@ fn shown(reg: &Registry, role: Role, items: &mut [ChatEntry]) {
     }
 }
 
-/// `items` of Terminal `terminal`'s session `session`, with the Daemon's typed messages marked.
-fn marked(d: &Daemon, terminal: Uuid, session: Option<&str>, items: &mut [ChatEntry]) {
-    d.attribution.mark(terminal, session, items);
+/// `items` of Terminal `terminal`, read from session file `sf` with identity `file`, with
+/// the Daemon's typed messages marked.
+fn marked(
+    d: &Daemon,
+    terminal: Uuid,
+    sf: Option<&SessionFile>,
+    file: Option<(u64, u64)>,
+    items: &mut [ChatEntry],
+) {
+    d.attribution.mark(terminal, sf, file, items);
 }
 
 /// Drops the senders: a message that would not fit with them is sent without (each still
@@ -660,7 +667,8 @@ impl Worker {
                 return reply(ob, r.id, Err(TOO_MANY_SUBS.into()));
             }
             let mut snap = self.snapshot(d, &spec, None, limit);
-            marked(d, r.terminal, snap.key.session.as_deref(), &mut snap.items);
+            let id = snap.opened.as_ref().map(|o| o.id);
+            marked(d, r.terminal, snap.file.as_ref(), id, &mut snap.items);
             d.test_point(r.terminal, TestPoint::SessionRead);
             let reg = d.reg.lock().unwrap();
             match check(&reg, d, r.conn, ob, r.role, &t, &snap.key) {
@@ -751,7 +759,7 @@ impl Worker {
             return changed();
         }
         let mut pg = chat::page(&mut f, sf.agent, gen, before, limit, back);
-        marked(d, r.terminal, key.session.as_deref(), &mut pg.items);
+        marked(d, r.terminal, Some(&sf), Some(want_id), &mut pg.items);
         d.test_point(r.terminal, TestPoint::SessionRead);
         if !intact(&mut f, cursor, &mark) {
             self.wake_self(r.terminal);
@@ -929,7 +937,7 @@ impl Worker {
             CHAT_PAGE_MAX as usize,
             last,
         );
-        marked(d, k.1, key.session.as_deref(), &mut fwd.items);
+        marked(d, k.1, Some(&sf), Some(file_id), &mut fwd.items);
         if fwd.fork {
             // Rewound: what is shown may be an abandoned branch. Start over from the end.
             return self.reset(d, k, &ob, &t, &spec, Some(sf));
@@ -983,7 +991,8 @@ impl Worker {
         }
         let role = self.subs[&k].role;
         let mut snap = self.snapshot(d, spec, cached, CHAT_PAGE_DEFAULT as usize);
-        marked(d, k.1, snap.key.session.as_deref(), &mut snap.items);
+        let id = snap.opened.as_ref().map(|o| o.id);
+        marked(d, k.1, snap.file.as_ref(), id, &mut snap.items);
         d.test_point(k.1, TestPoint::SessionRead);
         let reg = d.reg.lock().unwrap();
         match check(&reg, d, k.0, ob, role, t, &snap.key) {

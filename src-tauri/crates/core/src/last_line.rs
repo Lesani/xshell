@@ -40,6 +40,8 @@ pub fn last_line_and_title(
 pub struct LastLineAt {
     pub line: LastLine,
     pub entry: Option<ChatEntry>,
+    /// The session file it was read from and that file's identity (device, inode).
+    pub file: Option<(chat::SessionFile, (u64, u64))>,
 }
 
 /// [`last_line_and_title`], with the entry of the last line.
@@ -66,7 +68,11 @@ pub fn last_line_at_and_title(
                     .find(|e| matches!(e.item, ChatItem::User { .. }))
             })
             .flatten();
-        LastLineAt { line, entry }
+        LastLineAt {
+            line,
+            entry,
+            file: chat::identity(&f).map(|id| (sf.clone(), id)),
+        }
     });
     let title = title
         .then(|| title_from(ctx, sf.agent, chat::stream_session(spec)?, &mut f))

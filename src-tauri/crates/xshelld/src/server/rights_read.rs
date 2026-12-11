@@ -194,7 +194,7 @@ pub(crate) fn page(
     page.entries = pg.items;
     // The messages the Daemon typed carry their sender (`super::attribution`).
     d.attribution
-        .mark(t.id, chat::stream_session(spec), &mut page.entries);
+        .mark(t.id, Some(&sf), Some((dev, ino)), &mut page.entries);
     let gen = t.session_gen();
     page.before = match pg.before {
         Some(off) => {

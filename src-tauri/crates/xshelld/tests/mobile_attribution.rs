@@ -422,16 +422,20 @@ fn a_typed_message_carries_its_sender_and_a_persons_identical_text_does_not() {
     e.link(&a, &b);
     let host = e.host();
     let mut m = Client::in_process(&e.srv, Role::Mobile);
-    let t0 = now_ms();
+    // A person typed the very same text (sender line included) before the Enter.
+    let full = format!(
+        "From xshell Terminal \"unnamed\" (claude, {host}, {}):\nrun the tests",
+        &a.id.simple().to_string()[..8]
+    );
+    e.entry(&b, &full, now_ms());
     let reply = e.send(&a, &b, "run the tests");
-    let full = b.pasted(true);
-    assert!(full.ends_with("\nrun the tests"), "{full}");
+    assert_eq!(b.pasted(true), full);
     let state = submit_state(&mut m, reply, "sent");
     assert_eq!(state["from"], sender_json(&a, &host), "{state}");
     assert_eq!(state.get("leftInInput"), None, "{state}");
-    // A person typed the same text a minute before; then the agent recorded the message.
-    e.entry(&b, &full, t0 - 60_000);
+    // Then the agent recorded the message, and finished (its last line is read again).
     e.entry(&b, &full, now_ms());
+    e.finished(&b);
     let want = vec![
         (full.clone(), Value::Null),
         (full.clone(), sender_json(&a, &host)),
@@ -441,8 +445,16 @@ fn a_typed_message_carries_its_sender_and_a_persons_identical_text_does_not() {
         let page = subscribe(c, &b);
         assert_eq!(users(&page["items"]), want, "{page}");
     }
-    // The last line, with the sender line's length to skip.
-    let line = e.last_line(Role::Mobile, &b, |t| t.ends_with("run the tests"));
+    // The last line, with the sender line's length to skip (the person's earlier one was
+    // the last line before).
+    let deadline = Instant::now() + T;
+    let line = loop {
+        let line = e.last_line(Role::Mobile, &b, |t| t.ends_with("run the tests"));
+        if line.get("sender").is_some() || Instant::now() > deadline {
+            break line;
+        }
+        std::thread::sleep(ms(50));
+    };
     assert_eq!(line["sender"]["kind"], "terminal", "{line}");
     assert_eq!(line["sender"]["terminal"], json!(TerminalRef::local(a.id)));
     let header = full.lines().next().unwrap();
@@ -670,8 +682,34 @@ fn a_message_not_typed_is_never_attributed() {
     assert!(marks["marks"].get(b.id.to_string()).is_none(), "{marks}");
 }
 
-/// An entry the agent records long after the Enter (a message typed while it works) is
-/// attributed.
+/// Review 3: the newest entry read first (the last line) is a person's identical message
+/// written after the Daemon's: it gets no sender, and the earlier one, read later in a page,
+/// does.
+#[test]
+fn a_last_line_read_first_does_not_take_a_later_identical_message() {
+    let mut e = env();
+    let a = e.open();
+    let b = e.ready();
+    e.link(&a, &b);
+    let host = e.host();
+    e.send(&a, &b, "run the tests");
+    let full = b.pasted(true);
+    e.entry(&b, &full, now_ms()); // the message
+    e.entry(&b, &full, now_ms()); // a person, the same text
+    e.finished(&b);
+    let line = e.last_line(Role::Desktop, &b, |t| t.ends_with("run the tests"));
+    assert_eq!(line.get("sender"), None, "{line}");
+    let mut m = Client::in_process(&e.srv, Role::Mobile);
+    let page = subscribe(&mut m, &b);
+    assert_eq!(
+        users(&page["items"]),
+        vec![(full.clone(), sender_json(&a, &host)), (full, Value::Null)],
+        "{page}"
+    );
+}
+
+/// An entry the agent records long after the Enter (a message typed while it works, other
+/// conversation in between) is attributed: by its place after the Enter, not its time.
 #[test]
 fn a_delayed_entry_is_attributed() {
     let mut e = env();
@@ -684,8 +722,10 @@ fn a_delayed_entry_is_attributed() {
     let mut m = Client::in_process(&e.srv, Role::Mobile);
     let page = subscribe(&mut m, &b);
     assert!(users(&page["items"]).is_empty(), "{page}");
-    // Twenty minutes later by its stamp, while subscribed.
-    e.entry(&b, &full, now_ms() + 20 * 60 * 1000);
+    // Later, while subscribed: other messages first, then this one.
+    std::thread::sleep(ms(2500));
+    e.entry(&b, "something else", now_ms());
+    e.entry(&b, &full, now_ms());
     e.finished(&b);
     let ap = m
         .try_msg(
@@ -694,11 +734,9 @@ fn a_delayed_entry_is_attributed() {
         )
         .expect("an append");
     let ap = serde_json::to_value(ap).unwrap();
-    assert_eq!(
-        users(&ap["items"]),
-        vec![(full, sender_json(&a, &host))],
-        "{ap}"
-    );
+    let got = users(&ap["items"]);
+    assert_eq!(got.last(), Some(&(full, sender_json(&a, &host))), "{ap}");
+    assert!(got[..got.len() - 1].iter().all(|u| u.1.is_null()), "{ap}");
 }
 
 /// The attribution is the Terminal's: kept across Relaunch and a restart (restore), gone

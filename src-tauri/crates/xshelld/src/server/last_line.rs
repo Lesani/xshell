@@ -218,8 +218,8 @@ impl Inner {
             let mut line = a.line;
             if let Some(e) = a.entry {
                 let mut one = [e];
-                let session = xshell_core::chat::stream_session(&spec);
-                d.attribution.mark(id, session, &mut one);
+                let (sf, file) = a.file.unzip();
+                d.attribution.mark(id, sf.as_ref(), file, &mut one);
                 if let ChatItem::User { from: Some(f), .. } = &one[0].item {
                     line.sender = Some(LastLineSender {
                         skip: super::rights_mobile::skip_of(&line.text, f),

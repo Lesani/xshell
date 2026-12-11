@@ -2659,7 +2659,12 @@ impl Terminal {
         let mut typed = None;
         if let (Some((_, check)), Some(at)) = (&rights_held, entered_at) {
             if let Some(reply) = check.reply {
-                typed = d.agent_ops.typed(reply, self.run, at);
+                // The session file's identity and end, taken while the write locks are
+                // held: the message's entry comes after (`super::attribution`).
+                typed = d
+                    .agent_ops
+                    .typed(reply, self.run, at)
+                    .and_then(super::attribution::Typed::at_enter);
             }
         }
         // Nothing below may hold the fence: it takes the registry.
@@ -2680,7 +2685,8 @@ impl Terminal {
         // (`super::attribution`), off every lock.
         if let Some(m) = typed {
             let session = xshell_core::chat::stream_session(&self.spec()).map(str::to_string);
-            d.attribution.typed(self.id, session, m, now_ms());
+            d.attribution
+                .typed(self.id, m, session.as_deref(), now_ms());
             // Its last line is read again: the message is its newest one.
             d.last_lines.request(self.id);
         }
