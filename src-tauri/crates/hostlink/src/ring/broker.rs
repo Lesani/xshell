@@ -3949,6 +3949,63 @@ mod rights_tests {
         client.stop();
     }
 
+    /// The owner is replaced while a `ring.control` change is in flight: the caller learns
+    /// its outcome is unknown (never a success), a proxy from before the replacement cannot
+    /// send, and a new owner without `ring-control` refuses at admission.
+    #[test]
+    fn broker_owner_replacement_fences_ring_control() {
+        use xshell_protocol::peer::ControlChange;
+        let (client, host) =
+            client_with_host(vec![FEATURE_RIGHTS.into(), FEATURE_RING_CONTROL.into()]);
+        let before = client.proxy(&host).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let holder = xshell_protocol::agent_control::TerminalRef {
+            host: Some("k".into()),
+            terminal: Uuid::new_v4(),
+        };
+        let remove = ControlChange::Remove {
+            holder,
+            generation: 3,
+            at_ms: 1,
+        };
+        before.ring_control(remove.clone(), Box::new(move |r| tx.send(r).unwrap()));
+        assert_eq!(client.state.lock().unwrap().pending.len(), 1);
+        client.disconnected();
+        let e = crate::RightsError::from_host(rx.recv().unwrap().unwrap_err());
+        assert_eq!(e.code, "indeterminate", "{e:?}");
+
+        let welcome = |client: &Arc<BrokerClient>, features: Vec<String>| {
+            client
+                .receive(Event::Welcome {
+                    version: VERSION,
+                    profile_id: "profile".into(),
+                    owner_epoch: Uuid::new_v4(),
+                    client_id: Uuid::new_v4(),
+                    features,
+                })
+                .unwrap();
+            *client.out.lock().unwrap() = Some(Outbox::new(Arc::new(Assembly::default())));
+        };
+        let send = |proxy: &BrokerHostProxy| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            proxy.ring_control(remove.clone(), Box::new(move |r| tx.send(r).unwrap()));
+            crate::RightsError::from_host(rx.recv().unwrap().unwrap_err())
+        };
+        // A new owner with the feature: the proxy from before cannot send through it.
+        welcome(
+            &client,
+            vec![FEATURE_RIGHTS.into(), FEATURE_RING_CONTROL.into()],
+        );
+        assert_eq!(send(&before).code, "offline");
+        // A new owner that predates `ring-control`: refused at admission.
+        client.disconnected();
+        welcome(&client, vec![FEATURE_RIGHTS.into()]);
+        let fresh = client.proxy(&host).expect("a proxy of the new owner");
+        assert_eq!(send(&fresh).code, "update-needed");
+        assert!(client.state.lock().unwrap().pending.is_empty());
+        client.stop();
+    }
+
     /// With the feature the request is admitted, and the owner's answers reach the caller:
     /// the Daemon's code on a refusal, the rights on success.
     #[test]
