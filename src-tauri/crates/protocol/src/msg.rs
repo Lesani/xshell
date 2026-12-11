@@ -483,6 +483,17 @@ pub enum ClientMsg {
     /// Mobile for a Terminal it sees.
     #[serde(rename = "term.rights.read")]
     TermRightsRead { terminal: Uuid },
+    /// On the holder's Host H: a Desktop delivered the Control removal H owed Host `host` for
+    /// Terminal `terminal` (`ring.control remove` there answered `applied`, `unchanged` or
+    /// `stale`), up to generation `generation`; H stops owing it
+    /// ([`crate::peer::HeldControl::owed`], capability [`crate::cap::TERM_CONTROL_DEBT`]).
+    /// Desktop only. Answers `{"cleared": bool}`.
+    #[serde(rename = "term.control.removed")]
+    TermControlRemoved {
+        terminal: Uuid,
+        host: String,
+        generation: u64,
+    },
     /// An agent operation a Daemon H forwards to this Daemon G for one of H's Terminals
     /// (ADR-0023 "Daemons meet as Peers", capability [`crate::cap::AGENT_PEER`]): sent only on
     /// a Peer connection, a Relay session H opened to G. H is the session's Roster member,
@@ -1396,6 +1407,7 @@ const CLIENT_TYPES: &[&str] = &[
     "peer.links",
     "ring.control",
     "term.rights.read",
+    "term.control.removed",
     "desktop.origin",
     "desktop.ring-admin-result",
     "desktop.ring-admin-check",

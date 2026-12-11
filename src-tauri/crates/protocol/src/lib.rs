@@ -76,6 +76,7 @@ pub const CAPABILITIES: &[&str] = &[
     cap::AGENT_CONTROL,
     cap::AGENT_PEER,
     cap::TERM_RIGHTS_READ,
+    cap::TERM_CONTROL_DEBT,
     cap::RING_ADMIN,
     cap::TERM_RIGHTS_MOBILE,
 ];
@@ -255,6 +256,9 @@ pub mod cap {
     /// its registry lock (slice 5, for a person's client to verify its writes): a Desktop
     /// for any Terminal, a Mobile for the Terminals it sees (without requests).
     pub const TERM_RIGHTS_READ: &str = "term.rights.read";
+    /// Control removals owed by the holder's Host (slice 5, final review): the
+    /// `heldControl` of a Desktop's `term.rights.read` and `term.control.removed`.
+    pub const TERM_CONTROL_DEBT: &str = "term.control.debt";
     /// Ring administration by agents (slice 6, #178): a Daemon that lists it serves the
     /// `ring-*` operations of the agent surface and asks a local Desktop that lists it
     /// (`desktop.ring-admin`, [`crate::ring_admin`]); such a Desktop answers

@@ -1042,9 +1042,9 @@ impl Ops<'_> {
 
     fn person_change(&mut self, a: &TerminalArg, c: RightsChange) -> Result<Value, AgentError> {
         let t = self.resolve(a)?;
-        let reg = self.d.reg.lock().unwrap();
+        let mut reg = self.d.reg.lock().unwrap();
         let t = current(&reg, &t)?;
-        to_value(rights::change(self.d, &reg, &Grantor::User, &t, c)?)
+        to_value(rights::change(self.d, &mut reg, &Grantor::User, &t, c)?)
     }
 
     /// This Host's Terminals the caller sees. A Peer: agent Terminals only, never another

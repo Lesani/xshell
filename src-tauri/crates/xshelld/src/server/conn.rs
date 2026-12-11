@@ -1592,7 +1592,7 @@ impl Conn {
                 },
             ),
             ClientMsg::TermRights { terminal, change } => {
-                let reg = d.reg.lock().unwrap();
+                let mut reg = d.reg.lock().unwrap();
                 // Slice 6: a person's grant of a removal is answered once it is carried out.
                 if let Some(claim) = super::ring_admin::removal_grant(
                     &d,
@@ -1629,7 +1629,7 @@ impl Conn {
                     .and_then(|()| {
                         super::rights::change(
                             &d,
-                            &reg,
+                            &mut reg,
                             &xshell_protocol::agent_control::Grantor::Desktop,
                             &t,
                             change,
@@ -1672,6 +1672,7 @@ impl Conn {
                         if self.role == Role::Mobile {
                             read.rights.requests.clear();
                             read.rights.answered.clear();
+                            read.held_control = None;
                         }
                         serde_json::to_value(read).map_err(|e| e.to_string())
                     }
@@ -1691,6 +1692,22 @@ impl Conn {
                     _ => Ok(()),
                 };
                 let r = person.and_then(|()| super::peer_ops::ring_control(&d, change));
+                reply(&self.ob, id, r.map_err(|e| e.wire()));
+            }
+            // A Desktop delivered a Control removal this Host owed another Host (final review,
+            // finding 2): a person's (an agent must not clear its own debt).
+            ClientMsg::TermControlRemoved {
+                terminal,
+                host,
+                generation,
+            } => {
+                let person = {
+                    let reg = d.reg.lock().unwrap();
+                    super::rights_person::check(&d, &reg, self.ingress, self.peer_pid)
+                };
+                let r = person.and_then(|()| {
+                    super::peer_rights::control_removed(&d, terminal, &host, generation)
+                });
                 reply(&self.ob, id, r.map_err(|e| e.wire()));
             }
             ClientMsg::DesktopRingAdminResult { op, outcome } => {

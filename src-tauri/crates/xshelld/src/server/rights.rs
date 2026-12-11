@@ -427,7 +427,7 @@ fn grant_request(
 /// agent surface) and save it; its rights after the change.
 pub(crate) fn change(
     d: &Daemon,
-    reg: &Registry,
+    reg: &mut Registry,
     by: &Grantor,
     holder: &Arc<Terminal>,
     c: RightsChange,
@@ -597,7 +597,25 @@ pub(crate) fn change(
             }
         }
     }
-    apply(d, reg, draft.edits())?;
+    let edits = draft.edits();
+    // Control across Hosts (final review, finding 2): the generation issued, or the removal
+    // owed to other Hosts, is saved before the flag is.
+    let was = holder.rights().control;
+    let now = edits
+        .iter()
+        .find(|(t, _)| t.id == holder.id)
+        .map_or(was, |(_, r)| r.control);
+    let undo = if was != now {
+        Some(super::peer_rights::held_change(d, reg, holder.id, now, by)?)
+    } else {
+        None
+    };
+    if let Err(e) = apply(d, reg, edits) {
+        if let Some(before) = undo {
+            super::peer_rights::held_undo(d, reg, before);
+        }
+        return Err(e);
+    }
     Ok(holder.rights())
 }
 

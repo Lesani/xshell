@@ -911,7 +911,8 @@ fn the_receiving_host_enforces_every_rule_by_itself() {
     let held = f.control(ControlChange::List);
     assert_eq!(held["holders"], json!([]), "{held}");
     // Review of B2, finding 2: the forgotten holder's barriers stay. A delayed first grant
-    // (expecting revision 0) conflicts with its tombstone; a delayed Control set is stale.
+    // (expecting revision 0) is refused by the closed-holder barrier (final review, finding
+    // 3; its tombstone is there too); a delayed Control set is stale.
     assert!(r.removed.iter().any(|t| t.holder == f.holder(me)), "{r:?}");
     let e = desk
         .request(&ClientMsg::TermRights {
@@ -923,7 +924,7 @@ fn the_receiving_host_enforces_every_rule_by_itself() {
             },
         })
         .unwrap_err();
-    assert_eq!(code(&e), "conflict", "{e}");
+    assert_eq!(code(&e), "no_right", "{e}");
     let v = f.control(ControlChange::Set {
         holder: f.holder(me),
         generation: 11,
@@ -1359,6 +1360,7 @@ fn term_rights_read_is_the_authoritative_read() {
         .request(&ClientMsg::TermRightsRead { terminal: g.id })
         .unwrap();
     assert_eq!(m["slots"], v["slots"], "{m}");
+    assert!(m.get("heldControl").is_none(), "{m}");
     assert!(
         m["rights"]["requests"]
             .as_array()
@@ -1674,4 +1676,186 @@ fn a_control_holder_that_closes_loses_control_on_the_other_host() {
         );
         std::thread::sleep(ms(50));
     }
+}
+
+fn read(c: &mut Client, t: Uuid) -> Value {
+    c.request(&ClientMsg::TermRightsRead { terminal: t })
+        .unwrap()
+}
+
+fn wait_bound(c: &mut Client, t: Uuid) {
+    let deadline = Instant::now() + T;
+    while read(c, t)["bound"] != json!(true) {
+        assert!(Instant::now() < deadline, "not bound");
+        std::thread::sleep(ms(10));
+    }
+}
+
+/// Final review, finding 3: a closed holder gets no right again, also when this Host never
+/// saw it before its `peer.forget` (a barrier by `ring.control set` and by an inbound Link,
+/// surviving a restart).
+#[test]
+fn a_closed_holder_this_host_never_saw_gets_no_right() {
+    let mut f = fake(|_| {});
+    let mut desk = Client::in_process(&f.s.srv, Role::Desktop);
+    let g = agent(&f.s.h, &f.s.srv, &mut desk, "g");
+    let mut p = f.client();
+    let x = Uuid::new_v4();
+    let v = p
+        .request(&ClientMsg::PeerForget {
+            terminals: vec![x],
+            control: true,
+            links: true,
+        })
+        .unwrap();
+    assert_eq!(v, json!({"forgot": 0}));
+    let check = |f: &mut Fake, desk: &mut Client| {
+        let r = f.control(ControlChange::Set {
+            holder: f.holder(x),
+            generation: 5,
+        });
+        assert_eq!(r["outcome"], json!("stale"), "{r}");
+        let e = desk
+            .request(&ClientMsg::TermRights {
+                terminal: g.id,
+                change: RightsChange::InboundAdd {
+                    holder: f.holder(x),
+                    answer_prompts: false,
+                    write: write(0),
+                },
+            })
+            .unwrap_err();
+        assert_eq!(code(&e), "no_right", "{e}");
+        assert!(rights_of(&f.s.srv, g.id).inbound.is_empty());
+    };
+    check(&mut f, &mut desk);
+    let file = f.s.h.paths().ring_dir.join("peer-rights.json");
+    let saved = fs::read_to_string(&file).unwrap();
+    assert!(
+        saved.contains("\"closed\"") && saved.contains(&x.to_string()),
+        "{saved}"
+    );
+}
+
+/// Final review, finding 3, the closing side: a Terminal whose cleanup cannot be recorded
+/// is not closed (capacity here; a save failure is refused the same way).
+#[test]
+fn a_close_whose_cleanup_cannot_be_recorded_is_refused() {
+    let f = fake(|c| c.peer_owed_max = 1);
+    let mut desk = Client::in_process(&f.s.srv, Role::Desktop);
+    let t1 = agent(&f.s.h, &f.s.srv, &mut desk, "t1");
+    let t2 = agent(&f.s.h, &f.s.srv, &mut desk, "t2");
+    // Rights across Hosts bound: the other Daemon is owed T1's cleanup (the fake never
+    // answers, so it stays owed).
+    wait_bound(&mut desk, t1.id);
+    desk.request(&ClientMsg::TermClose { terminal: t1.id })
+        .unwrap();
+    let e = desk
+        .request(&ClientMsg::TermClose { terminal: t2.id })
+        .unwrap_err();
+    assert_eq!(code(&e), "limit_reached", "{e}");
+    assert!(desk
+        .request(&ClientMsg::TermRightsRead { terminal: t2.id })
+        .is_ok());
+}
+
+/// Final review, finding 2 (the holder's Host): Control on issues a generation H keeps; any
+/// person client turning it off (a Mobile here) leaves a removal owed to every other Daemon,
+/// naming the generation in force, kept across a re-enable, cleared only by a Desktop's
+/// acknowledgment that covers it.
+#[test]
+fn control_removals_are_owed_by_the_holders_host_until_acknowledged() {
+    let f = fake(|_| {});
+    let mut desk = Client::in_process(&f.s.srv, Role::Desktop);
+    let g = agent(&f.s.h, &f.s.srv, &mut desk, "g");
+    wait_bound(&mut desk, g.id);
+    let control = |desk: &mut Client, on| {
+        desk.request(&ClientMsg::TermRights {
+            terminal: g.id,
+            change: RightsChange::Control { on },
+        })
+        .unwrap();
+    };
+    let held = |desk: &mut Client| read(desk, g.id)["heldControl"].clone();
+    assert_eq!(
+        held(&mut desk),
+        json!({"on": false, "generation": 0, "removedGeneration": 0, "owed": []})
+    );
+    control(&mut desk, true);
+    let h = held(&mut desk);
+    let g1 = h["generation"].as_u64().unwrap();
+    assert!(h["on"] == json!(true) && g1 > 0, "{h}");
+    // A Mobile turns it off: the debt is H's, the Mobile writes nothing across Hosts.
+    let mut mobile = Client::in_process_raw(&f.s.srv, Role::Mobile);
+    mobile.hello_with(range(1, 1), &["call", "term", "term.rights.mobile"]);
+    mobile
+        .request(&ClientMsg::TermRights {
+            terminal: g.id,
+            change: RightsChange::Control { on: false },
+        })
+        .unwrap();
+    let host = f.host();
+    let owed = json!([{"host": host, "generation": g1}]);
+    let h = held(&mut desk);
+    assert_eq!(
+        (
+            h["on"].clone(),
+            h["removedGeneration"].clone(),
+            h["removedBy"].clone(),
+            h["owed"].clone()
+        ),
+        (
+            json!(false),
+            json!(g1),
+            json!({"kind": "mobile"}),
+            owed.clone()
+        ),
+        "{h}"
+    );
+    // On again: a new generation above it; the old removal is still owed.
+    control(&mut desk, true);
+    let h = held(&mut desk);
+    let g2 = h["generation"].as_u64().unwrap();
+    assert!(g2 > g1, "{h}");
+    assert_eq!(h["owed"], owed, "{h}");
+    // Only a Desktop acknowledges, and only a delivery that covers the debt clears it.
+    let ack = |c: &mut Client, generation| {
+        c.request(&ClientMsg::TermControlRemoved {
+            terminal: g.id,
+            host: host.clone(),
+            generation,
+        })
+    };
+    assert!(ack(&mut mobile, g1).is_err());
+    assert_eq!(ack(&mut desk, g1 - 1).unwrap(), json!({"cleared": false}));
+    assert_eq!(held(&mut desk)["owed"], owed);
+    assert_eq!(ack(&mut desk, g1).unwrap(), json!({"cleared": true}));
+    assert_eq!(held(&mut desk)["owed"], json!([]));
+    // Off from a Desktop: the generation in force is owed.
+    control(&mut desk, false);
+    assert_eq!(
+        held(&mut desk)["owed"],
+        json!([{"host": host, "generation": g2}])
+    );
+    // The capability is in the hello.
+    let (hello, _) = Client::in_process_raw(&f.s.srv, Role::Desktop).hello(range(1, 1));
+    assert!(hello
+        .capabilities
+        .iter()
+        .any(|c| c == xshell_protocol::cap::TERM_CONTROL_DEBT));
+}
+
+/// Final review, checks: `ring.control list` is not served before the Daemon is bound to a
+/// Ring (as the read says `bound: false`).
+#[test]
+fn ring_control_list_is_busy_until_bound() {
+    let h = TestHome::new();
+    let srv = start(&h, |_| {});
+    let mut desk = Client::in_process(&srv, Role::Desktop);
+    let e = desk
+        .request(&ClientMsg::RingControl {
+            change: ControlChange::List,
+        })
+        .unwrap_err();
+    assert_eq!(code(&e), "busy", "{e}");
 }

@@ -280,7 +280,7 @@ fn shown_target(shown: &Shown, target: &TerminalRef) -> Result<(), String> {
 /// [`Grantor::Mobile`], under one registry lock; its rights after the change, as a Mobile is
 /// shown them.
 pub(crate) fn term_rights(d: &Daemon, holder: Uuid, change: RightsChange) -> Result<Value, String> {
-    let reg = d.reg.lock().unwrap();
+    let mut reg = d.reg.lock().unwrap();
     let shown = Shown::of(&reg);
     // Hidden and absent read the same.
     let Some(t) = reg
@@ -359,7 +359,7 @@ pub(crate) fn term_rights(d: &Daemon, holder: Uuid, change: RightsChange) -> Res
     }
     // A limit counts records the Mobile may not see (hidden Links, their bytes): it is
     // enforced, but said without counts.
-    let r = rights::change(d, &reg, &Grantor::Mobile, &t, change).map_err(|e| {
+    let r = rights::change(d, &mut reg, &Grantor::Mobile, &t, change).map_err(|e| {
         if e.code == ErrorCode::LimitReached {
             AgentError::new(
                 ErrorCode::LimitReached,

@@ -45,9 +45,13 @@ const SLOTS_MAX: usize = 256;
 /// Holders of Control across Hosts this Host keeps records of (active or ended, a barrier
 /// each); a new holder at capacity is refused `limit_reached`.
 const CONTROL_MAX: usize = 4096;
-/// Closed Terminals remembered per Host for cleanup owed there; past it the close goes on
-/// and the debt is refused loudly (logged).
-const OWED_MAX: usize = 4096;
+/// Closed Terminals remembered per Host for cleanup owed there; past it a close is refused
+/// (final review, finding 3): a Terminal is never closed without its cleanup recorded.
+pub(crate) const OWED_MAX: usize = 4096;
+/// Closed Terminals of other Hosts this Host keeps a barrier for ([`PeerState::closed`]);
+/// past it a `peer.forget` still ends their rights but is answered `limit_reached` (the
+/// holder's Host keeps owing it), never evicting an older barrier.
+const CLOSED_MAX: usize = 16384;
 
 fn err(code: ErrorCode, message: impl Into<String>) -> AgentError {
     AgentError::new(code, message)
@@ -85,10 +89,38 @@ pub(crate) struct PeerState {
     /// must end.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub owed: BTreeMap<String, BTreeSet<Uuid>>,
+    /// Per other Host: its Terminals it said were closed (`peer.forget`). A barrier for the
+    /// enrollment's lifetime, also for a holder this Host never saw: none of them gets a
+    /// right here again, by `ring.control set` or by an inbound Link (final review, finding
+    /// 3).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub closed: BTreeMap<String, BTreeSet<Uuid>>,
+    /// As the holder's Host (H): Control across Hosts of this Host's Terminals, the
+    /// generation issued and the removals owed (final review, finding 2).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub held: BTreeMap<Uuid, Held>,
     /// Bound to the running Ring and enrollment ([`on_membership`]): until then nothing of
     /// another Host is served (review of B2, finding 6).
     #[serde(skip)]
     pub bound: bool,
+}
+
+/// Control across Hosts a Terminal of this Host holds, as this Host issued it.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Held {
+    /// The generation issued when Control was last turned on (0: never).
+    #[serde(default)]
+    pub generation: u64,
+    /// The highest generation turned off.
+    #[serde(default)]
+    pub removed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed_by: Option<Grantor>,
+    /// Per other Host: the generation whose removal is owed there, until a Desktop reports
+    /// it delivered (`term.control.removed`) or the Terminal's `peer.forget` is.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub owed: BTreeMap<String, u64>,
 }
 
 impl PeerState {
@@ -96,6 +128,19 @@ impl PeerState {
     /// registry lock, which membership changes take too (review of B2, finding 5).
     pub fn member(&self, host: &str) -> bool {
         self.bound && self.hosts.contains(host)
+    }
+
+    /// Whether `holder`'s Host said it was closed (a barrier, final review finding 3).
+    pub fn is_closed(&self, holder: &TerminalRef) -> bool {
+        holder
+            .host
+            .as_ref()
+            .and_then(|h| self.closed.get(h))
+            .is_some_and(|s| s.contains(&holder.terminal))
+    }
+
+    fn closed_count(&self) -> usize {
+        self.closed.values().map(BTreeSet::len).sum()
     }
 
     /// The generation of Control `holder` holds now, as this Host knows it.
@@ -158,7 +203,12 @@ fn path(d: &Daemon) -> std::path::PathBuf {
 fn save(d: &Daemon, st: &PeerState) -> Result<(), AgentError> {
     let fail = |e: String| err(ErrorCode::SaveFailed, format!("cannot save {FILE}: {e}"));
     let dir = &d.cfg.paths.ring_dir;
-    if st.control.is_empty() && st.owed.is_empty() && st.hosts.is_empty() {
+    if st.control.is_empty()
+        && st.owed.is_empty()
+        && st.hosts.is_empty()
+        && st.closed.is_empty()
+        && st.held.is_empty()
+    {
         return match std::fs::remove_file(path(d)) {
             Ok(()) => super::ring::sync_dir(dir).map_err(fail),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -256,7 +306,17 @@ pub(crate) fn remote_holder(
             "the holder's Host is no Daemon of this Ring",
         ));
     }
+    if member && peer.is_closed(holder) {
+        return Err(closed_holder());
+    }
     Ok(())
+}
+
+fn closed_holder() -> AgentError {
+    err(
+        ErrorCode::NoRight,
+        "that Terminal was closed on its Host: it gets no right here again",
+    )
 }
 
 /// `ring.control` (a person at a Desktop): Control of a Terminal on another Host as this
@@ -267,17 +327,30 @@ pub(crate) fn ring_control(
     change: ControlChange,
 ) -> Result<serde_json::Value, AgentError> {
     let holder = match &change {
-        ControlChange::List => return to_value(d.reg.lock().unwrap().peer.holders()),
+        ControlChange::List => {
+            let reg = d.reg.lock().unwrap();
+            // Restored records are not served before they are bound to the running Ring
+            // (final review, checks).
+            if !reg.peer.bound {
+                return Err(not_bound());
+            }
+            return to_value(reg.peer.holders());
+        }
         ControlChange::Set { holder, .. } | ControlChange::Remove { holder, .. } => holder.clone(),
     };
     // Under the registry lock, which membership changes take too (review of B2, finding 5).
     let mut reg = d.reg.lock().unwrap();
-    remote_holder(
-        d,
-        &reg.peer,
-        &holder,
-        matches!(change, ControlChange::Set { .. }),
-    )?;
+    let set = matches!(change, ControlChange::Set { .. });
+    // A closed holder's Control ended for good, also when this Host never saw it: a set is
+    // `stale` (final review, finding 3).
+    if set && reg.peer.is_closed(&holder) && reg.peer.active(&holder).is_none() {
+        remote_holder(d, &reg.peer, &holder, false)?;
+        return to_value(ControlAnswer {
+            outcome: xshell_protocol::peer::ControlOutcome::Stale,
+            current: None,
+        });
+    }
+    remote_holder(d, &reg.peer, &holder, set)?;
     if reg.frozen {
         return Err(err(
             ErrorCode::ShuttingDown,
@@ -356,6 +429,13 @@ fn commit(
         return Err(e);
     }
     Ok(())
+}
+
+fn not_bound() -> AgentError {
+    err(
+        ErrorCode::Busy,
+        "rights across Hosts are not bound to the running Ring yet; try again shortly",
+    )
 }
 
 fn to_value<T: Serialize>(v: T) -> Result<serde_json::Value, AgentError> {
@@ -537,6 +617,24 @@ pub(crate) fn forget(
     let before = reg.peer.clone();
     let fence = d.agent_ops.fence.change();
     let mut n = 0;
+    // The barrier first, for every closed Terminal, seen here or not (final review, finding
+    // 3): never evicted; past the bound the rest is still cleaned up, and the answer says
+    // `limit_reached` so the holder's Host keeps owing it.
+    let mut unbarred = 0;
+    for t in terminals {
+        if reg.peer.closed.get(host).is_some_and(|s| s.contains(t)) {
+            continue;
+        }
+        if reg.peer.closed_count() >= CLOSED_MAX {
+            unbarred += 1;
+            continue;
+        }
+        reg.peer
+            .closed
+            .entry(host.to_string())
+            .or_default()
+            .insert(*t);
+    }
     if control {
         // The record stays as a barrier (review of B2, finding 2): Control of a closed
         // Terminal ends for good, so a delayed set is `stale`.
@@ -584,6 +682,17 @@ pub(crate) fn forget(
     if n > 0 {
         d.broadcast_terminals(&reg);
     }
+    if unbarred > 0 {
+        crate::log!(
+            "ERROR",
+            "rights across Hosts: {CLOSED_MAX} closed Terminals of other Hosts already barred; {unbarred} of {} cleaned up but not barred",
+            key8(host)
+        );
+        return Err(err(
+            ErrorCode::LimitReached,
+            format!("this Host keeps {CLOSED_MAX} closed Terminals of other Hosts at most"),
+        ));
+    }
     Ok(n)
 }
 
@@ -616,6 +725,7 @@ pub(crate) fn links_of(d: &Daemon, host: &str, holders: &[Uuid]) -> PeerLinkList
 pub(crate) fn read(reg: &Registry, t: &Terminal) -> xshell_protocol::peer::RightsRead {
     use xshell_protocol::peer::{ControlState, RightsSlot};
     let rights = t.rights();
+    let rights_control = rights.control;
     let mut slots: Vec<RightsSlot> = rights
         .inbound
         .iter()
@@ -657,7 +767,128 @@ pub(crate) fn read(reg: &Registry, t: &Terminal) -> xshell_protocol::peer::Right
             })
             .collect(),
         bound: reg.peer.bound,
+        held_control: Some(held_control(reg, t.id, rights_control)),
     }
+}
+
+/// `terminal`'s [`xshell_protocol::peer::HeldControl`] (`on`: its own flag).
+fn held_control(reg: &Registry, terminal: Uuid, on: bool) -> xshell_protocol::peer::HeldControl {
+    let h = reg.peer.held.get(&terminal).cloned().unwrap_or_default();
+    xshell_protocol::peer::HeldControl {
+        on,
+        generation: h.generation,
+        removed_generation: h.removed,
+        removed_by: h.removed_by,
+        owed: h
+            .owed
+            .into_iter()
+            .map(|(host, generation)| xshell_protocol::peer::OwedRemoval { host, generation })
+            .collect(),
+    }
+}
+
+// ── Control this Host's Terminals hold on other Hosts (H side) ──────────────
+
+/// Terminal `terminal`'s Control flag is about to change to `on` (registry locked, before
+/// the Terminal record is saved; final review, finding 2). On: a new generation is issued,
+/// above every one issued or removed. Off: the generation in force is removed, by `by`, and
+/// its removal is owed to every other Daemon of the Ring, kept across a re-enable until
+/// acknowledged. Saved before the flag is; what was there before, to put back if the flag's
+/// save fails ([`held_undo`]).
+pub(crate) fn held_change(
+    d: &Daemon,
+    reg: &mut Registry,
+    terminal: Uuid,
+    on: bool,
+    by: &Grantor,
+) -> Result<PeerState, AgentError> {
+    let before = reg.peer.clone();
+    let hosts = reg.peer.hosts.clone();
+    let h = reg.peer.held.entry(terminal).or_default();
+    if on {
+        h.generation = now_ms().max(h.generation + 1).max(h.removed + 1);
+    } else {
+        h.removed = h.removed.max(h.generation);
+        h.removed_by = Some(by.clone());
+        if h.removed > 0 {
+            for host in hosts {
+                let g = h.owed.entry(host).or_default();
+                *g = (*g).max(h.removed);
+            }
+        }
+    }
+    if reg.peer != before {
+        if let Err(e) = save(d, &reg.peer) {
+            reg.peer = before;
+            return Err(e);
+        }
+    }
+    Ok(before)
+}
+
+/// The flag's save did not take: the Control record goes back to `before`.
+pub(crate) fn held_undo(d: &Daemon, reg: &mut Registry, before: PeerState) {
+    if reg.peer == before {
+        return;
+    }
+    reg.peer = before;
+    if let Err(e) = save(d, &reg.peer) {
+        crate::log!(
+            "WARN",
+            "rights across Hosts: cannot put back {FILE}: {}",
+            e.message
+        );
+    }
+}
+
+/// `term.control.removed`: a Desktop delivered the removal of `terminal`'s Control up to
+/// `generation` to Host `host`. Clears the debt if it covers what is owed there; whether it
+/// did.
+pub(crate) fn control_removed(
+    d: &Daemon,
+    terminal: Uuid,
+    host: &str,
+    generation: u64,
+) -> Result<serde_json::Value, AgentError> {
+    let mut reg = d.reg.lock().unwrap();
+    if !reg.terminals.contains_key(&terminal) && !reg.peer.held.contains_key(&terminal) {
+        return Err(err(
+            ErrorCode::UnknownTerminal,
+            format!("unknown terminal {terminal}"),
+        ));
+    }
+    let before = reg.peer.clone();
+    let covered = reg
+        .peer
+        .held
+        .get(&terminal)
+        .and_then(|h| h.owed.get(host))
+        .is_some_and(|g| *g <= generation);
+    if covered {
+        if let Some(h) = reg.peer.held.get_mut(&terminal) {
+            h.owed.remove(host);
+        }
+        if !reg.terminals.contains_key(&terminal)
+            && reg
+                .peer
+                .held
+                .get(&terminal)
+                .is_some_and(|h| h.owed.is_empty())
+        {
+            reg.peer.held.remove(&terminal);
+        }
+        if let Err(e) = save(d, &reg.peer) {
+            reg.peer = before;
+            return Err(e);
+        }
+        d.broadcast_terminals(&reg);
+        crate::log!(
+            "INFO",
+            "rights across Hosts: Control removal of {terminal} up to {generation} delivered to {}",
+            key8(host)
+        );
+    }
+    to_value(serde_json::json!({ "cleared": covered }))
 }
 
 // ── Membership and the Ring ─────────────────────────────────────────────────
@@ -685,6 +916,10 @@ fn drop_hosts(d: &Daemon, reg: &mut Registry, gone: &dyn Fn(&str) -> bool, why: 
         .control
         .retain(|c| !c.holder.host.as_deref().is_some_and(gone));
     reg.peer.owed.retain(|h, _| !gone(h));
+    reg.peer.closed.retain(|h, _| !gone(h));
+    for h in reg.peer.held.values_mut() {
+        h.owed.retain(|k, _| !gone(k));
+    }
     let edits: Vec<_> = reg
         .terminals
         .values()
@@ -716,6 +951,10 @@ fn drop_hosts(d: &Daemon, reg: &mut Registry, gone: &dyn Fn(&str) -> bool, why: 
             .control
             .retain(|c| !c.holder.host.as_deref().is_some_and(gone));
         reg.peer.owed.retain(|h, _| !gone(h));
+        reg.peer.closed.retain(|h, _| !gone(h));
+        for h in reg.peer.held.values_mut() {
+            h.owed.retain(|k, _| !gone(k));
+        }
         for (t, r) in edits {
             t.set_rights(r);
         }
@@ -755,6 +994,8 @@ pub(crate) fn on_membership(d: &Daemon, chain: &RosterChain, me: Option<String>)
         drop_hosts(d, &mut reg, &|_| true, "another Ring or enrollment");
         reg.peer.control.clear();
         reg.peer.owed.clear();
+        reg.peer.closed.clear();
+        reg.peer.held.clear();
     }
     drop_hosts(d, &mut reg, &|h| !hosts.contains(h), "Hosts left the Ring");
     let changed = reg.peer.ring.as_deref() != Some(ring.as_str())
@@ -823,13 +1064,22 @@ pub(crate) fn owe_before_close(
     let before = reg.peer.clone();
     for h in hosts {
         let set = reg.peer.owed.entry(h.clone()).or_default();
-        if set.len() >= OWED_MAX && !set.contains(&closing) {
+        let max = d.cfg.peer_owed_max;
+        if set.len() >= max && !set.contains(&closing) {
             crate::log!(
                 "ERROR",
-                "rights across Hosts: {OWED_MAX} closed Terminals already owed to {}; {closing}'s rights there are not cleaned up until it is reached",
+                "rights across Hosts: {max} closed Terminals already owed to {}; {closing} is not closed",
                 key8(&h)
             );
-            continue;
+            reg.peer = before;
+            return Err(err(
+                ErrorCode::LimitReached,
+                format!(
+                    "this Host still owes another Host the cleanup of {max} closed Terminals; \
+                     the Terminal is not closed until that Host is reached"
+                ),
+            )
+            .wire());
         }
         set.insert(closing);
     }
@@ -838,7 +1088,7 @@ pub(crate) fn owe_before_close(
     }
     if let Err(e) = save(d, &reg.peer) {
         reg.peer = before;
-        return Err(e.message);
+        return Err(e.wire());
     }
     Ok(())
 }
@@ -927,6 +1177,17 @@ fn deliver(w: &Weak<Daemon>) {
                         }
                         if s.is_empty() {
                             reg.peer.owed.remove(&host);
+                        }
+                    }
+                    // Control that Host had from them ended with the forget too.
+                    for t in chunk {
+                        if let Some(h) = reg.peer.held.get_mut(t) {
+                            h.owed.remove(&host);
+                        }
+                        if !reg.terminals.contains_key(t)
+                            && reg.peer.held.get(t).is_some_and(|h| h.owed.is_empty())
+                        {
+                            reg.peer.held.remove(t);
                         }
                     }
                     if let Err(e) = save(&d, &reg.peer) {

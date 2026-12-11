@@ -302,6 +302,41 @@ pub struct RightsRead {
     /// Rights across Hosts are bound to the running Ring and this Host's enrollment; until
     /// then nothing of another Host is served.
     pub bound: bool,
+    /// As the holder's Host (H): Control across Hosts of this Terminal, with the removals H
+    /// owes other Hosts (final review, finding 2). A Desktop read only (capability
+    /// [`crate::cap::TERM_CONTROL_DEBT`]); absent for a Mobile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_control: Option<HeldControl>,
+}
+
+/// [`RightsRead::held_control`]: Control this Terminal holds on other Hosts, as its own Host
+/// issued it.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct HeldControl {
+    /// Control is on (the Terminal's own flag).
+    pub on: bool,
+    /// The generation this Host issued when Control was last turned on (0: never). While
+    /// `on`, the generation to `ring.control set` on every other Host.
+    pub generation: u64,
+    /// The highest generation turned off (0: none).
+    pub removed_generation: u64,
+    /// Who turned it off last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed_by: Option<crate::agent_control::Grantor>,
+    /// Removals this Host owes other Hosts: `ring.control remove {holder, generation}` there,
+    /// then `term.control.removed` here. Kept across a re-enable until acknowledged.
+    #[serde(default)]
+    pub owed: Vec<OwedRemoval>,
+}
+
+/// One entry of [`HeldControl::owed`].
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct OwedRemoval {
+    /// The Host's sign key.
+    pub host: String,
+    pub generation: u64,
 }
 
 /// One slot of [`RightsRead::slots`].

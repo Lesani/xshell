@@ -107,6 +107,7 @@ pub(crate) fn msg_name(msg: &ClientMsg) -> &'static str {
         ClientMsg::AgentOp { .. } => "agent.op",
         ClientMsg::TermRights { .. } => "term.rights",
         ClientMsg::TermRightsRead { .. } => "term.rights.read",
+        ClientMsg::TermControlRemoved { .. } => "term.control.removed",
         ClientMsg::PeerOp { .. } => "peer.op",
         ClientMsg::PeerForget { .. } => "peer.forget",
         ClientMsg::PeerLinks { .. } => "peer.links",
@@ -367,6 +368,9 @@ pub(crate) fn check(role: Role, ctx: &HostCtx, msg: &ClientMsg) -> Result<(), St
         // A Mobile reads the rights of the Terminals it sees (`listed`, in the handler),
         // without requests.
         ClientMsg::TermRightsRead { .. } => Ok(()),
+        // Delivering Control removals across Hosts is a computer Desktop's (final review,
+        // finding 2): a Mobile turning Control off leaves the debt for one.
+        ClientMsg::TermControlRemoved { .. } => Err(forbidden("term.control.removed")),
         // Daemons meet as Peers (slice 5): only a Peer connection carries `peer.*`, and
         // Control across Hosts is a person's at a computer Desktop.
         ClientMsg::PeerOp { .. } => Err(forbidden("peer.op")),
@@ -856,6 +860,11 @@ pub(crate) mod tests {
                 change: RightsChange::Control { on: true },
             },
             ClientMsg::TermRightsRead { terminal: t },
+            ClientMsg::TermControlRemoved {
+                terminal: t,
+                host: "k".into(),
+                generation: 1,
+            },
             ClientMsg::PeerOp {
                 caller: None,
                 write: None,
@@ -936,6 +945,7 @@ pub(crate) mod tests {
                 ClientMsg::DesktopOrigin { .. } => 47,
                 ClientMsg::DesktopRingAdminResult { .. } => 48,
                 ClientMsg::DesktopRingAdminCheck { .. } => 49,
+                ClientMsg::TermControlRemoved { .. } => 50,
             };
             assert!(seen.insert(kind), "two samples of {}", msg_name(&m));
             let e = check(Role::Peer, &ctx, &m).unwrap_err();
@@ -944,7 +954,7 @@ pub(crate) mod tests {
             let wire = serde_json::to_value(&m).unwrap();
             assert_eq!(wire["t"], msg_name(&m), "{wire}");
         }
-        assert_eq!(seen.len(), 50, "a variant has no sample");
+        assert_eq!(seen.len(), 51, "a variant has no sample");
     }
 
     #[test]

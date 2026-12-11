@@ -1342,6 +1342,8 @@ error_codes! {
     OwnHost => "own_host",
     MemberChanged => "member_changed",
     Expired => "expired",
+    // Not ready yet (rights across Hosts not bound to the running Ring): retry shortly.
+    Busy => "busy",
 }
 
 impl fmt::Display for ErrorCode {
