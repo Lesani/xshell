@@ -6380,7 +6380,8 @@ pub(crate) mod tests {
         assert_nothing_sent(&h, &mut old, t);
 
         let sh = shared();
-        let mut peer = connect_capable(&sh, vec![info(t)], &["term", "agent.control", "agent.peer"]);
+        let mut peer =
+            connect_capable(&sh, vec![info(t)], &["term", "agent.control", "agent.peer"]);
         let h = handle(&sh);
         let (tx, rx) = std::sync::mpsc::channel();
         let tx2 = tx.clone();
@@ -6392,7 +6393,10 @@ pub(crate) mod tests {
                    "change": {"op": "set", "holder": {"host": "hkey", "terminal": t}, "generation": 7}})
         );
         peer.reply(m["id"].as_u64().unwrap(), Ok(json!({"outcome": "applied"})));
-        assert_eq!(rx.recv_timeout(T5).unwrap().unwrap(), json!({"outcome": "applied"}));
+        assert_eq!(
+            rx.recv_timeout(T5).unwrap().unwrap(),
+            json!({"outcome": "applied"})
+        );
         // Sent, then the connection closed: the outcome is unknown.
         h.ring_control(
             ControlChange::Remove {

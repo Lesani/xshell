@@ -129,6 +129,10 @@ pub struct LinkRemoval {
     /// The write it sends: expects the revision the person saw when removing it.
     pub write: PeerWrite,
     pub at_ms: u64,
+    /// This Desktop had no list of the target's Host when the person removed it: the
+    /// revision is read from the first list after the Host is back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_rev: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
@@ -152,12 +156,9 @@ impl CrossState {
     /// Whether anything waits for a Host.
     pub fn has_pending(&self) -> bool {
         !self.removals.is_empty()
-            || self
-                .control
-                .iter()
-                .any(|e| {
-                    !e.remove_first.is_empty() || e.hosts.values().any(|s| *s == HostState::Pending)
-                })
+            || self.control.iter().any(|e| {
+                !e.remove_first.is_empty() || e.hosts.values().any(|s| *s == HostState::Pending)
+            })
     }
     fn entry(&self, holder: &TerminalRef) -> Option<&ControlEntry> {
         self.control.iter().find(|e| &e.holder == holder)
@@ -223,12 +224,8 @@ impl Store {
         }
         let r = f(&mut st);
         if let Some(p) = &self.path {
-            save(p, &st).map_err(|e| {
-                rerr(
-                    "failed",
-                    format!("cannot save {}: {e}", p.display()),
-                )
-            })?;
+            save(p, &st)
+                .map_err(|e| rerr("failed", format!("cannot save {}: {e}", p.display())))?;
         }
         Ok(r)
     }
@@ -380,7 +377,11 @@ impl<P: HostPort> CrossHost<P> {
         }
     }
     /// With a clock and no pause between retries (tests).
-    pub fn with_clock(port: P, store: Store, now: impl Fn() -> u64 + Send + Sync + 'static) -> Self {
+    pub fn with_clock(
+        port: P,
+        store: Store,
+        now: impl Fn() -> u64 + Send + Sync + 'static,
+    ) -> Self {
         CrossHost {
             port,
             store,
@@ -712,8 +713,9 @@ impl<P: HostPort> CrossHost<P> {
             // G cannot take the removal now: it waits, durably, and the Link stays valid on
             // G until then.
             Err(e) if e.code == "offline" => {
-                if on_g || self.port.terminals(&g.id).is_none() {
-                    self.queue_removal(holder, target, at.rev)?;
+                let unknown = self.listed(&g.id, target.terminal).is_none();
+                if on_g || unknown {
+                    self.queue_removal(holder, target, at.rev, unknown)?;
                     done.pending = true;
                     return Ok(done);
                 }
@@ -746,7 +748,7 @@ impl<P: HostPort> CrossHost<P> {
                     }
                 }
                 Err(e) if e.code == "offline" => {
-                    self.queue_removal(holder, target, at.rev)?;
+                    self.queue_removal(holder, target, at.rev, false)?;
                     done.pending = true;
                     return Ok(done);
                 }
@@ -777,6 +779,7 @@ impl<P: HostPort> CrossHost<P> {
         holder: &TerminalRef,
         target: &TerminalRef,
         rev: u64,
+        read_rev: bool,
     ) -> Result<(), RightsError> {
         let at_ms = (self.now)();
         self.store.update(|s| {
@@ -790,6 +793,7 @@ impl<P: HostPort> CrossHost<P> {
                     expect: rev,
                 },
                 at_ms,
+                read_rev,
             });
         })
     }
@@ -798,7 +802,12 @@ impl<P: HostPort> CrossHost<P> {
 
     /// Turn Control of Terminal `terminal` on Host `host` on or off, on that Host and on every
     /// other Host of the Ring (the person confirmed turning it on).
-    pub fn control(&self, host: &str, terminal: Uuid, on: bool) -> Result<ControlReport, RightsError> {
+    pub fn control(
+        &self,
+        host: &str,
+        terminal: Uuid,
+        on: bool,
+    ) -> Result<ControlReport, RightsError> {
         let h = self.resolve(host)?;
         let holder = TerminalRef {
             host: Some(h.key.clone()),
@@ -1023,14 +1032,35 @@ impl<P: HostPort> CrossHost<P> {
             if self.port.ready(&g.id).is_err() {
                 continue;
             }
-            let outcome = self.port.term_rights(
-                &g.id,
-                r.target.terminal,
-                RightsChange::InboundRemove {
-                    holder: r.holder.clone(),
-                    write: r.write,
-                },
-            );
+            let mut write = r.write;
+            let outcome = if r.read_rev {
+                match self.listed(&g.id, r.target.terminal) {
+                    // No list yet: try again next round.
+                    None if self.port.terminals(&g.id).is_none() => continue,
+                    Some(l) if inbound_of(&l, &r.holder).is_some() => {
+                        write.expect = self.slot(&g.id, r.target.terminal, &r.holder).rev;
+                        self.port.term_rights(
+                            &g.id,
+                            r.target.terminal,
+                            RightsChange::InboundRemove {
+                                holder: r.holder.clone(),
+                                write,
+                            },
+                        )
+                    }
+                    // G has no such Link (or no such Terminal): nothing to remove there.
+                    _ => Ok(TerminalRights::default()),
+                }
+            } else {
+                self.port.term_rights(
+                    &g.id,
+                    r.target.terminal,
+                    RightsChange::InboundRemove {
+                        holder: r.holder.clone(),
+                        write,
+                    },
+                )
+            };
             match &outcome {
                 Err(e) if uncertain(e) || e.code == "offline" || e.code == "busy" => continue,
                 // Done, or G's record moved on (a newer grant stays), or it is gone.

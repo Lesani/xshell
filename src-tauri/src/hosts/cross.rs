@@ -11,8 +11,7 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter as _, Manager as _, State};
 use uuid::Uuid;
 use xshell_hostlink::cross_host::{
-    ControlReport, CrossHost, CrossView, HostPort, LinkChange, LinkDone, LinkEnds, PortHost,
-    Store,
+    ControlReport, CrossHost, CrossView, HostPort, LinkChange, LinkDone, LinkEnds, PortHost, Store,
 };
 use xshell_hostlink::{Manager, RightsError};
 use xshell_protocol::agent_control::{RightsChange, TerminalRights};
@@ -35,7 +34,9 @@ fn key_string(k: &xshell_protocol::ring::SignKey) -> Option<String> {
     serde_json::to_value(k).ok()?.as_str().map(str::to_string)
 }
 
-fn wait<T>(start: impl FnOnce(Box<dyn FnOnce(Result<T, RightsError>) + Send>)) -> Result<T, RightsError>
+fn wait<T>(
+    start: impl FnOnce(Box<dyn FnOnce(Result<T, RightsError>) + Send>),
+) -> Result<T, RightsError>
 where
     T: Send + 'static,
 {
@@ -155,7 +156,7 @@ pub fn setup(app: &AppHandle) {
                     Err(e) => crate::log!("WARN", "xshell: rights across Hosts: {}", e.message),
                 }
                 round = round.wrapping_add(1);
-                if round % RECONCILE_ROUNDS == 0 {
+                if round.is_multiple_of(RECONCILE_ROUNDS) {
                     let n = cross.reconcile();
                     if n > 0 {
                         crate::log!(
@@ -253,7 +254,12 @@ mod tests {
         let c: LinkChange =
             serde_json::from_value(serde_json::json!({"op": "set-answer", "answerPrompts": false}))
                 .unwrap();
-        assert_eq!(c, LinkChange::SetAnswer { answer_prompts: false });
+        assert_eq!(
+            c,
+            LinkChange::SetAnswer {
+                answer_prompts: false
+            }
+        );
         let c: LinkChange = serde_json::from_value(serde_json::json!({"op": "remove"})).unwrap();
         assert_eq!(c, LinkChange::Remove);
     }

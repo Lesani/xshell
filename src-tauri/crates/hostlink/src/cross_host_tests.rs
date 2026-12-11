@@ -5,9 +5,7 @@
 use super::*;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use xshell_protocol::agent_control::{
-    Grantor, Link, RemovedLink, RequestedRight, RightRequest,
-};
+use xshell_protocol::agent_control::{Grantor, Link, RemovedLink, RequestedRight, RightRequest};
 use xshell_protocol::peer::{ControlHolder, ControlRecord, WriteCheck};
 
 #[derive(Clone, Copy, Debug)]
@@ -27,6 +25,8 @@ struct Daemon {
     control: BTreeMap<String, (ControlRecord, u64)>,
     /// What `terminals()` answers instead of the live state (a list from before).
     stale_list: Option<BTreeMap<Uuid, TerminalRights>>,
+    /// This Desktop has no list of this Host.
+    no_list: bool,
 }
 
 #[derive(Default)]
@@ -278,6 +278,9 @@ impl HostPort for Arc<Ring> {
     }
     fn terminals(&self, id: &str) -> Option<Vec<(Uuid, TerminalRights)>> {
         self.with(id, |d| {
+            if d.no_list {
+                return None;
+            }
             Some(
                 d.stale_list
                     .as_ref()
@@ -305,7 +308,10 @@ impl HostPort for Arc<Ring> {
             return Err(e(code));
         }
         let r = self.with(id, |d| {
-            let r = d.terminals.get_mut(&terminal).ok_or_else(|| e("unknown_terminal"))?;
+            let r = d
+                .terminals
+                .get_mut(&terminal)
+                .ok_or_else(|| e("unknown_terminal"))?;
             apply(r, &change)?;
             Ok(r.clone())
         });
@@ -435,10 +441,14 @@ fn add_writes_the_target_host_first_then_the_holder_copy() {
 #[test]
 fn holder_refusal_rolls_the_target_back_with_the_revision_it_made() {
     let s = two();
-    s.ring.fault("h", "link-add", Fault::Refuse("limit_reached"));
+    s.ring
+        .fault("h", "link-add", Fault::Refuse("limit_reached"));
     let err = cross(&s.ring).link(&s.ends, ADD).unwrap_err();
     assert_eq!(err.code, "limit_reached");
-    assert_eq!(s.ring.ops(), ["g:inbound-add", "h:link-add", "g:inbound-remove"]);
+    assert_eq!(
+        s.ring.ops(),
+        ["g:inbound-add", "h:link-add", "g:inbound-remove"]
+    );
     let g = s.ring.rights("g", s.t2);
     assert!(g.inbound.is_empty());
     // The tombstone keeps the slot's revision: a delayed old add would conflict.
@@ -449,7 +459,8 @@ fn holder_refusal_rolls_the_target_back_with_the_revision_it_made() {
 #[test]
 fn rollback_that_fails_reports_half_linked() {
     let s = two();
-    s.ring.fault("h", "link-add", Fault::Refuse("limit_reached"));
+    s.ring
+        .fault("h", "link-add", Fault::Refuse("limit_reached"));
     s.ring.fault("g", "inbound-remove", Fault::Refuse("failed"));
     let err = cross(&s.ring).link(&s.ends, ADD).unwrap_err();
     assert_eq!(err.code, HALF_LINKED, "{err:?}");
@@ -467,7 +478,10 @@ fn lost_answer_is_sent_again_with_the_same_write() {
     s.ring.fault("g", "inbound-add", Fault::LoseAnswer);
     cross(&s.ring).link(&s.ends, ADD).unwrap();
     let w = s.ring.writes();
-    assert_eq!(s.ring.ops(), ["g:inbound-add", "g:inbound-add", "h:link-add"]);
+    assert_eq!(
+        s.ring.ops(),
+        ["g:inbound-add", "g:inbound-add", "h:link-add"]
+    );
     assert_eq!(w[0].2, w[1].2, "the retry carries the same write id");
     let g = s.ring.rights("g", s.t2);
     assert_eq!((g.inbound.len(), g.inbound[0].rev), (1, 1));
@@ -478,7 +492,8 @@ fn unknown_outcome_is_settled_by_reading_the_target_host() {
     let s = two();
     // Landed, answer lost; the retries never reach G; G's list shows the write.
     s.ring.fault("g", "inbound-add", Fault::LoseAnswer);
-    s.ring.fault("g", "inbound-add", Fault::Refuse("indeterminate"));
+    s.ring
+        .fault("g", "inbound-add", Fault::Refuse("indeterminate"));
     s.ring.fault("g", "inbound-add", Fault::Refuse("timeout"));
     cross(&s.ring).link(&s.ends, ADD).unwrap();
     assert_eq!(s.ring.rights("h", s.t1).links.len(), 1);
@@ -498,10 +513,16 @@ fn unknown_outcome_is_settled_by_reading_the_target_host() {
 fn offline_or_old_host_is_refused_before_any_write() {
     let s = two();
     s.ring.set_online("g", false);
-    assert_eq!(cross(&s.ring).link(&s.ends, ADD).unwrap_err().code, "offline");
+    assert_eq!(
+        cross(&s.ring).link(&s.ends, ADD).unwrap_err().code,
+        "offline"
+    );
     s.ring.set_online("g", true);
     s.ring.set_online("h", false);
-    assert_eq!(cross(&s.ring).link(&s.ends, ADD).unwrap_err().code, "offline");
+    assert_eq!(
+        cross(&s.ring).link(&s.ends, ADD).unwrap_err().code,
+        "offline"
+    );
     s.ring.set_online("h", true);
     s.ring.with("g", |d| d.peer = false);
     assert_eq!(
@@ -515,7 +536,8 @@ fn offline_or_old_host_is_refused_before_any_write() {
 fn stale_revision_conflicts_and_changes_nothing_on_the_holder() {
     let s = two();
     // The list this Desktop has is from before another Desktop gave and removed the Link.
-    s.ring.with("g", |d| d.stale_list = Some(d.terminals.clone()));
+    s.ring
+        .with("g", |d| d.stale_list = Some(d.terminals.clone()));
     s.ring.with("g", |d| {
         let r = d.terminals.get_mut(&s.t2).unwrap();
         r.removed.push(RemovedLink {
@@ -538,20 +560,37 @@ fn answer_prompts_on_is_undone_on_the_target_when_the_holder_refuses() {
     let s = two();
     let x = cross(&s.ring);
     x.link(&s.ends, ADD).unwrap();
-    s.ring.fault("h", "link-set-answer", Fault::Refuse("failed"));
+    s.ring
+        .fault("h", "link-set-answer", Fault::Refuse("failed"));
     let err = x
-        .link(&s.ends, LinkChange::SetAnswer { answer_prompts: true })
+        .link(
+            &s.ends,
+            LinkChange::SetAnswer {
+                answer_prompts: true,
+            },
+        )
         .unwrap_err();
     assert_eq!(err.code, "failed");
     let g = s.ring.rights("g", s.t2);
     assert!(!g.inbound[0].answer_prompts);
     assert_eq!(g.inbound[0].rev, 3, "set, then set back: two writes");
     // Turning it off stands on G even when H misses its copy.
-    x.link(&s.ends, LinkChange::SetAnswer { answer_prompts: true })
-        .unwrap();
-    s.ring.fault("h", "link-set-answer", Fault::Refuse("failed"));
+    x.link(
+        &s.ends,
+        LinkChange::SetAnswer {
+            answer_prompts: true,
+        },
+    )
+    .unwrap();
+    s.ring
+        .fault("h", "link-set-answer", Fault::Refuse("failed"));
     let done = x
-        .link(&s.ends, LinkChange::SetAnswer { answer_prompts: false })
+        .link(
+            &s.ends,
+            LinkChange::SetAnswer {
+                answer_prompts: false,
+            },
+        )
         .unwrap();
     assert_eq!(done.holder_error.unwrap().code, "failed");
     assert!(!s.ring.rights("g", s.t2).inbound[0].answer_prompts);
@@ -591,7 +630,12 @@ fn remove_online_drops_target_record_then_holder_copy() {
     x.link(&s.ends, LinkChange::Remove).unwrap();
     assert_eq!(
         s.ring.ops(),
-        ["g:inbound-add", "h:link-add", "g:inbound-remove", "h:link-remove"]
+        [
+            "g:inbound-add",
+            "h:link-add",
+            "g:inbound-remove",
+            "h:link-remove"
+        ]
     );
     assert!(s.ring.rights("g", s.t2).inbound.is_empty());
     assert!(s.ring.rights("h", s.t1).links.is_empty());
@@ -602,16 +646,20 @@ fn request_with_a_target_on_another_host_is_marked_given_after_the_link() {
     let s = two();
     let req = Uuid::from_u128(77);
     s.ring.with("h", |d| {
-        d.terminals.get_mut(&s.t1).unwrap().requests.push(RightRequest {
-            id: req,
-            right: RequestedRight::Link {
-                target: Some(target(s.t2)),
-                target_hint: None,
-                answer_prompts: false,
-            },
-            reason: None,
-            at_ms: 1,
-        })
+        d.terminals
+            .get_mut(&s.t1)
+            .unwrap()
+            .requests
+            .push(RightRequest {
+                id: req,
+                right: RequestedRight::Link {
+                    target: Some(target(s.t2)),
+                    target_hint: None,
+                    answer_prompts: false,
+                },
+                reason: None,
+                at_ms: 1,
+            })
     });
     cross(&s.ring)
         .link(
@@ -671,7 +719,11 @@ fn control_off_with_one_host_offline_stays_owed_across_a_restart() {
     let report = off.control("h", t1, false).unwrap();
     assert!(!ring.rights("h", t1).control);
     assert_eq!(ring.record("g", &h).active, None);
-    assert_eq!(ring.record("f", &h).active, Some(NOW), "f still honours it: the gap");
+    assert_eq!(
+        ring.record("f", &h).active,
+        Some(NOW),
+        "f still honours it: the gap"
+    );
     let pending: Vec<_> = report
         .hosts
         .iter()
@@ -706,8 +758,10 @@ fn control_off_removes_a_generation_another_desktop_gave() {
     // Another Desktop with a fast clock gave Control at a generation above ours.
     for g in ["f", "g"] {
         ring.with(g, |d| {
-            let mut r = ControlRecord::default();
-            r.active = Some(NOW + 5_000);
+            let r = ControlRecord {
+                active: Some(NOW + 5_000),
+                removed: 0,
+            };
             d.control.insert(holder_key(&h), (r, 1));
         });
     }
@@ -752,7 +806,10 @@ fn on_again_delivers_the_owed_removal_first() {
         .into_iter()
         .filter(|o| o.starts_with("f:"))
         .collect();
-    assert_eq!(f_ops, ["f:control-set", "f:control-remove", "f:control-set"]);
+    assert_eq!(
+        f_ops,
+        ["f:control-set", "f:control-remove", "f:control-set"]
+    );
     let rec = ring.record("f", &h);
     assert_eq!((rec.active, rec.removed), (Some(NOW + 20), NOW + 10));
 }
@@ -785,7 +842,9 @@ fn reconcile_removes_only_on_an_explicit_negative_from_the_holder_host() {
     assert_eq!(ring.record("g", &h).active, Some(5));
     // A young record is left alone.
     ring.set_online("h", true);
-    ring.with("g", |d| d.control.get_mut(&holder_key(&h)).unwrap().1 = NOW - 1);
+    ring.with("g", |d| {
+        d.control.get_mut(&holder_key(&h)).unwrap().1 = NOW - 1
+    });
     assert_eq!(x.reconcile(), 0);
 }
 
@@ -801,4 +860,26 @@ fn store_file_survives_and_is_removed_when_empty() {
     assert_eq!(Store::open(path.clone()).state().generations["k/t"], 3);
     s.update(|st| st.generations.clear()).unwrap();
     assert!(!path.exists());
+}
+
+#[test]
+fn removal_without_a_list_of_the_offline_target_reads_the_revision_when_it_is_back() {
+    let s = two();
+    let x = cross(&s.ring);
+    x.link(&s.ends, ADD).unwrap();
+    // Removed and given again: the slot is at revision 3.
+    x.link(&s.ends, LinkChange::Remove).unwrap();
+    x.link(&s.ends, ADD).unwrap();
+    assert_eq!(s.ring.rights("g", s.t2).inbound[0].rev, 3);
+    s.ring.set_online("g", false);
+    s.ring.with("g", |d| d.no_list = true);
+    assert!(x.link(&s.ends, LinkChange::Remove).unwrap().pending);
+    assert!(x.store.state().removals[0].read_rev);
+    s.ring.set_online("g", true);
+    // Back, but no list yet: it waits.
+    assert!(!x.deliver_pending().unwrap());
+    s.ring.with("g", |d| d.no_list = false);
+    assert!(x.deliver_pending().unwrap());
+    assert!(s.ring.rights("g", s.t2).inbound.is_empty());
+    assert!(x.store.state().removals.is_empty());
 }
