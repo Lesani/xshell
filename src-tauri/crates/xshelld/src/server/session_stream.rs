@@ -475,7 +475,8 @@ fn marked(
 }
 
 /// Drops the senders: a message that would not fit with them is sent without (each still
-/// begins with its sender line, so a Mobile never takes it for its own reply).
+/// begins with its sender line, so a Mobile never takes it for its own reply). The items are
+/// already projected for the role (`shown`), so the text sent stays the projected one.
 fn without_senders(items: &mut [ChatEntry]) -> bool {
     let mut any = false;
     for e in items {
