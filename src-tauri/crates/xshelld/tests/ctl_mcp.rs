@@ -155,7 +155,7 @@ fn cmd(h: &TestHome) -> Command {
 
 struct World {
     h: TestHome,
-    _serve: ServeProc,
+    serve: Option<ServeProc>,
     desk: Client,
     reapers: Vec<FakeReaper>,
     n: usize,
@@ -168,23 +168,37 @@ impl World {
         std::env::remove_var("XSHELL_EVENT_SOCKET");
         std::env::remove_var("XSHELL_TERMINAL_ID");
         std::env::remove_var("XSHELL_TERMINAL_KEY");
-        let serve = ServeProc::start(
-            &h,
+        let serve = World::serve(&h);
+        let mut desk = Client::connect(&h.paths().socket);
+        desk.hello(range(1, 1));
+        World {
+            h,
+            serve: Some(serve),
+            desk,
+            reapers: vec![],
+            n: 0,
+        }
+    }
+
+    fn serve(h: &TestHome) -> ServeProc {
+        ServeProc::start(
+            h,
             &[
                 ("XSHELL_EVENT_EXE", bin()),
                 // The fake agents echo nothing of a paste.
                 ("XSHELLD_TEST_SUBMIT_SETTLE", "off"),
             ],
-        );
-        let mut desk = Client::connect(&h.paths().socket);
-        desk.hello(range(1, 1));
-        World {
-            h,
-            _serve: serve,
-            desk,
-            reapers: vec![],
-            n: 0,
-        }
+        )
+    }
+
+    /// SIGKILL the Daemon (no cleanup at all) and start it again on the same home.
+    fn crash_and_restart(&mut self) {
+        let mut s = self.serve.take().unwrap();
+        unsafe { libc::kill(s.pid(), libc::SIGKILL) };
+        assert!(s.wait_exit(T).is_some());
+        self.serve = Some(World::serve(&self.h));
+        self.desk = Client::connect(&self.h.paths().socket);
+        self.desk.hello(range(1, 1));
     }
 
     /// A Claude Terminal with its composer showing, and a conversation file `lines`.
@@ -390,6 +404,61 @@ fn ctl_send_wait_read_between_two_fake_agents() {
     ));
     assert_eq!(a.wait_file("s2.code", T).trim(), "1");
     assert_eq!(json_file(&a, "s2.out")["error"]["code"], "unknown_terminal");
+}
+
+/// A message accepted before the Daemon was killed: after its restart a wait for the reply
+/// says it was lost (it may not have been typed), through ctl and MCP alike, while an id the
+/// Daemon never gave stays unknown.
+#[test]
+fn a_reply_from_before_a_daemon_crash_is_lost_not_unknown() {
+    let mut w = World::new();
+    let b = w.agent(&[]);
+    let b8 = b.id8();
+    let (code, v) = w.ctl(&["send", &b8, "are you there"]);
+    assert_eq!(code, 0, "{v}");
+    let reply = v["result"]["reply"].as_str().unwrap().to_string();
+    // Known before the crash.
+    let (code, v) = w.ctl(&["wait", &b8, "--reply", &reply, "--timeout", "1"]);
+    assert_eq!(code, 4, "{v}");
+
+    w.crash_and_restart();
+    let deadline = Instant::now() + T;
+    let v = loop {
+        let (code, v) = w.ctl(&["wait", &b8, "--reply", &reply, "--timeout", "1"]);
+        if v["error"]["code"] != "unknown_terminal" || Instant::now() > deadline {
+            assert_eq!(code, 1, "{v}");
+            break v;
+        }
+        std::thread::sleep(ms(100));
+    };
+    assert_eq!(v["error"]["code"], "reply_lost", "{v}");
+    assert_eq!(
+        v["error"]["message"],
+        "The Daemon restarted before this message was confirmed. It may not have been typed: check with read.",
+        "{v}"
+    );
+    let never = Uuid::new_v4().to_string();
+    let (_, v) = w.ctl(&["wait", &b8, "--reply", &never, "--timeout", "1"]);
+    assert_eq!(v["error"]["code"], "unknown_reply", "{v}");
+
+    // The same answer as an MCP tool result.
+    let mut m = Mcp::start(&w, &[]);
+    let i = m.req("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}));
+    m.answer(i);
+    m.write(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let r = m.call(
+        "xshell_wait",
+        json!({"target": b8, "reply": reply, "timeoutS": 1}),
+    );
+    assert_eq!(r["isError"], true, "{r}");
+    assert_eq!(r["structuredContent"]["code"], "reply_lost", "{r}");
+
+    // A message sent in this run is known again.
+    let (code, v) = w.ctl(&["send", &b8, "again"]);
+    assert_eq!(code, 0, "{v}");
+    let reply = v["result"]["reply"].as_str().unwrap().to_string();
+    let (code, v) = w.ctl(&["wait", &b8, "--reply", &reply, "--timeout", "1"]);
+    assert_eq!(code, 4, "{v}");
 }
 
 struct Mcp {

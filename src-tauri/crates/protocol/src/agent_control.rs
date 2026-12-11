@@ -1319,6 +1319,9 @@ error_codes! {
     SessionChanged => "session_changed",
     NoStatus => "no_status",
     UnknownReply => "unknown_reply",
+    // A message this Daemon accepted before it restarted, never confirmed: it may not have
+    // been typed; read the conversation.
+    ReplyLost => "reply_lost",
     AlreadyAnswered => "already_answered",
     BadOption => "bad_option",
     SaveFailed => "save_failed",

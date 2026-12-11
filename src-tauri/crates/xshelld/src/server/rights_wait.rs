@@ -173,8 +173,9 @@ pub(crate) fn wait(
                 .send_record(r)
                 .filter(|s| s.target == id)
                 .ok_or_else(|| {
-                    err(
-                        ErrorCode::UnknownReply,
+                    d.agent_ops.unknown_reply(
+                        r,
+                        |b| d.attribution.reply_mac(b),
                         format!("no message {r} was sent to {id} through xshell"),
                     )
                 })?,

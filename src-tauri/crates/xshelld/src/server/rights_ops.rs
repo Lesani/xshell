@@ -85,6 +85,48 @@ impl Kind {
     }
 }
 
+/// Where a reply id comes from ([`mint_reply`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReplyOrigin {
+    ThisRun,
+    EarlierRun,
+    /// Not minted by this Daemon (its key).
+    Elsewhere,
+}
+
+/// A reply id for a message sent through the surface: a v4-shaped UUID whose first four
+/// bytes are the Daemon's run tag, the next four random, and the last eight a keyed hash of
+/// the first eight under the Daemon's key, kept across restarts. After a restart an id with a
+/// valid hash and another run's tag was this Daemon's and is lost; an id without one never
+/// was ([`reply_origin`]).
+pub(crate) fn mint_reply(run: [u8; 4], mac: impl Fn(&[u8]) -> [u8; 8]) -> Uuid {
+    let mut b = [0u8; 16];
+    b[..4].copy_from_slice(&run);
+    b[4..8].copy_from_slice(&Uuid::new_v4().as_bytes()[..4]);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    let m = mac(&b[..8]);
+    b[8..].copy_from_slice(&m);
+    b[8] = (b[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(b)
+}
+
+pub(crate) fn reply_origin(
+    reply: Uuid,
+    run: [u8; 4],
+    mac: impl Fn(&[u8]) -> [u8; 8],
+) -> ReplyOrigin {
+    let b = reply.as_bytes();
+    let mut m = mac(&b[..8]);
+    m[0] = (m[0] & 0x3f) | 0x80;
+    if m[..] != b[8..] {
+        ReplyOrigin::Elsewhere
+    } else if b[..4] == run {
+        ReplyOrigin::ThisRun
+    } else {
+        ReplyOrigin::EarlierRun
+    }
+}
+
 /// A message sent through the surface, for `wait`.
 #[derive(Clone, Debug)]
 pub(crate) struct SendRecord {
@@ -106,6 +148,8 @@ pub(crate) struct AgentOps {
     sends: Mutex<HashMap<Uuid, SendRecord>>,
     /// Signs read cursors: a cursor is accepted only as this Daemon handed it out.
     secret: [u8; 32],
+    /// This run of the Daemon, drawn at start: carried by every reply id ([`mint_reply`]).
+    run: [u8; 4],
     pub waits: super::rights_wait::Waits,
     /// Between rights changes and the guarded writes they authorize.
     pub fence: super::rights_fence::Fence,
@@ -120,10 +164,13 @@ impl Default for AgentOps {
         let mut secret = [0u8; 32];
         secret[..16].copy_from_slice(Uuid::new_v4().as_bytes());
         secret[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+        let mut run = [0u8; 4];
+        run.copy_from_slice(&Uuid::new_v4().as_bytes()[..4]);
         AgentOps {
             limits: Mutex::new(HashMap::new()),
             sends: Mutex::new(HashMap::new()),
             secret,
+            run,
             waits: Default::default(),
             fence: Default::default(),
             surfaces: Mutex::new(HashMap::new()),
@@ -202,6 +249,29 @@ impl AgentOps {
     /// The secret read cursors are signed with.
     pub fn secret(&self) -> &[u8] {
         &self.secret
+    }
+
+    /// This run of the Daemon: a tag drawn at start, carried by every reply id it mints.
+    pub fn run_tag(&self) -> [u8; 4] {
+        self.run
+    }
+
+    /// The error for a reply id with no record here: `reply_lost` when this Daemon minted it
+    /// in an earlier run (it restarted before the message was confirmed), `unknown_reply`
+    /// otherwise (never minted here, or minted in this run and no longer kept).
+    pub fn unknown_reply(
+        &self,
+        reply: Uuid,
+        mac: impl Fn(&[u8]) -> [u8; 8],
+        message: String,
+    ) -> AgentError {
+        match reply_origin(reply, self.run_tag(), mac) {
+            ReplyOrigin::EarlierRun => AgentError::new(
+                ErrorCode::ReplyLost,
+                "The Daemon restarted before this message was confirmed. It may not have been typed: check with read.",
+            ),
+            _ => AgentError::new(ErrorCode::UnknownReply, message),
+        }
     }
 
     pub fn send_record(&self, reply: Uuid) -> Option<SendRecord> {
@@ -1524,7 +1594,9 @@ impl Ops<'_> {
             xshell_core::chat::stream_session(&spec).map(str::to_string),
             xshell_core::chat::session_file_within(&self.d.ctx, &spec, 100_000),
         );
-        let reply = Uuid::new_v4();
+        let reply = mint_reply(self.d.agent_ops.run_tag(), |b| {
+            self.d.attribution.reply_mac(b)
+        });
         let run = t.run;
         let check = super::rights_fence::WriteCheck {
             target: t.id,
@@ -2488,6 +2560,69 @@ impl Ops<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mac_with(key: u8) -> impl Fn(&[u8]) -> [u8; 8] {
+        move |b: &[u8]| {
+            let mut m = [key; 8];
+            for (i, x) in b.iter().enumerate() {
+                m[i % 8] ^= x.wrapping_mul(31).wrapping_add(i as u8);
+            }
+            m
+        }
+    }
+
+    #[test]
+    fn a_reply_id_tells_this_run_an_earlier_run_and_elsewhere_apart() {
+        let (now, before) = ([1, 2, 3, 4], [9, 9, 9, 9]);
+        let r = mint_reply(now, mac_with(7));
+        assert_eq!(r.get_version_num(), 4);
+        assert_eq!(r.get_variant(), uuid::Variant::RFC4122);
+        assert_ne!(r, mint_reply(now, mac_with(7)));
+        assert_eq!(reply_origin(r, now, mac_with(7)), ReplyOrigin::ThisRun);
+        let old = mint_reply(before, mac_with(7));
+        assert_eq!(reply_origin(old, now, mac_with(7)), ReplyOrigin::EarlierRun);
+        // Another key (another Daemon, or a lost key file), or a random id: never minted here.
+        assert_eq!(reply_origin(old, now, mac_with(8)), ReplyOrigin::Elsewhere);
+        assert_eq!(
+            reply_origin(Uuid::new_v4(), now, mac_with(7)),
+            ReplyOrigin::Elsewhere
+        );
+        // One bit changed in the hash or the tag: not this Daemon's.
+        let mut b = *old.as_bytes();
+        b[15] ^= 1;
+        assert_eq!(
+            reply_origin(Uuid::from_bytes(b), now, mac_with(7)),
+            ReplyOrigin::Elsewhere
+        );
+        let mut b = *old.as_bytes();
+        b[0] ^= 1;
+        assert_eq!(
+            reply_origin(Uuid::from_bytes(b), now, mac_with(7)),
+            ReplyOrigin::Elsewhere
+        );
+    }
+
+    #[test]
+    fn an_unrecorded_reply_is_lost_only_when_minted_in_an_earlier_run() {
+        let ops = AgentOps::default();
+        let mac = mac_with(3);
+        let msg = || "no message".to_string();
+        let mut other = ops.run_tag();
+        other[0] ^= 0xff;
+        let e = ops.unknown_reply(mint_reply(other, &mac), &mac, msg());
+        assert_eq!(e.code, ErrorCode::ReplyLost);
+        assert!(e
+            .message
+            .starts_with("The Daemon restarted before this message was confirmed."));
+        // Minted in this run but no longer kept, or never minted: unknown.
+        let e = ops.unknown_reply(mint_reply(ops.run_tag(), &mac), &mac, msg());
+        assert_eq!(e.code, ErrorCode::UnknownReply);
+        let e = ops.unknown_reply(Uuid::new_v4(), &mac, msg());
+        assert_eq!(
+            (e.code, e.message.as_str()),
+            (ErrorCode::UnknownReply, "no message")
+        );
+    }
 
     #[test]
     fn terminal_callers_set_only_model_and_effort() {

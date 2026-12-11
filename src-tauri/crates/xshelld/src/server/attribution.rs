@@ -260,11 +260,28 @@ impl Attribution {
     /// The marks saved at `path`, or none.
     pub fn load(path: Option<PathBuf>) -> Attribution {
         let stored = path.as_deref().and_then(read_stored);
+        let fresh = stored.is_none();
         let (key, marks) = stored.unwrap_or_else(|| (new_key(), HashMap::new()));
-        Attribution {
+        let a = Attribution {
             path,
             st: Mutex::new(St { key, marks }),
+        };
+        // A new key is saved at once: the reply ids minted with it (`reply_mac`) are told
+        // apart after a restart only while the key is the same.
+        if fresh {
+            a.save(&a.lock());
         }
+        a
+    }
+
+    /// The first 8 bytes of the keyed hash of `data` under this Daemon's key (kept across
+    /// restarts): what a reply id minted by this Daemon carries (`rights_ops::mint_reply`).
+    pub fn reply_mac(&self, data: &[u8]) -> [u8; 8] {
+        let mut m = [0u8; 8];
+        let mut msg = b"xshell reply id\0".to_vec();
+        msg.extend_from_slice(data);
+        m.copy_from_slice(&hmac(&self.lock().key, &msg)[..8]);
+        m
     }
 
     fn lock(&self) -> MutexGuard<'_, St> {
@@ -495,6 +512,21 @@ impl Attribution {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_reply_key_survives_a_restart_from_the_first_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("attribution.json");
+        let a = Attribution::load(Some(path.clone()));
+        assert!(path.exists(), "a new key is saved at once");
+        let b = Attribution::load(Some(path));
+        assert_eq!(a.reply_mac(b"12345678"), b.reply_mac(b"12345678"));
+        assert_ne!(a.reply_mac(b"12345678"), b.reply_mac(b"12345679"));
+        assert_ne!(
+            a.reply_mac(b"12345678"),
+            Attribution::load(None).reply_mac(b"12345678")
+        );
+    }
     use std::io::Write;
     use xshell_core::chat::ChatAgent;
     use xshell_protocol::agent_control::TerminalRef;
