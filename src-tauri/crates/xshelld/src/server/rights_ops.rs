@@ -449,6 +449,36 @@ enum Need {
     Answer,
 }
 
+/// Operations only a person may carry out from the command line (R2): granting a request,
+/// Control on, Answer prompts on, answering a Permission Prompt as the user, and approving or
+/// updating Ring members (R5; a removal is refused to the user outright).
+fn person_only_op(op: &AgentOp) -> bool {
+    match op {
+        AgentOp::Grant { .. }
+        | AgentOp::Answer { .. }
+        | AgentOp::RingApprove { .. }
+        | AgentOp::RingUpdate { .. } => true,
+        AgentOp::Control { on, .. } => *on,
+        AgentOp::LinkAdd { answer_prompts, .. } => *answer_prompts,
+        _ => false,
+    }
+}
+
+/// R2/R5: the user (a caller without a Terminal claim) carries out a person-only operation
+/// only where its process was verified outside every Terminal (`observes`: Linux, Windows).
+/// Where no process is inspected (macOS) such a caller could be a Terminal's process that
+/// left its claim out: `caller_unverified`, never taken for the user.
+fn person_provenance(caller: &Caller, op: &AgentOp, observes: bool) -> Result<(), AgentError> {
+    if caller.is_user() && !observes && person_only_op(op) {
+        return Err(err(
+            ErrorCode::CallerUnverified,
+            "on this computer the Daemon cannot check that the caller runs outside every \
+             Terminal; make this change in the xshell app",
+        ));
+    }
+    Ok(())
+}
+
 fn need(op: &AgentOp) -> Need {
     match op {
         AgentOp::Whoami | AgentOp::Rights { .. } | AgentOp::Request { .. } => Need::Any,
@@ -565,6 +595,7 @@ impl Ops<'_> {
         if matches!(need, Need::User | Need::Powerful) {
             authorize(self.caller, need, None)?;
         }
+        person_provenance(self.caller, &op, rights_caller::OBSERVES)?;
         match op {
             AgentOp::Whoami => to_value(self.whoami()),
             AgentOp::Rights { of } => self.rights(of),
@@ -1684,18 +1715,6 @@ fn check_allowed_params(agent: &str, params: &[String]) -> Result<(), AgentError
 // ── Ring administration (slice 6) ───────────────────────────────────────
 
 impl Ops<'_> {
-    /// R5: the user (no Terminal identity) approves and updates only where the caller's
-    /// process was verified outside every Terminal (Linux, Windows).
-    fn user_provenance(&self) -> Result<(), AgentError> {
-        if self.caller.is_user() && !rights_caller::OBSERVES {
-            return Err(err(
-                ErrorCode::CallerUnverified,
-                "on this computer the Daemon cannot tell who calls; use the xshell app",
-            ));
-        }
-        Ok(())
-    }
-
     fn ring_status(&mut self) -> Result<Value, AgentError> {
         let cancel = self.cancel;
         let wait = self.d.cfg.ring_admin_wait.status;
@@ -1724,7 +1743,6 @@ impl Ops<'_> {
         code: xshell_protocol::ring_admin::DeviceCodeWords,
         expect: Option<xshell_protocol::ring_admin::PairExpect>,
     ) -> Result<Value, AgentError> {
-        self.user_provenance()?;
         // A local parse error, never counted and never quoting the input (R6).
         if code.is_empty()
             || xshell_protocol::ring::device_code::DeviceCode::parse(code.expose()).is_err()
@@ -1841,7 +1859,6 @@ impl Ops<'_> {
     }
 
     fn ring_update(&mut self, members: Vec<String>, all: bool) -> Result<Value, AgentError> {
-        self.user_provenance()?;
         if all == !members.is_empty() {
             return Err(err(
                 ErrorCode::BadRequest,
@@ -1904,6 +1921,68 @@ mod tests {
         assert!(!ok("codex", &["-c sandbox_mode=danger-full-access"]));
         assert!(!ok("antigravity", &["--model x"]));
         assert!(!ok("claude", &["--model a --settings b"]));
+    }
+
+    /// Sol F1 (R2): where no process is inspected (macOS), a caller without a Terminal claim
+    /// is `caller_unverified` for every person-only operation, never taken for the user.
+    #[test]
+    fn unverified_user_makes_no_person_only_change() {
+        let user = Caller::User { pid: Some(42) };
+        let t = || TerminalArg::new("t");
+        let person_only = [
+            AgentOp::Grant {
+                terminal: t(),
+                request: Uuid::nil(),
+                target: None,
+                answer_prompts: false,
+            },
+            AgentOp::Control {
+                terminal: t(),
+                on: true,
+            },
+            AgentOp::LinkAdd {
+                holder: None,
+                target: t(),
+                answer_prompts: true,
+            },
+            AgentOp::Answer {
+                target: t(),
+                prompt: 1,
+                option: 1,
+            },
+            AgentOp::RingApprove {
+                code: xshell_protocol::ring_admin::DeviceCodeWords::new("a b".into()),
+                expect: None,
+            },
+            AgentOp::RingUpdate {
+                members: vec![],
+                all: true,
+            },
+        ];
+        for op in &person_only {
+            let e = person_provenance(&user, op, false).unwrap_err();
+            assert_eq!(e.code, ErrorCode::CallerUnverified, "{}", op.name());
+            // Where the process is checked (Linux, Windows) the user may.
+            assert!(person_provenance(&user, op, true).is_ok(), "{}", op.name());
+        }
+        for op in [
+            AgentOp::Control {
+                terminal: t(),
+                on: false,
+            },
+            AgentOp::Decline {
+                terminal: t(),
+                request: Uuid::nil(),
+            },
+            AgentOp::LinkAdd {
+                holder: None,
+                target: t(),
+                answer_prompts: false,
+            },
+            AgentOp::RingStatus,
+        ] {
+            assert!(person_provenance(&user, &op, false).is_ok(), "{}", op.name());
+        }
     }
 
     #[test]

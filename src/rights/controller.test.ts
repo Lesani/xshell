@@ -279,6 +279,7 @@ describe("error mapping", () => {
     ["remote_unsupported", "You can’t change Links between Hosts yet."],
     ["exited", "The agent has exited."],
     ["person_only", "Only a person can make this change."],
+    ["main_window_only", "On this Mac, only the main xshell window can make this change."],
     ["timeout", "Couldn’t confirm the change. Check Agent access before trying again."],
     ["indeterminate", "Couldn’t confirm the change. Check Agent access before trying again."],
     ["update-needed", "Check for xshell updates on Desktop and the Terminal’s Host."],

@@ -77,6 +77,9 @@ export const S = {
   "access.err.remote": "You can’t change Links between Hosts yet.",
   "access.err.exited": "The agent has exited.",
   "access.err.personOnly": "Only a person can make this change.",
+  // Sol F1 (slice 6): macOS reads no process tree, so only the window that runs the Daemon
+  // makes person-only changes. Not in the copy table (implementer's draft).
+  "access.err.mainWindowOnly": "On this Mac, only the main xshell window can make this change.",
   "access.err.notConfirmed": "Couldn’t confirm the change. Check Agent access before trying again.",
   "access.err.failed": "Couldn’t change Agent access: {error}",
   "access.updateNeeded": "Check for xshell updates on Desktop and the Terminal’s Host.",

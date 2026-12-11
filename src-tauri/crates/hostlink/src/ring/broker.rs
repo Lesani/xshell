@@ -801,6 +801,13 @@ pub(crate) enum Origin {
 }
 
 /// The person-only refusal a follower reads like the Daemon's (`person_only: …`).
+fn main_window_only_refusal() -> HostError {
+    HostError::remote(
+        "main_window_only: on this computer only the xshell window that runs this Daemon can \
+         make this change; make it there",
+    )
+}
+
 fn person_only_refusal(why: &str) -> HostError {
     HostError::remote(format!(
         "person_only: {why}; only a person at the xshell app can make this change"
@@ -1289,6 +1296,10 @@ impl Session {
                                             "the window that asked runs inside an xshell Terminal",
                                         )),
                                     ),
+                                    // macOS: only the window that runs the Daemon (Sol F1).
+                                    Err(e) if e.message.starts_with("main_window_only") => {
+                                        session.finish(id, Err(main_window_only_refusal()))
+                                    }
                                     Err(_) => {
                                         session.finish(id, Err(person_only_refusal(unchecked)))
                                     }

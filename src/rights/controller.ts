@@ -89,6 +89,7 @@ const CODE_KEYS: Record<string, AccessStringKey> = {
   remote_unsupported: "access.err.remote",
   exited: "access.err.exited",
   person_only: "access.err.personOnly",
+  main_window_only: "access.err.mainWindowOnly",
   "update-needed": "access.updateNeeded",
   offline: "access.menu.unavailable.offline",
   timeout: "access.err.notConfirmed",
@@ -111,6 +112,7 @@ const RING_REMOVE_KEYS: Record<string, AccessStringKey> = {
   expired: "access.ask.ringRemove.err.expired",
   not_found: "access.err.requestGone",
   person_only: "access.err.personOnly",
+  main_window_only: "access.err.mainWindowOnly",
   "update-needed": "access.updateNeeded",
   offline: "access.menu.unavailable.offline",
 };

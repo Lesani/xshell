@@ -833,6 +833,9 @@ error_codes! {
     NotLocal => "not_local",
     NoRight => "no_right",
     PersonOnly => "person_only",
+    // macOS (no process is inspected): a person-only change comes only from the xshell
+    // window whose app runs this Daemon, not from a second window (slice 6, Sol F1).
+    MainWindowOnly => "main_window_only",
     UnknownTerminal => "unknown_terminal",
     AmbiguousTerminal => "ambiguous_terminal",
     RemoteUnsupported => "remote_unsupported",

@@ -56,6 +56,16 @@ pub(crate) fn check_change(
     }
 }
 
+/// macOS: only the window of the app that runs this Daemon makes person-only changes; a
+/// second window (or any other process) is told so explicitly (Sol F1).
+fn main_window_only() -> AgentError {
+    AgentError::new(
+        ErrorCode::MainWindowOnly,
+        "on this computer only the xshell window that runs this Daemon can make this change; \
+         make it there",
+    )
+}
+
 fn refused(message: &str) -> AgentError {
     AgentError::new(ErrorCode::PersonOnly, message)
 }
@@ -72,9 +82,7 @@ fn local(d: &Daemon, reg: &Registry, pid: Option<u32>) -> Result<(), AgentError>
         return if d.cfg.gui_bound.is_some_and(|g| g.parent_pid == pid) {
             Ok(())
         } else {
-            Err(refused(
-                "on this computer only the xshell app that runs this Daemon can make this change",
-            ))
+            Err(main_window_only())
         };
     }
     match seen(reg, pid) {
@@ -114,6 +122,10 @@ pub(crate) fn origin(
         ));
     }
     check(d, reg, ingress, asker)?;
+    if !OBSERVES {
+        // macOS: no process is inspected; a forwarded window is never verified (Sol F1).
+        return Err(main_window_only());
+    }
     match seen(reg, pid) {
         Seen::Outside => Ok(false),
         Seen::In(_) => Ok(true),
