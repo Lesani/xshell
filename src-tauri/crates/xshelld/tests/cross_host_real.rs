@@ -169,6 +169,26 @@ impl HostPort for Port {
     fn ring_control(&self, id: &str, change: ControlChange) -> Result<Value, RightsError> {
         self.call(id, &ClientMsg::RingControl { change })
     }
+    fn control_removed(
+        &self,
+        id: &str,
+        terminal: Uuid,
+        host: &str,
+        generation: u64,
+    ) -> Result<bool, RightsError> {
+        self.call(
+            id,
+            &ClientMsg::TermControlRemoved {
+                terminal,
+                host: host.into(),
+                generation,
+            },
+        )
+        .map(|v| v["cleared"].as_bool().unwrap_or(false))
+    }
+    fn terminals(&self, _id: &str) -> Vec<Uuid> {
+        Vec::new()
+    }
 }
 
 fn port(t: &Two) -> Port {
@@ -265,11 +285,26 @@ fn a_link_across_hosts_is_added_and_removed_on_real_daemons() {
         "{h:?}"
     );
     assert!(x.view().removals.is_empty());
+
+    // Removing it again finds no Link: B still takes a tombstone at the next revision (a
+    // fence no delayed Add at revision 2 passes).
+    let done = x.link(&ends, LinkChange::Remove { rev: Some(2) }).unwrap();
+    assert!(!done.pending, "{done:?}");
+    let g = read(&x.port, "b", t2);
+    assert_eq!(
+        g.rights
+            .removed
+            .iter()
+            .find(|r| r.holder == holder)
+            .map(|r| r.rev),
+        Some(3)
+    );
 }
 
-/// Control of A:T1 across Hosts on and off through the Desktop's sequence: on A itself and in
-/// B's record with a generation above what B reported, then removed on B (its tombstone) and
-/// off on A. Turning it on again goes above B's removed generation.
+/// Control of A:T1 across Hosts on and off through the Desktop's sequence: on A, which
+/// issues the generation, and in B's record under that generation; then off on A, which owes
+/// the removal to B until the Desktop delivered it there and acknowledged it on A. Turning it
+/// on again uses A's next generation.
 #[test]
 fn control_across_hosts_on_and_off_on_real_daemons() {
     let t = two();
@@ -290,14 +325,18 @@ fn control_across_hosts_on_and_off_on_real_daemons() {
             .all(|h| h.state == xshell_hostlink::cross_host::HostState::Done),
         "{on:?}"
     );
-    assert!(read(&x.port, "a", t1).control.on);
+    let held = read(&x.port, "a", t1).held.expect("heldControl");
+    assert!(held.on);
+    assert_eq!(held.generation, on.generation, "A's generation");
     let l = list(&x);
     let held = l.holders.iter().find(|c| c.holder == holder).expect("on B");
     assert_eq!(held.generation, on.generation);
 
     let off = x.control("a", t1, false, None).unwrap();
     assert_eq!(off.generation, on.generation);
-    assert!(!read(&x.port, "a", t1).control.on);
+    let held = read(&x.port, "a", t1).held.expect("heldControl");
+    assert!(!held.on);
+    assert!(held.owed.is_empty(), "delivered and acknowledged: {held:?}");
     let l = list(&x);
     assert!(l.holders.iter().all(|c| c.holder != holder));
     let gone = l

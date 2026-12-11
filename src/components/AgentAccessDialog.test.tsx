@@ -88,14 +88,15 @@ describe("AgentAccessDialog", () => {
     cross = { control: [{ holder: H, on: true, hosts: [{ key: KEY_REMOTE, name: "Studio", state: "stale" }] }], removals: [] };
     render();
     expect(line()[0].textContent).toBe("A newer Control change on Studio blocked this one. Review Agent access before trying again.");
-    cross = { control: [{ holder: H, on: false, hosts: [{ key: KEY_REMOTE, name: "Studio", state: "pending" }] }], removals: [] };
+    // Control off: the removal its Host still owes Studio (whoever turned it off).
+    cross = { control: [], removals: [], held: { on: false, generation: 3, owed: [{ key: KEY_REMOTE, name: "Studio", state: "pending" }] } };
     setRights(A, {});
     expect(line()).toEqual([]);
     const debt = q("[data-testid=access-debt]")!;
     expect(debt.textContent).toContain("Removals not yet confirmed");
     expect(qa("[data-testid=access-debt-control]").map(l => l.textContent)).toEqual(["Control on StudioThe agent still has Control on Studio until xshell can reach that Host and remove it."]);
     // Control on again while the earlier removal is still owed: the debt stays shown.
-    cross = { control: [{ holder: H, on: true, hosts: [], owed: [{ key: KEY_REMOTE, name: "Studio", state: "pending" }] }], removals: [] };
+    cross = { control: [], removals: [], held: { on: true, generation: 4, owed: [{ key: KEY_REMOTE, name: "Studio", state: "pending" }] } };
     setRights(A, { control: true });
     expect(qa("[data-testid=access-debt-control]")).toHaveLength(1);
     cross = { control: [], removals: [] };
@@ -116,7 +117,7 @@ describe("AgentAccessDialog", () => {
   it("a storage problem of the Desktop's record is shown", () => {
     cross = { control: [], removals: [], error: "cannot save cross-host.json: disk full" };
     render();
-    expect(q("[data-testid=access-store-error]")?.textContent).toBe("xshell couldn’t keep its list of changes your Hosts still owe. Some may not be retried: cannot save cross-host.json: disk full");
+    expect(q("[data-testid=access-store-error]")?.textContent).toBe("xshell couldn’t save its list of pending changes. Some changes may not be retried: cannot save cross-host.json: disk full");
   });
 
   it("a Link to another Host that is half-linked says so and keeps Remove", () => {
@@ -175,7 +176,7 @@ describe("AgentAccessDialog", () => {
     expect(far.disabled).toBe(false);
     click(far);
     expect(send).not.toHaveBeenCalled();
-    expect(q("[data-testid=access-confirm-add]")?.textContent).toContain("Alpha on This computer will be able to message Far on Studio, read its conversation and wait for it.");
+    expect(q("[data-testid=access-confirm-add]")?.textContent).toContain("Alpha on This computer can send messages to Far on Studio, read its conversation, and wait for a reply.");
     click(q("[data-testid=access-confirm-add-confirm]"));
     expect(send).toHaveBeenCalledTimes(1);
     expect(send).toHaveBeenCalledWith("host_link_across", { ends: { holderHost: "local", holder: A, targetHost: REMOTE, target: uuid(6) }, change: { op: "add", answerPrompts: false, rev: 0 } });
@@ -201,7 +202,7 @@ describe("AgentAccessDialog", () => {
     click(q("[data-testid=access-link-answer]"));
     expect(send).not.toHaveBeenCalled();
     expect(q("[data-testid=access-confirm-answer]")?.textContent).toContain("Allow answers to Permission Prompts?");
-    expect(q("[data-testid=access-confirm-answer]")?.textContent).toContain("Alpha will be able to approve actions in Beta");
+    expect(q("[data-testid=access-confirm-answer]")?.textContent).toContain("Alpha can approve actions in Beta");
     click(q("[data-testid=access-confirm-answer-cancel]"));
     expect(send).not.toHaveBeenCalled();
     click(q("[data-testid=access-link-answer]"));

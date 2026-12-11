@@ -27,8 +27,11 @@ struct Daemon {
     control: BTreeMap<String, ControlRecord>,
     /// The Host keys this Daemon counts as Ring members (`None`: every key).
     members: Option<Vec<String>>,
-    /// The Control generation each of its Terminals holds Control under, as its read says.
-    own_generation: BTreeMap<Uuid, u64>,
+    /// What it keeps of its own Terminals' Control across Hosts (`heldControl`): the
+    /// generation it issued, the highest removed, the removals it owes.
+    held: BTreeMap<Uuid, HeldControl>,
+    /// An older Daemon: its read has no `heldControl`.
+    no_debt: bool,
     /// Its authoritative read fails (no answer).
     unreadable: bool,
     /// Every call takes this long.
@@ -129,9 +132,7 @@ fn apply(r: &mut TerminalRights, c: &RightsChange) -> Result<(), RightsError> {
             match slot_of(r, holder).rev.check(write) {
                 WriteCheck::Unchanged => Ok(()),
                 WriteCheck::Conflict => Err(e("conflict")),
-                WriteCheck::Apply(_) if !r.inbound.iter().any(|l| &l.holder == holder) => {
-                    Err(e("conflict"))
-                }
+                // No Link there: the tombstone alone, a fence (final review, finding 4).
                 WriteCheck::Apply(next) => {
                     tombstone(r, holder, next);
                     Ok(())
@@ -263,6 +264,16 @@ impl Ring {
     fn give_control(&self, host: &str, holder: &TerminalRef, record: ControlRecord) {
         self.with(host, |d| d.control.insert(holder_key(holder), record));
     }
+    /// Control on H for `t` (as a person elsewhere turned it on).
+    fn person_on(&self, t: Uuid) {
+        self.with("h", |d| {
+            d.terminals.get_mut(&t).unwrap().control = true;
+            d.held.entry(t).or_default().generation = 1;
+        });
+    }
+    fn held(&self, host: &str, t: Uuid) -> HeldControl {
+        self.with(host, |d| d.held.get(&t).cloned().unwrap_or_default())
+    }
     fn delay(&self, id: &str) {
         let d = self.with(id, |d| d.delay);
         if !d.is_zero() {
@@ -304,10 +315,11 @@ impl HostPort for Arc<Ring> {
             }
             Ok(d.terminals.get(&terminal).map(|r| RightsRead {
                 rights: r.clone(),
-                control: HolderControl {
-                    on: r.control,
-                    generation: d.own_generation.get(&terminal).copied(),
-                },
+                held: (!d.no_debt).then(|| {
+                    let mut c = d.held.get(&terminal).cloned().unwrap_or_default();
+                    c.on = r.control;
+                    c
+                }),
             }))
         })
     }
@@ -328,18 +340,69 @@ impl HostPort for Arc<Ring> {
         if let Some(Fault::Refuse(code)) = fault {
             return Err(e(code));
         }
+        let others: Vec<String> = self
+            .hosts()
+            .into_iter()
+            .filter(|h| h.id != id)
+            .map(|h| h.key)
+            .collect();
         let r = self.with(id, |d| {
             let r = d
                 .terminals
                 .get_mut(&terminal)
                 .ok_or_else(|| e("unknown_terminal"))?;
+            let was = r.control;
             apply(r, &change)?;
+            let now = r.control;
+            // H's own rules for Control across Hosts: on issues a generation above every one
+            // issued or removed; off owes the removal of the one in force to every other Host.
+            let c = d.held.entry(terminal).or_default();
+            if now && !was {
+                c.generation = c.generation.max(c.removed_generation) + 1;
+            } else if was && !now {
+                c.removed_generation = c.generation;
+                for k in &others {
+                    c.owed.retain(|o| &o.host != k);
+                    c.owed.push(OwedRemoval {
+                        host: k.clone(),
+                        generation: c.generation,
+                    });
+                }
+            }
             Ok(r.clone())
         });
         match fault {
             Some(Fault::LoseAnswer) => Err(e("indeterminate")),
             _ => r,
         }
+    }
+    fn control_removed(
+        &self,
+        id: &str,
+        terminal: Uuid,
+        host: &str,
+        generation: u64,
+    ) -> Result<bool, RightsError> {
+        self.ready(id)?;
+        self.log
+            .lock()
+            .unwrap()
+            .push((id.to_string(), "control-removed".into(), None));
+        if let Some(Fault::Refuse(code)) = self.take_fault(id, "control-removed") {
+            return Err(e(code));
+        }
+        Ok(self.with(id, |d| {
+            let Some(c) = d.held.get_mut(&terminal) else {
+                return false;
+            };
+            let n = c.owed.len();
+            c.owed
+                .retain(|o| !(o.host == host && o.generation <= generation));
+            c.owed.len() < n
+        }))
+    }
+    fn terminals(&self, id: &str) -> Vec<Uuid> {
+        self.with(id, |d| d.terminals.keys().copied().collect())
     }
     fn ring_control(&self, id: &str, change: ControlChange) -> Result<Value, RightsError> {
         self.ready(id)?;
@@ -435,6 +498,17 @@ impl HostPort for Arc<Ring> {
             _ => Ok(v),
         }
     }
+}
+
+/// Control on or off on the holder's Host by someone else (a Mobile, another Desktop's
+/// first step): H's own rules apply.
+fn person_on_holder(ring: &Arc<Ring>, host: &str, t: Uuid, on: bool) {
+    ring.term_rights(host, t, RightsChange::Control { on })
+        .unwrap();
+}
+
+fn holder_key(h: &TerminalRef) -> String {
+    format!("{}/{}", h.host.as_deref().unwrap_or(""), h.terminal)
 }
 
 const NOW: u64 = 1_000_000;
@@ -666,6 +740,18 @@ fn a_lost_answer_never_takes_someone_elses_grant_for_ours() {
         fn ring_control(&self, id: &str, c: ControlChange) -> Result<Value, RightsError> {
             self.0.ring_control(id, c)
         }
+        fn control_removed(
+            &self,
+            id: &str,
+            t: Uuid,
+            host: &str,
+            generation: u64,
+        ) -> Result<bool, RightsError> {
+            self.0.control_removed(id, t, host, generation)
+        }
+        fn terminals(&self, id: &str) -> Vec<Uuid> {
+            self.0.terminals(id)
+        }
     }
     let x = CrossHost::with_clock(Race(s.ring.clone(), s.t1, s.t2), Store::memory(), || NOW);
     let err = x.link(&s.ends, ADD).unwrap_err();
@@ -894,6 +980,72 @@ fn an_owed_removal_never_deletes_a_grant_made_after_it() {
     assert!(x.view().removals.is_empty());
 }
 
+/// Final review, finding 4: an Add whose answer was lost has not reached G; the person
+/// removes the Link. The empty slot is fenced with a tombstone at the revision read, so the
+/// delayed Add cannot land afterwards; a conflict on the fence stays owed and shown.
+#[test]
+fn a_removal_that_finds_no_link_fences_a_delayed_add() {
+    let s = two();
+    let x = cross(&s.ring);
+    // The lost Add: written at revision 0, still on its way.
+    let late = RightsChange::InboundAdd {
+        holder: holder(s.t1),
+        answer_prompts: false,
+        write: PeerWrite {
+            id: Uuid::new_v4(),
+            expect: 0,
+        },
+    };
+    let done = x.link(&s.ends, remove(0)).unwrap();
+    assert!(!done.pending);
+    assert!(s.ring.ops().contains(&"g:inbound-remove".to_string()));
+    let rights = s.ring.rights("g", s.t2);
+    assert_eq!(rights.removed[0].rev, 1);
+    assert_eq!(
+        s.ring.term_rights("g", s.t2, late).unwrap_err().code,
+        "conflict"
+    );
+    assert!(s.ring.rights("g", s.t2).inbound.is_empty());
+    assert!(x.view().removals.is_empty());
+
+    // The fence conflicts (another write landed between the read and it): owed, shown.
+    let s = two();
+    let x = cross(&s.ring);
+    s.ring
+        .fault("g", "inbound-remove", Fault::Refuse("conflict"));
+    let done = x.link(&s.ends, remove(0)).unwrap();
+    assert!(done.pending);
+    let v = x.view();
+    assert_eq!(v.removals.len(), 1);
+    assert_eq!(v.removals[0].state, RemovalState::Conflict);
+}
+
+/// The same for an owed removal: when G finally shows no Link, the delivery fences the slot
+/// before it settles.
+#[test]
+fn an_owed_removal_of_an_empty_slot_is_fenced_before_it_settles() {
+    let s = two();
+    let x = cross(&s.ring);
+    x.link(&s.ends, ADD).unwrap();
+    s.ring.set_online("g", false);
+    assert!(x.link(&s.ends, remove(1)).unwrap().pending);
+    // Meanwhile G's cleanup removed it (no write id).
+    s.ring.with("g", |d| {
+        tombstone(
+            d.terminals.get_mut(&s.t2).unwrap(),
+            &holder(s.t1),
+            Revision {
+                rev: 2,
+                write: None,
+            },
+        )
+    });
+    s.ring.set_online("g", true);
+    x.deliver_pending();
+    assert_eq!(s.ring.rights("g", s.t2).removed[0].rev, 3, "fenced");
+    assert!(x.view().removals.is_empty());
+}
+
 #[test]
 fn request_with_a_target_on_another_host_is_marked_given_after_the_link() {
     let s = two();
@@ -966,49 +1118,63 @@ fn state(r: &ControlReport, k: &str) -> HostState {
     r.hosts.iter().find(|c| c.key == k).unwrap().state
 }
 
+fn owed(ring: &Arc<Ring>, t: Uuid) -> Vec<(String, u64)> {
+    ring.held("h", t)
+        .owed
+        .into_iter()
+        .map(|o| (o.host, o.generation))
+        .collect()
+}
+
 #[test]
-fn control_on_with_one_host_offline_is_pending_there_then_delivered() {
+fn control_on_sends_the_generation_the_holders_host_issued() {
     let (ring, t1, h) = three();
+    // H removed generation 7 once (another Desktop, a Mobile): it issues 8 now.
+    ring.with("h", |d| {
+        d.held.insert(
+            t1,
+            HeldControl {
+                removed_generation: 7,
+                ..Default::default()
+            },
+        )
+    });
     ring.set_online("f", false);
     let x = cross(&ring);
     let report = x.control("h", t1, true, None).unwrap();
     assert!(ring.rights("h", t1).control);
+    assert_eq!(
+        report.generation, 8,
+        "H's generation, not one the Desktop picked"
+    );
     assert_eq!(state(&report, "key-g"), HostState::Done);
     assert_eq!(state(&report, "key-f"), HostState::Pending);
-    assert_eq!(report.generation, 1, "from what was observed, not a clock");
-    assert_eq!(ring.record("g", &h).active, Some(1));
+    assert_eq!(ring.record("g", &h).active, Some(8));
+    // Control on H comes first, the Sets after; nothing is listed to pick a generation.
+    assert_eq!(ring.ops(), ["h:control", "g:control-set"]);
     assert_eq!(x.view().control[0].hosts[0].host.as_deref(), Some("f"));
     ring.set_online("f", true);
     assert!(x.deliver_pending());
-    assert_eq!(ring.record("f", &h).active, Some(1));
+    assert_eq!(ring.record("f", &h).active, Some(8));
     assert!(x.view().control.is_empty());
-    // A second "on" uses a newer generation.
-    assert_eq!(x.control("h", t1, true, None).unwrap().generation, 2);
+    assert!(!x.store.state().has_pending());
 }
 
 #[test]
-fn control_on_goes_above_generations_other_desktops_gave() {
+fn a_waiting_set_is_sent_only_while_the_holders_host_keeps_that_generation() {
     let (ring, t1, h) = three();
-    ring.give_control(
-        "g",
-        &h,
-        ControlRecord {
-            active: Some(7),
-            removed: 3,
-        },
-    );
-    let report = cross(&ring).control("h", t1, true, None).unwrap();
-    assert_eq!(report.generation, 8);
-    assert_eq!(state(&report, "key-g"), HostState::Done);
-    assert_eq!(ring.record("f", &h).active, Some(8));
-    // The holder's own read counts too.
-    let (ring, t1, h) = three();
-    ring.with("h", |d| d.own_generation.insert(t1, 11));
-    let report = cross(&ring).control("h", t1, true, None).unwrap();
-    assert_eq!(
-        (report.generation, ring.record("g", &h).active),
-        (12, Some(12))
-    );
+    ring.set_online("f", false);
+    let x = cross(&ring);
+    x.control("h", t1, true, None).unwrap();
+    // A Mobile turns Control off, then on again (generation 2) while f is away.
+    person_on_holder(&ring, "h", t1, false);
+    person_on_holder(&ring, "h", t1, true);
+    ring.set_online("f", true);
+    x.deliver_pending();
+    // This Desktop's Set of generation 1 is superseded: never sent.
+    assert!(!ring.ops().contains(&"f:control-set".to_string()));
+    assert_eq!(ring.record("f", &h).active, None);
+    assert!(!x.store.state().has_pending());
 }
 
 #[test]
@@ -1035,17 +1201,27 @@ fn a_confirmed_control_request_goes_to_every_host() {
 }
 
 #[test]
-fn control_off_with_one_host_offline_stays_owed_across_a_restart() {
+fn a_holders_host_without_the_debt_capability_takes_no_control_change_across_hosts() {
+    let (ring, t1, _) = three();
+    ring.with("h", |d| d.no_debt = true);
+    let x = cross(&ring);
+    for on in [true, false] {
+        let e = x.control("h", t1, on, None).unwrap_err();
+        assert_eq!(e.code, crate::RightsError::UPDATE_NEEDED);
+    }
+    assert!(ring.ops().is_empty(), "{:?}", ring.ops());
+    assert!(!x.store.state().has_pending());
+}
+
+#[test]
+fn control_off_is_owed_by_the_holders_host_and_survives_without_this_desktops_file() {
     let (ring, t1, h) = three();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("cross-host.json");
-    let x = CrossHost::with_clock(ring.clone(), Store::open(path.clone()), || NOW);
+    let x = cross(&ring);
     x.control("h", t1, true, None).unwrap();
     ring.set_online("f", false);
-    let off = CrossHost::with_clock(ring.clone(), Store::open(path.clone()), || NOW + 10);
-    drop(x);
-    let report = off.control("h", t1, false, None).unwrap();
+    let report = x.control("h", t1, false, None).unwrap();
     assert!(!ring.rights("h", t1).control);
+    assert_eq!(report.generation, 1);
     assert_eq!(ring.record("g", &h).active, None);
     assert_eq!(
         ring.record("f", &h).active,
@@ -1053,43 +1229,52 @@ fn control_off_with_one_host_offline_stays_owed_across_a_restart() {
         "f still honours it: the gap"
     );
     assert_eq!(state(&report, "key-f"), HostState::Pending);
-    // Removals before Control off on H.
+    assert_eq!(state(&report, "key-g"), HostState::Done);
+    // Control off on H first (it records the debt), then the removal, then its ack.
     let ops = ring.ops();
-    let last = ops.iter().rposition(|o| o == "h:control").unwrap();
-    assert!(ops[..last].contains(&"g:control-remove".to_string()));
-    let view = off.view();
-    assert_eq!(view.control.len(), 1);
-    assert!(!view.control[0].on);
-    assert_eq!(view.control[0].hosts[0].name, "Host f");
-    drop(off);
+    let off = ops.iter().rposition(|o| o == "h:control").unwrap();
+    assert_eq!(
+        ops[off..],
+        ["h:control", "g:control-remove", "h:control-removed"]
+    );
+    // The debt is H's, not this Desktop's file.
+    assert_eq!(owed(&ring, t1), [("key-f".to_string(), 1)]);
+    assert!(!x.store.state().has_pending());
+    drop(x);
 
-    // The Desktop restarts while f is still away, then f is back.
-    let again = CrossHost::with_clock(ring.clone(), Store::open(path.clone()), || NOW + 20);
-    assert!(!again.deliver_pending());
+    // Another Desktop, with no file at all, delivers it once f is back.
+    let other = cross(&ring);
+    assert_eq!(other.deliver_held(), 0, "f is still away");
     ring.set_online("f", true);
-    assert!(again.deliver_pending());
+    assert_eq!(other.deliver_held(), 1);
     let rec = ring.record("f", &h);
     assert_eq!((rec.active, rec.removed), (None, 1));
-    assert!(again.view().control.is_empty());
-    assert!(!again.store.state().has_pending());
+    assert!(owed(&ring, t1).is_empty());
 }
 
 #[test]
-fn control_off_removes_a_generation_another_desktop_gave_and_its_links() {
+fn a_mobiles_control_off_is_delivered_by_any_desktop() {
+    let (ring, t1, h) = three();
+    cross(&ring).control("h", t1, true, None).unwrap();
+    person_on_holder(&ring, "h", t1, false);
+    assert_eq!(owed(&ring, t1).len(), 2);
+    assert_eq!(cross(&ring).deliver_held(), 2);
+    assert_eq!(ring.record("f", &h).active, None);
+    assert_eq!(ring.record("g", &h).active, None);
+    assert!(owed(&ring, t1).is_empty());
+}
+
+/// Sol's scenario (final review, finding 2): a second Desktop turns Control off while g is
+/// away, then Control is turned on again before g is back. g must still lose generation 1
+/// (and the Links given under it) before it takes generation 2.
+#[test]
+fn on_again_before_an_owed_removal_arrives_never_drops_it() {
     let (ring, t1, h) = three();
     let t2 = Uuid::from_u128(2);
     ring.add_terminal("g", t2);
-    for g in ["f", "g"] {
-        ring.give_control(
-            g,
-            &h,
-            ControlRecord {
-                active: Some(5_000),
-                removed: 0,
-            },
-        );
-    }
-    // A Link t1 gave on g under that Control.
+    let a = cross(&ring);
+    a.control("h", t1, true, None).unwrap();
+    // A Link t1 gave on g under generation 1.
     ring.with("g", |d| {
         d.terminals.get_mut(&t2).unwrap().inbound.push(InboundLink {
             holder: TerminalRef {
@@ -1103,27 +1288,43 @@ fn control_off_removes_a_generation_another_desktop_gave_and_its_links() {
             at_ms: 1,
             rev: 1,
             write: None,
-            control: Some(5_000),
+            control: Some(1),
         })
     });
-    let report = cross(&ring).control("h", t1, false, None).unwrap();
-    assert_eq!(report.generation, 5_000);
-    assert_eq!(ring.record("g", &h).active, None);
-    assert_eq!(ring.record("f", &h).active, None);
-    assert!(
-        ring.rights("g", t2).inbound.is_empty(),
-        "cleaned up with the removal"
+    ring.set_online("g", false);
+    let b = cross(&ring);
+    b.control("h", t1, false, None).unwrap();
+    let report = b.control("h", t1, true, None).unwrap();
+    assert_eq!(report.generation, 2);
+    assert_eq!(
+        owed(&ring, t1),
+        [("key-g".to_string(), 1)],
+        "kept across the re-enable"
     );
+    ring.set_online("g", true);
+    b.deliver_pending();
+    let g_ops: Vec<String> = ring
+        .ops()
+        .into_iter()
+        .filter(|o| o.starts_with("g:"))
+        .collect();
+    assert_eq!(
+        g_ops,
+        ["g:control-set", "g:control-remove", "g:control-set"]
+    );
+    let rec = ring.record("g", &h);
+    assert_eq!((rec.active, rec.removed), (Some(2), 1));
+    assert!(ring.rights("g", t2).inbound.is_empty(), "cleaned up");
+    assert!(owed(&ring, t1).is_empty());
 }
 
 #[test]
-fn control_off_keeps_its_debt_on_refusals_and_surviving_control() {
+fn control_off_keeps_the_debt_on_refusals_and_shows_surviving_control() {
     let (ring, t1, h) = three();
     let x = cross(&ring);
     x.control("h", t1, true, None).unwrap();
-    // g cannot save the removal; f gets a newer Set from another Desktop this one never saw.
+    // g cannot save the removal; f holds a newer Set from elsewhere.
     ring.fault("g", "control-remove", Fault::Refuse("failed"));
-    ring.set_online("f", false);
     ring.give_control(
         "f",
         &h,
@@ -1134,44 +1335,18 @@ fn control_off_keeps_its_debt_on_refusals_and_surviving_control() {
     );
     let report = x.control("h", t1, false, None).unwrap();
     assert_eq!(state(&report, "key-g"), HostState::Pending);
-    assert_eq!(state(&report, "key-f"), HostState::Pending);
-    ring.set_online("f", true);
-    x.deliver_pending();
-    let v = x.view();
-    let f = v.control[0]
-        .hosts
-        .iter()
-        .find(|c| c.key == "key-f")
-        .unwrap();
+    let f = report.hosts.iter().find(|c| c.key == "key-f").unwrap();
     assert_eq!((f.state, f.surviving), (HostState::Stale, Some(9)));
-    assert!(
-        !v.control[0].hosts.iter().any(|c| c.key == "key-g"),
-        "{v:?}"
-    );
+    // f took the removal of 1 (acknowledged on H); g still owed, on H.
+    assert_eq!(owed(&ring, t1), [("key-g".to_string(), 1)]);
+    assert_eq!(x.deliver_held(), 1);
     assert_eq!(ring.record("g", &h).active, None);
-    // Still owed: shown and sent again each round, until Control is off there.
-    assert!(x.store.state().has_pending());
-    // Turning it off again names a generation above what was observed.
-    let report = x.control("h", t1, false, None).unwrap();
-    assert_eq!(report.generation, 9);
-    assert_eq!(ring.record("f", &h).active, None);
-    assert!(!x.store.state().has_pending());
-}
-
-#[test]
-fn update_needed_or_refused_removal_is_not_counted_as_done() {
-    let (ring, t1, h) = three();
-    let x = cross(&ring);
+    assert!(owed(&ring, t1).is_empty());
+    // A refused acknowledgement keeps the debt too.
     x.control("h", t1, true, None).unwrap();
-    ring.fault("f", "control-remove", Fault::Refuse("update-needed"));
-    ring.fault("g", "control-remove", Fault::Refuse("bad_request"));
-    let report = x.control("h", t1, false, None).unwrap();
-    assert_eq!(state(&report, "key-f"), HostState::Pending);
-    assert_eq!(state(&report, "key-g"), HostState::Pending);
-    x.deliver_pending();
-    assert_eq!(ring.record("f", &h).active, None);
-    assert_eq!(ring.record("g", &h).active, None);
-    assert!(!x.store.state().has_pending());
+    ring.fault("h", "control-removed", Fault::Refuse("failed"));
+    x.control("h", t1, false, None).unwrap();
+    assert_eq!(owed(&ring, t1).len(), 1);
 }
 
 #[test]
@@ -1183,7 +1358,9 @@ fn a_delayed_set_is_fenced_by_a_later_off() {
     x.control("h", t1, false, None).unwrap();
     ring.set_online("f", true);
     x.deliver_pending();
-    // The Set this Desktop issued arrives late (a slow link): it is stale there.
+    x.deliver_held();
+    assert!(!ring.ops().contains(&"f:control-set".to_string()));
+    // The Set arrives late anyway (a slow link): it is stale there.
     let late = ring
         .ring_control(
             "f",
@@ -1196,25 +1373,6 @@ fn a_delayed_set_is_fenced_by_a_later_off() {
     let a: ControlAnswer = serde_json::from_value(late).unwrap();
     assert_eq!(a.outcome, ControlOutcome::Stale);
     assert_eq!(ring.record("f", &h).active, None);
-}
-
-#[test]
-fn control_on_goes_above_another_desktops_newer_removal() {
-    let (ring, t1, h) = three();
-    ring.give_control(
-        "g",
-        &h,
-        ControlRecord {
-            active: None,
-            removed: 5_000,
-        },
-    );
-    let x = cross(&ring);
-    let report = x.control("h", t1, true, None).unwrap();
-    assert_eq!(report.generation, 5_001);
-    assert_eq!(state(&report, "key-g"), HostState::Done);
-    assert_eq!(ring.record("g", &h).active, Some(5_001));
-    assert_eq!(ring.record("f", &h).active, Some(5_001));
 }
 
 #[test]
@@ -1231,10 +1389,6 @@ fn control_on_where_the_holder_was_closed_is_stale_and_waits_for_the_person() {
     );
     let x = cross(&ring);
     let report = x.control("h", t1, true, None).unwrap();
-    assert_eq!(
-        report.generation, 1,
-        "a closed barrier is no generation to go above"
-    );
     assert_eq!(state(&report, "key-g"), HostState::Stale);
     assert_eq!(state(&report, "key-f"), HostState::Done);
     // Shown, but not sent again by itself.
@@ -1259,12 +1413,11 @@ fn on_again_delivers_the_owed_removal_first_and_keeps_it_until_acknowledged() {
     ring.set_online("f", false);
     x.control("h", t1, false, None).unwrap();
     x.control("h", t1, true, None).unwrap();
-    assert_eq!(x.view().control[0].owed.len(), 1);
     ring.set_online("f", true);
     // f refuses the owed removal: it stays owed, and the new Set is not sent before it.
     ring.fault("f", "control-remove", Fault::Refuse("failed"));
     x.deliver_pending();
-    assert_eq!(x.store.state().control[0].remove_first.len(), 1);
+    assert_eq!(owed(&ring, t1), [("key-f".to_string(), 1)]);
     x.deliver_pending();
     let f_ops: Vec<String> = ring
         .ops()
@@ -1282,7 +1435,26 @@ fn on_again_delivers_the_owed_removal_first_and_keeps_it_until_acknowledged() {
     );
     let rec = ring.record("f", &h);
     assert_eq!((rec.active, rec.removed), (Some(2), 1));
-    assert!(x.store.state().control[0].remove_first.is_empty());
+    assert!(owed(&ring, t1).is_empty());
+}
+
+#[test]
+fn the_report_reads_the_debt_from_the_holders_host() {
+    let (ring, t1, _) = three();
+    let x = cross(&ring);
+    x.control("h", t1, true, None).unwrap();
+    ring.set_online("f", false);
+    person_on_holder(&ring, "h", t1, false);
+    let st = x.control_report("h", t1).unwrap();
+    let held = st.held.unwrap();
+    assert!(!held.on);
+    let names: Vec<&str> = held.owed.iter().map(|o| o.name.as_str()).collect();
+    assert_eq!(names, ["Host f", "Host g"]);
+    // g's own report: Control still there until the removal arrives.
+    let g = st.hosts.iter().find(|r| r.key == "key-g").unwrap();
+    assert_eq!(g.generation, Some(Some(1)));
+    let f = st.hosts.iter().find(|r| r.key == "key-f").unwrap();
+    assert_eq!(f.generation, None, "offline: not asked");
 }
 
 #[test]
@@ -1302,12 +1474,20 @@ fn reconcile_removes_only_on_an_explicit_current_negative_from_the_holder_host()
             },
         );
     }
-    // t1 holds Control on h: kept. t3 does not: removed. t4 is unknown on h (no negative):
-    // kept. t5 holds Control under an older generation than g's record: removed.
+    // t1 holds Control on h under generation 5: kept. t3 does not: removed. t4 is unknown on
+    // h (no negative): kept. t5 holds Control under another generation: removed.
     ring.with("h", |d| {
         d.terminals.get_mut(&t1).unwrap().control = true;
         d.terminals.get_mut(&t5).unwrap().control = true;
-        d.own_generation.insert(t5, 4);
+        for (t, g) in [(t1, 5), (t5, 6)] {
+            d.held.insert(
+                t,
+                HeldControl {
+                    generation: g,
+                    ..Default::default()
+                },
+            );
+        }
     });
     let x = cross(&ring);
     assert_eq!(x.reconcile(), 2);
@@ -1315,29 +1495,41 @@ fn reconcile_removes_only_on_an_explicit_current_negative_from_the_holder_host()
     assert_eq!(ring.record("g", &h3).active, None);
     assert_eq!(ring.record("g", &h4).active, Some(5));
     assert_eq!(ring.record("g", &h5).active, None);
-    // The holder's Host offline, or its read failing: missing data, nothing removed.
+    // The holder's Host offline, its read failing, or not reporting what it keeps: missing
+    // data, nothing removed.
     ring.with("h", |d| d.terminals.get_mut(&t1).unwrap().control = false);
     ring.set_online("h", false);
     assert_eq!(x.reconcile(), 0);
     ring.set_online("h", true);
     ring.with("h", |d| d.unreadable = true);
     assert_eq!(x.reconcile(), 0);
+    ring.with("h", |d| {
+        d.unreadable = false;
+        d.no_debt = true;
+    });
+    assert_eq!(x.reconcile(), 0);
     assert_eq!(ring.record("g", &h).active, Some(5));
 }
 
 // ── The durable file ──
+
+fn pending_set(generation: u64) -> PendingSet {
+    PendingSet {
+        holder: holder(Uuid::from_u128(1)),
+        generation,
+        at_ms: 1,
+        hosts: BTreeMap::from([("key-g".to_string(), HostState::Pending)]),
+    }
+}
 
 #[test]
 fn store_file_survives_and_is_removed_when_empty() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("sub").join("cross-host.json");
     let s = Store::open(path.clone());
-    s.update(|st| {
-        st.issued.insert("k/t".into(), 3);
-    })
-    .unwrap();
-    assert_eq!(Store::open(path.clone()).state().issued["k/t"], 3);
-    s.update(|st| st.issued.clear()).unwrap();
+    s.update(|st| st.sets.push(pending_set(3))).unwrap();
+    assert_eq!(Store::open(path.clone()).state().sets[0].generation, 3);
+    s.update(|st| st.sets.clear()).unwrap();
     assert!(!path.exists());
     assert_eq!(s.error(), None);
 }
@@ -1354,10 +1546,8 @@ fn writes_from_two_windows_are_serialized_and_none_is_lost() {
         .map(|(w, s)| {
             std::thread::spawn(move || {
                 for i in 0..25 {
-                    s.update(|st| {
-                        st.issued.insert(format!("w{w}/{i}"), 1);
-                    })
-                    .unwrap();
+                    s.update(|st| st.sets.push(pending_set((w * 100 + i) as u64)))
+                        .unwrap();
                 }
             })
         })
@@ -1365,7 +1555,7 @@ fn writes_from_two_windows_are_serialized_and_none_is_lost() {
     for j in jobs {
         j.join().unwrap();
     }
-    assert_eq!(Store::open(path.clone()).state().issued.len(), 50);
+    assert_eq!(Store::open(path.clone()).state().sets.len(), 50);
     // No lock or temp file is left behind.
     let names: Vec<String> = std::fs::read_dir(dir.path())
         .unwrap()
@@ -1402,10 +1592,16 @@ fn a_failed_save_is_reported_and_nothing_is_sent() {
     std::fs::create_dir(&path).unwrap();
     let (ring, t1, _) = three();
     let x = CrossHost::with_clock(ring.clone(), Store::open(path), || NOW);
-    let err = x.control("h", t1, false, None).unwrap_err();
+    // Control on: its fan-out intent cannot be kept, so Control is not turned on (finding 7).
+    let err = x.control("h", t1, true, None).unwrap_err();
     assert_eq!(err.code, "save_failed");
-    assert!(!ring.ops().iter().any(|o| o.contains("control-remove")));
+    assert!(ring.ops().is_empty(), "{:?}", ring.ops());
+    assert!(!ring.rights("h", t1).control);
     assert!(x.view().error.is_some());
+    // Control off needs nothing of the file (H keeps the debt): it goes through.
+    ring.person_on(t1);
+    x.control("h", t1, false, None).unwrap();
+    assert!(!ring.rights("h", t1).control);
 }
 
 // ── Delivery per Host ──
@@ -1497,13 +1693,13 @@ fn the_daemons_read_maps_slots_and_refuses_an_unbound_host() {
             }
         )
     );
-    assert_eq!(
-        r.control,
-        HolderControl {
-            on: true,
-            generation: None
-        }
-    );
+    assert_eq!(r.held, None, "no heldControl in the answer");
+    let mut with_held = v.clone();
+    with_held["heldControl"] = serde_json::json!({"on": true, "generation": 9,
+        "removedGeneration": 8, "owed": [{"host": "key-g", "generation": 8}]});
+    let read: xshell_protocol::peer::RightsRead = serde_json::from_value(with_held).unwrap();
+    let held = RightsRead::from_daemon(read).unwrap().held.unwrap();
+    assert_eq!((held.on, held.generation, held.owed.len()), (true, 9, 1));
 
     let mut unbound = v;
     unbound["bound"] = serde_json::json!(false);

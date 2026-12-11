@@ -419,7 +419,7 @@ describe("Links and Control across Hosts", () => {
     expect(ctl.getSnapshot().dialog?.error).toBe("Reconnect both Hosts to make this change.");
     add();
     await refuse({ code: "save_failed", message: "x" });
-    expect(ctl.getSnapshot().dialog?.error).toBe("xshell couldn’t save this change, so nothing was sent. Try again.");
+    expect(ctl.getSnapshot().dialog?.error).toBe("xshell couldn’t save the change. Check Agent access before trying again.");
     ctl.change({ op: "link-remove", target: { host: KEY_REMOTE, terminal: B } });
     await reply({ pending: true });
     expect(ctl.getSnapshot().dialog?.note).toBe("The agent still has this Link on Studio until xshell can reach that Host and remove it.");

@@ -22,7 +22,7 @@ export const S = {
   "access.links.add": "Add Link…",
   "access.link.answer.label": "May answer Permission Prompts",
   "access.link.answer.confirm.title": "Allow answers to Permission Prompts?",
-  "access.link.answer.confirm.body": "{holder} will be able to approve actions in {target}, including running commands, without you seeing the Permission Prompt.", // slice 5 review: names both Terminals, draft
+  "access.link.answer.confirm.body": "{holder} can approve actions in {target}, including running commands, without showing you the Permission Prompt.", // slice 5 final strings
   "access.link.answer.confirm.ok": "Allow answers",
   "access.link.remove": "Remove Link",
   "access.link.by.desktop": "Given on Desktop",
@@ -98,15 +98,15 @@ export const S = {
   "access.err.conflict": "Agent access changed. Review it before trying again.",
   "access.err.bothHosts": "Reconnect both Hosts to make this change.",
   "access.err.unknownHost": "xshell couldn’t find this Host in your Ring.",
-  "access.err.saveFailed": "xshell couldn’t save this change, so nothing was sent. Try again.", // slice 5 review, draft
-  "access.addAcross.confirm.title": "Add a Link to another Host?", // slice 5 review, draft
-  "access.addAcross.confirm.body": "{holder} on {holderHost} will be able to message {target} on {targetHost}, read its conversation and wait for it.", // slice 5 review, draft
-  "access.addAcross.confirm.ok": "Add Link", // slice 5 review, draft
-  "access.debt.heading": "Removals not yet confirmed", // slice 5 review, draft
-  "access.debt.link": "Link to {target}", // slice 5 review, draft
-  "access.debt.control": "Control on {host}", // slice 5 review, draft
-  "access.control.remote": "The agent still has Control on {host}.", // slice 5 review, draft
-  "access.store.error": "xshell couldn’t keep its list of changes your Hosts still owe. Some may not be retried: {error}", // slice 5 review, draft
+  "access.err.saveFailed": "xshell couldn’t save the change. Check Agent access before trying again.", // slice 5 final strings
+  "access.addAcross.confirm.title": "Add a Link to another Host?", // slice 5 final strings
+  "access.addAcross.confirm.body": "{holder} on {holderHost} can send messages to {target} on {targetHost}, read its conversation, and wait for a reply.", // slice 5 final strings
+  "access.addAcross.confirm.ok": "Add Link", // slice 5 final strings
+  "access.debt.heading": "Removals not yet confirmed", // slice 5 final strings
+  "access.debt.link": "Link to {target}", // slice 5 final strings
+  "access.debt.control": "Control on {host}", // slice 5 final strings
+  "access.control.remote": "The agent still has Control on {host}.", // slice 5 final strings
+  "access.store.error": "xshell couldn’t save its list of pending changes. Some changes may not be retried: {error}", // slice 5 final strings
   "access.err.failed": "Couldn’t change Agent access: {error}",
   "access.updateNeeded": "Check for xshell updates on Desktop and the Terminal’s Host.",
   "access.pending": "Waiting for Host confirmation…",

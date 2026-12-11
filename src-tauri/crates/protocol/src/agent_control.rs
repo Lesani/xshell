@@ -937,7 +937,9 @@ pub enum RightsChange {
         answer_prompts: bool,
         write: crate::peer::PeerWrite,
     },
-    /// Remove the inbound Link from `holder`, leaving its tombstone ([`RemovedLink`]).
+    /// Remove the inbound Link from `holder`, leaving its tombstone ([`RemovedLink`]). With
+    /// no Link there (none yet, or already removed) it still leaves the tombstone at the next
+    /// revision: a fence no delayed write at an older revision passes.
     InboundRemove {
         holder: TerminalRef,
         write: crate::peer::PeerWrite,

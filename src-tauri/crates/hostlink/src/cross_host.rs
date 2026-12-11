@@ -18,13 +18,19 @@
 //!   at or after our revision. While G is offline, or after a conflict or a failed save, it
 //!   stays owed in a durable file and is shown; it is never rebased onto a revision the
 //!   person did not see, and never deletes a grant made after it was requested.
-//! - **Control across Hosts of H:T1.** Generations come from what was observed (the Hosts'
-//!   `ring.control list`, the holder's read, what this Desktop issued) plus one, never from
-//!   a clock. On: Control on H, then `set` on every other Host. Off: `remove` naming a
-//!   generation at or above every Set this Desktop issued or observed (so a delayed Set is
-//!   fenced), on every other Host, then Control off on H. A removal stays owed until a Host
-//!   acknowledges it with no Control left; a refusal, `stale` or a surviving `current`
-//!   keeps it and is shown (the residual the ADR states).
+//! - **A removal that finds no Link** still writes a conditional tombstone at the revision
+//!   it read, so an earlier Add whose answer was lost cannot land after it.
+//! - **Control across Hosts of H:T1 rests on H** (capability `term.control.debt`). H issues
+//!   the generation when Control is turned on, and when it is turned off (by anyone: this
+//!   Desktop, another one, a Mobile) H records the removal as owed to every other Host. On:
+//!   the fan-out intent is saved here first, then Control on H, then the generation H issued
+//!   (read back) is `set` on every other Host, after any removal H still owes that Host.
+//!   Off: Control off on H, then every removal H owes is delivered. Every Desktop delivers
+//!   what H says is owed (`ring.control remove` there, then `term.control.removed` on H),
+//!   whoever turned Control off; turning it on again never clears a debt.
+//! - **The durable file** holds only what H cannot: the Hosts a Set of this Desktop has not
+//!   reached yet (checked against H before each send), and Link removals owed to a target
+//!   Host.
 //!
 //! Everything here is blocking and talks to the Hosts through [`HostPort`], so the sequences
 //! are tested against fake Daemons that apply the protocol's own rules.
@@ -39,7 +45,8 @@ use serde_json::Value;
 use uuid::Uuid;
 use xshell_protocol::agent_control::{InboundLink, RightsChange, TerminalRef, TerminalRights};
 use xshell_protocol::peer::{
-    ControlAnswer, ControlChange, ControlHolders, ControlOutcome, PeerWrite, Revision,
+    ControlAnswer, ControlChange, ControlHolders, ControlOutcome, HeldControl, OwedRemoval,
+    PeerWrite, Revision,
 };
 
 use crate::RightsError;
@@ -54,21 +61,14 @@ pub struct PortHost {
     pub name: String,
 }
 
-/// A Terminal's own Control on its Host, as an authoritative read reports it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub struct HolderControl {
-    pub on: bool,
-    /// The Control generation (across Hosts) it holds Control under, when the Host knows it.
-    pub generation: Option<u64>,
-}
-
 /// An authoritative, current read of one Terminal's rights on its Host: its Links and
 /// inbound Links with their revisions and the write ids that made them, the tombstoned
-/// slots, and its own Control.
+/// slots, and the Control across Hosts its Host keeps for it (`held`: absent when the Host
+/// does not report it).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct RightsRead {
     pub rights: TerminalRights,
-    pub control: HolderControl,
+    pub held: Option<HeldControl>,
 }
 
 impl RightsRead {
@@ -105,14 +105,9 @@ impl RightsRead {
                 }
             }
         }
-        let on = rights.control;
         Ok(RightsRead {
             rights,
-            // Its own Control on its own Host has no generation across Hosts.
-            control: HolderControl {
-                on,
-                generation: None,
-            },
+            held: read.held_control,
         })
     }
 }
@@ -137,6 +132,17 @@ pub trait HostPort: Send + Sync {
     ) -> Result<TerminalRights, RightsError>;
     /// `ring.control` on Host `id`: the Daemon's JSON answer.
     fn ring_control(&self, id: &str, change: ControlChange) -> Result<Value, RightsError>;
+    /// `term.control.removed` on Host `id`: the removal of Control of its Terminal `terminal`
+    /// that it owed Host `host` (sign key) was delivered there. Answers whether it cleared.
+    fn control_removed(
+        &self,
+        id: &str,
+        terminal: Uuid,
+        host: &str,
+        generation: u64,
+    ) -> Result<bool, RightsError>;
+    /// The agent Terminals Host `id` lists now: only which ones to read (never a decision).
+    fn terminals(&self, id: &str) -> Vec<Uuid>;
 }
 
 fn rerr(code: &str, message: impl Into<String>) -> RightsError {
@@ -197,54 +203,34 @@ fn slot_of(r: &TerminalRights, holder: &TerminalRef) -> Slot {
 
 // ── The durable file ──────────────────────────────────────────────────────
 
-/// Where one Host stands with a Control change of this Desktop.
+/// Where one Host stands with a Control change.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "kebab-case")]
 pub enum HostState {
-    /// The Host took it: for a removal, it acknowledged and reports no Control left.
+    /// The Host took it: for a removal, it acknowledged and H's debt for it is cleared.
     Done,
     /// Not yet taken (offline, update needed, a refusal, or the answer was lost): sent again
     /// every round while the Host is reachable.
     Pending,
-    /// A `set` blocked by a newer change there; or a removal after which the Host still
-    /// reports Control (a newer generation): owed, shown, sent again every round.
+    /// A `set` blocked by a newer change there (the person decides); or a removal after
+    /// which the Host still reports Control (a newer generation): shown.
     Stale,
 }
 
-/// The last Control change this Desktop made for one holder, and where each other Host
-/// stands with it.
+/// A Set of this Desktop not yet taken by every other Host: H keeps the generation, this
+/// file keeps which Hosts still need it. Sent only while H's read still has Control on at
+/// that generation.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 #[serde(rename_all = "camelCase")]
-pub struct ControlEntry {
+pub struct PendingSet {
     /// The holder; `host` is its Host's sign key.
     pub holder: TerminalRef,
-    pub on: bool,
+    /// The generation H issued (0: Control on H was sent, its answer not read back yet).
     pub generation: u64,
     pub at_ms: u64,
     /// Per other Host (sign key).
     #[serde(default)]
     pub hosts: BTreeMap<String, HostState>,
-    /// Per Host (sign key): the Control generation it still reports after our change.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub surviving: BTreeMap<String, u64>,
-    /// Hosts (sign key) that still owe the removal of an earlier generation when Control was
-    /// turned on again before they took it: sent first, cleared only when acknowledged.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub remove_first: BTreeMap<String, u64>,
-}
-
-impl ControlEntry {
-    /// Whether Host state `s` is still owed: a pending change; for a removal also one the
-    /// Host has not acknowledged with no Control left (a refused Set waits for the person).
-    fn owed(&self, s: HostState) -> bool {
-        s == HostState::Pending || (!self.on && s == HostState::Stale)
-    }
-    fn owes_host(&self, key: &str) -> bool {
-        self.remove_first.contains_key(key) || self.hosts.get(key).is_some_and(|s| self.owed(*s))
-    }
-    fn owes(&self) -> bool {
-        !self.remove_first.is_empty() || self.hosts.values().any(|s| self.owed(*s))
-    }
 }
 
 /// Where an owed Link removal stands.
@@ -281,29 +267,20 @@ pub struct LinkRemoval {
 #[serde(rename_all = "camelCase")]
 pub struct CrossState {
     #[serde(default)]
-    pub control: Vec<ControlEntry>,
+    pub sets: Vec<PendingSet>,
     #[serde(default)]
     pub removals: Vec<LinkRemoval>,
-    /// The highest Control generation this Desktop issued (set or removed) per holder
-    /// (`<host key>/<terminal>`).
-    #[serde(default)]
-    pub issued: BTreeMap<String, u64>,
-}
-
-fn holder_key(h: &TerminalRef) -> String {
-    format!("{}/{}", h.host.as_deref().unwrap_or(""), h.terminal)
 }
 
 impl CrossState {
     /// The Hosts (sign keys) something is owed to.
     pub fn owed_hosts(&self) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
-        for e in &self.control {
-            out.extend(e.remove_first.keys().cloned());
+        for e in &self.sets {
             out.extend(
                 e.hosts
                     .iter()
-                    .filter(|(_, s)| e.owed(**s))
+                    .filter(|(_, s)| **s == HostState::Pending)
                     .map(|(k, _)| k.clone()),
             );
         }
@@ -313,26 +290,16 @@ impl CrossState {
     pub fn has_pending(&self) -> bool {
         !self.owed_hosts().is_empty()
     }
-    fn entry(&self, holder: &TerminalRef) -> Option<&ControlEntry> {
-        self.control.iter().find(|e| &e.holder == holder)
-    }
-    fn issue(&mut self, holder: &TerminalRef, generation: u64) {
-        let g = self.issued.entry(holder_key(holder)).or_default();
-        *g = (*g).max(generation);
-    }
-    fn put(&mut self, entry: ControlEntry) {
-        self.issue(&entry.holder, entry.generation);
-        self.control.retain(|e| e.holder != entry.holder);
-        self.control.push(entry);
-    }
-    /// A removal everywhere confirmed is forgotten (its generation stays in `issued`).
+    /// A Set taken everywhere is forgotten; one blocked somewhere stays shown (not resent)
+    /// until the person changes Control again.
     fn prune(&mut self) {
-        self.control.retain(|e| e.on || e.owes());
+        self.sets
+            .retain(|e| e.hosts.values().any(|s| *s != HostState::Done));
     }
 }
 
-/// The durable file of what this Desktop still owes Hosts (Control changes, Link removals)
-/// and the Control generations it issued. Saved before anything is sent. Writes from every
+/// The durable file of what this Desktop still owes Hosts and they cannot keep themselves
+/// (Sets not yet taken, Link removals). Saved before anything is sent. Writes from every
 /// window of the profile are serialized by a lock file and go through a temp file of their
 /// own; an unreadable file is kept aside and reported, never silently replaced.
 pub struct Store {
@@ -361,6 +328,13 @@ impl Store {
             error: Mutex::new(None),
         };
         let _ = s.state();
+        s
+    }
+    /// A store in memory only, because the durable one is not available (`why`): reported
+    /// to the dialog like a failed save, so nothing claims what is owed is kept.
+    pub fn unsaved(why: String) -> Store {
+        let s = Store::memory();
+        s.set_error(Some(why));
         s
     }
     /// A store in memory only (tests).
@@ -601,10 +575,27 @@ pub struct ControlView {
     /// The holder; `host` = its Host's sign key.
     pub holder: TerminalRef,
     pub on: bool,
-    /// Hosts that have not taken the last change.
+    /// Hosts that have not taken this Desktop's Set yet.
     pub hosts: Vec<HostControl>,
-    /// Hosts that still owe the removal of an earlier generation.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+}
+
+/// The dialog's view of one Terminal's Control across Hosts ([`CrossHost::control_report`]).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlStatus {
+    /// What its Host keeps; absent when it could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<HeldView>,
+    /// Each other Host's own report.
+    pub hosts: Vec<RemoteControl>,
+}
+
+/// [`HeldControl`] with Host names: `owed` = the Hosts its Host still owes a removal.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HeldView {
+    pub on: bool,
+    pub generation: u64,
     pub owed: Vec<HostControl>,
 }
 
@@ -1026,7 +1017,7 @@ impl<P: HostPort> CrossHost<P> {
             Err(e) if e.code == "unknown_terminal" => None,
             Err(e) => return Err(e),
         };
-        if let Some(slot) = slot.filter(|s| s.link.is_some()) {
+        if let Some(slot) = slot.clone().filter(|s| s.link.is_some()) {
             // The person must have seen exactly this Link on G.
             let Some(seen) = seen.filter(|s| *s == slot.rev.rev) else {
                 return Err(changed(&g.name));
@@ -1076,6 +1067,21 @@ impl<P: HostPort> CrossHost<P> {
                     return Ok(done);
                 }
             }
+        } else if let Some(slot) = slot {
+            // No Link on G: an Add whose answer was lost may still arrive. A tombstone at the
+            // revision read now fences it before the removal counts as done.
+            if let Err((write, e)) = self.fence(g, holder, target, &slot) {
+                let state = if e.code == "conflict" {
+                    RemovalState::Conflict
+                } else if transient(&e) {
+                    RemovalState::Pending
+                } else {
+                    RemovalState::Failed
+                };
+                self.owe_removal_write(holder, target, write, state, Some(e.message))?;
+                done.pending = true;
+                return Ok(done);
+            }
         }
         // A removal owed for this Link is settled.
         self.store.update(|s| {
@@ -1098,6 +1104,32 @@ impl<P: HostPort> CrossHost<P> {
             }
         }
         Ok(done)
+    }
+
+    /// A conditional tombstone on an empty slot at the revision `slot` was read at (our
+    /// tombstone there already counts). The write it sent, and why it did not settle.
+    fn fence(
+        &self,
+        g: &PortHost,
+        holder: &TerminalRef,
+        target: &TerminalRef,
+        slot: &Slot,
+    ) -> Result<(), (PeerWrite, RightsError)> {
+        let write = PeerWrite {
+            id: Uuid::new_v4(),
+            expect: slot.rev.rev,
+        };
+        self.write_target(
+            &g.id,
+            target.terminal,
+            holder,
+            RightsChange::InboundRemove {
+                holder: holder.clone(),
+                write,
+            },
+            write,
+        )
+        .map_err(|e| (write, e))
     }
 
     fn owe_removal(
@@ -1140,30 +1172,29 @@ impl<P: HostPort> CrossHost<P> {
 
     // ── Control ──
 
-    /// The highest Control generation of `holder` anyone reachable reports: the other
-    /// Hosts' `ring.control list` (generations in force and removed ones, the barriers a new
-    /// `set` must exceed) and the holder's own read.
-    fn observed(&self, h: &PortHost, holder: &TerminalRef, others: &[PortHost]) -> u64 {
-        let listed = others
-            .iter()
-            .filter(|g| self.port.ready(&g.id).is_ok())
-            .filter_map(|g| self.port.ring_control(&g.id, ControlChange::List).ok())
-            .filter_map(|v| serde_json::from_value::<ControlHolders>(v).ok())
-            .flat_map(|l| l.holders.into_iter().chain(l.removed))
-            // A holder closed on its Host has Control ended there for good (u64::MAX): no
-            // generation goes above it, and it is no reason to pick one elsewhere.
-            .filter(|c| &c.holder == holder && !c.closed)
-            .map(|c| c.generation)
-            .max()
-            .unwrap_or(0);
-        let own = self
-            .port
-            .read_rights(&h.id, holder.terminal)
-            .ok()
-            .flatten()
-            .and_then(|r| r.control.generation)
-            .unwrap_or(0);
-        listed.max(own)
+    /// What H keeps of `holder`'s Control across Hosts, read authoritatively now. A Host
+    /// that does not report it cannot take Control across Hosts (`update-needed`).
+    fn held(&self, h: &PortHost, holder: &TerminalRef) -> Result<HeldControl, RightsError> {
+        match self.port.read_rights(&h.id, holder.terminal)? {
+            Some(r) => r.held.ok_or_else(|| {
+                rerr(
+                    crate::RightsError::UPDATE_NEEDED,
+                    format!("{} needs an update for Control across Hosts", h.name),
+                )
+            }),
+            None => Err(rerr(
+                "unknown_terminal",
+                format!("{} has no Terminal {}", h.name, holder.terminal),
+            )),
+        }
+    }
+
+    fn others(&self, h: &PortHost) -> Vec<PortHost> {
+        self.port
+            .hosts()
+            .into_iter()
+            .filter(|g| g.key != h.key)
+            .collect()
     }
 
     /// Turn Control of Terminal `terminal` on Host `host` on or off, on that Host and on every
@@ -1177,90 +1208,103 @@ impl<P: HostPort> CrossHost<P> {
         request: Option<Uuid>,
     ) -> Result<ControlReport, RightsError> {
         let h = self.resolve(host)?;
+        self.port.ready(&h.id)?;
         let holder = TerminalRef {
             host: Some(h.key.clone()),
             terminal,
         };
-        let others: Vec<PortHost> = self
-            .port
-            .hosts()
-            .into_iter()
-            .filter(|g| g.key != h.key)
-            .collect();
-        let before = self.store.state();
-        let issued = before
-            .issued
-            .get(&holder_key(&holder))
-            .copied()
-            .unwrap_or(0);
-        let observed = self.observed(&h, &holder, &others);
-        if on {
-            let change = match request {
-                Some(request) => RightsChange::Grant {
-                    request,
-                    target: None,
-                    answer_prompts: false,
-                },
-                None => RightsChange::Control { on: true },
-            };
-            self.port.term_rights(&h.id, terminal, change)?;
+        let others = self.others(&h);
+        // A holder's Host that cannot keep Control across Hosts takes no change of it.
+        self.held(&h, &holder)?;
+        if !on {
+            // A Set of ours still waiting must not go out after this (it is also checked
+            // against H before each send, so a failed save here is no risk).
+            let _ = self.store.update(|s| s.sets.retain(|e| e.holder != holder));
+            // H records the removal as owed to every other Host before it turns the flag off.
+            self.port
+                .term_rights(&h.id, terminal, RightsChange::Control { on: false })?;
+            let held = self.held(&h, &holder)?;
+            let states = std::thread::scope(|scope| {
+                let jobs: Vec<_> = others
+                    .iter()
+                    .map(|g| {
+                        let (h, holder, held) = (&h, &holder, &held);
+                        scope.spawn(move || (g.key.clone(), self.deliver_owed(h, g, holder, held)))
+                    })
+                    .collect();
+                jobs.into_iter()
+                    .filter_map(|j| j.join().ok())
+                    .collect::<BTreeMap<_, _>>()
+            });
+            return Ok(ControlReport {
+                on: false,
+                generation: held.removed_generation,
+                hosts: self.named_states(&states),
+            });
         }
-        // On: above everything seen. Off: at or above every Set issued or observed, so a
-        // delayed Set of ours is fenced (a Set at or below a removed generation is stale).
-        let generation = if on {
-            issued.max(observed).saturating_add(1)
-        } else {
-            issued.max(observed)
+        let change = match request {
+            Some(request) => RightsChange::Grant {
+                request,
+                target: None,
+                answer_prompts: false,
+            },
+            None => RightsChange::Control { on: true },
         };
-        let remove_first = match before.entry(&holder) {
-            Some(e) if on => {
-                let mut owed = e.remove_first.clone();
-                if !e.on {
-                    for (k, s) in &e.hosts {
-                        if *s != HostState::Done {
-                            owed.insert(k.clone(), e.generation);
-                        }
-                    }
-                }
-                owed
-            }
-            _ => BTreeMap::new(),
-        };
-        let entry = ControlEntry {
+        // The fan-out intent is durable before the permission changes (E1): when it cannot
+        // be saved, nothing is sent.
+        let intent = PendingSet {
             holder: holder.clone(),
-            on,
-            generation,
+            generation: 0,
             at_ms: (self.now)(),
             hosts: others
                 .iter()
                 .map(|g| (g.key.clone(), HostState::Pending))
                 .collect(),
-            surviving: BTreeMap::new(),
-            remove_first,
         };
-        // Durable before anything is sent (E1): a removal not delivered stays owed.
-        self.store.update(|s| s.put(entry.clone()))?;
-        // Every Host at once: one slow Host does not hold up the others.
-        std::thread::scope(|scope| {
-            for g in &others {
-                let entry = &entry;
-                scope.spawn(move || self.deliver_one(g, entry));
+        self.store.update(|s| {
+            s.sets.retain(|e| e.holder != holder);
+            s.sets.push(intent.clone());
+        })?;
+        if let Err(e) = self.port.term_rights(&h.id, terminal, change) {
+            // Refused: nothing changed on H. A lost answer keeps the intent; it is sent only
+            // if H's read shows Control on.
+            if !uncertain(&e) {
+                let _ = self.store.update(|s| s.sets.retain(|x| x.holder != holder));
             }
+            return Err(e);
+        }
+        let held = self.held(&h, &holder)?;
+        if !held.on || held.generation == 0 {
+            let _ = self.store.update(|s| s.sets.retain(|x| x.holder != holder));
+            return Err(changed(&h.name));
+        }
+        let generation = held.generation;
+        self.store.update(|s| {
+            if let Some(e) = s.sets.iter_mut().find(|e| e.holder == holder) {
+                e.generation = generation;
+            }
+        })?;
+        let set = PendingSet {
+            generation,
+            ..intent
+        };
+        let states = std::thread::scope(|scope| {
+            let jobs: Vec<_> = others
+                .iter()
+                .map(|g| {
+                    let (h, set, held) = (&h, &set, &held);
+                    scope.spawn(move || (g.key.clone(), (self.deliver_set(h, g, set, held), None)))
+                })
+                .collect();
+            jobs.into_iter()
+                .filter_map(|j| j.join().ok())
+                .collect::<BTreeMap<_, _>>()
         });
-        if !on {
-            self.port
-                .term_rights(&h.id, terminal, RightsChange::Control { on: false })?;
-        }
-        let now = self.store.state().entry(&holder).cloned().unwrap_or(entry);
-        Ok(self.report(&now))
-    }
-
-    fn report(&self, e: &ControlEntry) -> ControlReport {
-        ControlReport {
-            on: e.on,
-            generation: e.generation,
-            hosts: self.host_states(e),
-        }
+        Ok(ControlReport {
+            on: true,
+            generation,
+            hosts: self.named_states(&states),
+        })
     }
 
     fn named(
@@ -1280,117 +1324,153 @@ impl<P: HostPort> CrossHost<P> {
         }
     }
 
-    fn host_states(&self, e: &ControlEntry) -> Vec<HostControl> {
+    fn named_states(
+        &self,
+        states: &BTreeMap<String, (HostState, Option<u64>)>,
+    ) -> Vec<HostControl> {
         let hosts = self.port.hosts();
-        e.hosts
+        states
             .iter()
-            .map(|(key, state)| self.named(&hosts, key, *state, e.surviving.get(key).copied()))
+            .map(|(key, (state, surviving))| self.named(&hosts, key, *state, *surviving))
             .collect()
     }
 
-    /// Send `entry`'s change (after a removal it still owes) to Host `g` now and record
-    /// where `g` stands, if the entry is still the current one.
-    fn deliver_one(&self, g: &PortHost, entry: &ControlEntry) {
+    /// Deliver every removal H owes Host `g` for `holder`: `ring.control remove` there, then
+    /// `term.control.removed` on H. Where `g` stands afterwards, and a generation it still
+    /// reports.
+    fn deliver_owed(
+        &self,
+        h: &PortHost,
+        g: &PortHost,
+        holder: &TerminalRef,
+        held: &HeldControl,
+    ) -> (HostState, Option<u64>) {
+        let owed: Vec<&OwedRemoval> = held.owed.iter().filter(|o| o.host == g.key).collect();
+        if owed.is_empty() {
+            return (HostState::Done, None);
+        }
         if self.port.ready(&g.id).is_err() {
-            return;
+            return (HostState::Pending, None);
         }
-        let mut acked_first = false;
-        if let Some(&old) = entry.remove_first.get(&g.key) {
-            let r = self.port.ring_control(
-                &g.id,
-                ControlChange::Remove {
-                    holder: entry.holder.clone(),
-                    generation: old,
-                    at_ms: entry.at_ms,
-                },
-            );
-            // Cleared only when the Host acknowledged it (and so ran its cleanup).
-            if r.is_err() {
-                return;
+        let mut surviving = None;
+        for o in owed {
+            let answer = self
+                .port
+                .ring_control(
+                    &g.id,
+                    ControlChange::Remove {
+                        holder: holder.clone(),
+                        generation: o.generation,
+                        at_ms: (self.now)(),
+                    },
+                )
+                .and_then(|v| {
+                    serde_json::from_value::<ControlAnswer>(v)
+                        .map_err(|e| rerr("failed", format!("unreadable answer: {e}")))
+                });
+            // Applied, unchanged or stale: G ran its cleanup for that generation. Anything
+            // else keeps the debt on H.
+            let Ok(a) = answer else {
+                return (HostState::Pending, None);
+            };
+            surviving = a.current.map(|c| c.generation).or(surviving);
+            if self
+                .port
+                .control_removed(&h.id, holder.terminal, &g.key, o.generation)
+                .is_err()
+            {
+                return (HostState::Pending, surviving);
             }
-            acked_first = true;
         }
-        let (state, surviving) = self.send_control(g, entry);
-        let (holder, generation) = (entry.holder.clone(), entry.generation);
+        match surviving {
+            Some(n) if !held.on || n != held.generation => (HostState::Stale, Some(n)),
+            _ => (HostState::Done, None),
+        }
+    }
+
+    /// Send `set` to Host `g` (after every removal H owes it) and record where `g` stands,
+    /// if the intent is still the current one.
+    fn deliver_set(
+        &self,
+        h: &PortHost,
+        g: &PortHost,
+        set: &PendingSet,
+        held: &HeldControl,
+    ) -> HostState {
+        if self.port.ready(&g.id).is_err() {
+            return HostState::Pending;
+        }
+        // Turning Control on again never clears an owed removal: it goes first.
+        let (owed, _) = self.deliver_owed(h, g, &set.holder, held);
+        if owed == HostState::Pending {
+            return HostState::Pending;
+        }
+        let answer = self
+            .port
+            .ring_control(
+                &g.id,
+                ControlChange::Set {
+                    holder: set.holder.clone(),
+                    generation: set.generation,
+                },
+            )
+            .and_then(|v| {
+                serde_json::from_value::<ControlAnswer>(v)
+                    .map_err(|e| rerr("failed", format!("unreadable answer: {e}")))
+            });
+        let state = match answer {
+            Ok(a) => match a.outcome {
+                ControlOutcome::Applied | ControlOutcome::Unchanged => HostState::Done,
+                ControlOutcome::Stale => HostState::Stale,
+            },
+            // A Set refused for good (the holder's Host is no member there): the person
+            // decides. Not sent, a failed save or an old Daemon: sent again.
+            Err(e) if e.code == "unknown_host" => HostState::Stale,
+            Err(_) => HostState::Pending,
+        };
+        self.mark_set(&set.holder, set.generation, &g.key, state);
+        state
+    }
+
+    fn mark_set(&self, holder: &TerminalRef, generation: u64, key: &str, state: HostState) {
         let _ = self.store.update(|s| {
             if let Some(e) = s
-                .control
+                .sets
                 .iter_mut()
-                .find(|e| e.holder == holder && e.generation == generation)
+                .find(|e| &e.holder == holder && e.generation == generation)
             {
-                e.hosts.insert(g.key.clone(), state);
-                match surviving {
-                    Some(n) => e.surviving.insert(g.key.clone(), n),
-                    None => e.surviving.remove(&g.key),
-                };
-                if acked_first {
-                    e.remove_first.remove(&g.key);
-                }
+                e.hosts.insert(key.to_string(), state);
             }
             s.prune();
         });
     }
 
-    /// Where `g` stands after `entry`'s change, and the generation it still reports.
-    fn send_control(&self, g: &PortHost, entry: &ControlEntry) -> (HostState, Option<u64>) {
-        let change = if entry.on {
-            ControlChange::Set {
-                holder: entry.holder.clone(),
-                generation: entry.generation,
-            }
-        } else {
-            ControlChange::Remove {
-                holder: entry.holder.clone(),
-                generation: entry.generation,
-                at_ms: entry.at_ms,
-            }
-        };
-        let answer = self.port.ring_control(&g.id, change).and_then(|v| {
-            serde_json::from_value::<ControlAnswer>(v)
-                .map_err(|e| rerr("failed", format!("unreadable answer: {e}")))
-        });
-        match answer {
-            Ok(a) => {
-                let current = a.current.map(|c| c.generation);
-                match (entry.on, a.outcome) {
-                    (true, ControlOutcome::Applied | ControlOutcome::Unchanged) => {
-                        (HostState::Done, current)
-                    }
-                    (true, ControlOutcome::Stale) => (HostState::Stale, current),
-                    // A removal is done only when no Control is left there.
-                    (false, _) if current.is_some() => (HostState::Stale, current),
-                    (false, ControlOutcome::Stale) => (HostState::Stale, None),
-                    (false, _) => (HostState::Done, None),
-                }
-            }
-            // A Set refused for good (the holder's Host is no member there): the person
-            // decides. Not sent, a failed save or an old Daemon: sent again.
-            Err(e) if entry.on && e.code == "unknown_host" => (HostState::Stale, None),
-            // A removal keeps its debt on every refusal.
-            Err(_) => (HostState::Pending, None),
-        }
-    }
-
-    /// Each Host's own report of `terminal`'s Control there (`ring.control list`): what
-    /// another Desktop gave or removed included, so Control that survives shows even without
-    /// this profile's file.
-    pub fn control_report(
-        &self,
-        host: &str,
-        terminal: Uuid,
-    ) -> Result<Vec<RemoteControl>, RightsError> {
+    /// The dialog's view of `terminal`'s Control across Hosts: what its Host keeps (on, the
+    /// generation, the removals it still owes, whoever turned it off) and each other Host's
+    /// own report (`ring.control list`), whoever gave it.
+    pub fn control_report(&self, host: &str, terminal: Uuid) -> Result<ControlStatus, RightsError> {
         let h = self.resolve(host)?;
         let holder = TerminalRef {
             host: Some(h.key.clone()),
             terminal,
         };
-        let others: Vec<PortHost> = self
+        let others = self.others(&h);
+        let hosts = self.port.hosts();
+        let held = self
             .port
-            .hosts()
-            .into_iter()
-            .filter(|g| g.key != h.key)
-            .collect();
-        Ok(std::thread::scope(|scope| {
+            .ready(&h.id)
+            .and_then(|()| self.held(&h, &holder))
+            .ok()
+            .map(|c| HeldView {
+                on: c.on,
+                generation: c.generation,
+                owed: c
+                    .owed
+                    .iter()
+                    .map(|o| self.named(&hosts, &o.host, HostState::Pending, None))
+                    .collect(),
+            });
+        let remote = std::thread::scope(|scope| {
             let jobs: Vec<_> = others
                 .iter()
                 .map(|g| {
@@ -1418,13 +1498,18 @@ impl<P: HostPort> CrossHost<P> {
                 })
                 .collect();
             jobs.into_iter().filter_map(|j| j.join().ok()).collect()
-        }))
+        });
+        Ok(ControlStatus {
+            held,
+            hosts: remote,
+        })
     }
 
     // ── Delivery ──
 
-    /// Deliver what is owed to Host `key`, if it is reachable: Control changes and Link
-    /// removals. Answers whether the durable file changed.
+    /// Deliver what is owed to Host `key`, if it is reachable: Sets of this Desktop not yet
+    /// taken there (each checked against H first) and Link removals. Answers whether the
+    /// durable file changed.
     pub fn deliver_host(&self, key: &str) -> bool {
         let Some(g) = self.by_key(key) else {
             return false;
@@ -1433,10 +1518,12 @@ impl<P: HostPort> CrossHost<P> {
             return false;
         }
         let before = self.store.state();
-        for entry in &before.control {
-            if entry.owes_host(key) {
-                self.deliver_one(&g, entry);
-            }
+        for set in before
+            .sets
+            .iter()
+            .filter(|e| e.hosts.get(key) == Some(&HostState::Pending))
+        {
+            self.resend_set(&g, set);
         }
         for r in before
             .removals
@@ -1482,9 +1569,21 @@ impl<P: HostPort> CrossHost<P> {
             Err(e) if e.code == "unknown_terminal" => return gone(self),
             Err(_) => return,
         };
-        // No Link there (removed, by us or anyone): nothing is left to revoke.
-        if slot.link.is_none() {
+        // Our removal landed: settled.
+        if slot.link.is_none() && slot.rev.write == Some(r.write.id) {
             return gone(self);
+        }
+        // No Link there: fenced with a tombstone at the revision read now (an Add whose
+        // answer was lost cannot land after it). A conflict stays owed and shown.
+        if slot.link.is_none() {
+            return match self.fence(g, &r.holder, &r.target, &slot) {
+                Ok(()) => gone(self),
+                Err((_, e)) if transient(&e) => {}
+                Err((_, e)) if e.code == "conflict" => {
+                    settle(Some((RemovalState::Conflict, Some(e.message))))
+                }
+                Err((_, e)) => settle(Some((RemovalState::Failed, Some(e.message)))),
+            };
         }
         if slot.rev.rev != r.write.expect {
             if r.state != RemovalState::Conflict {
@@ -1513,6 +1612,90 @@ impl<P: HostPort> CrossHost<P> {
             }
             Err(e) => settle(Some((RemovalState::Failed, Some(e.message)))),
         }
+    }
+
+    /// A Set waiting for `g`, sent only while H's read still has Control on at the generation
+    /// it issued for it (adopted when its answer was never read back); otherwise it is
+    /// superseded and dropped.
+    fn resend_set(&self, g: &PortHost, set: &PendingSet) {
+        let Some(h) = set.holder.host.as_deref().and_then(|k| self.by_key(k)) else {
+            return;
+        };
+        if self.port.ready(&h.id).is_err() {
+            return;
+        }
+        let held = match self.held(&h, &set.holder) {
+            Ok(c) => c,
+            Err(e) if e.code == "unknown_terminal" => {
+                let _ = self
+                    .store
+                    .update(|s| s.sets.retain(|x| x.holder != set.holder));
+                return;
+            }
+            Err(_) => return,
+        };
+        let current = held.on && (set.generation == 0 || set.generation == held.generation);
+        if !current {
+            let _ = self.store.update(|s| {
+                s.sets
+                    .retain(|x| !(x.holder == set.holder && x.generation == set.generation))
+            });
+            return;
+        }
+        let set = if set.generation == 0 {
+            let generation = held.generation;
+            let adopted = self.store.update(|s| {
+                if let Some(x) = s
+                    .sets
+                    .iter_mut()
+                    .find(|x| x.holder == set.holder && x.generation == 0)
+                {
+                    x.generation = generation;
+                }
+            });
+            if adopted.is_err() {
+                return;
+            }
+            PendingSet {
+                generation,
+                ..set.clone()
+            }
+        } else {
+            set.clone()
+        };
+        self.deliver_set(&h, g, &set, &held);
+    }
+
+    /// Deliver every removal of Control across Hosts that a reachable Host owes, whoever
+    /// turned Control off (this Desktop, another one, a Mobile, the user on the agent
+    /// surface): each reachable Host's agent Terminals are read, and what H says is owed is
+    /// delivered to each reachable Host. Answers how many removals were delivered.
+    pub fn deliver_held(&self) -> usize {
+        let hosts = self.port.hosts();
+        let mut delivered = 0;
+        for h in &hosts {
+            if self.port.ready(&h.id).is_err() {
+                continue;
+            }
+            for terminal in self.port.terminals(&h.id) {
+                let holder = TerminalRef {
+                    host: Some(h.key.clone()),
+                    terminal,
+                };
+                let Ok(held) = self.held(h, &holder) else {
+                    continue;
+                };
+                for g in hosts
+                    .iter()
+                    .filter(|g| held.owed.iter().any(|o| o.host == g.key))
+                {
+                    if self.deliver_owed(h, g, &holder, &held).0 != HostState::Pending {
+                        delivered += 1;
+                    }
+                }
+            }
+        }
+        delivered
     }
 
     /// Deliver to every Host something is owed to, one after the other (tests).
@@ -1558,8 +1741,12 @@ impl<P: HostPort> CrossHost<P> {
                 let Ok(Some(read)) = self.port.read_rights(&h.id, c.holder.terminal) else {
                     continue;
                 };
-                let negative =
-                    !read.control.on || read.control.generation.is_some_and(|n| n < c.generation);
+                // H keeps the generation it issued: a record of another one, or of Control H
+                // has off, is not in force. A read without it is no negative.
+                let Some(held) = read.held else {
+                    continue;
+                };
+                let negative = !held.on || held.generation != c.generation;
                 if !negative {
                     continue;
                 }
@@ -1582,21 +1769,17 @@ impl<P: HostPort> CrossHost<P> {
         let hosts = self.port.hosts();
         CrossView {
             control: st
-                .control
+                .sets
                 .iter()
-                .filter(|e| e.owes() || e.hosts.values().any(|s| *s == HostState::Stale))
+                .filter(|e| e.hosts.values().any(|s| *s != HostState::Done))
                 .map(|e| ControlView {
                     holder: e.holder.clone(),
-                    on: e.on,
-                    hosts: self
-                        .host_states(e)
-                        .into_iter()
-                        .filter(|h| h.state != HostState::Done)
-                        .collect(),
-                    owed: e
-                        .remove_first
-                        .keys()
-                        .map(|k| self.named(&hosts, k, HostState::Pending, None))
+                    on: true,
+                    hosts: e
+                        .hosts
+                        .iter()
+                        .filter(|(_, st)| **st != HostState::Done)
+                        .map(|(k, st)| self.named(&hosts, k, *st, None))
                         .collect(),
                 })
                 .collect(),

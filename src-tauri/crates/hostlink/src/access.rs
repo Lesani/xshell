@@ -182,6 +182,21 @@ impl HostAccess {
         });
         delegate!(self, term_rights_read, terminal, w)
     }
+    /// `term.control.removed` on the direct link or through the broker owner: answers
+    /// whether the owed removal was cleared; refusals read like [`Self::term_rights`]'s.
+    pub fn term_control_removed(
+        &self,
+        terminal: Uuid,
+        host: String,
+        generation: u64,
+        w: Box<dyn FnOnce(Result<bool, RightsError>) + Send>,
+    ) {
+        let w: Box<dyn FnOnce(Result<Value, HostError>) + Send> = Box::new(move |r| {
+            w(r.map_err(RightsError::from_host)
+                .map(|v| v.get("cleared").and_then(Value::as_bool).unwrap_or(false)))
+        });
+        delegate!(self, term_control_removed, terminal, host, generation, w)
+    }
     pub fn upgrade(&self, w: Waiter) {
         delegate!(self, upgrade, w)
     }

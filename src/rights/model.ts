@@ -8,7 +8,7 @@ import { daemonHost, LOCAL_HOST } from "../hosts/localHost";
 import { isUsableStatus, resolveHostAlias, type RegistrySnapshot } from "../hosts/registry";
 import { keyOfTab, lookupKey } from "../hosts/projectKey";
 import { fmt as hostsFmt } from "../hosts/strings";
-import { AGENT_CONTROL_CAPABILITY, AGENT_PEER_CAPABILITY, TERM_RIGHTS_READ_CAPABILITY, type CrossView, type HostControl, type RemoteControl } from "../hosts/rights";
+import { AGENT_CONTROL_CAPABILITY, AGENT_PEER_CAPABILITY, TERM_CONTROL_DEBT_CAPABILITY, TERM_RIGHTS_READ_CAPABILITY, type CrossView, type HostControl, type RemoteControl } from "../hosts/rights";
 import type { Grantor, HostId, InboundLink, RightRequest, TerminalInfo, TerminalRef, TerminalRights } from "../hosts/types";
 import { fmtc } from "../ring/copy";
 import { kindKey } from "../ring/members";
@@ -46,7 +46,7 @@ export const hasAgentControl = (snap: RegistrySnapshot, wire: HostId): boolean =
 
 // Whether a Host's Daemon takes rights across Hosts (slice 5).
 export const hasAgentPeer = (snap: RegistrySnapshot, wire: HostId): boolean =>
-  !!snap.status[wire]?.daemonCapabilities?.includes(AGENT_PEER_CAPABILITY) && !!snap.status[wire]?.daemonCapabilities?.includes(TERM_RIGHTS_READ_CAPABILITY);
+  [AGENT_PEER_CAPABILITY, TERM_RIGHTS_READ_CAPABILITY, TERM_CONTROL_DEBT_CAPABILITY].every(c => !!snap.status[wire]?.daemonCapabilities?.includes(c));
 
 export type AccessUnavailable = "inProcess" | "shell" | "offline" | "unsupported" | "gone";
 
@@ -302,13 +302,17 @@ export function inboundLinks(target: AccessTerminal, snap: RegistrySnapshot): In
 
 // ── Control and removals waiting for Hosts ──
 
-// Hosts that have not taken this Terminal's last Control change yet, from the Desktop's durable
-// record (`on` false: a removal not yet confirmed there, the stated gap of ADR-0023). `owed`:
-// removals of an earlier generation still owed while Control is on again.
+// Where this Terminal's Control across Hosts waits: `hosts` = the Hosts this Desktop's Control on
+// has not reached yet (its durable record); `owed` = the removals its Host still owes other Hosts
+// (the holder's Host keeps them, whoever turned Control off; also while Control is on again): the
+// stated gap of ADR-0023 until they arrive.
 export function controlPending(holder: AccessTerminal, snap: RegistrySnapshot, cross: CrossView): { on: boolean; hosts: HostControl[]; owed: HostControl[] } | null {
   const me = refOn(snap, holder.wire, holder.terminal);
-  const e = me && cross.control.find(c => sameRef(c.holder, me));
-  return e && (e.hosts.length || e.owed?.length) ? { on: e.on, hosts: e.hosts, owed: e.owed ?? [] } : null;
+  const e = me ? cross.control.find(c => sameRef(c.holder, me)) : undefined;
+  const owed = cross.held?.owed ?? [];
+  const on = cross.held?.on ?? !!e;
+  const hosts = on ? e?.hosts ?? [] : [];
+  return hosts.length || owed.length ? { on, hosts, owed } : null;
 }
 
 // Hosts whose own report says this Terminal still holds Control there while it is off on its

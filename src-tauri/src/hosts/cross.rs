@@ -1,9 +1,10 @@
 //! Rights across Hosts (slice 5 Part C, Lesani/xshell#177): Tauri glue over
 //! [`xshell_hostlink::cross_host`]. The sequences block on Host replies, so commands run them
 //! on the blocking pool. A background thread starts, every few seconds, one delivery per
-//! Host something is owed to (Control changes and Link removals, durable in
-//! `cross-host.json` in the app data directory), so one slow Host never holds up another;
-//! a second thread runs the delete-only reconcile. Every change of the file is announced to
+//! Host something is owed to (Sets of this Desktop not yet taken and Link removals, durable
+//! in `cross-host.json` in the app data directory), so one slow Host never holds up another;
+//! a second thread delivers the removals of Control the holders' Hosts owe (whoever turned
+//! Control off) and runs the delete-only reconcile. Every change of the file is announced to
 //! the frontend as `cross-host:changed`.
 
 use std::sync::Arc;
@@ -12,8 +13,8 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter as _, Manager as _, State};
 use uuid::Uuid;
 use xshell_hostlink::cross_host::{
-    ControlReport, CrossHost, CrossView, HostPort, LinkChange, LinkDone, LinkEnds, PortHost,
-    RemoteControl, RightsRead, Store,
+    ControlReport, ControlStatus, CrossHost, CrossView, HostPort, LinkChange, LinkDone, LinkEnds,
+    PortHost, RightsRead, Store,
 };
 use xshell_hostlink::{Manager, RightsError};
 use xshell_protocol::agent_control::{RightsChange, TerminalRights};
@@ -24,8 +25,10 @@ use xshell_protocol::peer::ControlChange;
 const CALL_BOUND: Duration = Duration::from_secs(120);
 /// How often the background thread looks for Hosts that are back.
 const DELIVER_EVERY: Duration = Duration::from_secs(5);
-/// How often the delete-only reconcile runs.
-const RECONCILE_EVERY: Duration = Duration::from_secs(60);
+/// How often the removals of Control the holders' Hosts owe are looked for.
+const HELD_EVERY: Duration = Duration::from_secs(15);
+/// How often the delete-only reconcile runs (every this many [`HELD_EVERY`] rounds).
+const RECONCILE_ROUNDS: u32 = 4;
 
 pub const EVENT: &str = "cross-host:changed";
 
@@ -86,6 +89,7 @@ impl HostPort for ManagerPort {
         if !has(xshell_protocol::cap::AGENT_CONTROL)
             || !has(xshell_protocol::cap::AGENT_PEER)
             || !has(xshell_protocol::cap::TERM_RIGHTS_READ)
+            || !has(xshell_protocol::cap::TERM_CONTROL_DEBT)
         {
             return Err(RightsError {
                 code: RightsError::UPDATE_NEEDED.into(),
@@ -132,6 +136,31 @@ impl HostPort for ManagerPort {
         })?;
         wait(|w| access.ring_control(change, w))
     }
+    fn control_removed(
+        &self,
+        id: &str,
+        terminal: Uuid,
+        host: &str,
+        generation: u64,
+    ) -> Result<bool, RightsError> {
+        let access = self.0.access(id).ok_or_else(|| RightsError {
+            code: "unknown-host".into(),
+            message: format!("unknown host {id}"),
+        })?;
+        let host = host.to_string();
+        wait(|w| access.term_control_removed(terminal, host, generation, w))
+    }
+    /// The agent Terminals in the Host's list: only which Terminals to read.
+    fn terminals(&self, id: &str) -> Vec<Uuid> {
+        self.0
+            .access(id)
+            .and_then(|a| a.terminals())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| t.spec.agent.is_some())
+            .map(|t| t.terminal)
+            .collect()
+    }
 }
 
 pub struct CrossHosts(pub Arc<CrossHost<ManagerPort>>);
@@ -146,7 +175,8 @@ pub fn setup(app: &AppHandle) {
                 "WARN",
                 "xshell: no app data dir; pending removals across Hosts are kept in memory only: {e}"
             );
-            Store::memory()
+            // The dialog says so (`access.store.error`).
+            Store::unsaved(format!("no app data directory: {e}"))
         }
     };
     let cross = Arc::new(CrossHost::new(ManagerPort(manager), store));
@@ -167,16 +197,27 @@ pub fn setup(app: &AppHandle) {
     if let Err(e) = spawned {
         crate::log!("WARN", "xshell: cannot start the cross-host thread: {e}");
     }
+    let notify = app.clone();
     let spawned = std::thread::Builder::new()
         .name("cross-host-reconcile".into())
-        .spawn(move || loop {
-            std::thread::sleep(RECONCILE_EVERY);
-            let n = cross.reconcile();
-            if n > 0 {
-                crate::log!(
-                    "INFO",
-                    "xshell: removed {n} Control record(s) across Hosts their holder's Host no longer holds"
-                );
+        .spawn(move || {
+            let mut round = 0u32;
+            loop {
+                std::thread::sleep(HELD_EVERY);
+                if cross.deliver_held() > 0 {
+                    let _ = notify.emit(EVENT, ());
+                }
+                round += 1;
+                if !round.is_multiple_of(RECONCILE_ROUNDS) {
+                    continue;
+                }
+                let n = cross.reconcile();
+                if n > 0 {
+                    crate::log!(
+                        "INFO",
+                        "xshell: removed {n} Control record(s) across Hosts their holder's Host no longer holds"
+                    );
+                }
             }
         });
     if let Err(e) = spawned {
@@ -213,8 +254,8 @@ pub async fn host_link_across(
     r
 }
 
-/// Turn Control of a Terminal on or off on its Host and on every other Host of the Ring
-/// (`ring.control`, generations; `slice5-b2-notes.md` §3).
+/// Turn Control of a Terminal on or off on its Host and on every other Host of the Ring: the
+/// generation and the removals owed are its Host's (`term.control.debt`).
 #[tauri::command]
 pub async fn host_control_across(
     app: AppHandle,
@@ -238,14 +279,14 @@ fn terminal_id(terminal: &str) -> Result<Uuid, RightsError> {
     })
 }
 
-/// Each other Host's own report of a Terminal's Control there (`ring.control list`), whoever
-/// gave it: Control that survives shows even on a Desktop that never gave it.
+/// A Terminal's Control across Hosts as its Host keeps it (on, generation, the removals it
+/// still owes) and each other Host's own report (`ring.control list`), whoever gave it.
 #[tauri::command]
 pub async fn host_control_report(
     state: State<'_, CrossHosts>,
     host: String,
     terminal: String,
-) -> Result<Vec<RemoteControl>, RightsError> {
+) -> Result<ControlStatus, RightsError> {
     let t = terminal_id(&terminal)?;
     let cross = state.0.clone();
     blocking(move || cross.control_report(&host, t)).await

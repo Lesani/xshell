@@ -2740,6 +2740,32 @@ impl HostHandle {
         }
     }
 
+    /// `term.control.removed` (slice 5, final review): a removal of Control across Hosts that
+    /// this Host owed Host `host` was delivered there. Sent only to a Daemon that lists
+    /// `term.control.debt` (`update-needed` otherwise). Answers `{"cleared": bool}`.
+    pub fn term_control_removed(
+        &self,
+        terminal: Uuid,
+        host: String,
+        generation: u64,
+        w: Box<dyn FnOnce(Result<Value, HostError>) + Send>,
+    ) {
+        self.gated(
+            ClientMsg::TermControlRemoved {
+                terminal,
+                host,
+                generation,
+            },
+            &[xshell_protocol::cap::TERM_CONTROL_DEBT],
+            &format!(
+                "{}: this Host's xshelld cannot keep Control removals across Hosts; update it first",
+                crate::errors::RIGHTS_UNSUPPORTED
+            ),
+            None,
+            w,
+        );
+    }
+
     /// `desktop.origin` (slice 6, R2): whether local process `pid` runs inside one of this
     /// Host's Terminals. Answers `Ok(true)`/`Ok(false)`; an error when it cannot be told or
     /// the Daemon has no agent control. Asked of the local Host only, by the Host broker.
@@ -6716,6 +6742,50 @@ pub(crate) mod tests {
         );
         let e = crate::RightsError::from_host(rx.recv_timeout(T5).unwrap().unwrap_err());
         assert_eq!(e.code, "unknown_terminal", "{e:?}");
+    }
+
+    #[test]
+    fn term_control_removed_gated_on_the_debt_capability_and_wire_shape() {
+        let sh = shared();
+        let t = Uuid::new_v4();
+        let mut old = connect_capable(
+            &sh,
+            vec![info(t)],
+            &["term", "agent.control", "agent.peer", "term.rights.read"],
+        );
+        let h = handle(&sh);
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.term_control_removed(t, "gkey".into(), 4, Box::new(move |r| tx.send(r).unwrap()));
+        let e = crate::RightsError::from_host(rx.recv_timeout(T5).unwrap().unwrap_err());
+        assert_eq!(e.code, "update-needed");
+        assert_nothing_sent(&h, &mut old, t);
+
+        let sh = shared();
+        let mut peer = connect_capable(
+            &sh,
+            vec![info(t)],
+            &[
+                "term",
+                "agent.control",
+                "agent.peer",
+                "term.rights.read",
+                "term.control.debt",
+            ],
+        );
+        let h = handle(&sh);
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.term_control_removed(t, "gkey".into(), 4, Box::new(move |r| tx.send(r).unwrap()));
+        let m = peer.expect("term.control.removed");
+        assert_eq!(
+            m,
+            json!({"t": "term.control.removed", "id": m["id"], "terminal": t,
+                   "host": "gkey", "generation": 4})
+        );
+        peer.reply(m["id"].as_u64().unwrap(), Ok(json!({"cleared": true})));
+        assert_eq!(
+            rx.recv_timeout(T5).unwrap().unwrap(),
+            json!({"cleared": true})
+        );
     }
 
     #[test]

@@ -89,8 +89,8 @@ export function AgentAccessDialog({ dialog, tab, tabs, snap, controller, returnF
   const removals = removalsPending(holder, snap, cross);
   const removalOf = (t: TerminalRef) => removals.find(r => r.target.terminal === t.terminal && r.target.host === (t.host ?? hostKeyOf(snap, dialog.wire)));
   const surviving = survivingControl(!!rights.control, cross);
-  // Control removals still owed: after Control off, and from before while it is on again.
-  const controlDebt = control ? [...(control.on ? [] : control.hosts), ...control.owed] : [];
+  // Control removals its Host still owes (whoever turned Control off), also while it is on again.
+  const controlDebt = control?.owed ?? [];
   const showDebt = removals.length > 0 || controlDebt.length > 0;
   const now = useNow(!!rights.requests?.some(q => q.right.kind === "ring-remove"));
   // Ended Ring removals stay readable (the agent's answered list): removed, declined or expired.

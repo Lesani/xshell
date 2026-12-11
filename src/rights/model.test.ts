@@ -192,14 +192,19 @@ describe("Links across Hosts in the dialog", () => {
       [uuid(6), REMOTE, "ok"], [uuid(7), REMOTE, "halfLinked"], [uuid(9), null, "ok"]]);
     expect(nameOfRef({ host: KEY_REMOTE, terminal: uuid(42) }, "local", [], snap)).toBe("00000042 · Studio");
   });
-  it("Control and Link removals waiting for Hosts are this holder's only", () => {
+  it("Control and Link removals waiting for Hosts are this holder's only; owed removals come from its Host", () => {
     const snap = snapshot([holderInfo], []);
+    const studio = { key: KEY_REMOTE, host: REMOTE, name: "Studio", state: "pending" as const };
     const cross = {
-      control: [{ holder: H, on: false, hosts: [{ key: KEY_REMOTE, host: REMOTE, name: "Studio", state: "pending" as const }] },
+      control: [{ holder: H, on: true, hosts: [studio] },
         { holder: { host: KEY_LOCAL, terminal: uuid(2) }, on: true, hosts: [{ key: KEY_REMOTE, name: "Studio", state: "pending" as const }] }],
       removals: [{ holder: H, target: { host: KEY_REMOTE, terminal: uuid(6) }, targetName: "Studio", atMs: 1, state: "pending" as const }],
     };
-    expect(controlPending(holder, snap, cross)).toEqual({ on: false, hosts: cross.control[0].hosts, owed: [] });
+    // This Desktop's Control on, not yet taken by Studio.
+    expect(controlPending(holder, snap, cross)).toEqual({ on: true, hosts: [studio], owed: [] });
+    // Its Host has Control off and owes Studio the removal (a Mobile turned it off): the record of
+    // this Desktop's earlier on no longer counts.
+    expect(controlPending(holder, snap, { ...cross, held: { on: false, generation: 2, owed: [studio] } })).toEqual({ on: false, hosts: [], owed: [studio] });
     expect(removalsPending(holder, snap, cross)).toHaveLength(1);
     expect(controlPending(holder, snap, { control: [], removals: [] })).toBeNull();
   });

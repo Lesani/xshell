@@ -33,6 +33,9 @@ const FEATURE_RING_CONTROL: &str = "ring-control";
 /// A welcome feature (slice 5): the owner takes [`BrokerOperation::RightsRead`], refused at
 /// admission like [`FEATURE_RIGHTS`] when the current owner lacks it.
 const FEATURE_RIGHTS_READ: &str = "rights-read";
+/// A welcome feature (slice 5, final review): the owner takes
+/// [`BrokerOperation::ControlRemoved`], refused at admission when the current owner lacks it.
+const FEATURE_CONTROL_DEBT: &str = "control-debt";
 const MAX_PENDING: usize = 256;
 const MAX_ATTACHMENTS: usize = 64;
 const REPLAY: usize = 2 * 1024 * 1024;
@@ -140,6 +143,14 @@ pub(crate) enum BrokerOperation {
     /// only to an owner whose welcome lists [`FEATURE_RIGHTS_READ`].
     RightsRead {
         terminal: Uuid,
+    },
+    /// `term.control.removed`: a removal of Control across Hosts the holder's Host owed is
+    /// delivered (slice 5). Person-only; sent only to an owner whose welcome lists
+    /// [`FEATURE_CONTROL_DEBT`].
+    ControlRemoved {
+        terminal: Uuid,
+        host: String,
+        generation: u64,
     },
     /// `term.attended` of the follower process `attendant`. Sent only to an owner whose
     /// welcome lists [`FEATURE_ATTENDED`]: an older owner does not know the operation.
@@ -933,6 +944,7 @@ impl Session {
                             FEATURE_RIGHTS.into(),
                             FEATURE_RING_CONTROL.into(),
                             FEATURE_RIGHTS_READ.into(),
+                            FEATURE_CONTROL_DEBT.into(),
                         ],
                     },
                     false,
@@ -1354,6 +1366,23 @@ impl Session {
                 let session = self.clone();
                 h.term_rights_read(terminal, Box::new(move |r| session.finish(id, r)));
             }
+            // The Daemon refuses it from a window inside a Terminal: the same check here.
+            BrokerOperation::ControlRemoved {
+                terminal,
+                host,
+                generation,
+            } => {
+                let session = self.clone();
+                let forward = move || {
+                    h.term_control_removed(
+                        terminal,
+                        host,
+                        generation,
+                        Box::new(move |r| session.finish(id, r)),
+                    )
+                };
+                self.person_gate(broker, id, true, Box::new(forward));
+            }
             BrokerOperation::Kick => match raw.kick_admitted() {
                 Ok(()) => {
                     raw.kick();
@@ -1543,6 +1572,8 @@ struct ClientState {
     ring_control: bool,
     /// The current owner takes [`BrokerOperation::RightsRead`].
     rights_read: bool,
+    /// The current owner takes [`BrokerOperation::ControlRemoved`].
+    control_debt: bool,
     client: Option<Uuid>,
     hosts: Vec<AvailableHost>,
     snapshots: Vec<HostSnapshot>,
@@ -1580,6 +1611,7 @@ impl BrokerClient {
                 rights: false,
                 ring_control: false,
                 rights_read: false,
+                control_debt: false,
                 client: None,
                 hosts: Vec::new(),
                 snapshots: Vec::new(),
@@ -1695,6 +1727,13 @@ impl BrokerClient {
                 )));
             }
             if matches!(operation, BrokerOperation::RingControl { .. }) && !st.ring_control {
+                return Err(HostError::invalid(format!(
+                    "{}: the xshell window that holds this Host's connection is older; \
+                     update xshell",
+                    crate::errors::RIGHTS_UNSUPPORTED
+                )));
+            }
+            if matches!(operation, BrokerOperation::ControlRemoved { .. }) && !st.control_debt {
                 return Err(HostError::invalid(format!(
                     "{}: the xshell window that holds this Host's connection is older; \
                      update xshell",
@@ -1914,6 +1953,7 @@ impl BrokerClient {
             st.rights = false;
             st.ring_control = false;
             st.rights_read = false;
+            st.control_debt = false;
             for desired in st.desired.values_mut() {
                 desired.epoch = 0;
                 desired.needs_reset = true;
@@ -1962,6 +2002,7 @@ impl BrokerClient {
                 st.rights = features.iter().any(|f| f == FEATURE_RIGHTS);
                 st.ring_control = features.iter().any(|f| f == FEATURE_RING_CONTROL);
                 st.rights_read = features.iter().any(|f| f == FEATURE_RIGHTS_READ);
+                st.control_debt = features.iter().any(|f| f == FEATURE_CONTROL_DEBT);
                 st.client = Some(client_id);
                 st.sequence = 0;
             }
@@ -2507,6 +2548,24 @@ impl BrokerHostProxy {
     ) {
         self.client
             .request(self, BrokerOperation::RightsRead { terminal }, None, w);
+    }
+    pub fn term_control_removed(
+        &self,
+        terminal: Uuid,
+        host: String,
+        generation: u64,
+        w: Box<dyn FnOnce(Result<Value, HostError>) + Send>,
+    ) {
+        self.client.request(
+            self,
+            BrokerOperation::ControlRemoved {
+                terminal,
+                host,
+                generation,
+            },
+            None,
+            w,
+        );
     }
     pub fn upgrade(&self, w: Waiter) {
         w(Err(HostError::invalid(
@@ -4062,6 +4121,7 @@ mod rights_tests {
                 "term",
                 xshell_protocol::cap::AGENT_CONTROL,
                 xshell_protocol::cap::AGENT_PEER,
+                xshell_protocol::cap::TERM_CONTROL_DEBT,
             ],
         );
         assert!(host.sh.observe_identity(gen, key));
@@ -4183,6 +4243,26 @@ mod rights_tests {
         assert_eq!(m["t"], "desktop.origin");
         peer.reply(m["id"].as_u64().unwrap(), Ok(json!({"inTerminal": true})));
         refused(&mut reader, 5);
+        // Acknowledging a delivered removal is a person's too (the Daemon refuses it from a
+        // Terminal): refused here from inside one.
+        session
+            .receive(ClientMessage::Request(Box::new(BrokerRequest {
+                owner_epoch: broker.epoch,
+                request_id: 7,
+                host: "h_abcdefgh".into(),
+                canonical: key,
+                expected,
+                operation: BrokerOperation::ControlRemoved {
+                    terminal: t,
+                    host: "gkey".into(),
+                    generation: 3,
+                },
+            })))
+            .unwrap();
+        let m = peer.read_json();
+        assert_eq!(m["t"], "desktop.origin");
+        peer.reply(m["id"].as_u64().unwrap(), Ok(json!({"inTerminal": true})));
+        refused(&mut reader, 7);
         session
             .receive(ring(6, xshell_protocol::peer::ControlChange::List))
             .unwrap();

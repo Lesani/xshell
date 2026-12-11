@@ -543,7 +543,8 @@ pub(crate) fn inbound_set_answer(
     }
 }
 
-/// Remove `holder`'s inbound Link, leaving its tombstone.
+/// Remove `holder`'s inbound Link, leaving its tombstone; with no Link there, the tombstone
+/// alone (a fence at the revision the writer read).
 pub(crate) fn inbound_remove(
     r: &mut TerminalRights,
     holder: &TerminalRef,
@@ -553,7 +554,15 @@ pub(crate) fn inbound_remove(
     match at.check(w) {
         WriteCheck::Unchanged => Ok(Wrote::Unchanged),
         WriteCheck::Conflict => Err(conflict(holder, at)),
-        WriteCheck::Apply(_) if r.inbound_from(holder).is_none() => Err(conflict(holder, at)),
+        // No Link there: the removal still leaves its tombstone at the next revision, a fence
+        // a delayed Add at the revision the Desktop read cannot land behind (final review,
+        // finding 4). A new slot counts like an Add's.
+        WriteCheck::Apply(_) if !has_slot(r, holder) && slots(r) >= SLOTS_MAX => Err(err(
+            ErrorCode::LimitReached,
+            format!(
+                "this Terminal keeps {SLOTS_MAX} Link records of other Hosts' Terminals at most"
+            ),
+        )),
         WriteCheck::Apply(next) => {
             r.inbound.retain(|l| &l.holder != holder);
             bury(r, holder.clone(), next.rev, next.write);
@@ -1286,6 +1295,31 @@ mod tests {
         inbound_add(&mut r, &h, false, Grantor::Desktop, None, &w(5, 4)).unwrap();
         assert_eq!(r.inbound_from(&h).unwrap().rev, 5);
         assert!(r.removed.is_empty());
+    }
+
+    /// Final review, finding 4: a removal that finds no Link (an Add whose answer was lost and
+    /// that has not arrived yet) leaves a tombstone at the next revision, so the delayed Add
+    /// conflicts; a removal at another revision conflicts and writes nothing.
+    #[test]
+    fn a_removal_of_an_empty_slot_fences_a_delayed_add() {
+        let mut r = TerminalRights::default();
+        let h = holder();
+        let add = w(1, 0);
+        // The Desktop read rev 0 (no slot) and removes at it.
+        assert_eq!(
+            inbound_remove(&mut r, &h, &w(2, 0)).unwrap(),
+            Wrote::Applied
+        );
+        assert_eq!(r.removed[0].rev, 1);
+        let e = inbound_add(&mut r, &h, false, Grantor::Desktop, None, &add).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Conflict);
+        assert!(r.inbound_from(&h).is_none());
+        // Over a tombstone: the next revision; at a stale revision: conflict.
+        inbound_remove(&mut r, &h, &w(3, 1)).unwrap();
+        assert_eq!(r.removed[0].rev, 2);
+        let e = inbound_remove(&mut r, &h, &w(4, 1)).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Conflict);
+        assert_eq!(r.removed.len(), 1);
     }
 
     /// Review of B2, finding 2: tombstones are never evicted (a slot's revision is a barrier
