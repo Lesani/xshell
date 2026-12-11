@@ -1033,8 +1033,26 @@ pub(crate) fn request_removal(
     let request = Uuid::new_v4();
     let at = now_ms();
     let expires_at_ms = at + d.cfg.ring_admin_wait.removal.as_millis() as u64;
+    // The limits again, under the registry lock that every removal request and grant holds
+    // (Sol F5): of two requests that both passed the early check while the Desktop was
+    // asked, one is recorded.
+    if pending_of(d, t.id) {
+        return Err(err(
+            ErrorCode::LimitReached,
+            "this Terminal already has a removal waiting for a person",
+        ));
+    }
     let mut next = t.rights();
     next.prune(at);
+    if next.requests.len() >= xshell_protocol::agent_control::REQUESTS_MAX {
+        return Err(err(
+            ErrorCode::LimitReached,
+            format!(
+                "at most {} requests wait at once",
+                xshell_protocol::agent_control::REQUESTS_MAX
+            ),
+        ));
+    }
     next.requests.push(RightRequest {
         id: request,
         right: RequestedRight::RingRemove {

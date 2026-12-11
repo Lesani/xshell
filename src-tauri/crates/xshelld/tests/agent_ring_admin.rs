@@ -1055,6 +1055,78 @@ fn lost_answers_and_the_next_desktop() {
     assert_no_words(&code);
 }
 
+/// Sol F5: an approval is counted when the signed request goes to a Desktop that gave a
+/// nonce; a Desktop that went away before that costs nothing (5 per 10 minutes otherwise).
+#[test]
+fn approvals_are_counted_at_dispatch() {
+    let relay = Relay::start();
+    let (c, a) = ringed(&relay);
+    let s = srv(&c);
+    let code = nobodys_code();
+    for _ in 0..6 {
+        let mut d = scripted(s);
+        std::thread::scope(|scope| {
+            let call = scope.spawn(|| op(s, Some(&a), approve(&code, None)));
+            nonce_asked(&mut d);
+            d.shutdown();
+            let e = call.join().unwrap().unwrap_err();
+            assert_eq!(code_of(&e), "no_desktop", "{e}");
+        });
+    }
+    let mut d = scripted(s);
+    std::thread::scope(|scope| {
+        let call = scope.spawn(|| op(s, Some(&a), approve(&code, None)));
+        let (op_id, _) = asked(&mut d);
+        answer(
+            &mut d,
+            op_id,
+            xshell_protocol::ring_admin::RingAdminOutcome::Refused {
+                code: "busy".into(),
+                detail: None,
+            },
+        )
+        .unwrap();
+        let e = call.join().unwrap().unwrap_err();
+        assert_eq!(code_of(&e), "desktop_busy", "{e}");
+    });
+    assert_no_words(&code);
+}
+
+/// Sol F5: two removal requests of one Terminal at once record one removal; the other
+/// is refused under the registry lock.
+#[test]
+fn concurrent_removal_requests_record_one() {
+    let relay = Relay::start();
+    let a = desktop(&relay);
+    a.create();
+    let guest = Computer::new(&relay);
+    let key = standalone(&guest, &relay, |code| {
+        a.ring.approve_device_code(&code).unwrap();
+    });
+    let ctl = agent(&a, true);
+    let s = srv(&a);
+    let ask = || {
+        op(
+            s,
+            Some(&ctl),
+            AgentOp::RingRemove {
+                member: key.to_string(),
+                reason: None,
+            },
+        )
+    };
+    let (r1, r2) = std::thread::scope(|scope| {
+        let one = scope.spawn(ask);
+        let two = scope.spawn(ask);
+        (one.join().unwrap(), two.join().unwrap())
+    });
+    let ok = [&r1, &r2].iter().filter(|r| r.is_ok()).count();
+    assert_eq!(ok, 1, "{r1:?} {r2:?}");
+    let e = r1.err().or(r2.err()).unwrap();
+    assert_eq!(code(&e), "limit_reached", "{e}");
+    drop(guest);
+}
+
 fn code_of(e: &str) -> &str {
     code(e)
 }

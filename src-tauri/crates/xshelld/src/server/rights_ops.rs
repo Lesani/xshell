@@ -1761,17 +1761,21 @@ impl Ops<'_> {
                 "no xshell app runs on this Host; run this on a Host where the xshell app runs",
             ));
         }
-        // Counted at dispatch (R7).
-        if let Some(w) = who {
-            self.d.agent_ops.hit(w, Kind::RingApprove)?;
-        }
         let req = xshell_protocol::ring_admin::RingAdminRequest::Approve { code, expect };
+        // Counted at dispatch (R7, Sol F5): when the signed request goes to a Desktop that
+        // gave a nonce, once, however many Desktops are tried.
+        let charged = std::cell::Cell::new(false);
         let r = super::ring_admin::ask(
             self.d,
             &req,
             self.d.cfg.ring_admin_wait.approve,
             self.cancel,
-            &|_| Ok(()),
+            &|_| {
+                if let (Some(w), false) = (who, charged.replace(true)) {
+                    self.d.agent_ops.hit(w, Kind::RingApprove)?;
+                }
+                Ok(())
+            },
         );
         drop(req);
         match r? {

@@ -227,9 +227,14 @@ impl RingAdmin {
             ..Default::default()
         };
         let (tx, rx) = std::sync::mpsc::channel::<(String, String)>();
+        // The batch holds until every update it started has finished: restarted and back,
+        // or failed (Sol F5), not only until each Host took it.
         self.updating.store(plan.start.len(), Ordering::SeqCst);
+        let mut started = Vec::new();
         for s in plan.start {
             let (tx, updating, member) = (tx.clone(), self.updating.clone(), s.member.clone());
+            let (weak, host) = (self.manager.clone(), s.host.clone());
+            started.push((s.member.clone(), s.host.clone()));
             out.started.push(UpdateStarted {
                 member: s.member,
                 name: s.name,
@@ -239,15 +244,29 @@ impl RingAdmin {
             manager.upgrade_target(
                 &s.host,
                 s.target,
-                Box::new(move |r| {
-                    if let Err(e) = r {
+                Box::new(move |r| match r {
+                    Err(e) => {
                         xshell_protocol::diag!(
                             "xshell: ring-admin: an agent's update failed: {}",
                             e.message
                         );
                         let _ = tx.send((member, e.message));
+                        updating.fetch_sub(1, Ordering::SeqCst);
                     }
-                    updating.fetch_sub(1, Ordering::SeqCst);
+                    Ok(_) => {
+                        let spawned = std::thread::Builder::new()
+                            .name("ring-admin-update".into())
+                            .spawn({
+                                let updating = updating.clone();
+                                move || {
+                                    wait_update_done(&weak, &host);
+                                    updating.fetch_sub(1, Ordering::SeqCst);
+                                }
+                            });
+                        if spawned.is_err() {
+                            updating.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
                 }),
             );
         }
@@ -269,7 +288,69 @@ impl RingAdmin {
                 Err(_) => break,
             }
         }
+        // What each Host was asked to install: the target its update reserved (Sol F5).
+        let snaps = manager.snapshot();
+        for u in out.started.iter_mut() {
+            let status = started
+                .iter()
+                .find(|(m, _)| *m == u.member)
+                .and_then(|(_, h)| snaps.iter().find(|s| s.status.host == *h))
+                .map(|s| &s.status);
+            if let Some(st) = status {
+                let (version, channel) = reserved_target(st, &u.version, &channel);
+                u.version = version;
+                u.channel = channel;
+            }
+        }
         RingAdminOutcome::Updates(out)
+    }
+}
+
+/// The version and channel a started update reserved (`upgrade_ring`): the version it
+/// recorded at reservation, and the channel it passes, this Desktop's where the Host takes
+/// one (`daemon.update-channel`, or a machine its owning Desktop updates), `stable`
+/// otherwise. `planned` while nothing is recorded yet.
+pub(crate) fn reserved_target(
+    st: &HostStatus,
+    planned: &str,
+    desktop_channel: &str,
+) -> (String, String) {
+    let caps = &st.daemon_capabilities;
+    let takes_channel = caps
+        .iter()
+        .any(|c| c == xshell_protocol::cap::DAEMON_UPDATE_CHANNEL)
+        || crate::status::owner_updatable(caps);
+    let version = st
+        .update_resolved_version
+        .clone()
+        .unwrap_or_else(|| planned.to_string());
+    let channel = if takes_channel {
+        desktop_channel.to_string()
+    } else {
+        "stable".to_string()
+    };
+    (version, channel)
+}
+
+/// How long the batch waits for one started update at most.
+const UPDATE_DONE_MAX: Duration = Duration::from_secs(15 * 60);
+
+/// Until Host `host`'s update is over: no longer preparing, upgrading or installing (or the
+/// Desktop is closing, or [`UPDATE_DONE_MAX`]).
+fn wait_update_done(manager: &Weak<Manager>, host: &str) {
+    let until = std::time::Instant::now() + UPDATE_DONE_MAX;
+    while std::time::Instant::now() < until {
+        let Some(m) = manager.upgrade() else { return };
+        let busy = m
+            .snapshot()
+            .iter()
+            .find(|s| s.status.host == host)
+            .is_some_and(|s| update_skip(Some(&s.status)) == Some("busy"));
+        drop(m);
+        if !busy {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(500));
     }
 }
 
@@ -889,6 +970,25 @@ mod tests {
         assert_eq!(by("nas").update.as_ref().unwrap().state, "current");
         assert_eq!(by("phone").kind, "mobile");
         assert!(by("phone").update.is_none() && by("phone").version.is_none());
+    }
+
+    /// Sol F5: an update reports what it reserved: the recorded version, and the channel
+    /// only a Host that takes one follows (`stable` otherwise).
+    #[test]
+    fn update_reports_the_reserved_target() {
+        let mut st = HostStatus::initial("h_aaaaaaaa", "1.6.0", None, 3);
+        st.update_resolved_version = Some("1.6.2".into());
+        assert_eq!(
+            reserved_target(&st, "1.6.1", "dev"),
+            ("1.6.2".to_string(), "stable".to_string())
+        );
+        st.daemon_capabilities = vec![xshell_protocol::cap::DAEMON_UPDATE_CHANNEL.to_string()];
+        assert_eq!(
+            reserved_target(&st, "1.6.1", "dev"),
+            ("1.6.2".to_string(), "dev".to_string())
+        );
+        st.update_resolved_version = None;
+        assert_eq!(reserved_target(&st, "1.6.1", "dev").0, "1.6.1");
     }
 
     #[test]
