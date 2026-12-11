@@ -271,6 +271,23 @@ impl Shared {
     }
 }
 
+/// How [`Inner::reserve`] went.
+enum Reserved<R> {
+    /// Recorded; the open it replaced and what the first send answered.
+    Taken(Option<Pending>, R),
+    /// The other manager of the pair holds the session id with that peer: draw again.
+    SiblingHolds,
+    /// The manager was stopped: nothing recorded, nothing sent.
+    Detached,
+}
+
+#[cfg(test)]
+impl<R> Reserved<R> {
+    fn taken(&self) -> bool {
+        matches!(self, Reserved::Taken(..))
+    }
+}
+
 struct Pending {
     init: Initiator,
     member: Member,
@@ -545,27 +562,27 @@ impl Inner {
     }
 
     /// Records `p` as the open in flight to `peer`, unless (on a pair's outbound side) the
-    /// inbound side holds its session id with `peer`: then `None`. The check and the record
-    /// are one step under the pair's gate. `then` (the open's first send) runs under the same
-    /// hold of the state lock as the record (xshell #180). `Some` carries the open it
+    /// inbound side holds its session id with `peer` ([`Reserved::SiblingHolds`]) or the
+    /// manager was stopped ([`Reserved::Detached`], checked under the state lock, so a
+    /// `stop()` after the timestamp was drawn sends nothing). The check and the record are one
+    /// step under the pair's gate. `then` (the open's first send) runs under the same hold of
+    /// the state lock as the record (xshell #180). [`Reserved::Taken`] carries the open it
     /// replaced and what `then` answered.
-    fn reserve<R>(
-        &self,
-        peer: &SignKey,
-        p: Pending,
-        then: impl FnOnce() -> R,
-    ) -> Option<(Option<Pending>, R)> {
+    fn reserve<R>(&self, peer: &SignKey, p: Pending, then: impl FnOnce() -> R) -> Reserved<R> {
         let _gate = (self.side == Side::Outbound).then(|| lk(&self.gate));
         if self.side == Side::Outbound && self.sibling_holds(peer, &p.init.sid()) {
-            return None;
+            return Reserved::SiblingHolds;
         }
         #[cfg(test)]
         if let Some(hook) = lk(&self.after_sibling_check).as_ref() {
             hook(self);
         }
         let mut st = lk(&self.st);
+        if st.detached {
+            return Reserved::Detached;
+        }
         let previous = st.pending.insert(*peer, p);
-        Some((previous, then()))
+        Reserved::Taken(previous, then())
     }
 
     /// This device's own role, as `chain` authorizes it (none: not a member of it).
@@ -1366,9 +1383,10 @@ impl Sessions {
                     done: None,
                 };
                 // Never blocks: a full queue is retried below.
-                let Some((previous, first)) = inner.reserve(peer, pending, || c.send(peer, &hs1))
-                else {
-                    continue;
+                let (previous, first) = match inner.reserve(peer, pending, || c.send(peer, &hs1)) {
+                    Reserved::Taken(previous, first) => (previous, first),
+                    Reserved::SiblingHolds => continue,
+                    Reserved::Detached => return Err(SessionError::Detached),
                 };
                 (sid, hs1, attempt_end, previous, first)
             } else {
@@ -2874,7 +2892,7 @@ mod tests {
                         },
                         || (),
                     )
-                    .is_some()
+                    .taken()
             }));
             // Give the racer every chance to record first.
             std::thread::sleep(Duration::from_millis(300));
@@ -2892,6 +2910,48 @@ mod tests {
             "both sides hold one session id with one peer"
         );
         drop(init);
+    }
+
+    /// Final review (sessions): `stop()` between an open's timestamp and its reservation
+    /// marks the manager detached; the reservation sees it under the state lock and neither
+    /// records the open nor sends its first message.
+    #[test]
+    fn a_stop_before_the_reservation_sends_nothing() {
+        let relay = TestRelay::start();
+        let ring = TestRing::new(&relay.url());
+        let (pair, _c, _answers, _mobile) = mobile_and_pair(&relay, &ring);
+        let mkey = ring.mobile.sign_key();
+        let rid = ring.ring_id();
+        let mobile_m = ring.chain.head().member(&mkey).unwrap().clone();
+        let (init, _) = Initiator::start_version(
+            &ring.daemon,
+            &rid,
+            &mobile_m,
+            contract::now_ms(),
+            Version::V1,
+        )
+        .unwrap();
+        // The stop lands after the sibling check, before the state lock is taken.
+        *lk(&pair.outbound.inner.after_sibling_check) = Some(Box::new(|inner: &Inner| {
+            lk(&inner.st).detached = true;
+        }));
+        let sent = std::sync::atomic::AtomicBool::new(false);
+        let r = pair.outbound.inner.reserve(
+            &mkey,
+            Pending {
+                init,
+                member: mobile_m,
+                until: Instant::now() + Duration::from_secs(60),
+                done: None,
+            },
+            || sent.store(true, std::sync::atomic::Ordering::SeqCst),
+        );
+        assert!(matches!(r, Reserved::Detached));
+        assert!(
+            !sent.load(std::sync::atomic::Ordering::SeqCst),
+            "nothing sent"
+        );
+        assert!(lk(&pair.outbound.inner.st).pending.is_empty());
     }
 
     /// P8: a member's first messages are answered at most HELLO_BUDGET times per window;
