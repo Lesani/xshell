@@ -269,7 +269,8 @@ fn daemon_role_session_is_a_peer() {
             op: xshell_protocol::agent_control::AgentOp::Whoami,
         })
         .unwrap_err();
-    assert!(e.starts_with("unsupported: "), "{e}");
+    // The user on another Host (`caller: null`) acts here only through listings.
+    assert!(e.starts_with("person_only: "), "{e}");
     // Without `agent.peer` (a Daemon that does not speak the Peer protocol): refused and
     // closed, inside the encryption.
     let (mut c, session) = peer_client(&peer.sessions, &s.daemon, &["call", "term"]);

@@ -218,7 +218,7 @@ fn peer_allowlist_over_wire() {
     let mut d = Client::in_process(&s.srv, Role::Desktop);
     d.drain_for(Duration::from_millis(200));
     assert!(d.request(&ClientMsg::TermAttach { terminal: t }).is_err());
-    // The three it may send reach the rights engine (a stub until Part B2).
+    // The three it may send reach the rights engine.
     for m in [
         peer_op(Uuid::new_v4()),
         // The remote open (review P6) reaches it like any other operation.
@@ -241,8 +241,12 @@ fn peer_allowlist_over_wire() {
         },
         ClientMsg::PeerLinks { holders: vec![] },
     ] {
-        let e = p.request(&m).unwrap_err();
-        assert!(e.contains("is not served by this Host yet"), "{e}");
+        // Served by the rights engine: refused (no rights here) or answered, never
+        // "forbidden for peer".
+        match p.request(&m) {
+            Ok(_) => {}
+            Err(e) => assert!(!e.contains("forbidden for peer"), "{e}"),
+        }
     }
     // Too many Terminals in one request.
     let e = p
@@ -474,7 +478,8 @@ fn refused_traffic_is_budgeted_and_echoes_nothing() {
     assert!(session.wait_closed(T));
     p.drain_for(Duration::from_millis(300));
     let answered = p.summary().iter().filter(|m| m.starts_with("Res(")).count();
-    assert_eq!(answered, 20, "{:?}", p.summary());
+    // Never more than the budget; answers still queued when the session closes may be lost.
+    assert!((2..=20).contains(&answered), "{:?}", p.summary());
     wait_until("the Peer connection ended", T, || {
         s.srv.peer_connections() == 0
     });

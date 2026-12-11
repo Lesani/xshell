@@ -81,7 +81,8 @@ fn v2_and_v1_initiators_reach_a_release_a_daemon_over_workerd() {
             op: xshell_protocol::agent_control::AgentOp::Whoami,
         })
         .unwrap_err();
-    assert!(e.starts_with("unsupported: "), "{e}");
+    // The user on another Host (`caller: null`) acts here only through listings.
+    assert!(e.starts_with("person_only: "), "{e}");
     // A Peer may not `call`.
     let e = p.call("list_dir", json!({ "path": cwd })).unwrap_err();
     assert!(
