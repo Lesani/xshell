@@ -275,6 +275,35 @@ pub struct InboundLink {
     pub by: Grantor,
     #[serde(default)]
     pub at_ms: u64,
+    /// For a Link whose holder is on another Host (slice 5, E4, review P1): the revision of
+    /// this holder's slot on this Terminal, which every write across Hosts names and
+    /// advances (it survives a removal: see [`TerminalRights::removed`]), and the id of the
+    /// write that made it so. 0 and absent otherwise.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rev: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write: Option<Uuid>,
+    /// The Control generation (across Hosts) under which the holder's own Terminal gave
+    /// this Link (review P2): a removal of that generation, or a newer one, drops it.
+    /// Absent: a person gave it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<u64>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// What is left of a removed inbound Link from a Terminal on another Host (a tombstone,
+/// review P1): its slot's revision and last write, so a delayed retry of an older write
+/// meets `conflict` instead of finding the slot empty.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct RemovedLink {
+    pub holder: TerminalRef,
+    pub rev: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write: Option<Uuid>,
 }
 
 /// A right a Terminal asks for.
@@ -501,6 +530,9 @@ pub struct TerminalRights {
         deserialize_with = "lenient_entries"
     )]
     pub requests: Vec<RightRequest>,
+    /// Tombstones of inbound Links from other Hosts (review P1): kept, not shown as Links.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<RemovedLink>,
     /// Its recent requests that have ended, newest last (pending ones are in `requests`).
     #[serde(
         default,
@@ -516,6 +548,7 @@ impl TerminalRights {
             && self.inbound.is_empty()
             && !self.control
             && self.requests.is_empty()
+            && self.removed.is_empty()
             && self.answered.is_empty()
     }
 
@@ -635,6 +668,18 @@ impl TerminalArg {
             terminal: terminal.into(),
         }
     }
+
+    /// A Terminal as a person or an agent writes it: `<terminal>`, or `<host>:<terminal>`
+    /// for one on another Host (`<host>`: its sign key or its Roster name).
+    pub fn qualified(s: &str) -> TerminalArg {
+        match s.trim().rsplit_once(':') {
+            Some((host, terminal)) if !host.trim().is_empty() => TerminalArg {
+                host: Some(host.trim().to_string()),
+                terminal: terminal.trim().to_string(),
+            },
+            _ => TerminalArg::new(s.trim()),
+        }
+    }
 }
 
 /// One operation of the agent surface (`agent.op`): `op` names it, `args` carries its
@@ -690,6 +735,22 @@ pub enum AgentOp {
         first_message: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         shell: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skip_permissions: Option<bool>,
+    },
+    /// Open an agent Terminal on another Host, `host` (its Ring sign key; slice 5):
+    /// [`Opened`]. Its own operation, never `open` with a Host: a Daemon that does not know
+    /// it refuses it, where it would read an `open` as one on this Host. Never a shell (a
+    /// Peer never sees shells).
+    #[serde(rename_all = "camelCase")]
+    OpenOn {
+        host: String,
+        agent: String,
+        project: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        params: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first_message: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         skip_permissions: Option<bool>,
     },
@@ -802,6 +863,7 @@ impl AgentOp {
             AgentOp::Terminals => "terminals",
             AgentOp::Projects => "projects",
             AgentOp::Open { .. } => "open",
+            AgentOp::OpenOn { .. } => "open-on",
             AgentOp::Close { .. } => "close",
             AgentOp::Name { .. } => "name",
             AgentOp::Relaunch { .. } => "relaunch",
@@ -857,6 +919,39 @@ pub enum RightsChange {
     Decline {
         request: Uuid,
     },
+    /// On the target's Host (slice 5): Terminal `terminal` gets an inbound Link from
+    /// `holder`, a Terminal on another Host (`holder.host` set). Conditional and idempotent
+    /// (E4, review P1): see [`crate::peer::PeerWrite`]; a Link already there is replaced.
+    #[serde(rename_all = "camelCase")]
+    InboundAdd {
+        holder: TerminalRef,
+        #[serde(default)]
+        answer_prompts: bool,
+        write: crate::peer::PeerWrite,
+    },
+    /// Change Answer prompts of the inbound Link from `holder` (a write like any other: it
+    /// advances the revision); no Link there: `conflict`.
+    #[serde(rename_all = "camelCase")]
+    InboundSetAnswer {
+        holder: TerminalRef,
+        answer_prompts: bool,
+        write: crate::peer::PeerWrite,
+    },
+    /// Remove the inbound Link from `holder`, leaving its tombstone ([`RemovedLink`]). With
+    /// no Link there (none yet, or already removed) it still leaves the tombstone at the next
+    /// revision: a fence no delayed write at an older revision passes.
+    InboundRemove {
+        holder: TerminalRef,
+        write: crate::peer::PeerWrite,
+    },
+    /// On the holder's Host (slice 5, E10): request `request` was granted with a Link to a
+    /// Terminal on another Host, which the Desktop already gave (`inbound-add` there, then
+    /// `link-add` here). Records it as given and drops the request; creates no Link.
+    GrantGiven {
+        request: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<TerminalRef>,
+    },
 }
 
 impl RightsChange {
@@ -869,7 +964,14 @@ impl RightsChange {
             RightsChange::LinkAdd { answer_prompts, .. }
             | RightsChange::LinkSetAnswer { answer_prompts, .. } => *answer_prompts,
             RightsChange::Grant { .. } => true,
-            RightsChange::LinkRemove { .. } | RightsChange::Decline { .. } => false,
+            // Across Hosts (slice 5): giving a Link on the target's Host, or Answer prompts
+            // on it, and recording a request as given are a person's like their same-Host
+            // forms; a removal is not.
+            RightsChange::InboundAdd { .. } | RightsChange::GrantGiven { .. } => true,
+            RightsChange::InboundSetAnswer { answer_prompts, .. } => *answer_prompts,
+            RightsChange::LinkRemove { .. }
+            | RightsChange::Decline { .. }
+            | RightsChange::InboundRemove { .. } => false,
         }
     }
 }
@@ -1113,6 +1215,52 @@ pub struct Answered {
     pub answered: bool,
 }
 
+/// The answer to `terminals` from slice 5 on: the Terminals of every Host the caller may
+/// see, and how each other Host answered.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalList {
+    pub terminals: Vec<TerminalEntry>,
+    /// One per other Daemon of the Ring that was asked (empty outside a Ring).
+    #[serde(default)]
+    pub hosts: Vec<HostStatus>,
+}
+
+/// The answer to `projects` from slice 5 on, like [`TerminalList`].
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectList {
+    pub projects: Vec<ProjectEntry>,
+    #[serde(default)]
+    pub hosts: Vec<HostStatus>,
+}
+
+/// How another Host answered a Ring-wide listing.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct HostStatus {
+    /// Its Ring sign key.
+    pub host: String,
+    /// Its Roster name.
+    pub name: String,
+    pub status: HostState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "kebab-case")]
+pub enum HostState {
+    /// It answered; its entries are in the list.
+    Ok,
+    /// Not connected to the Relay (or did not answer in time).
+    Offline,
+    /// Its Daemon does not take Peers (`agent.peer` missing).
+    NeedsUpdate,
+    /// It refused or failed: `error` says why.
+    Failed,
+}
+
 // ── Errors ────────────────────────────────────────────────────────────────
 
 macro_rules! error_codes {
@@ -1175,13 +1323,19 @@ error_codes! {
     BadOption => "bad_option",
     SaveFailed => "save_failed",
     Failed => "failed",
+    UnknownHost => "unknown_host",
+    HostOffline => "host_offline",
+    HostNeedsUpdate => "host_needs_update",
+    Conflict => "conflict",
+    // A change sent to another Host that did not answer: it may or may not have been done;
+    // read the target's state again before retrying (review of B1, finding 3).
+    Indeterminate => "indeterminate",
     NoDesktop => "no_desktop",
     DesktopBusy => "desktop_busy",
     NotInRing => "not_in_ring",
     RelayOffline => "relay_offline",
     RelayBusy => "relay_busy",
     Uncertain => "uncertain",
-    Conflict => "conflict",
     BadCode => "bad_code",
     CodeRefused => "code_refused",
     WrongKind => "wrong_kind",
@@ -1190,6 +1344,8 @@ error_codes! {
     OwnHost => "own_host",
     MemberChanged => "member_changed",
     Expired => "expired",
+    // Not ready yet (rights across Hosts not bound to the running Ring): retry shortly.
+    Busy => "busy",
 }
 
 impl fmt::Display for ErrorCode {
@@ -1320,6 +1476,18 @@ mod tests {
 
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_terminal_on_another_host_is_written_host_colon_id() {
+        assert_eq!(
+            TerminalArg::qualified("a41d0000"),
+            TerminalArg::new("a41d0000")
+        );
+        let q = TerminalArg::qualified("build-box:a41d0000");
+        assert_eq!(q.host.as_deref(), Some("build-box"));
+        assert_eq!(q.terminal, "a41d0000");
+        assert_eq!(TerminalArg::qualified(":a41d").host, None);
+    }
 
     fn t(n: u128) -> Uuid {
         Uuid::from_u128(n)
@@ -1565,6 +1733,9 @@ mod tests {
                 answer_prompts: true,
                 by: Grantor::Desktop,
                 at_ms: 2,
+                rev: 0,
+                write: None,
+                control: None,
             }],
             control: true,
             requests: vec![RightRequest {
@@ -1573,6 +1744,7 @@ mod tests {
                 reason: None,
                 at_ms: 3,
             }],
+            removed: vec![],
             answered: vec![],
         };
         let v = serde_json::to_value(&r).unwrap();
@@ -1657,6 +1829,244 @@ mod tests {
         assert_eq!(e.message, "terminal has exited");
         let r = AgentError::new(ErrorCode::RateLimited, "retry after 1500 ms");
         assert_eq!(r.retry_after_ms(), Some(1500));
+    }
+
+    fn remote(n: u128) -> TerminalRef {
+        TerminalRef {
+            host: Some("hkey".into()),
+            terminal: t(n),
+        }
+    }
+
+    /// Slice 5: the error codes of Peers, by name.
+    #[test]
+    fn peer_error_codes() {
+        for (code, s) in [
+            (ErrorCode::UnknownHost, "unknown_host"),
+            (ErrorCode::HostOffline, "host_offline"),
+            (ErrorCode::HostNeedsUpdate, "host_needs_update"),
+            (ErrorCode::Conflict, "conflict"),
+        ] {
+            assert_eq!(code.as_str(), s);
+            assert!(ErrorCode::ALL.contains(&code));
+            let e = AgentError::parse(&format!("{s}: build-box needs an update"));
+            assert_eq!(e, AgentError::new(code, "build-box needs an update"));
+        }
+        // `control_paused` was dropped with the epoch pause (E1): it reads as unknown.
+        assert_eq!(ErrorCode::parse("control_paused"), None);
+    }
+
+    /// Slice 5 (review P6): an open on another Host is its own operation, `open-on`. A
+    /// Daemon built before it (modelled by `Baseline`, the `open` it knows) refuses it,
+    /// where it would have read an `open` with a Host as one on itself.
+    #[test]
+    fn open_on_is_its_own_operation() {
+        #[allow(dead_code)]
+        #[derive(Deserialize, Debug)]
+        #[serde(tag = "op", content = "args", rename_all = "kebab-case")]
+        enum Baseline {
+            #[serde(rename_all = "camelCase")]
+            Open {
+                agent: String,
+                project: String,
+                #[serde(default)]
+                first_message: Option<String>,
+            },
+        }
+        let op = AgentOp::OpenOn {
+            host: "gkey".into(),
+            agent: "claude".into(),
+            project: "/p".into(),
+            params: vec![],
+            first_message: Some("hi".into()),
+            skip_permissions: None,
+        };
+        let j = r#"{"op":"open-on","args":{"host":"gkey","agent":"claude","project":"/p","firstMessage":"hi"}}"#;
+        assert_eq!(serde_json::to_string(&op).unwrap(), j);
+        assert_eq!(serde_json::from_str::<AgentOp>(j).unwrap(), op);
+        assert_eq!(op.name(), "open-on");
+        assert!(serde_json::from_str::<Baseline>(j).is_err());
+        // `open` still means this Host; a Host in it is no field of it.
+        assert!(matches!(
+            serde_json::from_str::<AgentOp>(
+                r#"{"op":"open","args":{"agent":"claude","project":"/p"}}"#
+            )
+            .unwrap(),
+            AgentOp::Open { .. }
+        ));
+        // No shell on another Host: the flag is no field of it.
+        let o: AgentOp = serde_json::from_str(
+            r#"{"op":"open-on","args":{"host":"g","agent":"x","project":"/p","shell":true}}"#,
+        )
+        .unwrap();
+        assert!(!serde_json::to_string(&o).unwrap().contains("shell"));
+    }
+
+    #[test]
+    fn inbound_and_grant_given_changes_wire_shape() {
+        for (c, want) in [
+            (
+                RightsChange::InboundAdd {
+                    holder: remote(1),
+                    answer_prompts: false,
+                    write: pw(7, 0),
+                },
+                json!({"op": "inbound-add", "holder": {"host": "hkey", "terminal": t(1)},
+                    "answerPrompts": false, "write": {"id": t(7), "expect": 0}}),
+            ),
+            (
+                RightsChange::InboundSetAnswer {
+                    holder: remote(1),
+                    answer_prompts: true,
+                    write: pw(8, 1),
+                },
+                json!({"op": "inbound-set-answer", "holder": {"host": "hkey", "terminal": t(1)},
+                    "answerPrompts": true, "write": {"id": t(8), "expect": 1}}),
+            ),
+            (
+                RightsChange::InboundRemove {
+                    holder: remote(1),
+                    write: pw(9, 2),
+                },
+                json!({"op": "inbound-remove", "holder": {"host": "hkey", "terminal": t(1)},
+                    "write": {"id": t(9), "expect": 2}}),
+            ),
+            (
+                RightsChange::GrantGiven {
+                    request: t(3),
+                    target: Some(TerminalRef {
+                        host: Some("gkey".into()),
+                        terminal: t(4),
+                    }),
+                },
+                json!({"op": "grant-given", "request": t(3),
+                    "target": {"host": "gkey", "terminal": t(4)}}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&c).unwrap(), want);
+            assert_eq!(serde_json::from_value::<RightsChange>(want).unwrap(), c);
+        }
+        // Every inbound write names its write (E4, review P1).
+        for op in ["inbound-add", "inbound-set-answer", "inbound-remove"] {
+            assert!(serde_json::from_value::<RightsChange>(json!({"op": op,
+                "holder": {"host": "hkey", "terminal": t(1)}, "answerPrompts": true}))
+            .is_err());
+        }
+    }
+
+    fn pw(id: u128, expect: u64) -> crate::peer::PeerWrite {
+        crate::peer::PeerWrite { id: t(id), expect }
+    }
+
+    /// An inbound Link's revision, write and Control generation, and a record's
+    /// tombstones: written only when set, so records before slice 5 read and write as
+    /// they did.
+    #[test]
+    fn inbound_link_revision_is_optional() {
+        let old = json!({"holder": {"terminal": t(4)}, "answerPrompts": true,
+            "by": {"kind": "desktop"}, "atMs": 2});
+        let l: InboundLink = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!((l.rev, l.write, l.control), (0, None, None));
+        assert_eq!(serde_json::to_value(&l).unwrap(), old);
+        let with = InboundLink {
+            holder: remote(4),
+            rev: 3,
+            write: Some(t(9)),
+            control: Some(5),
+            ..l
+        };
+        let v = serde_json::to_value(&with).unwrap();
+        assert_eq!(
+            (&v["rev"], &v["write"], &v["control"]),
+            (&json!(3), &json!(t(9)), &json!(5))
+        );
+        assert_eq!(serde_json::from_value::<InboundLink>(v).unwrap(), with);
+        let tomb = TerminalRights {
+            removed: vec![RemovedLink {
+                holder: remote(4),
+                rev: 4,
+                write: Some(t(10)),
+            }],
+            ..TerminalRights::default()
+        };
+        assert!(!tomb.is_empty(), "a tombstone keeps its record");
+        let v = serde_json::to_value(&tomb).unwrap();
+        assert_eq!(
+            v,
+            json!({"removed": [{"holder": {"host": "hkey", "terminal": t(4)},
+                "rev": 4, "write": t(10)}]})
+        );
+        assert_eq!(serde_json::from_value::<TerminalRights>(v).unwrap(), tomb);
+    }
+
+    /// Slice 5: the Ring-wide listings.
+    #[test]
+    fn ring_lists_wire_shape() {
+        let list = TerminalList {
+            terminals: vec![TerminalEntry {
+                host: Some("gkey".into()),
+                terminal: t(2),
+                name: None,
+                agent: Some("claude".into()),
+                project: "/p".into(),
+                agent_status: None,
+                status_at_ms: None,
+                exited: false,
+                shell: false,
+                link: Some(LinkView {
+                    answer_prompts: false,
+                }),
+                requests: vec![],
+            }],
+            hosts: vec![
+                HostStatus {
+                    host: "gkey".into(),
+                    name: "build-box".into(),
+                    status: HostState::Ok,
+                    error: None,
+                },
+                HostStatus {
+                    host: "fkey".into(),
+                    name: "forge".into(),
+                    status: HostState::Failed,
+                    error: Some("refused".into()),
+                },
+            ],
+        };
+        let v = json!({
+            "terminals": [{"host": "gkey", "terminal": t(2), "agent": "claude", "project": "/p",
+                "exited": false, "shell": false, "link": {"answerPrompts": false}}],
+            "hosts": [
+                {"host": "gkey", "name": "build-box", "status": "ok"},
+                {"host": "fkey", "name": "forge", "status": "failed", "error": "refused"},
+            ],
+        });
+        assert_eq!(serde_json::to_value(&list).unwrap(), v);
+        assert_eq!(serde_json::from_value::<TerminalList>(v).unwrap(), list);
+        for (s, st) in [
+            ("ok", HostState::Ok),
+            ("offline", HostState::Offline),
+            ("needs-update", HostState::NeedsUpdate),
+            ("failed", HostState::Failed),
+        ] {
+            assert_eq!(serde_json::to_value(st).unwrap(), json!(s));
+        }
+        let projects = ProjectList {
+            projects: vec![ProjectEntry {
+                host: Some("gkey".into()),
+                path: "/p".into(),
+                agents: vec!["claude".into()],
+                terminals: 1,
+            }],
+            hosts: vec![],
+        };
+        let v = json!({"projects": [{"host": "gkey", "path": "/p", "agents": ["claude"],
+            "terminals": 1}], "hosts": []});
+        assert_eq!(serde_json::to_value(&projects).unwrap(), v);
+        assert_eq!(serde_json::from_value::<ProjectList>(v).unwrap(), projects);
+        // `hosts` may be absent (a Daemon outside a Ring).
+        let bare: ProjectList = serde_json::from_value(json!({"projects": []})).unwrap();
+        assert!(bare.hosts.is_empty());
     }
 
     /// A request kind this side does not know reads as `Other` with only its kind, inside a

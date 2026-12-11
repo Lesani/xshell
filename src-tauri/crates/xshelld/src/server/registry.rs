@@ -25,6 +25,10 @@ pub(crate) struct Daemon {
     pub cfg: Config,
     /// The agent surface (ADR-0023): its limits, sent messages and waits.
     pub agent_ops: super::rights_ops::AgentOps,
+    /// This Host's links to other Hosts' Daemons (ADR-0023 Peers): one per Host.
+    pub peers: Arc<super::peer_dial::Peers>,
+    /// The workers serving Peer connections, counted per Host and in all.
+    pub peer_budget: super::peer_serve::Budget,
     /// Which user messages the Daemon typed for an agent (ADR-0023, M5).
     pub attribution: super::attribution::Attribution,
     /// The `terminals` list every connected Mobile was sent last (under the registry
@@ -176,6 +180,9 @@ pub(crate) struct Registry {
     /// How many stops or updates are resolving the waiting session reports
     /// (`session_link::settle_all`): while any is, new reports are refused.
     pub links_closed: u32,
+    /// Rights across Hosts kept outside the Terminal records (slice 5): Control of other
+    /// Hosts' Terminals as this Host knows it, and cleanup owed to other Hosts.
+    pub peer: super::peer_rights::PeerState,
 }
 
 pub(crate) fn now_ms() -> u64 {
@@ -338,6 +345,8 @@ impl Daemon {
             let f = match p.role {
                 Role::Desktop => &full,
                 Role::Mobile => &mobile,
+                // Never registered; and a Peer is told about no Terminal.
+                Role::Peer => continue,
             };
             if let Some(f) = f {
                 p.ob.push_terminals(f.clone());
@@ -859,6 +868,8 @@ impl Daemon {
             self.last_lines.request(t.id);
         }
         warn_restored_duplicates(&reg);
+        // Rights across Hosts, and the cleanup their saved removals owe (saved below).
+        super::peer_rights::restore(self, &mut reg);
         // A Link whose other end did not come back ends on both sides (saved below).
         super::rights::sweep_restored(&reg);
         // Who typed the messages of Terminals that did not come back goes too.
@@ -971,6 +982,10 @@ impl Daemon {
         }
         // First: no reply write from here on (a thaw cannot undo it, `fence_replies`).
         self.fence_replies(true);
+        // No Peer request is admitted from now on, and every one being served is cut, its
+        // session ended from this side without waiting on a write (review of B1, finding 6).
+        self.peer_budget.stop();
+        self.agent_ops.waits.notify();
         // No registry/Ring/handler lock is held while cancellation drains workers. The
         // endpoint and all admitted requests end before the elected owner can transfer.
         #[cfg(any(unix, windows))]
@@ -1007,6 +1022,9 @@ impl Daemon {
             // The writer took the last frame; give it and a Relay session a moment.
             std::thread::sleep(Duration::from_millis(100));
         }
+        // This Host's links to other Hosts end first: nothing more is forwarded. Cut, never
+        // closed in order: a close could wait behind a blocked write or a full Relay queue.
+        self.peers.stop();
         // The goodbye runs alongside ending the Terminals and is over before the lock is
         // released, so an upgraded successor connects only after it.
         let me = self.clone();

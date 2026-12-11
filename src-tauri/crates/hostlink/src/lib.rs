@@ -7,6 +7,7 @@ mod action_targets;
 mod attachments;
 pub mod cancel;
 pub mod config;
+pub mod cross_host;
 pub mod desktop_install;
 pub mod desktop_reg;
 pub mod dial;

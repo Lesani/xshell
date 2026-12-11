@@ -180,6 +180,13 @@ impl Shown {
                 })
                 .collect(),
             control: r.control,
+            // Tombstones of holders it sees (slice 5); no bookkeeping of Terminals it is not.
+            removed: r
+                .removed
+                .iter()
+                .filter(|t| self.terminal(&t.holder))
+                .cloned()
+                .collect(),
             requests: r.requests.iter().map(|q| self.request(q)).collect(),
             answered: r
                 .answered
@@ -273,7 +280,7 @@ fn shown_target(shown: &Shown, target: &TerminalRef) -> Result<(), String> {
 /// [`Grantor::Mobile`], under one registry lock; its rights after the change, as a Mobile is
 /// shown them.
 pub(crate) fn term_rights(d: &Daemon, holder: Uuid, change: RightsChange) -> Result<Value, String> {
-    let reg = d.reg.lock().unwrap();
+    let mut reg = d.reg.lock().unwrap();
     let shown = Shown::of(&reg);
     // Hidden and absent read the same.
     let Some(t) = reg
@@ -284,6 +291,25 @@ pub(crate) fn term_rights(d: &Daemon, holder: Uuid, change: RightsChange) -> Res
     else {
         return Err(unknown(holder));
     };
+    // Rights across Hosts (slice 5) are written by a computer Desktop's two-Host sequence,
+    // which a Mobile does not run: never one half of it from here.
+    let across = || {
+        AgentError::new(
+            ErrorCode::RemoteUnsupported,
+            "Links between Hosts are changed in xshell on a computer",
+        )
+        .wire()
+    };
+    match &change {
+        RightsChange::LinkAdd { target, .. }
+        | RightsChange::LinkSetAnswer { target, .. }
+        | RightsChange::LinkRemove { target }
+        | RightsChange::Grant {
+            target: Some(target),
+            ..
+        } if !target.is_local() => return Err(across()),
+        _ => {}
+    }
     match &change {
         RightsChange::LinkAdd { target, .. }
         | RightsChange::LinkSetAnswer { target, .. }
@@ -326,10 +352,14 @@ pub(crate) fn term_rights(d: &Daemon, holder: Uuid, change: RightsChange) -> Res
             }
         }
         RightsChange::Control { .. } | RightsChange::Decline { .. } => {}
+        RightsChange::InboundAdd { .. }
+        | RightsChange::InboundSetAnswer { .. }
+        | RightsChange::InboundRemove { .. }
+        | RightsChange::GrantGiven { .. } => return Err(across()),
     }
     // A limit counts records the Mobile may not see (hidden Links, their bytes): it is
     // enforced, but said without counts.
-    let r = rights::change(d, &reg, &Grantor::Mobile, &t, change).map_err(|e| {
+    let r = rights::change(d, &mut reg, &Grantor::Mobile, &t, change).map_err(|e| {
         if e.code == ErrorCode::LimitReached {
             AgentError::new(
                 ErrorCode::LimitReached,

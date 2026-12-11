@@ -528,6 +528,10 @@ const HOST_LINK_COMMANDS: &[&str] = &[
     "host_term_update",
     "host_term_relaunch",
     "host_term_rights",
+    "host_link_across",
+    "host_control_across",
+    "host_control_report",
+    "cross_host_pending",
     "host_upgrade",
     "host_install_command",
     "hosts_release_channel",
@@ -1109,6 +1113,7 @@ pub fn run() {
         .setup(|app| {
             use tauri::Manager as _;
             app.manage(hosts::Hosts::new(app.handle()));
+            hosts::cross::setup(app.handle());
             // The quit prompt's presence lives in a machine-local runtime dir (A6).
             #[cfg(unix)]
             let presence = hosts::presence::Presence::register(&hosts::presence::default_dir())
@@ -1245,6 +1250,10 @@ pub fn run() {
             hosts::commands::host_term_update,
             hosts::commands::host_term_relaunch,
             hosts::commands::host_term_rights,
+            hosts::cross::host_link_across,
+            hosts::cross::host_control_across,
+            hosts::cross::host_control_report,
+            hosts::cross::cross_host_pending,
             hosts::commands::host_upgrade,
             hosts::commands::host_install_command,
             hosts::commands::hosts_release_channel,
@@ -1644,7 +1653,7 @@ mod tests {
     #[test]
     fn host_link_and_desktop_lists_registered() {
         let registered = registered_commands();
-        assert_eq!(registered.len(), 122);
+        assert_eq!(registered.len(), 126);
         for c in DESKTOP_ONLY_COMMANDS
             .iter()
             .chain(TERMINAL_COMMANDS)

@@ -5397,6 +5397,96 @@ mod tests {
         takeover_waits_for_its_read(true);
     }
 
+    /// ADR-0023 E8 on the shipped receive path: the Desktop's own Sessions (as
+    /// `DesktopRing` builds them) never answer a Daemon's first message, in either version.
+    /// The barrier: the Daemon sends its first messages, then answers the Desktop's own open
+    /// on the same route; the Desktop's DATA on that session arrives after any answer it
+    /// would have sent. Every HS2 the Daemon receives is captured.
+    #[test]
+    fn the_desktop_answers_no_daemon_first_message() {
+        use std::io::Write as _;
+        use xshell_protocol::ring::noise::{read_hello, Header, Initiator, Kind, Version};
+        let r = relay();
+        let t = tempfile::tempdir().unwrap();
+        let (ring, _) = open(cfg(t.path(), &r.url()));
+        let (dkeys, did) = identity();
+        ring.enable(Some(did.clone()), false).unwrap();
+        wait_view(&ring, "connected", connected);
+        let routing = {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                if let Some(o) = ring.lock().routing.clone() {
+                    if o.sessions.peers().is_empty() {
+                        break o;
+                    }
+                }
+                assert!(Instant::now() < deadline, "the Desktop's sessions");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let chain = routing.chain();
+        let head = chain.head().clone();
+        let rid = chain.ring_id().clone();
+        let desk = head
+            .roster()
+            .members
+            .iter()
+            .find(|m| m.role == Role::Desktop)
+            .unwrap()
+            .clone();
+        let (daemon, rec) = contract::connect(&r.target(), &chain, dkeys.clone());
+        let from_desk = |kind: Kind| {
+            rec.envelopes()
+                .into_iter()
+                .filter(|(f, p)| {
+                    *f == desk.sign_key && Header::parse(p).is_ok_and(|(h, _)| h.kind == kind)
+                })
+                .map(|(_, p)| p)
+                .collect::<Vec<_>>()
+        };
+        // The Desktop opens a session to the Daemon (allowed: it is not a Daemon).
+        let sessions = routing.sessions.clone();
+        let dkey = did.sign_key;
+        let opener = std::thread::spawn(move || sessions.open(&dkey));
+        let deadline = Instant::now() + WAIT;
+        let desk_hs1 = loop {
+            if let Some(p) = from_desk(Kind::Hs1).pop() {
+                break p;
+            }
+            assert!(Instant::now() < deadline, "the Desktop's first message");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // The Daemon's own first messages to the Desktop, both versions, then its answer.
+        let ts = contract::now_ms();
+        for (i, v) in [Version::V1, Version::V2].into_iter().enumerate() {
+            let (_, hs1) = Initiator::start_version(&dkeys, &rid, &desk, ts + i as u64, v).unwrap();
+            daemon.send(&desk.sign_key, &hs1).unwrap();
+        }
+        let hello = read_hello(&dkeys, &rid, &desk.sign_key, &head, &desk_hs1).unwrap();
+        let (session, answer) = hello.accept().unwrap();
+        daemon.send(&desk.sign_key, &answer).unwrap();
+        let mut s = opener.join().unwrap().unwrap();
+        s.write_all(b"barrier").unwrap();
+        let (_, mut opener_half) = session.split();
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let got = from_desk(Kind::Data)
+                .iter()
+                .any(|p| opener_half.open(p).is_ok());
+            if got {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the barrier");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            from_desk(Kind::Hs2).is_empty(),
+            "the Desktop answered a Daemon"
+        );
+        assert_eq!(routing.sessions.candidate_sid(&dkey), None);
+        assert_eq!(s.role(), Role::Daemon);
+    }
+
     #[test]
     fn ensure_local_daemon_replaces_stale_key() {
         let r = relay();

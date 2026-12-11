@@ -15,7 +15,6 @@ use common::*;
 use serde_json::json;
 use xshell_protocol::ring::noise::Version;
 use xshell_protocol::ring::relay::contract;
-use xshell_protocol::ring::relay::sessions::SessionError;
 use xshell_protocol::ring::Role as RingRole;
 
 const FORBIDDEN: &str = "forbidden for mobile";
@@ -64,16 +63,30 @@ fn v2_and_v1_initiators_reach_a_release_a_daemon_over_workerd() {
     assert!(d.call("list_claude_projects", json!({})).is_ok());
     assert!(c.call("list_claude_projects", json!({})).is_ok());
 
-    // A Daemon-role member opening v2 gets the authenticated refusal, not silence.
+    // A Daemon-role member opening v2 (ADR-0023, slice 5): the handshake succeeds, maps it
+    // to `Daemon`, and the Daemon serves it as a Peer.
     let peer = Peer::on(
         &relay.target(),
         &ring.chain,
         &other_daemon,
         Some(Version::V2),
     );
-    match peer.sessions.open(&daemon) {
-        Err(SessionError::Refused(e)) => assert_eq!(e, "forbidden"),
-        Err(e) => panic!("expected a refusal, got {e}"),
-        Ok(_) => panic!("a daemon opened a session"),
-    }
+    let (mut p, session) = peer_client(&peer.sessions, &daemon, &["agent.peer"]);
+    assert_eq!(session.version(), Version::V2);
+    assert_eq!(session.role(), RingRole::Daemon);
+    let e = p
+        .request(&xshell_protocol::msg::ClientMsg::PeerOp {
+            caller: None,
+            write: None,
+            op: xshell_protocol::agent_control::AgentOp::Whoami,
+        })
+        .unwrap_err();
+    // The user on another Host (`caller: null`) acts here only through listings.
+    assert!(e.starts_with("person_only: "), "{e}");
+    // A Peer may not `call`.
+    let e = p.call("list_dir", json!({ "path": cwd })).unwrap_err();
+    assert!(
+        e.starts_with("unsupported: forbidden for peer: call"),
+        "{e}"
+    );
 }

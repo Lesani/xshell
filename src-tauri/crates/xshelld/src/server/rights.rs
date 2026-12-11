@@ -121,6 +121,25 @@ pub(crate) fn apply(
     reg: &Registry,
     edits: Vec<(Arc<Terminal>, TerminalRights)>,
 ) -> Result<bool, AgentError> {
+    // From the candidate rights to their save (or their rollback), no guarded write runs:
+    // a write the old rights allowed is done before, and a grant allows one only once saved
+    // (`super::rights_fence`).
+    let fence = d.agent_ops.fence.change();
+    let r = apply_fenced(d, reg, edits);
+    drop(fence);
+    if matches!(r, Ok(true) | Ok(false)) {
+        d.broadcast_terminals(reg);
+    }
+    r
+}
+
+/// [`apply`] by a caller that holds the rights fence's write side (and the registry lock);
+/// publishes nothing.
+pub(crate) fn apply_fenced(
+    d: &Daemon,
+    reg: &Registry,
+    edits: Vec<(Arc<Terminal>, TerminalRights)>,
+) -> Result<bool, AgentError> {
     if reg.frozen {
         return Err(err(
             ErrorCode::ShuttingDown,
@@ -135,26 +154,19 @@ pub(crate) fn apply(
         return Ok(false);
     }
     check_budget(d, reg, &edits)?;
-    // From the candidate rights to their save (or their rollback), no guarded write runs:
-    // a write the old rights allowed is done before, and a grant allows one only once saved
-    // (`super::rights_fence`).
-    let fence = d.agent_ops.fence.change();
     let undo = stage(edits);
     d.test_point(Uuid::nil(), super::TestPoint::RightsStaged);
-    let uncertain = match d.commit_staged(reg, None, d.stage_settings()) {
-        Ok(()) => false,
+    match d.commit_staged(reg, None, d.stage_settings()) {
+        Ok(()) => Ok(false),
         Err(SaveError::NotSaved(e)) => {
             undo.rollback();
-            return Err(err(ErrorCode::SaveFailed, e));
+            Err(err(ErrorCode::SaveFailed, e))
         }
         Err(SaveError::Uncertain(e)) => {
             crate::log!("WARN", "rights changed, but not confirmed durable: {e}");
-            true
+            Ok(true)
         }
-    };
-    drop(fence);
-    d.broadcast_terminals(reg);
-    Ok(uncertain)
+    }
 }
 
 /// The listed agent Terminal `id` on this Host, for a Link's target or holder.
@@ -266,7 +278,53 @@ impl<'a> Draft<'a> {
                 answer_prompts,
                 by: by.clone(),
                 at_ms,
+                rev: 0,
+                write: None,
+                control: None,
             }),
+        }
+        Ok(())
+    }
+
+    /// The holder's display copy of its Link to `target` on another Host (`update`: change
+    /// Answer prompts of one that exists, else refuse one that exists).
+    fn copy(
+        &mut self,
+        holder: &Arc<Terminal>,
+        target: &TerminalRef,
+        answer_prompts: bool,
+        by: &Grantor,
+        update: bool,
+    ) -> Result<(), AgentError> {
+        let hr = self.of(holder);
+        match hr.links.iter_mut().find(|l| &l.target == target) {
+            Some(l) if update => l.answer_prompts = answer_prompts,
+            Some(_) => {
+                return Err(err(
+                    ErrorCode::AlreadyHeld,
+                    format!("{} already holds a Link to {}", holder.id, target.terminal),
+                ))
+            }
+            None if update => {
+                return Err(err(
+                    ErrorCode::NotFound,
+                    format!("{} holds no Link to {}", holder.id, target.terminal),
+                ))
+            }
+            None => {
+                if hr.links.len() >= LINKS_MAX {
+                    return Err(err(
+                        ErrorCode::LimitReached,
+                        format!("a Terminal holds at most {LINKS_MAX} Links"),
+                    ));
+                }
+                hr.links.push(Link {
+                    target: target.clone(),
+                    answer_prompts,
+                    by: by.clone(),
+                    at_ms: now_ms(),
+                });
+            }
         }
         Ok(())
     }
@@ -369,7 +427,7 @@ fn grant_request(
 /// agent surface) and save it; its rights after the change.
 pub(crate) fn change(
     d: &Daemon,
-    reg: &Registry,
+    reg: &mut Registry,
     by: &Grantor,
     holder: &Arc<Terminal>,
     c: RightsChange,
@@ -388,23 +446,56 @@ pub(crate) fn change(
             ))
         }
     };
+    let own = d.ring.sign_key_if_any();
+    // A target named with this Host's own key is a local one.
+    let localize = |t: TerminalRef| match &t.host {
+        Some(h) if own.as_deref() == Some(h.as_str()) => TerminalRef::local(t.terminal),
+        _ => t,
+    };
     match c {
+        // The holder's display copy of a Link to a Terminal on another Host (slice 5): the
+        // record that authorizes is the target's, on its Host (written there first).
+        RightsChange::LinkAdd {
+            target,
+            answer_prompts,
+        } if !localize(target.clone()).is_local() => {
+            agent()?;
+            draft.copy(holder, &target, answer_prompts, by, false)?;
+        }
+        RightsChange::LinkSetAnswer {
+            target,
+            answer_prompts,
+        } if !localize(target.clone()).is_local() => {
+            draft.copy(holder, &target, answer_prompts, by, true)?;
+        }
+        RightsChange::LinkRemove { target } if !localize(target.clone()).is_local() => {
+            let hr = draft.of(holder);
+            let n = hr.links.len();
+            hr.links.retain(|l| l.target != target);
+            if hr.links.len() == n {
+                return Err(err(
+                    ErrorCode::NotFound,
+                    format!("{} holds no Link to {}", holder.id, target.terminal),
+                ));
+            }
+        }
         RightsChange::LinkAdd {
             target,
             answer_prompts,
         } => {
             agent()?;
-            let target = listed_agent(reg, local_target(&target)?, "target")?;
+            let target = listed_agent(reg, local_target(&localize(target))?, "target")?;
             draft.link(holder, &target, answer_prompts, by, false)?;
         }
         RightsChange::LinkSetAnswer {
             target,
             answer_prompts,
         } => {
-            let target = listed_agent(reg, local_target(&target)?, "target")?;
+            let target = listed_agent(reg, local_target(&localize(target))?, "target")?;
             draft.set_answer(holder, &target, answer_prompts, by)?;
         }
         RightsChange::LinkRemove { target } => {
+            let target = localize(target);
             if !draft.unlink(holder.id, local_target(&target)?) {
                 return Err(err(
                     ErrorCode::NotFound,
@@ -461,8 +552,94 @@ pub(crate) fn change(
             };
             draft.of(holder).end_request(request, state, now_ms());
         }
+        // On the target's Host: the inbound Link of a holder on another Host, written only
+        // at the revision the change expects (review P1).
+        RightsChange::InboundAdd {
+            holder: h,
+            answer_prompts,
+            write,
+        } => {
+            super::peer_rights::remote_holder(d, &reg.peer, &h, true)?;
+            agent()?;
+            super::peer_rights::inbound_add(
+                draft.of(holder),
+                &h,
+                answer_prompts,
+                by.clone(),
+                None,
+                &write,
+            )?;
+        }
+        RightsChange::InboundSetAnswer {
+            holder: h,
+            answer_prompts,
+            write,
+        } => {
+            super::peer_rights::remote_holder(d, &reg.peer, &h, true)?;
+            super::peer_rights::inbound_set_answer(draft.of(holder), &h, answer_prompts, &write)?;
+        }
+        RightsChange::InboundRemove { holder: h, write } => {
+            super::peer_rights::remote_holder(d, &reg.peer, &h, false)?;
+            // The person's path (a Desktop): an empty slot is fenced with a tombstone.
+            super::peer_rights::inbound_remove(draft.of(holder), &h, &write, true)?;
+        }
+        // On the holder's Host (E10): the request was given with a Link across Hosts the
+        // Desktop already wrote on both Hosts; it ends `given`, and no Link is made here.
+        // Only a Link request, and only with its display copy here (final review, finding
+        // 6): any other kind is granted through `grant` (a Ring removal runs its removal).
+        RightsChange::GrantGiven { request, target } => {
+            let Some(req) = holder
+                .rights()
+                .requests
+                .iter()
+                .find(|r| r.id == request)
+                .cloned()
+            else {
+                return Err(err(
+                    ErrorCode::NotFound,
+                    format!("{} has no request {request}", holder.id),
+                ));
+            };
+            let RequestedRight::Link { target: named, .. } = &req.right else {
+                return Err(err(
+                    ErrorCode::BadRequest,
+                    "grant-given records only a Link request granted across Hosts; grant this request with grant",
+                ));
+            };
+            let target = target.or_else(|| named.clone());
+            let copied = target.as_ref().is_some_and(|t| {
+                !localize(t.clone()).is_local() && draft.of(holder).link_to(t).is_some()
+            });
+            if !copied {
+                return Err(err(
+                    ErrorCode::BadRequest,
+                    "grant-given needs the Link to the Terminal on another Host recorded here first (link-add)",
+                ));
+            }
+            draft
+                .of(holder)
+                .end_request(request, RequestState::Given, now_ms());
+        }
     }
-    apply(d, reg, draft.edits())?;
+    let edits = draft.edits();
+    // Control across Hosts (final review, finding 2): the generation issued, or the removal
+    // owed to other Hosts, is saved before the flag is.
+    let was = holder.rights().control;
+    let now = edits
+        .iter()
+        .find(|(t, _)| t.id == holder.id)
+        .map_or(was, |(_, r)| r.control);
+    let undo = if was != now {
+        Some(super::peer_rights::held_change(d, reg, holder.id, now, by)?)
+    } else {
+        None
+    };
+    if let Err(e) = apply(d, reg, edits) {
+        if let Some(before) = undo {
+            super::peer_rights::held_undo(d, reg, before);
+        }
+        return Err(e);
+    }
     Ok(holder.rights())
 }
 
@@ -513,6 +690,34 @@ pub(crate) fn link_remove(
     }
     apply(d, reg, draft.edits())?;
     Ok(holder.rights())
+}
+
+/// A display copy as it was seen before a `peer.links` query.
+pub(crate) type SeenCopy = Link;
+
+/// Drop those of `holder`'s display copies `seen` before the query whose target is not in
+/// `keep` (the target Host's authoritative `peer.links` answer, E4).
+pub(crate) fn drop_copies(
+    d: &Daemon,
+    reg: &Registry,
+    holder: Uuid,
+    seen: &[SeenCopy],
+    keep: &[Uuid],
+) -> Result<usize, AgentError> {
+    let Some(h) = reg.terminals.get(&holder).cloned() else {
+        return Ok(0);
+    };
+    let mut r = h.rights();
+    let n = r.links.len();
+    // Only a copy exactly as it was seen before the query (same target, Answer prompts,
+    // grantor and time), and that the target's Host does not list.
+    r.links
+        .retain(|l| !seen.contains(l) || keep.contains(&l.target.terminal));
+    let dropped = n - r.links.len();
+    if dropped > 0 {
+        apply(d, reg, vec![(h, r)])?;
+    }
+    Ok(dropped)
 }
 
 /// The edits that end the rights of Terminal `id`, which is being closed: every Link to it

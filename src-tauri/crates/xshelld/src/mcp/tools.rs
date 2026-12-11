@@ -31,7 +31,8 @@ fn prop(kind: &str, description: &str) -> Value {
     json!({"type": kind, "description": description})
 }
 
-const T: &str = "Terminal id, or a unique prefix of at least 8 hex digits";
+const T: &str =
+    "Terminal id, or a unique prefix of at least 8 hex digits; on another Host <host>:<id>, <host> its key or a unique key prefix of 8+ characters (as xshell_terminals gives it), or a name unique in the Ring";
 
 fn schema(props: Value, required: &[&str]) -> Value {
     json!({
@@ -81,11 +82,11 @@ fn opt_bool(a: &Value, k: &str) -> Result<Option<bool>, String> {
 }
 
 fn term(a: &Value, k: &str) -> Result<TerminalArg, String> {
-    Ok(TerminalArg::new(str_arg(a, k)?))
+    Ok(TerminalArg::qualified(&str_arg(a, k)?))
 }
 
 fn opt_term(a: &Value, k: &str) -> Result<Option<TerminalArg>, String> {
-    Ok(opt_str(a, k)?.map(TerminalArg::new))
+    Ok(opt_str(a, k)?.map(|s| TerminalArg::qualified(&s)))
 }
 
 fn str_list(a: &Value, k: &str) -> Result<Option<Vec<String>>, String> {
@@ -121,8 +122,8 @@ fn wait_op(a: &Value) -> Result<AgentOp, String> {
             .unwrap_or(Value::Null)
     };
     let target = match pick("target") {
-        Value::String(s) => TerminalArg::new(s),
-        // A resume names its target as `{"terminal": "<id>"}`.
+        Value::String(s) => TerminalArg::qualified(&s),
+        // A resume names its target as `{"terminal": "<id>"}` (with `host` on another Host).
         Value::Object(o) => TerminalArg {
             host: o.get("host").and_then(Value::as_str).map(String::from),
             terminal: o
@@ -270,18 +271,29 @@ Never opens a shell or skips permissions.",
                     "project": prop("string", "absolute folder"),
                     "params": {"type": "array", "items": {"type": "string"}, "description": "model or effort options of the agent"},
                     "firstMessage": prop("string", "the first message to the agent"),
+                    "host": prop("string", "another Host of the Ring (its name or key); absent: this one"),
                 }),
                 &["agent", "project"],
             )
         },
         to_op: |a| {
-            Ok(AgentOp::Open {
-                agent: str_arg(a, "agent")?,
-                project: str_arg(a, "project")?,
-                params: str_list(a, "params")?.unwrap_or_default(),
-                first_message: opt_str(a, "firstMessage")?,
-                shell: false,
-                skip_permissions: None,
+            Ok(match opt_str(a, "host")? {
+                Some(host) => AgentOp::OpenOn {
+                    host,
+                    agent: str_arg(a, "agent")?,
+                    project: str_arg(a, "project")?,
+                    params: str_list(a, "params")?.unwrap_or_default(),
+                    first_message: opt_str(a, "firstMessage")?,
+                    skip_permissions: None,
+                },
+                None => AgentOp::Open {
+                    agent: str_arg(a, "agent")?,
+                    project: str_arg(a, "project")?,
+                    params: str_list(a, "params")?.unwrap_or_default(),
+                    first_message: opt_str(a, "firstMessage")?,
+                    shell: false,
+                    skip_permissions: None,
+                },
             })
         },
         example: r#"{"agent":"claude","project":"/work/app","params":["--model","opus"],"firstMessage":"hi"}"#,

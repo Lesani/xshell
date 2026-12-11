@@ -14,7 +14,7 @@ use super::registry::Registry;
 use super::terminal::Terminal;
 use std::sync::Arc;
 use uuid::Uuid;
-use xshell_protocol::agent_control::{AgentError, CallerClaim, ErrorCode};
+use xshell_protocol::agent_control::{AgentError, CallerClaim, ErrorCode, TerminalRef};
 
 /// The caller of one `agent.op`.
 #[derive(Clone)]
@@ -23,13 +23,64 @@ pub(crate) enum Caller {
     Terminal { t: Arc<Terminal>, run: u64 },
     /// The user on this Host: a process outside xshell's Terminals.
     User { pid: Option<u32> },
+    /// A Terminal on another Host, calling through that Host's Peer connection (slice 5).
+    /// `host` (its sign key) and `host_name` are the authenticated session's Roster member,
+    /// never a request field; `terminal` is which of its own Terminals that Host says calls
+    /// (a taken-over Host can name any of its own, never another Host's); `run`, `name` and
+    /// `agent` are informational (cleaned). `control`: the generation of Control across Hosts
+    /// this Host's record gives that Terminal, as read under the registry lock (rechecked at
+    /// every effect, `rights_ops::current_caller`).
+    Peer {
+        host: String,
+        host_name: String,
+        terminal: Uuid,
+        run: u64,
+        name: Option<String>,
+        agent: Option<String>,
+        control: Option<u64>,
+        /// The Control generation the request says it was issued under (a Link write is
+        /// refused under any other).
+        issued: Option<u64>,
+        /// The session the request came on: every effect and every PTY write of the request
+        /// (a queued message's included) holds it, so nothing happens once it is cut.
+        session: super::peer_serve::PeerSession,
+    },
 }
 
 impl Caller {
     pub fn terminal(&self) -> Option<&Arc<Terminal>> {
         match self {
             Caller::Terminal { t, .. } => Some(t),
+            Caller::User { .. } | Caller::Peer { .. } => None,
+        }
+    }
+
+    /// A Peer caller as the holder of a Link in this Host's records.
+    pub fn peer_ref(&self) -> Option<TerminalRef> {
+        match self {
+            Caller::Peer { host, terminal, .. } => Some(TerminalRef {
+                host: Some(host.clone()),
+                terminal: *terminal,
+            }),
+            _ => None,
+        }
+    }
+
+    /// What this caller's rate limits and waits are counted under: a Terminal's id, a key
+    /// for a Peer's (Host, Terminal); the user: none.
+    pub fn limit_key(&self) -> Option<Uuid> {
+        match self {
+            Caller::Terminal { t, .. } => Some(t.id),
+            Caller::Peer { host, terminal, .. } => Some(peer_key(host, Some(*terminal))),
             Caller::User { .. } => None,
+        }
+    }
+
+    /// A Peer caller's session, cut when that session ends.
+    pub fn session(&self) -> Option<&super::peer_serve::PeerSession> {
+        match self {
+            Caller::Peer { session, .. } => Some(session),
+            _ => None,
         }
     }
 
@@ -43,8 +94,30 @@ impl Caller {
             Caller::Terminal { t, run } => format!("{}.{run}", t.id),
             Caller::User { pid: Some(p) } => format!("user({p})"),
             Caller::User { pid: None } => "user(-)".into(),
+            Caller::Peer {
+                host,
+                terminal,
+                run,
+                ..
+            } => format!("peer:{}:{terminal}.{run}", &host[..host.len().min(8)]),
         }
     }
+}
+
+/// A stable key for a Peer Host (`terminal: None`) or one of its Terminals, to count limits
+/// and waits under.
+pub(crate) fn peer_key(host: &str, terminal: Option<Uuid>) -> Uuid {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"xshell-peer\0");
+    h.update(host.as_bytes());
+    h.update(b"\0");
+    if let Some(t) = terminal {
+        h.update(t.as_bytes());
+    }
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&h.finalize()[..16]);
+    Uuid::from_bytes(b)
 }
 
 fn err(code: ErrorCode, message: impl Into<String>) -> AgentError {

@@ -2083,6 +2083,7 @@ input, textarea, [contenteditable="true"], .xterm, .xterm *, .selectable { user-
 .access-row-title { font-size: 12px; font-weight: 500; color: var(--text-primary); overflow-wrap: anywhere; }
 .access-row-detail { font-size: 11px; color: var(--text-tertiary); overflow-wrap: anywhere; }
 .access-row-reason { font-size: 11px; color: var(--accent-coral); }
+.access-control-hosts { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
 .access-reason { white-space: pre-wrap; }
 .access-answer { display: inline-flex; align-items: center; gap: 8px; font-size: 11px; color: var(--text-secondary); }
 .access-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }

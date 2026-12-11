@@ -92,7 +92,7 @@ pub(super) fn offered(cfg: &super::Config, c: &str) -> bool {
     !off && !cfg.hide_capabilities.iter().any(|h| h == c)
 }
 
-fn push_error(ob: &Outbox, code: &str, message: String) {
+pub(crate) fn push_error(ob: &Outbox, code: &str, message: String) {
     if let Some(f) = frame(&ServerMsg::Error {
         code: code.into(),
         message,
@@ -192,6 +192,16 @@ pub(crate) fn handle_from(
     if (ingress == Ingress::Relay) != peer.is_some() {
         return;
     }
+    // A Peer is another Daemon's Relay session, authenticated against the trusted head
+    // (ADR-0023, E8): no other transport may claim it.
+    if role == Role::Peer
+        && (ingress != Ingress::Relay
+            || !peer
+                .as_ref()
+                .is_some_and(|m| m.role == xshell_protocol::ring::Role::Daemon))
+    {
+        return;
+    }
     let (wsock, asock) = match (sock.try_clone(), sock.try_clone()) {
         (Ok(w), Ok(a)) => (w, a),
         _ => return,
@@ -250,7 +260,14 @@ pub(crate) fn handle_from(
 
     let mut reader = BufReader::new(&sock);
     let _ = sock.set_read_timeout(Some(d.cfg.hello_timeout));
-    let theirs = match read_frame(&mut reader, MAX_FRAME_LEN) {
+    // A Peer's first frame is its hello, capped like the initiator's (E9; review of B1,
+    // finding 7); its later frames at PEER_FRAME_MAX.
+    let max = if role == Role::Peer {
+        xshell_protocol::peer::PEER_HELLO_MAX as u32
+    } else {
+        MAX_FRAME_LEN
+    };
+    let theirs = match read_frame(&mut reader, max) {
         Ok(Some(Frame::Json(j))) => match decode_inbound(&j) {
             Ok(Inbound {
                 msg: ClientMsg::Hello(h),
@@ -275,6 +292,45 @@ pub(crate) fn handle_from(
         return;
     }
     let _ = sock.set_read_timeout(None);
+    // A Peer (ADR-0023), decided by the authenticated session before any capability is
+    // looked at (E8): served on its own, never registered, sent no `terminals` and no
+    // broadcast. It must speak the Peer protocol.
+    if role == Role::Peer {
+        let Some(member) = peer else {
+            ob.close();
+            return;
+        };
+        let speaks = theirs
+            .capabilities
+            .iter()
+            .any(|c| c == xshell_protocol::cap::AGENT_PEER);
+        if !speaks || !offered(&d.cfg, xshell_protocol::cap::AGENT_PEER) {
+            let why = if speaks {
+                "this Host does not serve Peers"
+            } else {
+                "a Peer connection must list agent.peer; the calling Host needs an update"
+            };
+            push_error(&ob, "needs_update", format!("needs_update: {why}"));
+            ob.close();
+            return;
+        }
+        if d.reg.lock().unwrap().closed {
+            push_error(&ob, "shutting_down", "xshelld is exiting".into());
+            ob.close();
+            return;
+        }
+        let poll = d.cfg.peer_idle_responder.min(Duration::from_secs(1));
+        let _ = sock.set_read_timeout(Some(poll.max(Duration::from_millis(10))));
+        super::peer_serve::PeerServe {
+            d: d.clone(),
+            ob: ob.clone(),
+            conn: id,
+            member,
+        }
+        .serve(&mut reader);
+        ob.close();
+        return;
+    }
     // Through the SSH bridge, whatever its executable is called: the bridge says so in the
     // hello it relays (review F6).
     let through_bridge = theirs
@@ -1536,7 +1592,7 @@ impl Conn {
                 },
             ),
             ClientMsg::TermRights { terminal, change } => {
-                let reg = d.reg.lock().unwrap();
+                let mut reg = d.reg.lock().unwrap();
                 // Slice 6: a person's grant of a removal is answered once it is carried out.
                 if let Some(claim) = super::ring_admin::removal_grant(
                     &d,
@@ -1573,7 +1629,7 @@ impl Conn {
                     .and_then(|()| {
                         super::rights::change(
                             &d,
-                            &reg,
+                            &mut reg,
                             &xshell_protocol::agent_control::Grantor::Desktop,
                             &t,
                             change,
@@ -1584,6 +1640,100 @@ impl Conn {
                 };
                 drop(reg);
                 reply(&self.ob, id, r);
+            }
+            // Daemons meet as Peers (ADR-0023): `peer.*` only ever on a Peer connection, which
+            // never reaches this dispatcher (`peer_serve`).
+            ClientMsg::PeerOp { .. }
+            | ClientMsg::PeerForget { .. }
+            | ClientMsg::PeerLinks { .. } => reply(
+                &self.ob,
+                id,
+                Err(xshell_protocol::agent_control::AgentError::new(
+                    xshell_protocol::agent_control::ErrorCode::Unsupported,
+                    "peer requests are carried only by a Peer connection",
+                )
+                .wire()),
+            ),
+            // One Terminal's rights as held now, under the registry lock (a Mobile: only a
+            // Terminal it sees, without requests).
+            ClientMsg::TermRightsRead { terminal } => {
+                let reg = d.reg.lock().unwrap();
+                let unknown = || {
+                    xshell_protocol::agent_control::AgentError::new(
+                        xshell_protocol::agent_control::ErrorCode::UnknownTerminal,
+                        format!("unknown terminal {terminal}"),
+                    )
+                    .wire()
+                };
+                let r = match role::listed(&reg, self.role, &terminal).cloned() {
+                    Err(_) if !reg.terminals.contains_key(&terminal) => Err(unknown()),
+                    // A Terminal a Mobile is not shown reads exactly like one that is gone
+                    // (final review, finding 1).
+                    Err(_) if self.role == Role::Mobile => Err(unknown()),
+                    Err(e) => Err(e),
+                    Ok(t) => {
+                        let mut read = super::peer_rights::read(&reg, &t);
+                        if self.role == Role::Mobile {
+                            // The Mobile projection of the lists (`rights_mobile::Shown`) on
+                            // every field; nothing across Hosts (a Mobile writes no rights
+                            // across Hosts): no slots, no Control records, no held Control.
+                            read.rights =
+                                super::rights_mobile::Shown::of(&reg).rights(&read.rights);
+                            read.slots.clear();
+                            read.control.clear();
+                            read.held_control = None;
+                        }
+                        serde_json::to_value(read).map_err(|e| e.to_string())
+                    }
+                };
+                drop(reg);
+                reply(&self.ob, id, r);
+            }
+            // Control across Hosts, a person's at a computer Desktop (`role::check` refused it
+            // from a Mobile and a Peer).
+            // Turning Control on is a person's (R2), like `control on` on this Host.
+            ClientMsg::RingControl { change } => {
+                let person = match change {
+                    xshell_protocol::peer::ControlChange::Set { .. } => {
+                        let reg = d.reg.lock().unwrap();
+                        super::rights_person::check(&d, &reg, self.ingress, self.peer_pid)
+                    }
+                    _ => Ok(()),
+                };
+                let r = person.and_then(|()| super::peer_ops::ring_control(&d, change));
+                reply(&self.ob, id, r.map_err(|e| e.wire()));
+            }
+            // A Desktop delivered a Control removal this Host owed another Host (final review,
+            // finding 2): a person's (an agent must not clear its own debt).
+            ClientMsg::TermControlRemoved {
+                terminal,
+                host,
+                generation,
+            } => {
+                let person = {
+                    let reg = d.reg.lock().unwrap();
+                    super::rights_person::check(&d, &reg, self.ingress, self.peer_pid)
+                };
+                let r = person.and_then(|()| {
+                    super::peer_rights::control_removed(&d, terminal, &host, generation)
+                });
+                reply(&self.ob, id, r.map_err(|e| e.wire()));
+            }
+            // A Desktop is about to send this Host's Control generation to Host `host` (last
+            // review, B): a person's, checked against Control here under the registry lock.
+            ClientMsg::TermControlSent {
+                terminal,
+                host,
+                generation,
+            } => {
+                let person = {
+                    let reg = d.reg.lock().unwrap();
+                    super::rights_person::check(&d, &reg, self.ingress, self.peer_pid)
+                };
+                let r = person.and_then(|()| {
+                    super::peer_rights::control_sent(&d, terminal, &host, generation)
+                });
+                reply(&self.ob, id, r.map_err(|e| e.wire()));
             }
             ClientMsg::DesktopRingAdminResult { op, outcome } => {
                 let r = super::ring_admin::result(&d, self.id, op, outcome).map(|()| Value::Null);
@@ -1809,6 +1959,9 @@ pub(super) fn close_listed(
     t: Arc<Terminal>,
 ) -> Result<Value, String> {
     let terminal = t.id;
+    let rights = t.rights();
+    // The cleanup it owes other Hosts, durable before the close is (review of B2, finding 3).
+    super::peer_rights::owe_before_close(d, reg, terminal, &rights)?;
     // The Links it ends: no write they allowed is left once this is answered.
     let fence = d.agent_ops.fence.change();
     if t.is_exited() {
@@ -1820,10 +1973,13 @@ pub(super) fn close_listed(
             Err(SaveError::NotSaved(e)) => {
                 reg.terminals.insert(terminal, t);
                 undo.rollback();
+                drop(fence);
+                super::peer_rights::unowe(d, reg, terminal);
                 Err(e)
             }
             r => {
                 drop(fence);
+                super::peer_rights::deliver_soon(d);
                 d.touch_idle(reg);
                 d.broadcast_terminals(reg);
                 d.replies.closed(terminal);
@@ -1840,10 +1996,13 @@ pub(super) fn close_listed(
             Err(SaveError::NotSaved(e)) => {
                 t.set_close_intent(false);
                 undo.rollback();
+                drop(fence);
+                super::peer_rights::unowe(d, reg, terminal);
                 Err(e)
             }
             r => {
                 drop(fence);
+                super::peer_rights::deliver_soon(d);
                 if !undo.is_empty() {
                     d.broadcast_terminals(reg);
                 }

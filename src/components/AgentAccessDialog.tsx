@@ -3,9 +3,10 @@ import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import type { Tab } from "../types";
 import type { RegistrySnapshot } from "../hosts/registry";
-import type { AnsweredRequest, RightRequest } from "../hosts/types";
+import type { AnsweredRequest, RightRequest, TerminalRef } from "../hosts/types";
+import { NO_CROSS, type CrossView } from "../hosts/rights";
 import { ringRemoveOutcome, type AccessDialogState, type AgentAccessController } from "../rights/controller";
-import { accessUnavailable, grantorLabel, infoOf, linkCandidates, nameOfRef, requestView, ringRemoveView, timeLeft, wireOfRef, type AccessTerminal, type LinkCandidate, type RequestView } from "../rights/model";
+import { accessUnavailable, controlPending, grantorLabel, hostKeyOf, hostLabel, hostNameOfKey, inboundLinks, infoOf, linkCandidates, nameOfRef, outboundLinks, removalsPending, requestView, ringRemoveView, survivingControl, timeLeft, wireOfRef, type AccessTerminal, type LinkCandidate, type RequestView } from "../rights/model";
 import { fmt } from "../rights/strings";
 import { timeAgo } from "../utils";
 import { ConfirmDialog } from "./ConfirmDialog";
@@ -14,7 +15,9 @@ import { useModal } from "./useModal";
 
 // "Agent access" for one Terminal (ADR-0023): Control, its Links, who may use it, and its
 // pending requests. Everything shown comes from the `terminals` list; a change shows as pending
-// until the list reflects it. A request is never answered with Permission Prompt options: only
+// until the list reflects it. What the Desktop still owes other Hosts (removals of Links and of
+// Control) shows in its own section, whether or not a row for it is on screen, and Control that
+// another Host still reports shows from that Host's own report. A request is never answered with Permission Prompt options: only
 // Give access (after a confirmation that names holder, target and permission) or Decline.
 
 function Switch({ checked, disabled, label, testId, onChange }: { checked: boolean; disabled: boolean; label: string; testId: string; onChange: (v: boolean) => void }) {
@@ -50,10 +53,13 @@ function grantBody(answerPrompts: boolean, existing: { answerPrompts: boolean } 
   return answerPrompts && !existing.answerPrompts ? "access.grant.confirm.body.existingAnswer" : "access.grant.confirm.body.existing";
 }
 
-export function AgentAccessDialog({ dialog, tab, tabs, snap, controller, returnFocus }: {
+export function AgentAccessDialog({ dialog, tab, tabs, snap, controller, returnFocus, cross = NO_CROSS }: {
   dialog: AccessDialogState; tab: Tab; tabs: Tab[]; snap: RegistrySnapshot; controller: AgentAccessController;
   // Gets keyboard focus when the dialog closes (the terminal it was opened over), if still there.
   returnFocus?: HTMLElement | null;
+  // What waits for Hosts (slice 5): Control changes and Link removals not yet confirmed, and
+  // the other Hosts' own reports of this Terminal's Control.
+  cross?: CrossView;
 }) {
   const id = useId();
   const panel = useRef<HTMLDivElement>(null);
@@ -71,11 +77,21 @@ export function AgentAccessDialog({ dialog, tab, tabs, snap, controller, returnF
   const unavailable = accessUnavailable(tab, snap);
   const busy = !!dialog.pending || !!unavailable;
   const holderName = tab.customTitle || tab.title;
+  const links = outboundLinks(holder, snap);
+  const inbound = inboundLinks(holder, snap);
   const groups = linkCandidates(holder, tabs, snap);
   // A grant may pick a Terminal the holder already has a Link to (it can add Answer prompts).
   const grantGroups = linkCandidates(holder, tabs, snap, "grant");
   const name = (ref: Parameters<typeof nameOfRef>[0]) => nameOfRef(ref, dialog.wire, tabs, snap);
   const by = (g: Parameters<typeof grantorLabel>[0]) => grantorLabel(g, dialog.wire, tabs, snap);
+  const thisHost = hostLabel(snap, dialog.wire);
+  const control = controlPending(holder, snap, cross);
+  const removals = removalsPending(holder, snap, cross);
+  const removalOf = (t: TerminalRef) => removals.find(r => r.target.terminal === t.terminal && r.target.host === (t.host ?? hostKeyOf(snap, dialog.wire)));
+  const surviving = survivingControl(!!rights.control, cross);
+  // Control removals its Host still owes (whoever turned Control off), also while it is on again.
+  const controlDebt = control?.owed ?? [];
+  const showDebt = removals.length > 0 || controlDebt.length > 0;
   const now = useNow(!!rights.requests?.some(q => q.right.kind === "ring-remove"));
   // Ended Ring removals stay readable (the agent's answered list): removed, declined or expired.
   const answeredRemovals = (rights.answered ?? []).filter((a): a is AnsweredRequest & { right: { kind: "ring-remove" } } => a.right.kind === "ring-remove");
@@ -85,6 +101,7 @@ export function AgentAccessDialog({ dialog, tab, tabs, snap, controller, returnF
     const p = picker;
     setPicker(null);
     if (!p || c.disabled) return;
+    // A Link to another Host asks first (the controller); one on this Host is added at once.
     if (p.mode === "add") { controller.change({ op: "link-add", target: c.ref }); return; }
     const req = rights.requests?.find(q => q.id === p.request);
     if (req) grantLink(req, c);
@@ -97,7 +114,9 @@ export function AgentAccessDialog({ dialog, tab, tabs, snap, controller, returnF
     : c.kind === "control" || c.kind === "grant-control"
       ? { title: fmt("access.control.confirm.title"), body: fmt("access.control.confirm.body"), ok: fmt("access.control.confirm.ok"), testId: c.kind === "control" ? "access-confirm-control" : "access-confirm-grant" }
       : c.kind === "link-answer"
-        ? { title: fmt("access.link.answer.confirm.title"), body: fmt("access.link.answer.confirm.body"), ok: fmt("access.link.answer.confirm.ok"), testId: "access-confirm-answer" }
+        ? { title: fmt("access.link.answer.confirm.title"), body: fmt("access.link.answer.confirm.body", { holder: c.holderName, target: c.targetName }), ok: fmt("access.link.answer.confirm.ok"), testId: "access-confirm-answer" }
+      : c.kind === "link-add"
+        ? { title: fmt("access.addAcross.confirm.title"), body: fmt("access.addAcross.confirm.body", { holder: c.holderName, holderHost: c.holderHost, target: c.targetName, targetHost: c.targetHost }), ok: fmt("access.addAcross.confirm.ok"), testId: "access-confirm-add" }
         : { title: fmt("access.grant.confirm.title"), body: fmt(grantBody(c.answerPrompts, c.existing), { holder: c.holderName, target: c.targetName }), ok: fmt("access.grant.confirm.ok"), testId: "access-confirm-grant" };
 
   return createPortal(<div className="settings-overlay access-overlay" onPointerDown={e => { if (e.target === e.currentTarget && !c && !picker) controller.dismiss(); }}>
@@ -121,53 +140,101 @@ export function AgentAccessDialog({ dialog, tab, tabs, snap, controller, returnF
                 onChange={on => controller.change({ op: "control", on })} />
             </div>
           </div>
+          {((control?.on && control.hosts.length > 0) || surviving.length > 0) && <ul className="access-control-hosts" data-testid="access-control-hosts">
+            {control?.on && control.hosts.map(h => <li key={h.key} className="access-row-reason" data-testid="access-control-host" data-state={h.state} data-host={h.key}>
+              {fmt(h.state === "stale" ? "access.control.hostStale" : "access.control.hostPending", { host: hostNameOfKey(snap, h.key, h.name) })}
+            </li>)}
+            {surviving.map(r => <li key={`remote-${r.key}`} className="access-row-reason" data-testid="access-control-remote" data-host={r.key}>
+              {fmt("access.control.remote", { host: hostNameOfKey(snap, r.key, r.name) })}
+            </li>)}
+          </ul>}
         </section>
 
         <section className="access-section" aria-labelledby={`${id}-links`} data-testid="access-links">
           <h3 id={`${id}-links`}>{fmt("access.links.heading")}</h3>
           <p className="settings-row-desc">{fmt("access.links.desc")}</p>
-          {!rights.links?.length && <p className="access-empty">{fmt("access.links.empty")}</p>}
-          {rights.links?.map(l => <div key={`${l.target.host ?? ""}:${l.target.terminal}`} className="access-row" data-testid="access-link-row" data-terminal={l.target.terminal}>
-            <span className="access-row-text">
-              <span className="access-row-title">{name(l.target)}</span>
-              <span className="access-row-detail">{by(l.by)}</span>
-            </span>
-            <label className="access-answer">
-              <span>{fmt("access.link.answer.label")}</span>
-              <Switch checked={l.answerPrompts} disabled={busy} label={fmt("access.link.answer.label")} testId="access-link-answer"
-                onChange={v => controller.change({ op: "link-set-answer", target: l.target, answerPrompts: v })} />
-            </label>
-            <button className="btn btn-ghost" disabled={busy} data-testid="access-link-remove" onClick={() => controller.change({ op: "link-remove", target: l.target })}>{fmt("access.link.remove")}</button>
-          </div>)}
+          {!links.length && <p className="access-empty">{fmt("access.links.empty")}</p>}
+          {links.map(l => {
+            const remote = l.wire !== dialog.wire;
+            const removal = remote ? removalOf(l.target) : undefined;
+            const targetHost = l.wire ? hostLabel(snap, l.wire) : "";
+            // A queued removal whose Link changed since (last review, E) is shown as a conflict;
+            // the person reviews it and may remove the Link as it is now.
+            const conflict = removal?.state === "conflict";
+            const reason = conflict ? fmt("access.err.conflict")
+              : removal ? fmt("access.link.removalPending", { host: hostNameOfKey(snap, removal.target.host ?? "", removal.targetName) })
+              : l.health === "halfLinked" ? fmt("access.link.halfLinked", { target: targetHost, holder: thisHost })
+              : l.health === "notConfirmed" ? fmt("access.link.notConfirmed", { target: targetHost }) : null;
+            return <div key={`${l.target.host ?? ""}:${l.target.terminal}`} className="access-row" data-testid="access-link-row" data-terminal={l.target.terminal} data-health={removal ? "removal" : l.health}>
+              <span className="access-row-text">
+                <span className="access-row-title">{name(l.target)}</span>
+                <span className="access-row-detail">{[remote && targetHost ? fmt("access.link.onHost", { host: targetHost }) : "", l.by ? by(l.by) : ""].filter(Boolean).join(" · ")}</span>
+                {reason && <span className="access-row-reason" data-testid="access-link-reason">{reason}</span>}
+              </span>
+              <label className="access-answer">
+                <span>{fmt("access.link.answer.label")}</span>
+                <Switch checked={l.answerPrompts} disabled={busy || l.health !== "ok" || !!removal} label={fmt("access.link.answer.label")} testId="access-link-answer"
+                  onChange={v => controller.change({ op: "link-set-answer", target: l.target, answerPrompts: v })} />
+              </label>
+              <button className="btn btn-ghost" disabled={busy || (!!removal && !conflict)} data-testid="access-link-remove" onClick={() => controller.change({ op: "link-remove", target: l.target })}>{fmt("access.link.remove")}</button>
+            </div>;
+          })}
           <button className="btn btn-ghost access-add" disabled={busy} data-testid="access-link-add" onClick={() => setPicker({ mode: "add" })}>{fmt("access.links.add")}</button>
         </section>
 
         <section className="access-section" aria-labelledby={`${id}-inbound`} data-testid="access-inbound">
           <h3 id={`${id}-inbound`}>{fmt("access.inbound.heading")}</h3>
           <p className="settings-row-desc">{fmt("access.inbound.desc")}</p>
-          {!rights.inbound?.length && <p className="access-empty">{fmt("access.inbound.empty")}</p>}
-          {rights.inbound?.map(l => {
-            // Inbound edits go to the holder's Daemon; only a holder on this Host can be reached here (D4).
-            const sameHost = wireOfRef(snap, dialog.wire, l.holder) === dialog.wire;
-            const off = busy || !sameHost;
+          {!inbound.length && <p className="access-empty">{fmt("access.inbound.empty")}</p>}
+          {inbound.map(({ link: l, wire, health }) => {
+            // A holder on this Host: edits go to its Daemon (D4). On another Host: to this
+            // Terminal's Host first (its record decides), then the holder's copy.
+            const remote = wire !== dialog.wire;
+            const off = busy || !wire;
             const whyId = `${id}-in-${l.holder.terminal}`;
             const target = { terminal: dialog.terminal };
-            return <div key={`${l.holder.host ?? ""}:${l.holder.terminal}`} className="access-row" data-testid="access-inbound-row" data-terminal={l.holder.terminal}
-              aria-describedby={sameHost ? undefined : whyId}>
+            const holderHost = wire ? hostLabel(snap, wire) : "";
+            const reason = !wire ? fmt("access.inbound.unknownHost")
+              : health === "halfLinked" ? fmt("access.link.halfLinked", { target: thisHost, holder: holderHost }) : null;
+            return <div key={`${l.holder.host ?? ""}:${l.holder.terminal}`} className="access-row" data-testid="access-inbound-row" data-terminal={l.holder.terminal} data-health={health}
+              aria-describedby={reason ? whyId : undefined}>
               <span className="access-row-text">
                 <span className="access-row-title">{name(l.holder)}</span>
-                <span className="access-row-detail">{by(l.by)}</span>
-                {!sameHost && <span className="access-row-reason" id={whyId} data-testid="access-inbound-disabled">{fmt("access.inbound.disabled.otherHost")}</span>}
+                <span className="access-row-detail">{[remote && holderHost ? fmt("access.link.onHost", { host: holderHost }) : "", by(l.by)].filter(Boolean).join(" · ")}</span>
+                {reason && <span className="access-row-reason" id={whyId} data-testid="access-inbound-reason">{reason}</span>}
               </span>
               <label className="access-answer">
                 <span>{fmt("access.link.answer.label")}</span>
                 <Switch checked={l.answerPrompts} disabled={off} label={fmt("access.link.answer.label")} testId="access-inbound-answer"
-                  onChange={v => controller.change({ op: "link-set-answer", target, answerPrompts: v }, l.holder.terminal)} />
+                  onChange={v => controller.change({ op: "link-set-answer", target, answerPrompts: v }, l.holder.terminal, wire ?? undefined)} />
               </label>
-              <button className="btn btn-ghost" disabled={off} data-testid="access-inbound-remove" onClick={() => controller.change({ op: "link-remove", target }, l.holder.terminal)}>{fmt("access.link.remove")}</button>
+              <button className="btn btn-ghost" disabled={off} data-testid="access-inbound-remove" onClick={() => controller.change({ op: "link-remove", target }, l.holder.terminal, wire ?? undefined)}>{fmt("access.link.remove")}</button>
             </div>;
           })}
         </section>
+
+        {showDebt && <section className="access-section" aria-labelledby={`${id}-debt`} data-testid="access-debt">
+          <h3 id={`${id}-debt`}>{fmt("access.debt.heading")}</h3>
+          {removals.map(r => {
+            const host = hostNameOfKey(snap, r.target.host ?? "", r.targetName);
+            return <div key={`link-${r.target.host ?? ""}:${r.target.terminal}`} className="access-row" data-testid="access-debt-link" data-terminal={r.target.terminal} data-state={r.state}>
+              <span className="access-row-text">
+                <span className="access-row-title">{fmt("access.debt.link", { target: name(r.target) })}</span>
+                <span className="access-row-detail">{fmt("access.link.onHost", { host })}</span>
+                <span className="access-row-reason">{r.state === "conflict" ? fmt("access.err.conflict") : fmt("access.link.removalPending", { host })}</span>
+              </span>
+            </div>;
+          })}
+          {controlDebt.map(h => {
+            const host = hostNameOfKey(snap, h.key, h.name);
+            return <div key={`control-${h.key}`} className="access-row" data-testid="access-debt-control" data-host={h.key} data-state={h.state}>
+              <span className="access-row-text">
+                <span className="access-row-title">{fmt("access.debt.control", { host })}</span>
+                <span className="access-row-reason">{fmt("access.control.removalPending", { host })}</span>
+              </span>
+            </div>;
+          })}
+        </section>}
 
         <section className="access-section" aria-labelledby={`${id}-requests`} data-testid="access-requests">
           <h3 id={`${id}-requests`}>{fmt("access.requests.heading")}</h3>
@@ -236,7 +303,9 @@ export function AgentAccessDialog({ dialog, tab, tabs, snap, controller, returnF
           })}
         </section>
 
+        {cross.error && <p className="access-error" role="alert" data-testid="access-store-error">{fmt("access.store.error", { error: cross.error })}</p>}
         {dialog.error && <p className="access-error" role="alert" data-testid="access-error">{dialog.error}</p>}
+        {dialog.note && !dialog.error && <p className="access-note" role="status" data-testid="access-note">{dialog.note}</p>}
         {dialog.pending && <p className="access-note" role="status" data-testid="access-pending">{fmt("access.pending")}</p>}
       </div>
       <div className="settings-footer">
@@ -245,6 +314,6 @@ export function AgentAccessDialog({ dialog, tab, tabs, snap, controller, returnF
     </div>
     {picker && <LinkTargetPicker mode={picker.mode} groups={picker.mode === "grant" ? grantGroups : groups} onPick={onPick} onCancel={() => setPicker(null)} />}
     {confirm && <ConfirmDialog title={confirm.title} body={confirm.body} confirm={confirm.ok} testId={confirm.testId}
-      onConfirm={() => { void controller.confirm(); }} onCancel={controller.cancelConfirm} />}
+      onConfirm={() => { void controller.confirm(c?.token); }} onCancel={controller.cancelConfirm} />}
   </div>, document.body);
 }

@@ -795,6 +795,11 @@ impl Client {
         let _ = self.w.write_all(bytes).and_then(|_| self.w.flush());
     }
 
+    /// Any JSON object as one frame (a message built by hand).
+    pub fn send_json(&mut self, v: &Value) {
+        self.send_frame(&Frame::Json(serde_json::to_vec(v).unwrap()));
+    }
+
     pub fn send_frame(&mut self, f: &Frame) {
         let _ = write_frame(&mut self.w, f);
     }

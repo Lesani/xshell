@@ -8,8 +8,8 @@ import { daemonHost, LOCAL_HOST } from "../hosts/localHost";
 import { isUsableStatus, resolveHostAlias, type RegistrySnapshot } from "../hosts/registry";
 import { keyOfTab, lookupKey } from "../hosts/projectKey";
 import { fmt as hostsFmt } from "../hosts/strings";
-import { AGENT_CONTROL_CAPABILITY } from "../hosts/rights";
-import type { Grantor, HostId, RightRequest, TerminalInfo, TerminalRef, TerminalRights } from "../hosts/types";
+import { AGENT_CONTROL_CAPABILITY, AGENT_PEER_CAPABILITY, TERM_CONTROL_DEBT_CAPABILITY, TERM_RIGHTS_READ_CAPABILITY, type CrossView, type HostControl, type RemoteControl } from "../hosts/rights";
+import type { Grantor, HostId, InboundLink, RightRequest, TerminalInfo, TerminalRef, TerminalRights } from "../hosts/types";
 import { fmtc } from "../ring/copy";
 import { kindKey } from "../ring/members";
 import type { MemberView } from "../ring/types";
@@ -43,6 +43,10 @@ export function accessMarks(rights: TerminalRights | null | undefined): AccessMa
 
 export const hasAgentControl = (snap: RegistrySnapshot, wire: HostId): boolean =>
   !!snap.status[wire]?.daemonCapabilities?.includes(AGENT_CONTROL_CAPABILITY);
+
+// Whether a Host's Daemon takes rights across Hosts (slice 5).
+export const hasAgentPeer = (snap: RegistrySnapshot, wire: HostId): boolean =>
+  [AGENT_PEER_CAPABILITY, TERM_RIGHTS_READ_CAPABILITY, TERM_CONTROL_DEBT_CAPABILITY].every(c => !!snap.status[wire]?.daemonCapabilities?.includes(c));
 
 export type AccessUnavailable = "inProcess" | "shell" | "offline" | "unsupported" | "gone";
 
@@ -107,13 +111,21 @@ export function terminalName(tabs: readonly Tab[], snap: RegistrySnapshot, wire:
   return metaString(info, "customTitle") || metaString(info, "title") || AGENTS[agentOf(info, undefined)].label;
 }
 
-// A ref's name; a Terminal not in any list falls back to its id prefix, an unknown Host is said.
+// A ref's name; a Terminal not in any list falls back to its id prefix (with its Host's name when
+// that is another Host), an unknown Host is said.
 export function nameOfRef(ref: TerminalRef, base: HostId, tabs: readonly Tab[], snap: RegistrySnapshot): string {
   const prefix = ref.terminal.slice(0, 8);
   const wire = wireOfRef(snap, base, ref);
   if (!wire) return fmt("access.picker.unknownHost", { id: prefix });
-  return terminalName(tabs, snap, wire, ref.terminal) ?? prefix;
+  return terminalName(tabs, snap, wire, ref.terminal) ?? (wire === base ? prefix : fmt("access.ref.otherHost", { id: prefix, host: hostLabel(snap, wire) }));
 }
+
+// A Terminal on Host `wire` as another Host's Daemon names it (its `host` = the sign key).
+export const refOn = (snap: RegistrySnapshot, wire: HostId, terminal: string): TerminalRef | null => {
+  const key = hostKeyOf(snap, wire);
+  return key ? { host: key, terminal } : null;
+};
+const sameRef = (a: TerminalRef, b: TerminalRef | null) => !!b && a.terminal === b.terminal && (a.host ?? "") === (b.host ?? "");
 
 export function grantorLabel(by: Grantor, base: HostId, tabs: readonly Tab[], snap: RegistrySnapshot): string {
   if (by.kind === "terminal") return fmt("access.link.by.terminal", { name: nameOfRef(by.terminal, base, tabs, snap) });
@@ -128,11 +140,13 @@ export function refIs(snap: RegistrySnapshot, base: HostId, ref: TerminalRef, wi
 
 // ── Link targets ──
 
-export type CandidateDisabled = "otherHost" | "linked" | "offline" | "unsupported";
+// `unsupported`: the target's Host needs an update; `holderUnsupported`: the holder's does (for
+// a Link to another Host); `noRing`: one of the two Hosts is not in this Desktop's Ring.
+export type CandidateDisabled = "shell" | "linked" | "offline" | "unsupported" | "holderUnsupported" | "noRing";
 
 export interface LinkCandidate {
   // As sent to the holder's Daemon: `host` omitted on the holder's own Host (D5); another Host's
-  // sign key otherwise (used for grouping only in this slice: those rows are disabled).
+  // sign key otherwise (a Link across Hosts, written on that Host first).
   ref: TerminalRef;
   wire: HostId;
   hostName: string;
@@ -150,12 +164,26 @@ export interface CandidateGroup { wire: HostId; hostName: string; candidates: Li
 
 const ended = (info: TerminalInfo) => info.exitCode !== null || info.agentStatus === "ended";
 
-// Every agent Terminal of every listed Host, grouped by Host with this computer first. Shells,
-// ended Terminals and the holder itself are left out; the rest is listed, disabled with a reason
-// where a Link cannot be added. `mode` "grant" (answering a request) keeps a Terminal the holder
-// is already linked to selectable, marked `existing`.
+// The Link `holder` has to Terminal `terminal` on Host `wire`, as far as this Desktop knows: on
+// another Host, that Host's inbound record decides (the holder's copy only counts while that
+// Host's list is not known).
+export function existingLink(holder: AccessTerminal, snap: RegistrySnapshot, wire: HostId, terminal: string): { answerPrompts: boolean } | null {
+  const copy = infoOf(snap, holder.wire, holder.terminal)?.rights?.links?.find(l => refIs(snap, holder.wire, l.target, wire, terminal));
+  if (wire === holder.wire) return copy ? { answerPrompts: copy.answerPrompts } : null;
+  const me = refOn(snap, holder.wire, holder.terminal);
+  const inbound = infoOf(snap, wire, terminal)?.rights?.inbound?.find(l => sameRef(l.holder, me));
+  if (inbound) return { answerPrompts: inbound.answerPrompts };
+  return copy && !snap.live[wire] ? { answerPrompts: copy.answerPrompts } : null;
+}
+
+// Every agent Terminal of every listed Host, grouped by Host with this computer first. Ended
+// Terminals and the holder itself are left out; the rest is listed, disabled with a reason where
+// a Link cannot be added (shells included, so the person sees why). A Terminal on another Host
+// needs both Hosts in the Ring and updated. `mode` "grant" (answering a request) keeps a
+// Terminal the holder is already linked to selectable, marked `existing`.
 export function linkCandidates(holder: AccessTerminal, tabs: readonly Tab[], snap: RegistrySnapshot, mode: "add" | "grant" = "add"): CandidateGroup[] {
-  const rights = infoOf(snap, holder.wire, holder.terminal)?.rights;
+  const holderKey = hostKeyOf(snap, holder.wire);
+  const holderPeer = hasAgentPeer(snap, holder.wire);
   const wires = new Set<HostId>();
   for (const id of Object.keys(snap.live)) wires.add(resolveHostAlias(snap, id));
   for (const h of snap.available) wires.add(h.id);
@@ -169,13 +197,16 @@ export function linkCandidates(holder: AccessTerminal, tabs: readonly Tab[], sna
     const hostName = hostLabel(snap, wire);
     const candidates: LinkCandidate[] = [];
     for (const info of list) {
-      if (info.spec.shellMode === "raw" || ended(info) || (sameHost && info.terminal === holder.terminal)) continue;
+      if (ended(info) || (sameHost && info.terminal === holder.terminal)) continue;
       const ref: TerminalRef = sameHost || !hostKey ? { terminal: info.terminal } : { host: hostKey, terminal: info.terminal };
       const tab = tabFor(tabs, snap, wire, info.terminal);
-      const linkTo = rights?.links?.find(l => refIs(snap, holder.wire, l.target, wire, info.terminal));
-      const disabled: CandidateDisabled | undefined = !usable ? "offline"
+      const linkTo = existingLink(holder, snap, wire, info.terminal);
+      const disabled: CandidateDisabled | undefined = info.spec.shellMode === "raw" ? "shell"
+        : !usable ? "offline"
         : !hasAgentControl(snap, wire) ? "unsupported"
-        : !sameHost ? "otherHost"
+        : !sameHost && (!hostKey || !holderKey) ? "noRing"
+        : !sameHost && !hasAgentPeer(snap, wire) ? "unsupported"
+        : !sameHost && !holderPeer ? "holderUnsupported"
         : linkTo && mode === "add" ? "linked" : undefined;
       candidates.push({
         ref, wire, hostName, terminal: info.terminal,
@@ -196,6 +227,125 @@ export function filterCandidates(groups: CandidateGroup[], query: string): Candi
   if (!q) return groups;
   return groups.map(g => ({ ...g, candidates: g.candidates.filter(c => [c.name, c.project, AGENTS[c.agent].label, g.hostName].some(v => v.toLowerCase().includes(q))) }))
     .filter(g => g.candidates.length);
+}
+
+// ── Links in the dialog ──
+
+// How a Link across Hosts stands: `halfLinked` (the target's Host has it, the holder's has no
+// copy: it works, and Remove cleans it up), `notConfirmed` (the holder's copy only; the
+// target's Host, connected, lacks it: it does not work).
+export type LinkHealth = "ok" | "halfLinked" | "notConfirmed";
+
+export interface LinkRow {
+  // The target, relative to the holder's Daemon (as `link-*` changes name it).
+  target: TerminalRef;
+  wire: HostId | null; // the target's Host; null: not a known Host
+  answerPrompts: boolean;
+  by: Grantor | null;
+  health: LinkHealth;
+}
+
+const listKnown = (snap: RegistrySnapshot, wire: HostId) => !!snap.live[wire] && isUsableStatus(snap.status[wire]);
+
+// The holder's Links: its copies, and, for targets on other Hosts, what those Hosts' records say
+// (the authority): Answer prompts from there, Links only there (half-linked), copies there is
+// no record of (not confirmed).
+export function outboundLinks(holder: AccessTerminal, snap: RegistrySnapshot): LinkRow[] {
+  const rights = infoOf(snap, holder.wire, holder.terminal)?.rights;
+  const me = refOn(snap, holder.wire, holder.terminal);
+  const rows: LinkRow[] = [];
+  const seen = new Set<string>();
+  for (const l of rights?.links ?? []) {
+    const wire = wireOfRef(snap, holder.wire, l.target);
+    let health: LinkHealth = "ok", answerPrompts = l.answerPrompts;
+    if (wire && wire !== holder.wire) {
+      seen.add(`${wire}/${l.target.terminal}`);
+      const inbound = infoOf(snap, wire, l.target.terminal)?.rights?.inbound?.find(x => sameRef(x.holder, me));
+      if (inbound) answerPrompts = inbound.answerPrompts;
+      else if (listKnown(snap, wire)) health = "notConfirmed";
+    }
+    rows.push({ target: l.target, wire, answerPrompts, by: l.by, health });
+  }
+  if (!me) return rows;
+  for (const id of Object.keys(snap.live)) {
+    const wire = resolveHostAlias(snap, id);
+    if (wire === holder.wire) continue;
+    const key = hostKeyOf(snap, wire);
+    for (const info of snap.live[id] ?? []) {
+      const inbound = info.rights?.inbound?.find(x => sameRef(x.holder, me));
+      if (!inbound || !key || seen.has(`${wire}/${info.terminal}`)) continue;
+      seen.add(`${wire}/${info.terminal}`);
+      rows.push({ target: { host: key, terminal: info.terminal }, wire, answerPrompts: inbound.answerPrompts, by: inbound.by, health: "halfLinked" });
+    }
+  }
+  return rows;
+}
+
+export interface InboundRow {
+  link: InboundLink;
+  wire: HostId | null; // the holder's Host; null: not a known Host
+  health: LinkHealth;
+}
+
+// Who may use this Terminal (its own record decides). A holder on another Host whose Host,
+// connected, has no copy shows as half-linked.
+export function inboundLinks(target: AccessTerminal, snap: RegistrySnapshot): InboundRow[] {
+  const rights = infoOf(snap, target.wire, target.terminal)?.rights;
+  const me = refOn(snap, target.wire, target.terminal);
+  return (rights?.inbound ?? []).map(link => {
+    const wire = wireOfRef(snap, target.wire, link.holder);
+    if (!wire || wire === target.wire) return { link, wire, health: "ok" as const };
+    const copy = infoOf(snap, wire, link.holder.terminal)?.rights?.links?.some(l => sameRef(l.target, me));
+    return { link, wire, health: !copy && listKnown(snap, wire) && infoOf(snap, wire, link.holder.terminal) ? "halfLinked" as const : "ok" as const };
+  });
+}
+
+// ── Control and removals waiting for Hosts ──
+
+// Where this Terminal's Control across Hosts waits, all of it from its Host (the single source of
+// truth) and the other Hosts' own reports: `hosts` = while Control is on, the Hosts that do not
+// report the generation its Host has in force yet (any connected Desktop spreads it at its next
+// tick; `stale` when that Host will not take it); `owed` = the removals its Host still owes other
+// Hosts (whoever turned Control off; also while Control is on again): the stated gap of ADR-0023
+// until they arrive.
+export function controlPending(_holder: AccessTerminal, _snap: RegistrySnapshot, cross: CrossView): { on: boolean; hosts: HostControl[]; owed: HostControl[] } | null {
+  const held = cross.held;
+  const owed = held?.owed ?? [];
+  const on = !!held?.on;
+  const hosts: HostControl[] = held && on
+    ? (cross.remote ?? []).filter(r => r.generation !== held.generation).map(r => ({ key: r.key, host: r.host, name: r.name, state: r.blocked ? "stale" as const : "pending" as const }))
+    : [];
+  return hosts.length || owed.length ? { on, hosts, owed } : null;
+}
+
+// Hosts whose own report says this Terminal still holds Control there while it is off on its
+// Host (another Desktop's grant, or a removal that has not landed): whoever gave it.
+export function survivingControl(on: boolean, cross: CrossView): RemoteControl[] {
+  return on ? [] : (cross.remote ?? []).filter(r => typeof r.generation === "number");
+}
+
+// The holder's slot revision on the target's Host as this dialog shows it (that Host's list):
+// what a change names so it is refused when the slot moved since. Undefined: no list.
+export function slotRev(snap: RegistrySnapshot, holderWire: HostId, holderTerminal: string, targetWire: HostId, targetTerminal: string): number | undefined {
+  const list = snap.live[targetWire];
+  const me = refOn(snap, holderWire, holderTerminal);
+  if (!list || !me) return undefined;
+  const t = list.find(x => x.terminal === targetTerminal);
+  if (!t) return undefined;
+  const r = t.rights ?? {};
+  return r.inbound?.find(l => sameRef(l.holder, me))?.rev ?? r.removed?.find(t => sameRef(t.holder, me))?.rev ?? 0;
+}
+
+// Link removals of this holder that wait for the target's Host.
+export function removalsPending(holder: AccessTerminal, snap: RegistrySnapshot, cross: CrossView) {
+  const me = refOn(snap, holder.wire, holder.terminal);
+  return me ? cross.removals.filter(r => sameRef(r.holder, me)) : [];
+}
+
+// The display name of a Host by its sign key (a name from the Desktop's record otherwise).
+export function hostNameOfKey(snap: RegistrySnapshot, key: string, fallback: string): string {
+  const wire = snap.available.find(h => h.daemonKey === key)?.id;
+  return wire ? hostLabel(snap, wire) : fallback || key.slice(0, 8);
 }
 
 // ── Requests ──

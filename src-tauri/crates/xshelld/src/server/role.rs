@@ -39,17 +39,84 @@ use xshell_protocol::msg::{ClientMsg, MOBILE_DROP_EXTENSIONS, MOBILE_DROP_MAX_BY
 
 /// Who is on the other end of a connection. The local socket and `xshelld connect` (SSH)
 /// carry Desktops; the Relay will carry Mobiles (and Desktops), mapped from the Roster role.
+///
+/// [`Role::Peer`] (ADR-0023 "Daemons meet as Peers"): another Daemon of the Ring, over a
+/// Relay session it opened to this one. It starts with nothing: it is sent no `terminals`
+/// list and no broadcast ([`sees`] is false for every Terminal) and every protocol message
+/// is refused ([`check`]); its own three requests (`peer.op`, `peer.forget`, `peer.links`)
+/// are served apart, by `peer_serve`, never through the shared dispatcher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     Desktop,
     Mobile,
+    Peer,
 }
 
 /// The start of every refusal's `err`.
 pub(crate) const FORBIDDEN: &str = "forbidden for mobile";
+/// The start of every refusal a Peer connection gets from [`check`].
+pub(crate) const FORBIDDEN_PEER: &str = "forbidden for peer";
 
 pub(crate) fn forbidden(what: impl std::fmt::Display) -> String {
     format!("{FORBIDDEN}: {what}")
+}
+
+/// The wire name of `msg` (its `t`). No `_` arm: a new message must be named.
+pub(crate) fn msg_name(msg: &ClientMsg) -> &'static str {
+    match msg {
+        ClientMsg::Hello(_) => "hello",
+        ClientMsg::Call { .. } => "call",
+        ClientMsg::TermOpen { .. } => "term.open",
+        ClientMsg::TermAttach { .. } => "term.attach",
+        ClientMsg::TermDetach { .. } => "term.detach",
+        ClientMsg::TermInput { .. } => "term.input",
+        ClientMsg::TermInputHandled { .. } => "term.input-handled",
+        ClientMsg::TermReply { .. } => "term.reply",
+        ClientMsg::TermAttended { .. } => "term.attended",
+        ClientMsg::TermResize { .. } => "term.resize",
+        ClientMsg::TermClose { .. } => "term.close",
+        ClientMsg::TermUpdate { .. } => "term.update",
+        ClientMsg::TermRelaunch { .. } => "term.relaunch",
+        ClientMsg::DaemonUpgrade => "daemon.upgrade",
+        ClientMsg::DaemonUpgradeSelected { .. } => "daemon.upgrade-selected",
+        ClientMsg::DaemonUpdateInfo => "daemon.update-info",
+        ClientMsg::DaemonUpdateCommit { .. } => "daemon.update-commit",
+        ClientMsg::DesktopUpdateResult { .. } => "desktop.update-result",
+        ClientMsg::DesktopUpdateAck { .. } => "desktop.update-ack",
+        ClientMsg::DaemonStageBegin { .. } => "daemon.stage-begin",
+        ClientMsg::DaemonStageChunk { .. } => "daemon.stage-chunk",
+        ClientMsg::DaemonStageCommit { .. } => "daemon.stage-commit",
+        ClientMsg::DaemonStageAbort { .. } => "daemon.stage-abort",
+        ClientMsg::DaemonUpdateLatest { .. } => "daemon.update-latest",
+        ClientMsg::DaemonDesktopRegister { .. } => "daemon.desktop-register",
+        ClientMsg::DaemonDesktopApply { .. } => "daemon.desktop-apply",
+        ClientMsg::TermEvent { .. } => "term.event",
+        ClientMsg::TermOpenUrl { .. } => "term.open-url",
+        ClientMsg::RingIdentity => "ring.identity",
+        ClientMsg::RingCompanion { .. } => "ring.companion-pending",
+        ClientMsg::RingJoin { .. } => "ring.join",
+        ClientMsg::PushRegister { .. } => "push.register",
+        ClientMsg::PushUnregister => "push.unregister",
+        ClientMsg::SessionSubscribe { .. } => "session.subscribe",
+        ClientMsg::SessionPage { .. } => "session.page",
+        ClientMsg::SessionUnsubscribe { .. } => "session.unsubscribe",
+        ClientMsg::TermAnswer { .. } => "term.answer",
+        ClientMsg::TermSubmit { .. } => "term.submit",
+        ClientMsg::TermSubmitStatus { .. } => "term.submit-status",
+        ClientMsg::TermSubmitCancel { .. } => "term.submit-cancel",
+        ClientMsg::AgentOp { .. } => "agent.op",
+        ClientMsg::TermRights { .. } => "term.rights",
+        ClientMsg::TermRightsRead { .. } => "term.rights.read",
+        ClientMsg::TermControlRemoved { .. } => "term.control.removed",
+        ClientMsg::TermControlSent { .. } => "term.control.sent",
+        ClientMsg::PeerOp { .. } => "peer.op",
+        ClientMsg::PeerForget { .. } => "peer.forget",
+        ClientMsg::PeerLinks { .. } => "peer.links",
+        ClientMsg::RingControl { .. } => "ring.control",
+        ClientMsg::DesktopOrigin { .. } => "desktop.origin",
+        ClientMsg::DesktopRingAdminResult { .. } => "desktop.ring-admin-result",
+        ClientMsg::DesktopRingAdminCheck { .. } => "desktop.ring-admin-check",
+    }
 }
 
 /// The `call` methods a Mobile may use: session reads and usage stats, plus pasting a file
@@ -172,8 +239,10 @@ fn check_session_id(spec: &LaunchSpec) -> Result<(), String> {
 /// change Startup Parameters like a Desktop (P-10, ADR-0004); the core rules refuse the same
 /// entries for both roles, and a parameter never changes `is_direct_agent`.
 pub(crate) fn check_relaunch(role: Role, spec: &LaunchSpec) -> Result<(), String> {
-    if role == Role::Desktop {
-        return Ok(());
+    match role {
+        Role::Desktop => return Ok(()),
+        Role::Peer => return Err(format!("{FORBIDDEN_PEER}: term.relaunch")),
+        Role::Mobile => {}
     }
     if !spec.is_direct_agent() {
         return Err(forbidden("relaunch of a shell or a wrapped agent"));
@@ -186,7 +255,13 @@ pub(crate) fn check_relaunch(role: Role, spec: &LaunchSpec) -> Result<(), String
 /// during a listed Terminal's life (`term.update` and Relaunch keep `is_direct_agent`):
 /// output subscriptions are checked only on attach.
 pub(crate) fn sees(role: Role, spec: &LaunchSpec) -> bool {
-    role == Role::Desktop || spec.is_direct_agent()
+    match role {
+        Role::Desktop => true,
+        Role::Mobile => spec.is_direct_agent(),
+        // A Peer is told about no Terminal through the protocol; what it may learn goes
+        // through the rights engine's own allowlist.
+        Role::Peer => false,
+    }
 }
 
 /// The Terminal listed under `id`, if `role` may act on it. Lookup and check are one step on
@@ -201,6 +276,9 @@ pub(crate) fn listed<'a>(
         .terminals
         .get(id)
         .ok_or_else(|| format!("unknown terminal {id}"))?;
+    if role == Role::Peer {
+        return Err(format!("{FORBIDDEN_PEER}: a Terminal"));
+    }
     if !sees(role, &t.spec()) {
         return Err(forbidden("a shell or a wrapped agent Terminal"));
     }
@@ -209,9 +287,12 @@ pub(crate) fn listed<'a>(
 
 /// Whether `role` may send `msg`, judged from the message alone. Messages about an existing
 /// Terminal are judged in [`listed`] instead. No `_` arm: a new message must be classified.
+/// A Peer may send none of them: its own requests never reach the shared dispatcher.
 pub(crate) fn check(role: Role, ctx: &HostCtx, msg: &ClientMsg) -> Result<(), String> {
-    if role == Role::Desktop {
-        return Ok(());
+    match role {
+        Role::Desktop => return Ok(()),
+        Role::Peer => return Err(format!("{FORBIDDEN_PEER}: {}", msg_name(msg))),
+        Role::Mobile => {}
     }
     match msg {
         // Answered "already said hello"; the role stays.
@@ -282,8 +363,22 @@ pub(crate) fn check(role: Role, ctx: &HostCtx, msg: &ClientMsg) -> Result<(), St
         ClientMsg::AgentOp { .. } => Err(forbidden("agent.op")),
         // A person at a Mobile changes rights after the app's biometric confirmation; the
         // holder and every target are judged in `rights_mobile` under the change's lock.
-        // It never grants a Ring removal (slice 6, `rights_mobile::term_rights`).
+        // It never grants a Ring removal (slice 6, `rights_mobile::term_rights`), and the
+        // `inbound-*` changes across Hosts are a computer Desktop's (refused there).
         ClientMsg::TermRights { .. } => Ok(()),
+        // A Mobile reads the rights of the Terminals it sees (`listed`, in the handler),
+        // without requests.
+        ClientMsg::TermRightsRead { .. } => Ok(()),
+        // Delivering Control removals across Hosts is a computer Desktop's (final review,
+        // finding 2): a Mobile turning Control off leaves the debt for one.
+        ClientMsg::TermControlRemoved { .. } => Err(forbidden("term.control.removed")),
+        ClientMsg::TermControlSent { .. } => Err(forbidden("term.control.sent")),
+        // Daemons meet as Peers (slice 5): only a Peer connection carries `peer.*`, and
+        // Control across Hosts is a person's at a computer Desktop.
+        ClientMsg::PeerOp { .. } => Err(forbidden("peer.op")),
+        ClientMsg::PeerForget { .. } => Err(forbidden("peer.forget")),
+        ClientMsg::PeerLinks { .. } => Err(forbidden("peer.links")),
+        ClientMsg::RingControl { .. } => Err(forbidden("ring.control")),
         // Ring administration by agents and the person-only origin check: a Desktop's.
         ClientMsg::DesktopOrigin { .. }
         | ClientMsg::DesktopRingAdminResult { .. }
@@ -551,6 +646,323 @@ pub(crate) mod tests {
         for s in [&raw_shell("/w"), &wrapped, &prefixed] {
             assert!(!sees(Role::Mobile, s));
         }
+    }
+
+    #[test]
+    fn peer_sees_nothing() {
+        let wrapped = LaunchSpec {
+            shell_command: Some("/bin/sh".into()),
+            shell_id: Some("bash".into()),
+            ..agent("/w")
+        };
+        for s in [&agent("/w"), &raw_shell("/w"), &wrapped] {
+            assert!(!sees(Role::Peer, s));
+            assert!(check_relaunch(Role::Peer, s)
+                .unwrap_err()
+                .starts_with(FORBIDDEN_PEER));
+        }
+        // Nor is a listed Terminal ever handed to it.
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon(dir.path());
+        let id = Uuid::new_v4();
+        insert(&d, id, agent("/w"));
+        let reg = d.reg.lock().unwrap();
+        assert!(listed(&reg, Role::Peer, &id)
+            .err()
+            .unwrap()
+            .starts_with(FORBIDDEN_PEER));
+        assert!(listed(&reg, Role::Mobile, &id).is_ok());
+        // Its `terminals` list is empty.
+        let f = d.terminals_frame(&reg, Role::Peer).unwrap();
+        let body = String::from_utf8_lossy(&f[5..]).into_owned();
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap(),
+            json!({"t": "terminals", "list": []})
+        );
+    }
+
+    /// One sample of every `ClientMsg` variant. The `match` in the test has no `_` arm, so
+    /// a new variant breaks the build until it is added here.
+    fn every_client_msg() -> Vec<ClientMsg> {
+        use xshell_protocol::agent_control::{AgentOp, RightsChange};
+        let t = Uuid::from_u128(7);
+        let build = xshell_protocol::build::BuildId {
+            commit: "85ee920a1b2c".into(),
+            dirty: None,
+            time: 7,
+        };
+        vec![
+            ClientMsg::Hello(xshell_protocol::msg::Hello {
+                protocol: xshell_protocol::PROTOCOL,
+                version: "t".into(),
+                capabilities: vec![],
+                build: None,
+                desktop: None,
+            }),
+            ClientMsg::Call {
+                method: "list_dir".into(),
+                params: json!({"path": "/"}),
+            },
+            ClientMsg::TermOpen {
+                spec: Default::default(),
+            },
+            ClientMsg::TermAttach { terminal: t },
+            ClientMsg::TermDetach { terminal: t },
+            ClientMsg::TermInput {
+                terminal: t,
+                data: "ls\n".into(),
+                handled_completion_id: None,
+            },
+            ClientMsg::TermReply {
+                terminal: t,
+                data: "x".into(),
+            },
+            ClientMsg::TermInputHandled {
+                terminal: t,
+                completion_id: t,
+            },
+            ClientMsg::TermAttended {
+                terminals: vec![t],
+                ttl_ms: 1,
+                attendant: t,
+            },
+            ClientMsg::TermResize {
+                terminal: t,
+                cols: 80,
+                rows: 24,
+            },
+            ClientMsg::TermClose { terminal: t },
+            ClientMsg::TermUpdate {
+                terminal: t,
+                session_id: None,
+                meta: None,
+            },
+            ClientMsg::TermRelaunch {
+                terminal: t,
+                skip_permissions: None,
+                startup_parameters: None,
+            },
+            ClientMsg::DaemonUpgrade,
+            ClientMsg::DaemonUpgradeSelected {
+                version: "1.5.0".into(),
+                build: build.clone(),
+                desktop: None,
+                channel: None,
+            },
+            ClientMsg::DaemonUpdateInfo,
+            ClientMsg::DaemonStageBegin {
+                version: "1.5.0".into(),
+                build,
+                sha256: "00".repeat(32),
+                length: 1,
+                signature: None,
+                artefact: None,
+                channel: None,
+            },
+            ClientMsg::DaemonStageChunk {
+                stage: t,
+                offset: 0,
+                data: String::new(),
+            },
+            ClientMsg::DaemonStageCommit { stage: t },
+            ClientMsg::DaemonStageAbort { stage: t },
+            ClientMsg::DaemonUpdateLatest {
+                channel: None,
+                machine: false,
+            },
+            ClientMsg::DaemonDesktopRegister {
+                path: "/a".into(),
+                version: "1".into(),
+                channel: "dev".into(),
+            },
+            ClientMsg::DaemonDesktopApply {
+                version: "1".into(),
+                channel: None,
+            },
+            ClientMsg::DaemonUpdateCommit {
+                op: t,
+                version: "1".into(),
+            },
+            ClientMsg::DesktopUpdateResult {
+                op: t,
+                outcome: xshell_protocol::msg::OwnerOutcome::Unreachable,
+            },
+            ClientMsg::DesktopUpdateAck { op: t },
+            ClientMsg::TermEvent {
+                terminal: t,
+                run: 1,
+                status: xshell_protocol::msg::AgentStatus::Working,
+                session_id: None,
+                session_reason: None,
+                session_incarnation: None,
+                session_seq: None,
+                link_only: false,
+                session_cwd: None,
+            },
+            ClientMsg::TermOpenUrl {
+                terminal: t,
+                run: 1,
+                url: "https://example.org".into(),
+            },
+            ClientMsg::RingIdentity,
+            ClientMsg::RingCompanion {
+                request: xshell_protocol::ring::companion::CompanionAdminRequest::Pending,
+            },
+            ClientMsg::RingJoin {
+                rosters: vec![],
+                expect: None,
+            },
+            ClientMsg::PushRegister {
+                blob: "xpb1.a.b".into(),
+                seal_key: "k".into(),
+                triggers: xshell_protocol::msg::PushTriggers {
+                    needs_you: true,
+                    finished: true,
+                    asks_access: false,
+                },
+            },
+            ClientMsg::PushUnregister,
+            ClientMsg::SessionSubscribe {
+                terminal: t,
+                limit: None,
+            },
+            ClientMsg::SessionPage {
+                terminal: t,
+                gen: 1,
+                before: 0,
+                limit: None,
+            },
+            ClientMsg::SessionUnsubscribe { terminal: t },
+            ClientMsg::TermAnswer {
+                terminal: t,
+                prompt: 1,
+                option: 0,
+            },
+            ClientMsg::TermSubmit {
+                terminal: t,
+                reply: t,
+                text: "x".into(),
+                files: vec![],
+                handled_completion_id: None,
+            },
+            ClientMsg::TermSubmitStatus {
+                terminal: t,
+                replies: vec![t],
+            },
+            ClientMsg::TermSubmitCancel {
+                terminal: t,
+                reply: t,
+            },
+            ClientMsg::AgentOp {
+                caller: None,
+                op: AgentOp::Whoami,
+            },
+            ClientMsg::TermRights {
+                terminal: t,
+                change: RightsChange::Control { on: true },
+            },
+            ClientMsg::TermRightsRead { terminal: t },
+            ClientMsg::TermControlRemoved {
+                terminal: t,
+                host: "k".into(),
+                generation: 1,
+            },
+            ClientMsg::TermControlSent {
+                terminal: t,
+                host: "k".into(),
+                generation: 1,
+            },
+            ClientMsg::PeerOp {
+                caller: None,
+                write: None,
+                op: AgentOp::Whoami,
+            },
+            ClientMsg::PeerForget {
+                terminals: vec![t],
+                control: true,
+                links: true,
+            },
+            ClientMsg::PeerLinks { holders: vec![] },
+            ClientMsg::RingControl {
+                change: xshell_protocol::peer::ControlChange::List,
+            },
+            ClientMsg::DesktopOrigin { pid: 1 },
+            ClientMsg::DesktopRingAdminResult {
+                op: Uuid::nil(),
+                outcome: xshell_protocol::ring_admin::RingAdminOutcome::Removed { version: 1 },
+            },
+            ClientMsg::DesktopRingAdminCheck { op: Uuid::nil() },
+        ]
+    }
+
+    #[test]
+    fn peer_refuses_every_client_msg() {
+        let ctx = HostCtx::with_home("/nonexistent-home", "/tmp");
+        let mut seen = HashSet::new();
+        for m in every_client_msg() {
+            // No `_` arm: a new variant must get a sample above.
+            let kind = match &m {
+                ClientMsg::Hello(_) => 0,
+                ClientMsg::Call { .. } => 1,
+                ClientMsg::TermOpen { .. } => 2,
+                ClientMsg::TermAttach { .. } => 3,
+                ClientMsg::TermDetach { .. } => 4,
+                ClientMsg::TermInput { .. } => 5,
+                ClientMsg::TermReply { .. } => 6,
+                ClientMsg::TermInputHandled { .. } => 7,
+                ClientMsg::TermAttended { .. } => 8,
+                ClientMsg::TermResize { .. } => 9,
+                ClientMsg::TermClose { .. } => 10,
+                ClientMsg::TermUpdate { .. } => 11,
+                ClientMsg::TermRelaunch { .. } => 12,
+                ClientMsg::DaemonUpgrade => 13,
+                ClientMsg::DaemonUpgradeSelected { .. } => 14,
+                ClientMsg::DaemonUpdateInfo => 15,
+                ClientMsg::DaemonStageBegin { .. } => 16,
+                ClientMsg::DaemonStageChunk { .. } => 17,
+                ClientMsg::DaemonStageCommit { .. } => 18,
+                ClientMsg::DaemonStageAbort { .. } => 19,
+                ClientMsg::DaemonUpdateLatest { .. } => 20,
+                ClientMsg::DaemonDesktopRegister { .. } => 21,
+                ClientMsg::DaemonDesktopApply { .. } => 22,
+                ClientMsg::DaemonUpdateCommit { .. } => 23,
+                ClientMsg::DesktopUpdateResult { .. } => 24,
+                ClientMsg::DesktopUpdateAck { .. } => 25,
+                ClientMsg::TermEvent { .. } => 26,
+                ClientMsg::TermOpenUrl { .. } => 27,
+                ClientMsg::RingIdentity => 28,
+                ClientMsg::RingCompanion { .. } => 29,
+                ClientMsg::RingJoin { .. } => 30,
+                ClientMsg::PushRegister { .. } => 31,
+                ClientMsg::PushUnregister => 32,
+                ClientMsg::SessionSubscribe { .. } => 33,
+                ClientMsg::SessionPage { .. } => 34,
+                ClientMsg::SessionUnsubscribe { .. } => 35,
+                ClientMsg::TermAnswer { .. } => 36,
+                ClientMsg::TermSubmit { .. } => 37,
+                ClientMsg::TermSubmitStatus { .. } => 38,
+                ClientMsg::TermSubmitCancel { .. } => 39,
+                ClientMsg::AgentOp { .. } => 40,
+                ClientMsg::TermRights { .. } => 41,
+                ClientMsg::PeerOp { .. } => 42,
+                ClientMsg::PeerForget { .. } => 43,
+                ClientMsg::PeerLinks { .. } => 44,
+                ClientMsg::RingControl { .. } => 45,
+                ClientMsg::TermRightsRead { .. } => 46,
+                ClientMsg::DesktopOrigin { .. } => 47,
+                ClientMsg::DesktopRingAdminResult { .. } => 48,
+                ClientMsg::DesktopRingAdminCheck { .. } => 49,
+                ClientMsg::TermControlRemoved { .. } => 50,
+                ClientMsg::TermControlSent { .. } => 51,
+            };
+            assert!(seen.insert(kind), "two samples of {}", msg_name(&m));
+            let e = check(Role::Peer, &ctx, &m).unwrap_err();
+            assert_eq!(e, format!("{FORBIDDEN_PEER}: {}", msg_name(&m)));
+            // The name is the wire name.
+            let wire = serde_json::to_value(&m).unwrap();
+            assert_eq!(wire["t"], msg_name(&m), "{wire}");
+        }
+        assert_eq!(seen.len(), 52, "a variant has no sample");
     }
 
     #[test]
@@ -1099,6 +1511,8 @@ pub(crate) mod tests {
             };
         Arc::new(Daemon {
             agent_ops: Default::default(),
+            peers: Default::default(),
+            peer_budget: Default::default(),
             attribution: crate::server::attribution::Attribution::load(None),
             mobile_list: Default::default(),
             cfg: Config::new(dir.into(), paths),

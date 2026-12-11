@@ -193,19 +193,22 @@ fn only_agent_terminals_hold_rights() {
         host: Some("k".into()),
         terminal: Uuid::new_v4(),
     };
-    assert_eq!(
-        code(
-            &e.rights(
-                a,
-                RightsChange::LinkAdd {
-                    target: remote,
-                    answer_prompts: false
-                }
-            )
-            .unwrap_err()
-        ),
-        "remote_unsupported"
-    );
+    // Slice 5: on the holder's Host a Link to another Host's Terminal is a display copy
+    // only (the target's Host keeps the record that authorizes); no inbound record here.
+    let r = e
+        .rights(
+            a,
+            RightsChange::LinkAdd {
+                target: remote.clone(),
+                answer_prompts: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(r.links[0].target, remote);
+    let r = e
+        .rights(a, RightsChange::LinkRemove { target: remote })
+        .unwrap();
+    assert!(r.links.is_empty());
     let r = e.rights(a, RightsChange::Control { on: true }).unwrap();
     assert!(r.control);
     assert!(e.listed(a, |r| r.control).control);
@@ -350,6 +353,9 @@ fn a_restore_drops_links_missing_an_end() {
         answer_prompts: answer,
         by: Grantor::Desktop,
         at_ms: 1,
+        rev: 0,
+        write: None,
+        control: None,
     };
     save_atomic(
         &h.paths().state,
@@ -1032,6 +1038,35 @@ fn a_desktop_connection_from_inside_a_terminal_cannot_make_person_only_changes()
             })
             .unwrap();
     }
+    // Across Hosts (slice 5): a Link given on the target's Host and Control on are a
+    // person's too; refused before anything is looked up.
+    let remote = xshell_protocol::agent_control::TerminalRef {
+        host: Some("gkey".into()),
+        terminal: Uuid::new_v4(),
+    };
+    let err = inside
+        .request(&ClientMsg::TermRights {
+            terminal: a,
+            change: RightsChange::InboundAdd {
+                holder: remote.clone(),
+                answer_prompts: false,
+                write: xshell_protocol::peer::PeerWrite {
+                    id: Uuid::new_v4(),
+                    expect: 0,
+                },
+            },
+        })
+        .unwrap_err();
+    assert_eq!(code(&err), "person_only", "{err}");
+    let err = inside
+        .request(&ClientMsg::RingControl {
+            change: xshell_protocol::peer::ControlChange::Set {
+                holder: remote,
+                generation: 1,
+            },
+        })
+        .unwrap_err();
+    assert_eq!(code(&err), "person_only", "{err}");
     // `desktop.origin` from inside a Terminal: refused.
     let err = inside
         .request(&ClientMsg::DesktopOrigin { pid })

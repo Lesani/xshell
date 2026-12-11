@@ -9,7 +9,7 @@ export const KEY_REMOTE = "a2V5LXJlbW90ZQ";
 export const REMOTE = `r_${"1".repeat(64)}`;
 
 export function hostStatus(host: string, change: Partial<HostStatus> = {}): HostStatus {
-  return { host, status: "connected", phase: null, lastError: null, errorHint: null, daemonVersion: "1.6.0", desktopVersion: "1.6.0", protocol: 1, os: "linux", arch: "x86_64", incompatibleReason: null, nextRetryAt: null, sinceMs: 0, configGeneration: 1, daemonCapabilities: ["agent.control", "term.custom-title"], ...change };
+  return { host, status: "connected", phase: null, lastError: null, errorHint: null, daemonVersion: "1.6.0", desktopVersion: "1.6.0", protocol: 1, os: "linux", arch: "x86_64", incompatibleReason: null, nextRetryAt: null, sinceMs: 0, configGeneration: 1, daemonCapabilities: ["agent.control", "agent.peer", "term.rights.read", "term.control.debt", "term.custom-title"], ...change };
 }
 
 export function availableHost(id: string, name: string, daemonKey: string | null, route: AvailableHost["activeRoute"] = "relay"): AvailableHost {

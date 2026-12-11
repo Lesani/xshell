@@ -627,8 +627,11 @@ fn enforcement_matrix() {
         "unknown_terminal"
     );
     // `no_rights_terminal_lists_only_self`; Control and the user see all.
+    // From slice 5 on `terminals` is `{terminals, hosts}` (no Ring here: no hosts).
     let ids = |v: Value| -> Vec<String> {
-        v.as_array()
+        assert_eq!(v["hosts"], json!([]), "{v}");
+        v["terminals"]
+            .as_array()
             .unwrap()
             .iter()
             .map(|e| e["terminal"].as_str().unwrap().to_string())

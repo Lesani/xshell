@@ -2653,6 +2653,146 @@ impl HostHandle {
         }
     }
 
+    /// `ring.control`: Control across Hosts as this Host knows it (slice 5, E2), sent as the
+    /// person on this Desktop. Answers the Daemon's JSON (`ControlAnswer` for `set` /
+    /// `remove`, `ControlHolders` for `list`). Refused without sending anything when the
+    /// Daemon does not advertise `agent.peer` ([`crate::errors::RIGHTS_UNSUPPORTED`]); a
+    /// connection lost after sending is `indeterminate`, like [`Self::term_rights`].
+    pub fn ring_control(
+        &self,
+        change: xshell_protocol::peer::ControlChange,
+        w: Box<dyn FnOnce(Result<Value, HostError>) + Send>,
+    ) {
+        let once = Once::new(w);
+        let broker_mutation = self.generation_access.is_some();
+        let sent = {
+            let st = self.sh.lock();
+            self.usable_link(&st).and_then(|(l, _)| {
+                if !st
+                    .status
+                    .daemon_capabilities
+                    .iter()
+                    .any(|c| c == xshell_protocol::cap::AGENT_PEER)
+                {
+                    return Err(HostError::invalid(format!(
+                        "{}: this Host's xshelld has no rights across Hosts; update it first",
+                        crate::errors::RIGHTS_UNSUPPORTED
+                    )));
+                }
+                let o = once.clone();
+                l.request(
+                    ClientMsg::RingControl {
+                        change: change.clone(),
+                    },
+                    self.sh.mc.term_timeout,
+                    Box::new(move |r: Reply| {
+                        o.call(r.map_err(|e| {
+                            if broker_mutation {
+                                e.mutation_outcome()
+                            } else {
+                                e.lost_after_send()
+                            }
+                        }))
+                    }),
+                )
+            })
+        };
+        if let Err(e) = sent {
+            once.call(Err(e));
+        }
+    }
+
+    /// `term.rights.read`: Terminal `terminal`'s rights as its Daemon holds them now
+    /// ([`xshell_protocol::peer::RightsRead`], read under its registry lock: the proof a
+    /// person's change across Hosts is decided on). Gated on `term.rights.read`; a Daemon
+    /// without it is refused before anything is sent (`update-needed`). A read changes
+    /// nothing, so a lost answer stays a plain error.
+    pub fn term_rights_read(
+        &self,
+        terminal: Uuid,
+        w: Box<dyn FnOnce(Result<Value, HostError>) + Send>,
+    ) {
+        let once = Once::new(w);
+        let sent = {
+            let st = self.sh.lock();
+            self.usable_link(&st).and_then(|(l, _)| {
+                if !st
+                    .status
+                    .daemon_capabilities
+                    .iter()
+                    .any(|c| c == xshell_protocol::cap::TERM_RIGHTS_READ)
+                {
+                    return Err(HostError::invalid(format!(
+                        "{}: this Host's xshelld cannot report rights authoritatively; update it first",
+                        crate::errors::RIGHTS_UNSUPPORTED
+                    )));
+                }
+                let o = once.clone();
+                l.request(
+                    ClientMsg::TermRightsRead { terminal },
+                    self.sh.mc.term_timeout,
+                    Box::new(move |r: Reply| o.call(r)),
+                )
+            })
+        };
+        if let Err(e) = sent {
+            once.call(Err(e));
+        }
+    }
+
+    /// `term.control.removed` (slice 5, final review): a removal of Control across Hosts that
+    /// this Host owed Host `host` was delivered there. Sent only to a Daemon that lists
+    /// `term.control.debt` (`update-needed` otherwise). Answers `{"cleared": bool}`.
+    pub fn term_control_removed(
+        &self,
+        terminal: Uuid,
+        host: String,
+        generation: u64,
+        w: Box<dyn FnOnce(Result<Value, HostError>) + Send>,
+    ) {
+        self.gated(
+            ClientMsg::TermControlRemoved {
+                terminal,
+                host,
+                generation,
+            },
+            &[xshell_protocol::cap::TERM_CONTROL_DEBT],
+            &format!(
+                "{}: this Host's xshelld cannot keep Control removals across Hosts; update it first",
+                crate::errors::RIGHTS_UNSUPPORTED
+            ),
+            None,
+            w,
+        );
+    }
+
+    /// `term.control.sent` (slice 5, last review B): before this Host's Control generation of
+    /// `terminal` is sent to Host `host`, this Host checks Control is on at exactly that
+    /// generation and `host` is a member it owes removals to. Gated like
+    /// [`Self::term_control_removed`].
+    pub fn term_control_sent(
+        &self,
+        terminal: Uuid,
+        host: String,
+        generation: u64,
+        w: Box<dyn FnOnce(Result<Value, HostError>) + Send>,
+    ) {
+        self.gated(
+            ClientMsg::TermControlSent {
+                terminal,
+                host,
+                generation,
+            },
+            &[xshell_protocol::cap::TERM_CONTROL_DEBT],
+            &format!(
+                "{}: this Host's xshelld cannot keep Control removals across Hosts; update it first",
+                crate::errors::RIGHTS_UNSUPPORTED
+            ),
+            None,
+            w,
+        );
+    }
+
     /// `desktop.origin` (slice 6, R2): whether local process `pid` runs inside one of this
     /// Host's Terminals. Answers `Ok(true)`/`Ok(false)`; an error when it cannot be told or
     /// the Daemon has no agent control. Asked of the local Host only, by the Host broker.
@@ -6528,6 +6668,194 @@ pub(crate) mod tests {
         assert_eq!(
             (e.code.as_str(), e.message.as_str()),
             ("already_held", "it already holds Control")
+        );
+    }
+
+    #[test]
+    fn ring_control_gated_on_agent_peer_and_wire_shape() {
+        use xshell_protocol::agent_control::TerminalRef;
+        use xshell_protocol::peer::ControlChange;
+        let sh = shared();
+        let t = Uuid::new_v4();
+        let holder = TerminalRef {
+            host: Some("hkey".into()),
+            terminal: t,
+        };
+        let set = ControlChange::Set {
+            holder: holder.clone(),
+            generation: 7,
+        };
+        // A Daemon without rights across Hosts: refused, nothing sent.
+        let mut old = connect_capable(&sh, vec![info(t)], &["term", "agent.control"]);
+        let h = handle(&sh);
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.ring_control(set.clone(), Box::new(move |r| tx.send(r).unwrap()));
+        let e = crate::RightsError::from_host(rx.recv_timeout(T5).unwrap().unwrap_err());
+        assert_eq!(e.code, "update-needed");
+        assert_nothing_sent(&h, &mut old, t);
+
+        let sh = shared();
+        let mut peer =
+            connect_capable(&sh, vec![info(t)], &["term", "agent.control", "agent.peer"]);
+        let h = handle(&sh);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx2 = tx.clone();
+        h.ring_control(set, Box::new(move |r| tx.send(r).unwrap()));
+        let m = peer.expect("ring.control");
+        assert_eq!(
+            m,
+            json!({"t": "ring.control", "id": m["id"],
+                   "change": {"op": "set", "holder": {"host": "hkey", "terminal": t}, "generation": 7}})
+        );
+        peer.reply(m["id"].as_u64().unwrap(), Ok(json!({"outcome": "applied"})));
+        assert_eq!(
+            rx.recv_timeout(T5).unwrap().unwrap(),
+            json!({"outcome": "applied"})
+        );
+        // Sent, then the connection closed: the outcome is unknown.
+        h.ring_control(
+            ControlChange::Remove {
+                holder,
+                generation: 7,
+                at_ms: 9,
+            },
+            Box::new(move |r| tx2.send(r).unwrap()),
+        );
+        let m = peer.expect("ring.control");
+        assert_eq!(m["change"]["atMs"], json!(9));
+        drop(peer);
+        let e = crate::RightsError::from_host(rx.recv_timeout(T5).unwrap().unwrap_err());
+        assert_eq!(e.code, "indeterminate", "{e:?}");
+    }
+
+    #[test]
+    fn term_rights_read_gated_on_its_capability_and_wire_shape() {
+        let sh = shared();
+        let t = Uuid::new_v4();
+        // A Daemon without the read: refused, nothing sent.
+        let mut old = connect_capable(&sh, vec![info(t)], &["term", "agent.control", "agent.peer"]);
+        let h = handle(&sh);
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.term_rights_read(t, Box::new(move |r| tx.send(r).unwrap()));
+        let e = crate::RightsError::from_host(rx.recv_timeout(T5).unwrap().unwrap_err());
+        assert_eq!(e.code, "update-needed");
+        assert_nothing_sent(&h, &mut old, t);
+
+        let sh = shared();
+        let mut peer = connect_capable(
+            &sh,
+            vec![info(t)],
+            &["term", "agent.control", "agent.peer", "term.rights.read"],
+        );
+        let h = handle(&sh);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx2 = tx.clone();
+        h.term_rights_read(t, Box::new(move |r| tx.send(r).unwrap()));
+        let m = peer.expect("term.rights.read");
+        assert_eq!(
+            m,
+            json!({"t": "term.rights.read", "id": m["id"], "terminal": t})
+        );
+        let answer =
+            json!({"terminal": t, "rights": {}, "slots": [], "control": [], "bound": true});
+        peer.reply(m["id"].as_u64().unwrap(), Ok(answer.clone()));
+        assert_eq!(rx.recv_timeout(T5).unwrap().unwrap(), answer);
+        // The Daemon's refusal reaches the caller with its code.
+        h.term_rights_read(t, Box::new(move |r| tx2.send(r).unwrap()));
+        let m = peer.expect("term.rights.read");
+        peer.reply(
+            m["id"].as_u64().unwrap(),
+            Err("unknown_terminal: unknown terminal".into()),
+        );
+        let e = crate::RightsError::from_host(rx.recv_timeout(T5).unwrap().unwrap_err());
+        assert_eq!(e.code, "unknown_terminal", "{e:?}");
+    }
+
+    #[test]
+    fn term_control_removed_gated_on_the_debt_capability_and_wire_shape() {
+        let sh = shared();
+        let t = Uuid::new_v4();
+        let mut old = connect_capable(
+            &sh,
+            vec![info(t)],
+            &["term", "agent.control", "agent.peer", "term.rights.read"],
+        );
+        let h = handle(&sh);
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.term_control_removed(t, "gkey".into(), 4, Box::new(move |r| tx.send(r).unwrap()));
+        let e = crate::RightsError::from_host(rx.recv_timeout(T5).unwrap().unwrap_err());
+        assert_eq!(e.code, "update-needed");
+        assert_nothing_sent(&h, &mut old, t);
+
+        let sh = shared();
+        let mut peer = connect_capable(
+            &sh,
+            vec![info(t)],
+            &[
+                "term",
+                "agent.control",
+                "agent.peer",
+                "term.rights.read",
+                "term.control.debt",
+            ],
+        );
+        let h = handle(&sh);
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.term_control_removed(t, "gkey".into(), 4, Box::new(move |r| tx.send(r).unwrap()));
+        let m = peer.expect("term.control.removed");
+        assert_eq!(
+            m,
+            json!({"t": "term.control.removed", "id": m["id"], "terminal": t,
+                   "host": "gkey", "generation": 4})
+        );
+        peer.reply(m["id"].as_u64().unwrap(), Ok(json!({"cleared": true})));
+        assert_eq!(
+            rx.recv_timeout(T5).unwrap().unwrap(),
+            json!({"cleared": true})
+        );
+    }
+
+    #[test]
+    fn term_control_sent_gated_on_the_debt_capability_and_wire_shape() {
+        let sh = shared();
+        let t = Uuid::new_v4();
+        let mut old = connect_capable(
+            &sh,
+            vec![info(t)],
+            &["term", "agent.control", "agent.peer", "term.rights.read"],
+        );
+        let h = handle(&sh);
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.term_control_sent(t, "gkey".into(), 4, Box::new(move |r| tx.send(r).unwrap()));
+        let e = crate::RightsError::from_host(rx.recv_timeout(T5).unwrap().unwrap_err());
+        assert_eq!(e.code, "update-needed");
+        assert_nothing_sent(&h, &mut old, t);
+
+        let sh = shared();
+        let mut peer = connect_capable(
+            &sh,
+            vec![info(t)],
+            &[
+                "term",
+                "agent.control",
+                "agent.peer",
+                "term.rights.read",
+                "term.control.debt",
+            ],
+        );
+        let h = handle(&sh);
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.term_control_sent(t, "gkey".into(), 4, Box::new(move |r| tx.send(r).unwrap()));
+        let m = peer.expect("term.control.sent");
+        assert_eq!(
+            m,
+            json!({"t": "term.control.sent", "id": m["id"], "terminal": t,
+                   "host": "gkey", "generation": 4})
+        );
+        peer.reply(m["id"].as_u64().unwrap(), Ok(json!({"registered": true})));
+        assert_eq!(
+            rx.recv_timeout(T5).unwrap().unwrap(),
+            json!({"registered": true})
         );
     }
 

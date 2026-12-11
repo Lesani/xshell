@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { RightRequest } from "../hosts/types";
-import { accessMarks, accessTerminalOf, accessUnavailable, accessUnavailableReason, asksByProject, grantorLabel, linkCandidates, nameOfRef, requestView, filterCandidates, ringRemoveExpired, timeLeft } from "./model";
+import { accessMarks, accessTerminalOf, accessUnavailable, accessUnavailableReason, asksByProject, controlPending, grantorLabel, inboundLinks, linkCandidates, nameOfRef, outboundLinks, removalsPending, requestView, filterCandidates, ringRemoveExpired, slotRev, survivingControl, timeLeft } from "./model";
 import { hostStatus, KEY_LOCAL, KEY_REMOTE, REMOTE, snapshot, tabOf, term, uuid } from "./testKit";
 
 const holderInfo = term(1, { name: "Holder" });
@@ -32,19 +32,33 @@ describe("accessUnavailable", () => {
 
 describe("linkCandidates", () => {
   const holder = accessTerminalOf(holderTab, snapshot([holderInfo]))!;
-  it("lists agent Terminals grouped by Host, this computer first; leaves out shells, ended ones and the holder", () => {
+  it("lists Terminals grouped by Host, this computer first; shells disabled with their reason; leaves out ended ones and the holder", () => {
     const snap = snapshot([holderInfo, term(2, { name: "Reviewer" }), term(3, { shell: true }), term(4, { exitCode: 0 }), term(5, { agentStatus: "ended" })],
       [term(6, { name: "Far", agent: "codex" })]);
     const groups = linkCandidates(holder, [holderTab], snap);
     expect(groups.map(g => g.hostName)).toEqual(["This computer", "Studio"]);
-    expect(groups[0].candidates.map(c => c.terminal)).toEqual([uuid(2)]);
+    expect(groups[0].candidates.map(c => [c.terminal, c.disabled])).toEqual([[uuid(2), undefined], [uuid(3), "shell"]]);
     expect(groups[0].candidates[0]).toMatchObject({ name: "Reviewer", agent: "claude", project: "p", ref: { terminal: uuid(2) } });
     expect(groups[0].candidates[0].ref).not.toHaveProperty("host");
     expect(groups[0].candidates[0].disabled).toBeUndefined();
   });
-  it("disables a Terminal on another Host (otherHost) with ref.host = its sign key", () => {
+  it("enables a Terminal on another Host of the Ring, ref.host = its sign key", () => {
     const groups = linkCandidates(holder, [], snapshot([holderInfo], [term(6, { agent: "codex" })]));
-    expect(groups.find(g => g.wire === REMOTE)!.candidates[0]).toMatchObject({ disabled: "otherHost", ref: { host: KEY_REMOTE, terminal: uuid(6) }, agent: "codex" });
+    const c = groups.find(g => g.wire === REMOTE)!.candidates[0];
+    expect(c).toMatchObject({ ref: { host: KEY_REMOTE, terminal: uuid(6) }, agent: "codex" });
+    expect(c.disabled).toBeUndefined();
+  });
+  it("another Host: needs both Hosts updated and in the Ring; linked by that Host's record", () => {
+    const snap = snapshot([holderInfo], [term(6)]);
+    const remoteOf = (s: typeof snap) => linkCandidates(holder, [], s).find(g => g.wire === REMOTE)!.candidates[0];
+    expect(remoteOf({ ...snap, status: { ...snap.status, [REMOTE]: hostStatus(REMOTE, { daemonCapabilities: ["agent.control"] }) } }).disabled).toBe("unsupported");
+    expect(remoteOf({ ...snap, status: { ...snap.status, local: hostStatus("local", { daemonCapabilities: ["agent.control"] }) } }).disabled).toBe("holderUnsupported");
+    expect(remoteOf({ ...snap, available: snap.available.map(h => h.id === REMOTE ? { ...h, daemonKey: null } : h) }).disabled).toBe("noRing");
+    // The target's Host has an inbound Link from the holder (half-linked: no copy): linked.
+    const g = term(6, { rights: { inbound: [{ holder: { host: KEY_LOCAL, terminal: uuid(1) }, answerPrompts: true, by: { kind: "desktop" }, atMs: 1, rev: 1 }] } });
+    const linked = snapshot([holderInfo], [g]);
+    expect(remoteOf(linked).disabled).toBe("linked");
+    expect(linkCandidates(holder, [], linked, "grant").find(x => x.wire === REMOTE)!.candidates[0].existing).toEqual({ answerPrompts: true });
   });
   it("disables an already linked target, an offline Host and a Host without agent.control", () => {
     const linked = { ...holderInfo, rights: { links: [{ target: { terminal: uuid(2) }, answerPrompts: false, by: { kind: "desktop" as const }, atMs: 1 }] } };
@@ -85,7 +99,12 @@ describe("requestView", () => {
   });
   it("named target missing, or on another Host (unavailable)", () => {
     expect(requestView(req({ kind: "link", target: { terminal: uuid(7) } }), holder, groups, snap)).toMatchObject({ kind: "link-named", missing: true, candidate: null });
-    expect(requestView(req({ kind: "link", target: { host: KEY_REMOTE, terminal: uuid(6) } }), holder, groups, snap)).toMatchObject({ kind: "link-named", missing: false, unavailable: "otherHost" });
+    const named = requestView(req({ kind: "link", target: { host: KEY_REMOTE, terminal: uuid(6) } }), holder, groups, snap);
+    expect(named).toMatchObject({ kind: "link-named", missing: false });
+    expect(named).not.toHaveProperty("unavailable");
+    const old = { ...snap, status: { ...snap.status, [REMOTE]: hostStatus(REMOTE, { daemonCapabilities: ["agent.control"] }) } };
+    expect(requestView(req({ kind: "link", target: { host: KEY_REMOTE, terminal: uuid(6) } }), holder, linkCandidates(holder, [], old, "grant"), old))
+      .toMatchObject({ unavailable: "unsupported" });
   });
   it("hint only", () => {
     expect(requestView(req({ kind: "link", targetHint: "the claude one" }), holder, groups, snap)).toEqual({ kind: "link-hint", hint: "the claude one", asksAnswer: false });
@@ -140,5 +159,70 @@ describe("asksByProject", () => {
     const snap = snapshot([holderInfo, asking]);
     const m = asksByProject([holderTab, tabOf(asking)], snap);
     expect([...m.values()]).toEqual([1]);
+  });
+});
+
+describe("Links across Hosts in the dialog", () => {
+  const H = { host: KEY_LOCAL, terminal: uuid(1) };
+  const desk = { kind: "desktop" as const };
+  const holder = accessTerminalOf(holderTab, snapshot([holderInfo]))!;
+  it("outbound: copy with the target's record is ok (Answer prompts from there); target only is half-linked; copy only is not confirmed", () => {
+    const h = term(1, { rights: { links: [
+      { target: { host: KEY_REMOTE, terminal: uuid(6) }, answerPrompts: false, by: desk, atMs: 1 },
+      { target: { host: KEY_REMOTE, terminal: uuid(7) }, answerPrompts: false, by: desk, atMs: 1 },
+    ] } });
+    const snap = snapshot([h], [
+      term(6, { rights: { inbound: [{ holder: H, answerPrompts: true, by: desk, atMs: 1, rev: 3 }] } }),
+      term(7),
+      term(8, { rights: { inbound: [{ holder: H, answerPrompts: false, by: desk, atMs: 1, rev: 1 }] } }),
+    ]);
+    const rows = outboundLinks(holder, snap);
+    expect(rows.map(r => [r.target.terminal, r.health, r.answerPrompts, r.wire])).toEqual([
+      [uuid(6), "ok", true, REMOTE], [uuid(7), "notConfirmed", false, REMOTE], [uuid(8), "halfLinked", false, REMOTE]]);
+    // The target's Host offline: its list proves nothing.
+    const off = { ...snap, status: { ...snap.status, [REMOTE]: hostStatus(REMOTE, { status: "offline" }) } };
+    expect(outboundLinks(holder, off)[1].health).toBe("ok");
+  });
+  it("inbound: a holder on another Host, by its Host; half-linked when that Host has no copy", () => {
+    const t = term(1, { rights: { inbound: [{ holder: { host: KEY_REMOTE, terminal: uuid(6) }, answerPrompts: false, by: desk, atMs: 1, rev: 1 },
+      { holder: { host: KEY_REMOTE, terminal: uuid(7) }, answerPrompts: false, by: desk, atMs: 1, rev: 1 },
+      { holder: { host: "unknown-key", terminal: uuid(9) }, answerPrompts: false, by: desk, atMs: 1, rev: 1 }] } });
+    const snap = snapshot([t], [term(6, { rights: { links: [{ target: H, answerPrompts: false, by: desk, atMs: 1 }] } }), term(7)]);
+    expect(inboundLinks(holder, snap).map(r => [r.link.holder.terminal, r.wire, r.health])).toEqual([
+      [uuid(6), REMOTE, "ok"], [uuid(7), REMOTE, "halfLinked"], [uuid(9), null, "ok"]]);
+    expect(nameOfRef({ host: KEY_REMOTE, terminal: uuid(42) }, "local", [], snap)).toBe("00000042 · Studio");
+  });
+  it("Control and Link removals waiting for Hosts are this holder's only; owed removals come from its Host", () => {
+    const snap = snapshot([holderInfo], []);
+    const studio = { key: KEY_REMOTE, host: REMOTE, name: "Studio", state: "pending" as const };
+    const cross = {
+      removals: [{ holder: H, target: { host: KEY_REMOTE, terminal: uuid(6) }, targetName: "Studio", atMs: 1, state: "pending" as const }],
+      remote: [{ key: KEY_REMOTE, host: REMOTE, name: "Studio", generation: 1 }, { key: "k3", host: "r_3", name: "Lab", generation: 3, blocked: true }, { key: "k4", host: "r_4", name: "Box", generation: 2 }],
+    };
+    // Its Host has Control on at generation 2 (whoever turned it on): Studio does not report it
+    // yet, Lab will not take it, Box has it.
+    expect(controlPending(holder, snap, { ...cross, held: { on: true, generation: 2, owed: [] } })).toEqual({ on: true, hosts: [studio, { key: "k3", host: "r_3", name: "Lab", state: "stale" }], owed: [] });
+    // Its Host has Control off and owes Studio the removal (a Mobile turned it off).
+    expect(controlPending(holder, snap, { ...cross, held: { on: false, generation: 2, owed: [studio] } })).toEqual({ on: false, hosts: [], owed: [studio] });
+    expect(removalsPending(holder, snap, cross)).toHaveLength(1);
+    // Its Host could not be read: nothing claimed either way.
+    expect(controlPending(holder, snap, cross)).toBeNull();
+    expect(controlPending(holder, snap, { removals: [] })).toBeNull();
+  });
+  it("the slot revision a change names comes from the target's Host's list; none without a list", () => {
+    const snap = snapshot([holderInfo], [
+      term(6, { rights: { inbound: [{ holder: H, answerPrompts: false, by: { kind: "desktop" }, atMs: 1, rev: 4 }] } }),
+      term(7, { rights: { removed: [{ holder: H, rev: 6 }] } }),
+      term(8)]);
+    expect(slotRev(snap, "local", holderInfo.terminal, REMOTE, uuid(6))).toBe(4);
+    expect(slotRev(snap, "local", holderInfo.terminal, REMOTE, uuid(7))).toBe(6);
+    expect(slotRev(snap, "local", holderInfo.terminal, REMOTE, uuid(8))).toBe(0);
+    expect(slotRev(snap, "local", holderInfo.terminal, REMOTE, uuid(99))).toBeUndefined();
+    expect(slotRev({ ...snap, live: { local: snap.live.local } }, "local", holderInfo.terminal, REMOTE, uuid(6))).toBeUndefined();
+  });
+  it("Control a Host still reports counts only while Control is off here and the Host answered", () => {
+    const remote = [{ key: "a", host: "r_a", name: "A", generation: 3 }, { key: "b", host: "r_b", name: "B", generation: null }, { key: "c", host: "r_c", name: "C" }];
+    expect(survivingControl(false, { removals: [], remote }).map(r => r.key)).toEqual(["a"]);
+    expect(survivingControl(true, { removals: [], remote })).toEqual([]);
   });
 });

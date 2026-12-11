@@ -478,6 +478,72 @@ pub enum ClientMsg {
         terminal: Uuid,
         change: crate::agent_control::RightsChange,
     },
+    /// Terminal `terminal`'s rights as the Daemon holds them now
+    /// ([`crate::peer::RightsRead`], capability [`crate::cap::TERM_RIGHTS_READ`]). Desktop;
+    /// Mobile for a Terminal it sees.
+    #[serde(rename = "term.rights.read")]
+    TermRightsRead { terminal: Uuid },
+    /// On the holder's Host H: a Desktop delivered the Control removal H owed Host `host` for
+    /// Terminal `terminal` (`ring.control remove` there answered `applied`, `unchanged` or
+    /// `stale`), up to generation `generation`; H stops owing it
+    /// ([`crate::peer::HeldControl::owed`], capability [`crate::cap::TERM_CONTROL_DEBT`]).
+    /// Desktop only. Answers `{"cleared": bool}`.
+    #[serde(rename = "term.control.removed")]
+    TermControlRemoved {
+        terminal: Uuid,
+        host: String,
+        generation: u64,
+    },
+    /// On the holder's Host H, before a Desktop sends `ring.control set` of Terminal
+    /// `terminal`'s Control at `generation` to Host `host`: refused unless Control is on here
+    /// at exactly that generation and `host` is a Daemon member here, so a later Off or Close
+    /// owes `host` its removal (capability [`crate::cap::TERM_CONTROL_DEBT`]). Desktop only,
+    /// person-only. Answers `{"registered": true}`.
+    #[serde(rename = "term.control.sent")]
+    TermControlSent {
+        terminal: Uuid,
+        host: String,
+        generation: u64,
+    },
+    /// An agent operation a Daemon H forwards to this Daemon G for one of H's Terminals
+    /// (ADR-0023 "Daemons meet as Peers", capability [`crate::cap::AGENT_PEER`]): sent only on
+    /// a Peer connection, a Relay session H opened to G. H is the session's Roster member,
+    /// never a field. `caller` absent (or `null`): the user on H, who may only list. `write`:
+    /// the condition of a `link-add` / `link-remove` ([`crate::peer::PeerWrite`]). Answered
+    /// like `agent.op`.
+    #[serde(rename = "peer.op")]
+    PeerOp {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller: Option<crate::peer::PeerCaller>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        write: Option<crate::peer::PeerWrite>,
+        #[serde(flatten)]
+        op: crate::agent_control::AgentOp,
+    },
+    /// H's Terminals `terminals` were closed (Peer connection only): G drops the Links they
+    /// held to its Terminals (`links`) and its record of their Control (`control`). Only
+    /// Terminals of the session's member are touched. Answered with [`crate::peer::Forgot`].
+    #[serde(rename = "peer.forget")]
+    PeerForget {
+        terminals: Vec<Uuid>,
+        #[serde(default)]
+        control: bool,
+        #[serde(default)]
+        links: bool,
+    },
+    /// The Links G authorizes whose holder is on the calling Host (Peer connection only),
+    /// for the holders `holders` (empty: all of them). Answered with
+    /// [`crate::peer::PeerLinkList`].
+    #[serde(rename = "peer.links")]
+    PeerLinks {
+        #[serde(default)]
+        holders: Vec<Uuid>,
+    },
+    /// A person at this Desktop changes or lists Control of Terminals on other Hosts as this
+    /// Daemon knows it (Desktop role only). Answered with [`crate::peer::ControlAnswer`]
+    /// (`set`, `remove`) or [`crate::peer::ControlHolders`] (`list`).
+    #[serde(rename = "ring.control")]
+    RingControl { change: crate::peer::ControlChange },
     /// Whether local process `pid` runs inside one of this Host's Terminals (slice 6, R2):
     /// asked by the Desktop window that serves other windows (the Host broker) before it
     /// forwards a change only a person may make for one of them. Answered
@@ -1347,6 +1413,13 @@ const CLIENT_TYPES: &[&str] = &[
     "term.submit-cancel",
     "agent.op",
     "term.rights",
+    "peer.op",
+    "peer.forget",
+    "peer.links",
+    "ring.control",
+    "term.rights.read",
+    "term.control.removed",
+    "term.control.sent",
     "desktop.origin",
     "desktop.ring-admin-result",
     "desktop.ring-admin-check",
@@ -4468,5 +4541,189 @@ mod agent_control_tests {
             serde_json::to_value(all).unwrap(),
             json!({"needsYou":false,"finished":false,"asksAccess":true})
         );
+    }
+}
+
+/// Daemons meet as Peers (slice 5): `peer.op`, `peer.forget`, `peer.links` and
+/// `ring.control`, carried flat on the envelope like `agent.op`.
+#[cfg(test)]
+mod peer_tests {
+    use super::*;
+    use crate::agent_control::{AgentOp, TerminalArg, TerminalRef};
+    use crate::peer::{ControlChange, PeerCaller, PeerWrite};
+    use serde_json::json;
+
+    fn t(n: u128) -> Uuid {
+        Uuid::from_u128(n)
+    }
+
+    /// Encodes `msg` with `id`, checks its JSON against `want`, and decodes it back.
+    fn round_trip(msg: &ClientMsg, id: u64, want: Value) {
+        let frame = encode_msg(msg, Some(id)).unwrap();
+        let json = &frame[5..];
+        assert_eq!(serde_json::from_slice::<Value>(json).unwrap(), want);
+        let back = decode_inbound(json).unwrap();
+        assert_eq!(back.id, Some(id));
+        assert_eq!(&back.msg, msg);
+    }
+
+    #[test]
+    fn peer_op_round_trips() {
+        let msg = ClientMsg::PeerOp {
+            caller: Some(PeerCaller {
+                terminal: t(1),
+                run: 4,
+                name: Some("api fixer".into()),
+                agent: Some("claude".into()),
+                generation: None,
+            }),
+            write: None,
+            op: AgentOp::Send {
+                target: TerminalArg::new("a41d0000"),
+                text: "Run the tests".into(),
+            },
+        };
+        round_trip(
+            &msg,
+            12,
+            json!({"t": "peer.op", "id": 12, "caller": {"terminal": t(1), "run": 4,
+                "name": "api fixer", "agent": "claude"}, "op": "send",
+                "args": {"target": {"terminal": "a41d0000"}, "text": "Run the tests"}}),
+        );
+        // A conditional Link write; the holder on the calling Host carries its key.
+        let add = ClientMsg::PeerOp {
+            caller: Some(PeerCaller {
+                terminal: t(1),
+                run: 4,
+                name: None,
+                agent: None,
+                generation: None,
+            }),
+            write: Some(PeerWrite {
+                id: t(7),
+                expect: 0,
+            }),
+            op: AgentOp::LinkAdd {
+                holder: Some(TerminalArg {
+                    host: Some("hkey".into()),
+                    terminal: t(3).to_string(),
+                }),
+                target: TerminalArg::new(t(2).to_string()),
+                answer_prompts: false,
+            },
+        };
+        round_trip(
+            &add,
+            13,
+            json!({"t": "peer.op", "id": 13, "caller": {"terminal": t(1), "run": 4},
+                "write": {"id": t(7), "expect": 0}, "op": "link-add",
+                "args": {"holder": {"host": "hkey", "terminal": t(3).to_string()},
+                    "target": {"terminal": t(2).to_string()}}}),
+        );
+        // The user on H: `caller` absent or null.
+        for j in [
+            br#"{"t":"peer.op","id":2,"op":"terminals"}"#.as_slice(),
+            br#"{"t":"peer.op","id":2,"caller":null,"op":"terminals"}"#.as_slice(),
+        ] {
+            assert_eq!(
+                decode_inbound(j).unwrap().msg,
+                ClientMsg::PeerOp {
+                    caller: None,
+                    write: None,
+                    op: AgentOp::Terminals
+                }
+            );
+        }
+        // An unknown operation is answerable, not a broken connection.
+        assert!(matches!(
+            decode_inbound(br#"{"t":"peer.op","id":3,"op":"format-disk"}"#),
+            Err(DecodeError::Invalid { id: Some(3), .. })
+        ));
+    }
+
+    #[test]
+    fn peer_forget_and_links_round_trip() {
+        round_trip(
+            &ClientMsg::PeerForget {
+                terminals: vec![t(1), t(2)],
+                control: true,
+                links: true,
+            },
+            13,
+            json!({"t": "peer.forget", "id": 13, "terminals": [t(1), t(2)], "control": true,
+                "links": true}),
+        );
+        assert_eq!(
+            decode_inbound(br#"{"t":"peer.forget","id":1,"terminals":[]}"#)
+                .unwrap()
+                .msg,
+            ClientMsg::PeerForget {
+                terminals: vec![],
+                control: false,
+                links: false
+            }
+        );
+        round_trip(
+            &ClientMsg::PeerLinks {
+                holders: vec![t(1)],
+            },
+            14,
+            json!({"t": "peer.links", "id": 14, "holders": [t(1)]}),
+        );
+        assert_eq!(
+            decode_inbound(br#"{"t":"peer.links","id":1}"#).unwrap().msg,
+            ClientMsg::PeerLinks { holders: vec![] }
+        );
+    }
+
+    #[test]
+    fn ring_control_round_trips() {
+        round_trip(
+            &ClientMsg::RingControl {
+                change: ControlChange::Set {
+                    holder: TerminalRef {
+                        host: Some("hkey".into()),
+                        terminal: t(1),
+                    },
+                    generation: 2,
+                },
+            },
+            5,
+            json!({"t": "ring.control", "id": 5, "change": {"op": "set",
+                "holder": {"host": "hkey", "terminal": t(1)}, "generation": 2}}),
+        );
+        round_trip(
+            &ClientMsg::RingControl {
+                change: ControlChange::List,
+            },
+            6,
+            json!({"t": "ring.control", "id": 6, "change": {"op": "list"}}),
+        );
+    }
+
+    /// An older Daemon reports the new types as unknown (a per-message error), never a
+    /// broken connection.
+    #[test]
+    fn peer_types_are_known_and_older_daemons_answer_them() {
+        let new = ["peer.op", "peer.forget", "peer.links", "ring.control"];
+        for t in new {
+            assert!(CLIENT_TYPES.contains(&t), "{t}");
+        }
+        let older: Vec<&str> = CLIENT_TYPES
+            .iter()
+            .copied()
+            .filter(|t| !new.contains(t))
+            .collect();
+        let b = br#"{"t":"peer.links","id":9}"#;
+        let (v, t, id) = split(b).unwrap();
+        assert_eq!(
+            typed::<ClientMsg>(v, t, id, &older).unwrap_err(),
+            DecodeError::UnknownType {
+                id: Some(9),
+                t: "peer.links".into()
+            }
+        );
+        assert!(crate::CAPABILITIES.contains(&crate::cap::AGENT_PEER));
+        assert_eq!(crate::cap::AGENT_PEER, "agent.peer");
     }
 }

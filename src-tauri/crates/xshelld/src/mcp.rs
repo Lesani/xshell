@@ -529,6 +529,30 @@ mod tests {
     }
 
     #[test]
+    fn host_qualified_terminals_and_open_on_another_host() {
+        let input = [
+            call(
+                1,
+                "xshell_send",
+                json!({"target": "dev:a41d0000", "text": "x"}),
+            ),
+            call(
+                2,
+                "xshell_open",
+                json!({"agent": "claude", "project": "/p", "host": "dev"}),
+            ),
+        ]
+        .concat();
+        let (_, seen) = serve(&input, |_| Ok(json!({})));
+        let seen = seen.lock().unwrap();
+        assert!(seen.iter().any(|(_, op, _)| matches!(op,
+            AgentOp::Send { target, .. }
+                if target.host.as_deref() == Some("dev") && target.terminal == "a41d0000")));
+        assert!(seen.iter().any(|(_, op, _)| matches!(op,
+            AgentOp::OpenOn { host, project, .. } if host == "dev" && project == "/p")));
+    }
+
+    #[test]
     fn request_needs_a_target_or_a_hint() {
         let (lines, seen) = serve(
             &[

@@ -52,14 +52,78 @@ fn who(v: &Value) -> String {
     }
 }
 
+/// The Roster name of Host `key` in a Ring-wide list's `hosts` (none: this Host).
+fn host_name<'a>(v: &'a Value, key: Option<&str>) -> Option<&'a str> {
+    let key = key?;
+    v["hosts"]
+        .as_array()?
+        .iter()
+        .find(|h| s(h, "host") == Some(key))
+        .and_then(|h| s(h, "name"))
+}
+
+/// One line per other Host that did not answer a Ring-wide list.
+fn host_notes(v: &Value, o: &mut String) {
+    for h in v["hosts"].as_array().into_iter().flatten() {
+        match s(h, "status") {
+            Some("ok") | None => {}
+            Some(st) => {
+                let _ = write!(
+                    o,
+                    "{} ({}): {st}",
+                    s(h, "name").unwrap_or("?"),
+                    short_key(v, s(h, "host").unwrap_or("?"))
+                );
+                if let Some(e) = s(h, "error") {
+                    let _ = write!(o, " ({e})");
+                }
+                o.push('\n');
+            }
+        }
+    }
+}
+
+/// A Host key's short form as `ctl` takes it back: its first 8 characters, more while
+/// another Host of the list shares them (a name is never printed as a selector: it need not
+/// be unique).
+fn short_key(v: &Value, key: &str) -> String {
+    let others: Vec<&str> = v["hosts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|h| s(h, "host"))
+        .filter(|k| *k != key)
+        .collect();
+    let mut n = 8.min(key.len());
+    while n < key.len() && others.iter().any(|o| o.starts_with(&key[..n])) {
+        n += 1;
+    }
+    key[..n].to_string()
+}
+
+/// A Terminal as `ctl` takes it back: `<id8>`, or `<host key short form>:<id8>` on another
+/// Host, with the Host's name after it.
+fn term_ref(v: &Value, t: &Value) -> String {
+    let id = id8(s(t, "terminal").unwrap_or("?")).to_string();
+    match s(t, "host") {
+        Some(k) => format!(
+            "{}:{id} ({})",
+            short_key(v, k),
+            host_name(v, Some(k)).unwrap_or("?")
+        ),
+        None => id,
+    }
+}
+
 fn terminals(v: &Value) -> String {
-    let Some(list) = v.as_array() else {
+    // From slice 5 on `{terminals, hosts}`; a bare list from an older Daemon.
+    let Some(list) = v["terminals"].as_array().or(v.as_array()) else {
         return generic(v);
     };
-    if list.is_empty() {
-        return "no Terminals\n".into();
-    }
     let mut o = String::new();
+    if list.is_empty() {
+        o.push_str("no Terminals\n");
+    }
     for t in list {
         let what = s(t, "agent").unwrap_or(if t["shell"].as_bool() == Some(true) {
             "shell"
@@ -79,16 +143,17 @@ fn terminals(v: &Value) -> String {
         let _ = writeln!(
             o,
             "{}  {what}  {status}  {}  {}{link}",
-            id8(s(t, "terminal").unwrap_or("?")),
+            term_ref(v, t),
             s(t, "name").unwrap_or("-"),
             s(t, "project").unwrap_or("-"),
         );
     }
+    host_notes(v, &mut o);
     o
 }
 
 fn projects(v: &Value) -> String {
-    let Some(list) = v.as_array() else {
+    let Some(list) = v["projects"].as_array().or(v.as_array()) else {
         return generic(v);
     };
     let mut o = String::new();
@@ -102,16 +167,17 @@ fn projects(v: &Value) -> String {
                     .join(",")
             })
             .unwrap_or_default();
-        let _ = writeln!(
-            o,
-            "{}  [{agents}]  {} Terminals",
-            s(p, "path").unwrap_or("?"),
-            p["terminals"]
-        );
+        let path = s(p, "path").unwrap_or("?");
+        let path = match host_name(v, s(p, "host")) {
+            Some(h) => format!("{h}:{path}"),
+            None => path.to_string(),
+        };
+        let _ = writeln!(o, "{path}  [{agents}]  {} Terminals", p["terminals"]);
     }
     if o.is_empty() {
         o.push_str("no Projects\n");
     }
+    host_notes(v, &mut o);
     o
 }
 

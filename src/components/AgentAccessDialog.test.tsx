@@ -7,7 +7,8 @@ import type { TerminalRights } from "../hosts/types";
 import type { Tab } from "../types";
 import { AgentAccessController } from "../rights/controller";
 import { fmt } from "../rights/strings";
-import { KEY_REMOTE, REMOTE, snapshot, tabOf, term, uuid } from "../rights/testKit";
+import { KEY_LOCAL, KEY_REMOTE, REMOTE, snapshot, tabOf, term, uuid } from "../rights/testKit";
+import type { CrossView } from "../hosts/rights";
 import { AgentAccessDialog } from "./AgentAccessDialog";
 import { focusables } from "./useModal";
 
@@ -17,10 +18,11 @@ const A = uuid(1), B = uuid(2), C = uuid(3), R = uuid(9);
 let snap: RegistrySnapshot, tabs: Tab[], ctl: AgentAccessController, send: ReturnType<typeof vi.fn>;
 let root: Root, container: HTMLDivElement;
 
+let cross: CrossView = { removals: [] };
 function Harness({ n: _n }: { n: number }) {
   const state = useSyncExternalStore(ctl.subscribe, ctl.getSnapshot);
   const tab = state.dialog ? ctl.currentTab() : undefined;
-  return state.dialog && tab ? <AgentAccessDialog dialog={state.dialog} tab={tab} tabs={tabs} snap={snap} controller={ctl} /> : null;
+  return state.dialog && tab ? <AgentAccessDialog dialog={state.dialog} tab={tab} tabs={tabs} snap={snap} controller={ctl} cross={cross} /> : null;
 }
 let renders = 0;
 const render = () => act(() => root.render(<Harness n={++renders} />));
@@ -36,6 +38,7 @@ const link = (terminal: string, answerPrompts = false) => ({ target: { terminal 
 
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  cross = { removals: [] };
   snap = snapshot([term(1, { name: "Alpha" }), term(2, { name: "Beta" }), term(3, { name: "Gamma", agent: "codex" }), term(4, { name: "Sh", shell: true })], [term(6, { name: "Far" })]);
   tabs = snap.live.local!.map(t => tabOf(t));
   send = vi.fn(() => new Promise(() => {}));
@@ -63,7 +66,9 @@ describe("AgentAccessDialog", () => {
     expect(q<HTMLInputElement>("[data-testid=access-control-switch]")!.checked).toBe(false);
     click(q("[data-testid=access-control-switch]"));
     click(q("[data-testid=access-confirm-control-confirm]"));
-    expect(send).toHaveBeenCalledWith("host_term_rights", { host: "local", terminal: A, change: { op: "control", on: true } });
+    // The Desktop knows another Host of the Ring: Control is set on every Host, in one call.
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith("host_control_across", { host: "local", terminal: A, on: true, request: null });
     expect(q("[data-testid=access-pending]")?.textContent).toBe("Waiting for Host confirmation…");
   });
 
@@ -71,21 +76,139 @@ describe("AgentAccessDialog", () => {
     setRights(A, { control: true });
     expect(q<HTMLInputElement>("[data-testid=access-control-switch]")!.checked).toBe(true);
     click(q("[data-testid=access-control-switch]"));
-    expect(send).toHaveBeenCalledWith("host_term_rights", { host: "local", terminal: A, change: { op: "control", on: false } });
+    expect(send).toHaveBeenCalledWith("host_control_across", { host: "local", terminal: A, on: false, request: null });
   });
 
-  it("adds a Link through the picker: shells and itself are left out, another Host is disabled with its reason", () => {
+  it("Control not taken everywhere: a line per Host (pending, stale); a removal not yet confirmed is owed in its own section", () => {
+    const H = { host: KEY_LOCAL, terminal: A };
+    // Its Host has Control on at generation 4; Studio does not report it yet (any Desktop spreads
+    // it at its next tick), Lab does.
+    const held = { on: true, generation: 4, owed: [] };
+    cross = { removals: [], held, remote: [{ key: KEY_REMOTE, host: REMOTE, name: "Studio", generation: null }, { key: "k3", host: "r_3", name: "Lab", generation: 4 }] };
+    setRights(A, { control: true });
+    const line = () => qa("[data-testid=access-control-host]");
+    expect(line().map(l => [l.dataset.state, l.textContent])).toEqual([["pending", "Turning on Control on Studio has not been confirmed."]]);
+    cross = { removals: [], held, remote: [{ key: KEY_REMOTE, host: REMOTE, name: "Studio", generation: null, blocked: true }] };
+    render();
+    expect(line()[0].textContent).toBe("A newer Control change on Studio blocked this one. Review Agent access before trying again.");
+    // Control off: the removal its Host still owes Studio (whoever turned it off).
+    cross = { removals: [], held: { on: false, generation: 3, owed: [{ key: KEY_REMOTE, name: "Studio", state: "pending" }] } };
+    setRights(A, {});
+    expect(line()).toEqual([]);
+    const debt = q("[data-testid=access-debt]")!;
+    expect(debt.textContent).toContain("Removals not yet confirmed");
+    expect(qa("[data-testid=access-debt-control]").map(l => l.textContent)).toEqual(["Control on StudioThe agent still has Control on Studio until xshell can reach that Host and remove it."]);
+    // Control on again while the earlier removal is still owed: the debt stays shown.
+    cross = { removals: [], held: { on: true, generation: 4, owed: [{ key: KEY_REMOTE, name: "Studio", state: "pending" }] } };
+    setRights(A, { control: true });
+    expect(qa("[data-testid=access-debt-control]")).toHaveLength(1);
+    cross = { removals: [] };
+    render();
+    expect(q("[data-testid=access-control-hosts]")).toBeNull();
+    expect(q("[data-testid=access-debt]")).toBeNull();
+  });
+
+  it("Control another Host still reports shows from that Host's report, without this Desktop's record", () => {
+    cross = { removals: [], remote: [{ key: KEY_REMOTE, host: REMOTE, name: "Studio", generation: 4 }, { key: "k3", host: "r_3", name: "Lab", generation: null }, { key: "k4", host: "r_4", name: "Box" }] };
+    render();
+    expect(qa("[data-testid=access-control-remote]").map(l => l.textContent)).toEqual(["The agent still has Control on Studio."]);
+    // While Control is on here it is expected there: no warning.
+    setRights(A, { control: true });
+    expect(qa("[data-testid=access-control-remote]")).toEqual([]);
+  });
+
+  it("a storage problem of the Desktop's record is shown", () => {
+    cross = { removals: [], error: "cannot save cross-host.json: disk full" };
+    render();
+    expect(q("[data-testid=access-store-error]")?.textContent).toBe("xshell couldn’t save its list of pending changes. Some changes may not be retried: cannot save cross-host.json: disk full");
+  });
+
+  it("a Link to another Host that is half-linked says so and keeps Remove", () => {
+    const H = { host: KEY_LOCAL, terminal: A };
+    // G has the Link, H has no copy: half-linked.
+    setRights(uuid(6), { inbound: [{ holder: H, answerPrompts: false, by: { kind: "desktop" }, atMs: 1, rev: 1 }] }, REMOTE);
+    const row = q("[data-testid=access-link-row]")!;
+    expect(row.dataset.health).toBe("halfLinked");
+    expect(row.textContent).toContain("Far");
+    expect(row.textContent).toContain("On Studio");
+    expect(row.querySelector("[data-testid=access-link-reason]")?.textContent).toBe("The agent still has this Link on Studio, but This computer has no copy. You can remove the Link here.");
+    expect(row.querySelector<HTMLInputElement>("[data-testid=access-link-answer]")!.disabled).toBe(true);
+    click(row.querySelector("[data-testid=access-link-remove]"));
+    expect(send).toHaveBeenCalledWith("host_link_across", { ends: { holderHost: "local", holder: A, targetHost: REMOTE, target: uuid(6) }, change: { op: "remove", rev: 1 } });
+  });
+
+  it("a Link removal waiting for the target's Host is shown on its row and stays owed when the row is gone", () => {
+    const far = { target: { host: KEY_REMOTE, terminal: uuid(6) }, answerPrompts: false, by: { kind: "desktop" as const }, atMs: 1 };
+    cross = { removals: [{ holder: { host: KEY_LOCAL, terminal: A }, target: far.target, targetName: "Studio", atMs: 1, state: "pending" }] };
+    setRights(A, { links: [far] });
+    const row = q("[data-testid=access-link-row]")!;
+    expect(row.dataset.health).toBe("removal");
+    expect(row.textContent).toContain("The agent still has this Link on Studio until xshell can reach that Host and remove it.");
+    expect(row.querySelector<HTMLButtonElement>("[data-testid=access-link-remove]")!.disabled).toBe(true);
+    // The holder's copy is gone (no row), the removal is still owed: shown in its own section.
+    setRights(A, {});
+    expect(q("[data-testid=access-link-row]")).toBeNull();
+    const debt = qa("[data-testid=access-debt-link]");
+    expect(debt.map(d => d.dataset.state)).toEqual(["pending"]);
+    expect(debt[0].textContent).toContain("Link to Far");
+    expect(debt[0].textContent).toContain("The agent still has this Link on Studio until xshell can reach that Host and remove it.");
+    // A removal that met someone else's change asks for a review.
+    cross = { removals: [{ ...cross.removals[0], state: "conflict" }] };
+    render();
+    expect(q("[data-testid=access-debt-link]")!.textContent).toContain("Agent access changed. Review it before trying again.");
+  });
+
+  it("a queued removal whose Link changed since is a conflict on its row, and Remove sends the Link as it is now", () => {
+    const far = { target: { host: KEY_REMOTE, terminal: uuid(6) }, answerPrompts: false, by: { kind: "desktop" as const }, atMs: 1 };
+    cross = { removals: [{ holder: { host: KEY_LOCAL, terminal: A }, target: far.target, targetName: "Studio", atMs: 1, state: "conflict" }] };
+    setRights(A, { links: [far] });
+    const row = q("[data-testid=access-link-row]")!;
+    expect(row.querySelector("[data-testid=access-link-reason]")?.textContent).toBe("Agent access changed. Review it before trying again.");
+    expect(row.querySelector<HTMLInputElement>("[data-testid=access-link-answer]")!.disabled).toBe(true);
+    const rm = row.querySelector<HTMLButtonElement>("[data-testid=access-link-remove]")!;
+    expect(rm.disabled).toBe(false);
+    click(rm);
+    expect(send).toHaveBeenCalledWith("host_link_across", expect.objectContaining({ change: expect.objectContaining({ op: "remove" }) }));
+  });
+
+  it("adds a Link through the picker: grouped by Host, a shell disabled with its reason, itself left out", () => {
     click(q("[data-testid=access-link-add]"));
     expect(q("[data-testid=access-picker]")?.textContent).toContain("Choose a Terminal for this Link");
+    expect(qa(".access-picker-group h3").map(h => h.textContent)).toEqual(["This computer", "Studio"]);
     const rows = qa("[data-testid=access-picker-row]");
-    expect(rows.map(r => r.dataset.terminal)).toEqual([B, C, uuid(6)]);
-    const far = rows[2] as HTMLButtonElement;
-    expect(far.disabled).toBe(true);
-    expect(far.textContent).toContain("Links to Terminals on another Host aren’t available yet.");
-    click(far); expect(send).not.toHaveBeenCalled();
+    expect(rows.map(r => r.dataset.terminal)).toEqual([B, C, uuid(4), uuid(6)]);
+    const sh = rows[2] as HTMLButtonElement;
+    expect(sh.disabled).toBe(true);
+    expect(sh.textContent).toContain("Only Terminals running an agent can receive a Link.");
+    click(sh); expect(send).not.toHaveBeenCalled();
     click(rows[0]);
     expect(q("[data-testid=access-picker]")).toBeNull();
     expect(send).toHaveBeenCalledWith("host_term_rights", { host: "local", terminal: A, change: { op: "link-add", target: { terminal: B } } });
+  });
+
+  it("a Terminal on another Host: a confirmation naming both Terminals and Hosts, then one call for the two-Host sequence", () => {
+    click(q("[data-testid=access-link-add]"));
+    const far = qa("[data-testid=access-picker-row]").find(r => r.dataset.terminal === uuid(6)) as HTMLButtonElement;
+    expect(far.disabled).toBe(false);
+    click(far);
+    expect(send).not.toHaveBeenCalled();
+    expect(q("[data-testid=access-confirm-add]")?.textContent).toContain("Alpha on This computer can send messages to Far on Studio, read its conversation, and wait for a reply.");
+    click(q("[data-testid=access-confirm-add-confirm]"));
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith("host_link_across", { ends: { holderHost: "local", holder: A, targetHost: REMOTE, target: uuid(6) }, change: { op: "add", answerPrompts: false, rev: 0 } });
+  });
+
+  it("the picker says why another Host's rows are disabled: offline, needs update", () => {
+    snap = { ...snap, status: { ...snap.status, [REMOTE]: { ...snap.status[REMOTE]!, daemonCapabilities: ["agent.control"] } } };
+    render();
+    click(q("[data-testid=access-link-add]"));
+    const far = qa("[data-testid=access-picker-row]").find(r => r.dataset.terminal === uuid(6))!;
+    expect(far.textContent).toContain("Update xshell on this Host to add a Link.");
+    click(q("[data-testid=access-picker-cancel]"));
+    snap = { ...snap, status: { ...snap.status, [REMOTE]: { ...snap.status[REMOTE]!, status: "offline" } } };
+    render();
+    click(q("[data-testid=access-link-add]"));
+    expect(qa("[data-testid=access-picker-row]").find(r => r.dataset.terminal === uuid(6))!.textContent).toContain("This Host is offline.");
   });
 
   it("Answer prompts on a Link asks first; off and Remove are sent at once", () => {
@@ -95,6 +218,7 @@ describe("AgentAccessDialog", () => {
     click(q("[data-testid=access-link-answer]"));
     expect(send).not.toHaveBeenCalled();
     expect(q("[data-testid=access-confirm-answer]")?.textContent).toContain("Allow answers to Permission Prompts?");
+    expect(q("[data-testid=access-confirm-answer]")?.textContent).toContain("Alpha can approve actions in Beta");
     click(q("[data-testid=access-confirm-answer-cancel]"));
     expect(send).not.toHaveBeenCalled();
     click(q("[data-testid=access-link-answer]"));
@@ -108,16 +232,20 @@ describe("AgentAccessDialog", () => {
     expect(send).toHaveBeenCalledWith("host_term_rights", { host: "local", terminal: A, change: { op: "link-remove", target: { terminal: B } } });
   });
 
-  it("inbound edits go to the holder; a holder on another Host is disabled with its reason", () => {
-    setRights(A, { inbound: [{ holder: { terminal: C }, answerPrompts: false, by: { kind: "desktop" }, atMs: 1 }, { holder: { host: KEY_REMOTE, terminal: uuid(6) }, answerPrompts: false, by: { kind: "desktop" }, atMs: 1 }] });
+  it("inbound edits go to the holder on this Host; a holder on another Host shows its Host and is changed here first", () => {
+    setRights(A, { inbound: [{ holder: { terminal: C }, answerPrompts: false, by: { kind: "desktop" }, atMs: 1 }, { holder: { host: KEY_REMOTE, terminal: uuid(6) }, answerPrompts: false, by: { kind: "desktop" }, atMs: 1, rev: 1 }] });
     const [same, far] = qa("[data-testid=access-inbound-row]");
     expect(same.textContent).toContain("Gamma");
     expect(far.textContent).toContain("Far");
-    expect(far.querySelector("[data-testid=access-inbound-disabled]")?.textContent).toBe("Links from another Host can’t be changed here yet.");
-    expect(far.querySelector<HTMLButtonElement>("[data-testid=access-inbound-remove]")!.disabled).toBe(true);
-    expect(far.querySelector<HTMLInputElement>("[data-testid=access-inbound-answer]")!.disabled).toBe(true);
-    click(far.querySelector("[data-testid=access-inbound-remove]")); expect(send).not.toHaveBeenCalled();
-    click(same.querySelector("[data-testid=access-inbound-answer]"));
+    expect(far.textContent).toContain("On Studio");
+    // Far's Host has no copy of it: half-linked, and Remove cleans it up.
+    expect(far.querySelector("[data-testid=access-inbound-reason]")?.textContent).toBe("The agent still has this Link on This computer, but Studio has no copy. You can remove the Link here.");
+    click(far.querySelector("[data-testid=access-inbound-remove]"));
+    expect(send).toHaveBeenCalledWith("host_link_across", { ends: { holderHost: REMOTE, holder: uuid(6), targetHost: "local", target: A }, change: { op: "remove", rev: 1 } });
+    send.mockClear();
+    ctl.dismiss(); ctl.open(tabs[0]); render();
+    const [same2] = qa("[data-testid=access-inbound-row]");
+    click(same2.querySelector("[data-testid=access-inbound-answer]"));
     expect(send).not.toHaveBeenCalled();
     click(q("[data-testid=access-confirm-answer-cancel]"));
     click(same.querySelector("[data-testid=access-inbound-remove]"));
@@ -192,13 +320,13 @@ describe("AgentAccessDialog", () => {
     expect(q("[data-testid=access-request-pick]")).not.toBeNull();
   });
 
-  it("a Control request: the Control warning, then grant without target", () => {
+  it("a Control request: the Control warning, then granted on every Host", () => {
     setRights(A, { requests: [{ id: R, right: { kind: "control" }, atMs: 1 }] });
     expect(q("[data-testid=access-request-answer]")).toBeNull();
     click(q("[data-testid=access-request-grant]"));
     expect(q("[data-testid=access-confirm-grant]")?.textContent).toContain("Turn on Control?");
     click(q("[data-testid=access-confirm-grant-confirm]"));
-    expect(send).toHaveBeenCalledWith("host_term_rights", { host: "local", terminal: A, change: { op: "grant", request: R } });
+    expect(send).toHaveBeenCalledWith("host_control_across", { host: "local", terminal: A, on: true, request: R });
   });
 
   it("decline is sent at once", () => {

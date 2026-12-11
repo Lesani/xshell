@@ -7,6 +7,7 @@
 pub mod available;
 pub mod binaries;
 pub mod commands;
+pub mod cross;
 pub mod latest;
 pub mod local;
 pub mod presence;

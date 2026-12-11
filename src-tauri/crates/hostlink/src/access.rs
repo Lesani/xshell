@@ -154,6 +154,62 @@ impl HostAccess {
             Box::new(move |r| w(r.map_err(RightsError::from_host)));
         delegate!(self, term_rights, terminal, change, w)
     }
+    /// `ring.control` on the direct link or through the broker owner (slice 5): the Daemon's
+    /// answer as JSON; refusals read like [`Self::term_rights`]'s.
+    pub fn ring_control(
+        &self,
+        change: xshell_protocol::peer::ControlChange,
+        w: Box<dyn FnOnce(Result<Value, RightsError>) + Send>,
+    ) {
+        let w: Box<dyn FnOnce(Result<Value, HostError>) + Send> =
+            Box::new(move |r| w(r.map_err(RightsError::from_host)));
+        delegate!(self, ring_control, change, w)
+    }
+    /// `term.rights.read` on the direct link or through the broker owner (slice 5): the
+    /// authoritative read of one Terminal's rights; refusals read like [`Self::term_rights`]'s.
+    pub fn term_rights_read(
+        &self,
+        terminal: Uuid,
+        w: Box<dyn FnOnce(Result<xshell_protocol::peer::RightsRead, RightsError>) + Send>,
+    ) {
+        let w: Box<dyn FnOnce(Result<Value, HostError>) + Send> = Box::new(move |r| {
+            w(r.map_err(RightsError::from_host).and_then(|v| {
+                serde_json::from_value(v).map_err(|e| RightsError {
+                    code: "failed".into(),
+                    message: format!("unreadable term.rights.read answer: {e}"),
+                })
+            }))
+        });
+        delegate!(self, term_rights_read, terminal, w)
+    }
+    /// `term.control.removed` on the direct link or through the broker owner: answers
+    /// whether the owed removal was cleared; refusals read like [`Self::term_rights`]'s.
+    pub fn term_control_removed(
+        &self,
+        terminal: Uuid,
+        host: String,
+        generation: u64,
+        w: Box<dyn FnOnce(Result<bool, RightsError>) + Send>,
+    ) {
+        let w: Box<dyn FnOnce(Result<Value, HostError>) + Send> = Box::new(move |r| {
+            w(r.map_err(RightsError::from_host)
+                .map(|v| v.get("cleared").and_then(Value::as_bool).unwrap_or(false)))
+        });
+        delegate!(self, term_control_removed, terminal, host, generation, w)
+    }
+    /// `term.control.sent` on the direct link or through the broker owner: `Ok(())` when the
+    /// holder's Host registered the destination; refusals read like [`Self::term_rights`]'s.
+    pub fn term_control_sent(
+        &self,
+        terminal: Uuid,
+        host: String,
+        generation: u64,
+        w: Box<dyn FnOnce(Result<(), RightsError>) + Send>,
+    ) {
+        let w: Box<dyn FnOnce(Result<Value, HostError>) + Send> =
+            Box::new(move |r| w(r.map_err(RightsError::from_host).map(|_| ())));
+        delegate!(self, term_control_sent, terminal, host, generation, w)
+    }
     pub fn upgrade(&self, w: Waiter) {
         delegate!(self, upgrade, w)
     }

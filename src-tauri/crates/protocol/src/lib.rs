@@ -15,6 +15,7 @@ pub mod msg;
 pub mod negotiate;
 #[cfg(feature = "ring")]
 pub mod pairing_access;
+pub mod peer;
 #[cfg(feature = "ring")]
 pub mod ring;
 pub mod ring_admin;
@@ -73,6 +74,9 @@ pub const CAPABILITIES: &[&str] = &[
     #[cfg(unix)]
     cap::TERM_SUBMIT_FILES,
     cap::AGENT_CONTROL,
+    cap::AGENT_PEER,
+    cap::TERM_RIGHTS_READ,
+    cap::TERM_CONTROL_DEBT,
     cap::RING_ADMIN,
     cap::TERM_RIGHTS_MOBILE,
 ];
@@ -243,6 +247,19 @@ pub mod cap {
     /// Listed in the hello of an agent-surface client (`xshelld ctl`, `xshelld mcp`), never
     /// in a Daemon's: the connection carries `agent.op` only, and is sent nothing else.
     pub const AGENT_SURFACE: &str = "agent.surface";
+    /// Daemons meet as Peers (ADR-0023, slice 5): in the hello of every Daemon that serves a
+    /// Peer connection (`peer.op`, `peer.forget`, `peer.links`) and takes `ring.control`,
+    /// and in the hello of the Peer client a Daemon sends over a session it opened to
+    /// another Daemon. A Daemon whose hello lacks it needs an update (`host_needs_update`).
+    pub const AGENT_PEER: &str = "agent.peer";
+    /// `term.rights.read`: one Terminal's rights as the Daemon holds them now, read under
+    /// its registry lock (slice 5, for a person's client to verify its writes): a Desktop
+    /// for any Terminal, a Mobile for the Terminals it sees (without requests).
+    pub const TERM_RIGHTS_READ: &str = "term.rights.read";
+    /// Control removals owed by the holder's Host (slice 5, final review): the
+    /// `heldControl` of a Desktop's `term.rights.read`, `term.control.removed` and
+    /// `term.control.sent`.
+    pub const TERM_CONTROL_DEBT: &str = "term.control.debt";
     /// Ring administration by agents (slice 6, #178): a Daemon that lists it serves the
     /// `ring-*` operations of the agent surface and asks a local Desktop that lists it
     /// (`desktop.ring-admin`, [`crate::ring_admin`]); such a Desktop answers

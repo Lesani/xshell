@@ -1,8 +1,11 @@
 //! Sessions through the Relay as Daemon connections. Each Connector gets its own
-//! [`Sessions`] (built by [`Hub::sessions`]); a session a Desktop or Mobile opens becomes one
-//! more protocol connection, served by [`conn::handle`] with the role its Roster entry
-//! maps to (`desktop` → [`Role::Desktop`], `mobile` → [`Role::Mobile`]; a `daemon` peer is
-//! refused in the handshake). `conn` is unchanged: a socket pair bridges it to the session.
+//! [`SessionPair`] (built by [`Hub::pair`]): the inbound side answers sessions any member
+//! opens to this Host; a session becomes one more protocol connection, served by
+//! [`conn::handle`] with the role its Roster entry maps to (`desktop` → [`Role::Desktop`],
+//! `mobile` → [`Role::Mobile`], `daemon` → [`Role::Peer`]: another Daemon of the Ring,
+//! ADR-0023 "Daemons meet as Peers"). The outbound side opens this Host's own sessions to
+//! other Daemons ([`super::peer_dial`]). `conn` is unchanged: a socket pair bridges it to the
+//! session.
 //!
 //! Two bridge threads per session: one reads the session and writes the pair (so the Relay's
 //! IO thread never blocks on a slow connection; the session's bounded queue sits in
@@ -23,7 +26,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 use xshell_protocol::ring::noise::MAX_STREAM_CHUNK;
-use xshell_protocol::ring::relay::sessions::{Incoming, Sessions, SessionsConfig};
+use xshell_protocol::ring::relay::sessions::{Incoming, SessionPair, SessionsConfig};
 use xshell_protocol::ring::{DeviceKeys, Role as RingRole};
 
 pub(crate) struct Hub {
@@ -44,14 +47,16 @@ impl Hub {
         let _ = self.daemon.set(d);
     }
 
-    /// Sessions for one Connector, answering with this Host's keys.
-    pub fn sessions(&self, keys: Arc<DeviceKeys>) -> Sessions {
+    /// The session pair for one Connector, with this Host's keys: the inbound side answers
+    /// (and hands each accepted session to the Daemon), the outbound side opens this Host's
+    /// sessions to other Daemons.
+    pub fn pair(&self, keys: Arc<DeviceKeys>) -> SessionPair {
         let mut cfg = SessionsConfig::new(keys);
         cfg.write_stall = self.write_stall;
         let daemon = self.daemon.get().cloned().unwrap_or_default();
-        Sessions::new(
-            cfg,
-            Some(Arc::new(move |inc: Incoming| {
+        SessionPair::new(
+            cfg.clone(),
+            Arc::new(move |inc: Incoming| {
                 let Some(d) = daemon.upgrade() else {
                     inc.stream.close("xshelld is exiting");
                     return;
@@ -59,20 +64,20 @@ impl Hub {
                 if let Err(e) = bridge(d, inc) {
                     crate::log!("WARN", "ring: cannot serve a relay session: {e}");
                 }
-            })),
+            }),
+            cfg,
         )
     }
 }
 
 fn bridge(d: Arc<Daemon>, inc: Incoming) -> io::Result<()> {
+    // The role is the session's, as the handshake authenticated it against this Host's
+    // trusted head: never anything the peer says later.
     let role = match inc.role {
         RingRole::Desktop => Role::Desktop,
         RingRole::Mobile => Role::Mobile,
-        // `session_role` never accepts one; refuse rather than guess.
-        RingRole::Daemon => {
-            inc.stream.close("forbidden");
-            return Ok(());
-        }
+        // Another Daemon's session (only a Daemon's inbound side accepts one).
+        RingRole::Daemon => Role::Peer,
     };
     if d.exiting.load(Ordering::SeqCst) {
         inc.stream.close("xshelld is exiting");
@@ -98,6 +103,8 @@ fn bridge(d: Arc<Daemon>, inc: Incoming) -> io::Result<()> {
     let to_session = inc.stream;
     let (w, r, cut) = (ours.try_clone()?, ours.try_clone()?, ours);
     let watched = to_session.try_clone();
+    // A Peer's gate is cut by the session's end itself (review of B1, finding 1).
+    let gate = (role == Role::Peer).then(|| d.peer_budget.gate(id, to_session.try_clone()));
     let started = std::thread::Builder::new()
         .name(format!("conn-{id}-r"))
         .spawn({
@@ -159,6 +166,7 @@ fn bridge(d: Arc<Daemon>, inc: Incoming) -> io::Result<()> {
                 let _ = r.shutdown(Shutdown::Both);
             })
     });
+    let cut_d = d.clone();
     let started = started.and_then(|_| {
         std::thread::Builder::new()
             .name(format!("relay-{id}-cut"))
@@ -166,13 +174,21 @@ fn bridge(d: Arc<Daemon>, inc: Incoming) -> io::Result<()> {
                 // A killed session ends the pair at once: a write blocked on a connection
                 // that stopped reading fails, and `conn` sees the end. An orderly close
                 // drains first: the inbound thread delivers the last bytes, then ends it.
+                // A Peer's requests stop at any end, buffered ones included: nothing they
+                // do could be answered.
                 while !watched.wait_closed(Duration::from_secs(3600)) {}
-                if watched.is_killed() {
+                if let Some(g) = &gate {
+                    g.cut();
+                    cut_d.agent_ops.waits.notify();
+                    cut_d.peer_budget.forget_gate(id);
+                }
+                if watched.is_killed() || gate.is_some() {
                     let _ = cut.shutdown(Shutdown::Both);
                 }
             })
     });
     if let Err(e) = started {
+        d.peer_budget.forget_gate(id);
         to_session.close("cannot serve");
         return Err(e);
     }

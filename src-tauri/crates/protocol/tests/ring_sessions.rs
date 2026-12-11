@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use xshell_protocol::ring::noise::{Header, Initiator, Kind, Sid, Version};
 use xshell_protocol::ring::relay::contract::{self, TestRing, WAIT};
 use xshell_protocol::ring::relay::sessions::{
-    Incoming, SessionError, SessionEvents, SessionStream, Sessions, SessionsConfig,
+    Incoming, SessionError, SessionEvents, SessionPair, SessionPairEvents, SessionStream, Sessions,
+    SessionsConfig, ALREADY_OPEN, ANSWERS_ONLY, DAEMON_OPENS_DAEMONS,
 };
 use xshell_protocol::ring::relay::test_relay::{TestRelay, TestRelayOptions, Verdict};
 use xshell_protocol::ring::relay::wire::{ErrorCode, RelayFrame};
@@ -223,16 +224,52 @@ fn sessions_round_trip_over_test_relay() {
     assert_eq!(daemon.accepted.lock().unwrap()[1].role(), Role::Desktop);
 }
 
+/// ADR-0023: a Daemon never opens a session to a Desktop or a Mobile. Refused on the
+/// Daemon itself, before any first message leaves it.
 #[test]
-fn daemon_role_peer_is_refused() {
+fn daemon_to_desktop_refused_by_initiator() {
     let r = relay();
     let ring = TestRing::new(&r.url());
-    let _desk = side(&r, &ring, &ring.desktop, true);
-    let daemon = side(&r, &ring, &ring.daemon, false);
-    match daemon.sessions.open(&ring.desktop.sign_key()) {
-        Err(e) => assert!(e.to_string().contains("forbidden"), "{e}"),
-        Ok(_) => panic!("a daemon opened a session"),
+    let hs1s: Arc<Mutex<usize>> = Arc::default();
+    for to in [ring.desktop.sign_key(), ring.mobile.sign_key()] {
+        let h = hs1s.clone();
+        r.tamper(
+            &ring.ring_id(),
+            &to,
+            Some(Box::new(move |_, p| {
+                if kind_of(&p).is_some_and(|(_, k)| k == Kind::Hs1) {
+                    *h.lock().unwrap() += 1;
+                }
+                Verdict::Deliver(vec![p])
+            })),
+        );
     }
+    let desk = side(&r, &ring, &ring.desktop, true);
+    let mobile = side(&r, &ring, &ring.mobile, true);
+    for version in [Version::V1, Version::V2] {
+        let daemon = side_opening(&r, &ring, &ring.daemon, Accept::None, Some(version));
+        for to in [ring.desktop.sign_key(), ring.mobile.sign_key()] {
+            match daemon.sessions.open(&to) {
+                Err(SessionError::Refused(e)) => assert_eq!(e, DAEMON_OPENS_DAEMONS),
+                Err(e) => panic!("expected the initiator's refusal, got {e}"),
+                Ok(_) => panic!("a daemon opened a session to a {to:?}"),
+            }
+        }
+        // The same from the outbound side of a Daemon's pair.
+        let pair = pair_side(&r, &ring, &ring.daemon);
+        match pair.pair.open(&ring.desktop.sign_key(), &|| false) {
+            Err(SessionError::Refused(e)) => assert_eq!(e, DAEMON_OPENS_DAEMONS),
+            Err(e) => panic!("expected the initiator's refusal, got {e}"),
+            Ok(_) => panic!("a daemon's pair opened a session to a Desktop"),
+        }
+    }
+    // A barrier: a Mobile's session to the Desktop passes the same route afterwards (the
+    // Mobile already connected: a second connection under its key would replace it).
+    let mut s = mobile.sessions.open(&ring.desktop.sign_key()).unwrap();
+    echo_round(&mut s, b"barrier");
+    assert_eq!(*hs1s.lock().unwrap(), 1, "only the barrier's first message");
+    assert_eq!(desk.accepted.lock().unwrap().len(), 1);
+    assert!(mobile.accepted.lock().unwrap().is_empty());
 }
 
 /// Opens a session from the Mobile and sets a tamper on what the Daemon receives.
@@ -985,26 +1022,31 @@ fn a_v2_refusal_is_answered_once_and_fences_its_replays() {
             Verdict::Deliver(vec![p])
         })),
     );
-    let hs1: Arc<Mutex<Option<Vec<u8>>>> = Arc::default();
-    let h = hs1.clone();
-    r.tamper(
+    // The Daemon's own initiator would not send it (ADR-0023): a hand-made v2 first
+    // message, as a Daemon taken over would send, to a Desktop that answers sessions.
+    let _daemon = side(&r, &ring, &ring.daemon, false);
+    let desktop = ring
+        .chain
+        .head()
+        .member(&ring.desktop.sign_key())
+        .unwrap()
+        .clone();
+    let (_init, replay) = Initiator::start_version(
+        &ring.daemon,
         &ring.ring_id(),
-        &ring.desktop.sign_key(),
-        Some(Box::new(move |_, p| {
-            if kind_of(&p) == Some((Version::V2, Kind::Hs1)) {
-                *h.lock().unwrap() = Some(p.clone());
-            }
-            Verdict::Deliver(vec![p])
-        })),
+        &desktop,
+        contract::now_ms(),
+        Version::V2,
+    )
+    .unwrap();
+    inject_from(
+        &r,
+        &ring,
+        ring.daemon.sign_key(),
+        ring.desktop.sign_key(),
+        &replay,
     );
-    let daemon = side_opening(&r, &ring, &ring.daemon, Accept::None, Some(Version::V2));
-    match daemon.sessions.open(&ring.desktop.sign_key()) {
-        Err(SessionError::Refused(e)) => assert_eq!(e, "forbidden"),
-        Err(e) => panic!("expected a refusal, got {e}"),
-        Ok(_) => panic!("a daemon opened a session"),
-    }
-    assert_eq!(*answers.lock().unwrap(), 1);
-    let replay = hs1.lock().unwrap().clone().expect("captured HS1");
+    wait_until("the refusal", || *answers.lock().unwrap() == 1);
     inject_from(
         &r,
         &ring,
@@ -1375,11 +1417,11 @@ fn crossing_retry_and_concurrent_opens_converge() {
     assert_eq!(open_accepted(&daemon)[0].sid(), kept.sid());
     assert_eq!(daemon.sessions.candidate_sid(&ring.mobile.sign_key()), None);
 
-    // A Daemon-role first message (the true simultaneous open the roles forbid) gets the
-    // authenticated refusal and leaves no session or candidate on the responder.
+    // A Daemon's open to a Desktop (the true simultaneous open the roles forbid) is refused
+    // by the Daemon itself and leaves no session or candidate on the responder.
     let desk = side(&r, &ring, &ring.desktop, true);
     match daemon.sessions.open(&ring.desktop.sign_key()) {
-        Err(SessionError::Refused(e)) => assert_eq!(e, "forbidden"),
+        Err(SessionError::Refused(e)) => assert_eq!(e, DAEMON_OPENS_DAEMONS),
         Err(e) => panic!("expected the refusal, got {e}"),
         Ok(_) => panic!("a daemon opened a session"),
     }
@@ -1469,4 +1511,406 @@ fn a_server_first_write_waits_for_confirmation() {
     assert_eq!(&got[..GREETING.len()], GREETING);
     assert_eq!(&got[GREETING.len()..], b"hello");
     assert_eq!(daemon.accepted.lock().unwrap().len(), 1);
+}
+
+// ---- Daemons meet as Peers (ADR-0023, slice 5) -----------------------------------------
+
+/// A Daemon with both managers ([`SessionPair`]) on one Connector; its inbound sessions echo
+/// and are kept with the role they were mapped to.
+struct PairSide {
+    pair: SessionPair,
+    connector: Arc<Connector>,
+    accepted: Arc<Mutex<Vec<(Role, SessionStream)>>>,
+}
+
+fn pair_side(r: &TestRelay, ring: &TestRing, keys: &Arc<DeviceKeys>) -> PairSide {
+    pair_side_opening(r, ring, keys, Version::V1)
+}
+
+fn pair_side_opening(
+    r: &TestRelay,
+    ring: &TestRing,
+    keys: &Arc<DeviceKeys>,
+    version: Version,
+) -> PairSide {
+    let accepted: Arc<Mutex<Vec<(Role, SessionStream)>>> = Arc::default();
+    let acc = accepted.clone();
+    let accept: Arc<dyn Fn(Incoming) + Send + Sync> = Arc::new(move |inc: Incoming| {
+        let mut s = inc.stream;
+        acc.lock().unwrap().push((inc.role, s.try_clone()));
+        std::thread::spawn(move || {
+            let mut buf = vec![0u8; 100_000];
+            while let Ok(n) = s.read(&mut buf) {
+                if n == 0 || s.write_all(&buf[..n]).is_err() {
+                    return;
+                }
+            }
+        });
+    });
+    let mut out = cfg(keys);
+    out.open_version = version;
+    let pair = SessionPair::new(cfg(keys), accept, out);
+    let mut client = contract::config(&r.target(), &ring.chain, keys.clone());
+    client.timeouts = RingTimeouts {
+        connect: Duration::from_secs(5),
+        request: Duration::from_secs(2),
+        ..RingTimeouts::default()
+    };
+    let mut cc = ConnectorConfig::new(client);
+    cc.backoff_unit = Duration::from_millis(10);
+    let connector = Arc::new(
+        Connector::start(
+            cc,
+            Arc::new(SessionPairEvents {
+                pair: pair.clone(),
+                next: None,
+            }),
+        )
+        .unwrap(),
+    );
+    pair.attach(&connector);
+    let deadline = Instant::now() + WAIT;
+    while connector.state() != (LinkState::Connected { limited: false }) {
+        assert!(Instant::now() < deadline, "connected");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    PairSide {
+        pair,
+        connector,
+        accepted,
+    }
+}
+
+/// A Ring with a second Daemon, `second`.
+fn two_daemons(r: &TestRelay) -> (TestRing, Arc<DeviceKeys>) {
+    let mut ring = TestRing::new(&r.url());
+    let second = contract::keys();
+    ring.next(|draft| draft.add(contract::member(&second, "second", Role::Daemon)));
+    (ring, second)
+}
+
+/// The Daemon G (`ring.daemon`) takes a session another Daemon H opens, in both handshake
+/// versions, and maps it to `Daemon`: lone managers and a pair's alike.
+#[test]
+fn daemon_to_daemon_accepted_v1_and_v2() {
+    for version in [Version::V1, Version::V2] {
+        // Lone managers: H opens, G answers.
+        let r = relay();
+        let (ring, h) = two_daemons(&r);
+        let g = side(&r, &ring, &ring.daemon, true);
+        let opener = side_opening(&r, &ring, &h, Accept::None, Some(version));
+        let mut s = opener.sessions.open(&ring.daemon.sign_key()).unwrap();
+        assert_eq!(s.version(), version);
+        assert_eq!(s.role(), Role::Daemon);
+        echo_round(&mut s, b"peer");
+        let acc = g.accepted.lock().unwrap()[0].try_clone();
+        assert_eq!(acc.role(), Role::Daemon);
+        assert_eq!(acc.peer(), h.sign_key());
+        s.close("done");
+        assert!(acc.wait_closed(WAIT));
+
+        // A pair's outbound side to a pair's inbound side.
+        let r = relay();
+        let (ring, h) = two_daemons(&r);
+        let gp = pair_side(&r, &ring, &ring.daemon);
+        let hp = pair_side_opening(&r, &ring, &h, version);
+        let mut s = hp.pair.open(&ring.daemon.sign_key(), &|| false).unwrap();
+        assert_eq!(s.version(), version);
+        assert_eq!(s.role(), Role::Daemon);
+        echo_round(&mut s, b"pair");
+        let got = gp.accepted.lock().unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, Role::Daemon);
+        assert_eq!(got[0].1.peer(), h.sign_key());
+    }
+}
+
+/// E8: a Desktop's and a Mobile's responder refuse a Daemon's first message, in both
+/// versions. As hostlink and the Mobile's ffi build them (`Sessions::new(cfg, None)`) they
+/// answer nothing at all; even one with an Acceptor answers only the authenticated
+/// refusal, and maps nothing to `Daemon`.
+#[test]
+fn desktop_and_mobile_responders_refuse_a_daemon_hs1() {
+    for shipped in [true, false] {
+        let r = relay();
+        let ring = TestRing::new(&r.url());
+        // What the Relay routes to the Daemon: the responders' answers.
+        let answers: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+        let a = answers.clone();
+        r.tamper(
+            &ring.ring_id(),
+            &ring.daemon.sign_key(),
+            Some(Box::new(move |_, p| {
+                if kind_of(&p).is_some_and(|(_, k)| k == Kind::Hs2) {
+                    a.lock().unwrap().push(p.clone());
+                }
+                Verdict::Deliver(vec![p])
+            })),
+        );
+        let _daemon = side(&r, &ring, &ring.daemon, false);
+        // As shipped: no Acceptor. Otherwise one that would take anything it may.
+        let desk = side(&r, &ring, &ring.desktop, !shipped);
+        let mobile = side(&r, &ring, &ring.mobile, !shipped);
+        let mut ts = contract::now_ms();
+        let mut n = 0;
+        for (to, responder) in [(&ring.desktop, &desk), (&ring.mobile, &mobile)] {
+            let member = ring.chain.head().member(&to.sign_key()).unwrap().clone();
+            for v in [Version::V1, Version::V2] {
+                ts += 1;
+                let (mut init, m) =
+                    Initiator::start_version(&ring.daemon, &ring.ring_id(), &member, ts, v)
+                        .unwrap();
+                inject_from(&r, &ring, ring.daemon.sign_key(), to.sign_key(), &m);
+                if shipped {
+                    std::thread::sleep(Duration::from_millis(300));
+                    assert!(
+                        answers.lock().unwrap().is_empty(),
+                        "a shipped responder answered"
+                    );
+                } else {
+                    // The authenticated refusal, never a session.
+                    n += 1;
+                    wait_until("the refusal", || answers.lock().unwrap().len() == n);
+                    let answer = answers.lock().unwrap()[n - 1].clone();
+                    assert_eq!(
+                        init.finish(&answer).err(),
+                        Some(xshell_protocol::ring::noise::NoiseError::Refused(
+                            "forbidden".into()
+                        ))
+                    );
+                }
+                assert!(responder.sessions.peers().is_empty());
+                assert_eq!(
+                    responder.sessions.candidate_sid(&ring.daemon.sign_key()),
+                    None
+                );
+                assert!(responder.accepted.lock().unwrap().is_empty());
+            }
+        }
+    }
+}
+
+/// A Daemon that is no member of the head gets no answer from a Daemon (nothing to tell a
+/// stranger), nor does a removed one.
+#[test]
+fn non_member_daemon_gets_no_answer() {
+    let r = relay();
+    let (mut ring, h) = two_daemons(&r);
+    let g = side(&r, &ring, &ring.daemon, true);
+    let stranger = contract::keys();
+    let member = ring
+        .chain
+        .head()
+        .member(&ring.daemon.sign_key())
+        .unwrap()
+        .clone();
+    for v in [Version::V1, Version::V2] {
+        let (_, m) =
+            Initiator::start_version(&stranger, &ring.ring_id(), &member, contract::now_ms(), v)
+                .unwrap();
+        inject_from(&r, &ring, stranger.sign_key(), ring.daemon.sign_key(), &m);
+    }
+    // H, removed from the Ring, sends a first message made under its old head.
+    let hkey = h.sign_key();
+    let next = ring.next(|d| {
+        d.remove(&hkey);
+    });
+    let (desk, _) = contract::connect(&r.target(), &ring.up_to(3), ring.desktop.clone());
+    desk.publish_roster(&next).unwrap();
+    wait_until("G adopted the removal", || {
+        g.connector.chain().head().member(&hkey).is_none()
+    });
+    for v in [Version::V1, Version::V2] {
+        let (_, m) =
+            Initiator::start_version(&h, &ring.ring_id(), &member, contract::now_ms(), v).unwrap();
+        inject_from(&r, &ring, hkey, ring.daemon.sign_key(), &m);
+    }
+    // A barrier: a Mobile's session to G passes the same route afterwards.
+    let mobile = side(&r, &ring, &ring.mobile, false);
+    let mut s = mobile.sessions.open(&ring.daemon.sign_key()).unwrap();
+    echo_round(&mut s, b"barrier");
+    let accepted = g.accepted.lock().unwrap();
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(accepted[0].role(), Role::Mobile);
+    assert_eq!(g.sessions.candidate_sid(&stranger.sign_key()), None);
+    assert_eq!(g.sessions.candidate_sid(&hkey), None);
+}
+
+/// Each Daemon opens its own session to the other at the same time: the two directions
+/// live side by side, each in its own manager, and every message reaches its own session.
+#[test]
+fn bidirectional_sessions_on_two_sessions_objects_coexist() {
+    let r = relay();
+    let (ring, h) = two_daemons(&r);
+    let g = pair_side(&r, &ring, &ring.daemon);
+    let hp = pair_side_opening(&r, &ring, &h, Version::V2);
+    let (gkey, hkey) = (ring.daemon.sign_key(), h.sign_key());
+    let (gpair, hpair) = (g.pair.clone(), hp.pair.clone());
+    let a = std::thread::spawn(move || gpair.open(&hkey, &|| false));
+    let b = std::thread::spawn(move || hpair.open(&gkey, &|| false));
+    let (mut g_to_h, mut h_to_g) = (a.join().unwrap().unwrap(), b.join().unwrap().unwrap());
+    // A Mobile's session to G alongside.
+    let mobile = side(&r, &ring, &ring.mobile, false);
+    let mut m = mobile.sessions.open(&gkey).unwrap();
+    for round in 0..5u8 {
+        echo_round(&mut g_to_h, &[b'g', round]);
+        echo_round(&mut h_to_g, &[b'h', round]);
+        echo_round(&mut m, &[b'm', round]);
+    }
+    assert!(g_to_h.is_open() && h_to_g.is_open() && m.is_open());
+    assert_ne!(g_to_h.sid(), h_to_g.sid());
+    let roles = |p: &PairSide| -> Vec<Role> {
+        let mut v: Vec<Role> = p.accepted.lock().unwrap().iter().map(|(r, _)| *r).collect();
+        v.sort_by_key(|r| format!("{r:?}"));
+        v
+    };
+    assert_eq!(roles(&g), vec![Role::Daemon, Role::Mobile]);
+    assert_eq!(roles(&hp), vec![Role::Daemon]);
+    assert_eq!(g.pair.inbound().peers().len(), 2);
+    assert_eq!(g.pair.outbound().peers(), vec![hkey]);
+    // Single flight: a second open while one is live is refused, never replacing it.
+    match g.pair.open(&hkey, &|| false) {
+        Err(SessionError::Refused(e)) => assert_eq!(e, ALREADY_OPEN),
+        Err(e) => panic!("expected the refusal, got {e}"),
+        Ok(_) => panic!("a second session replaced the live one"),
+    }
+    match g.pair.inbound().open(&hkey) {
+        Err(SessionError::Refused(e)) => assert_eq!(e, ANSWERS_ONLY),
+        Err(e) => panic!("expected the refusal, got {e}"),
+        Ok(_) => panic!("the inbound side opened a session"),
+    }
+    echo_round(&mut g_to_h, b"still the one");
+    // Closed, it may be opened again.
+    g_to_h.close("done");
+    let mut again = g.pair.open(&hkey, &|| false).unwrap();
+    echo_round(&mut again, b"again");
+    echo_round(&mut h_to_g, b"other direction untouched");
+}
+
+/// Dialing is single-flight per peer: concurrent opens to one Daemon make one session.
+#[test]
+fn concurrent_opens_to_one_daemon_make_one_session() {
+    let r = relay();
+    let (ring, h) = two_daemons(&r);
+    let _g = pair_side(&r, &ring, &h);
+    let me = pair_side(&r, &ring, &ring.daemon);
+    let hkey = h.sign_key();
+    let opens: Vec<_> = (0..6)
+        .map(|_| {
+            let p = me.pair.clone();
+            std::thread::spawn(move || p.open(&hkey, &|| false))
+        })
+        .collect();
+    let results: Vec<_> = opens.into_iter().map(|t| t.join().unwrap()).collect();
+    let mut ok: Vec<SessionStream> = results
+        .iter()
+        .filter_map(|r| r.as_ref().ok().map(|s| s.try_clone()))
+        .collect();
+    assert_eq!(ok.len(), 1, "one dial wins");
+    for r in results.iter().filter_map(|r| r.as_ref().err()) {
+        assert_eq!(r, &SessionError::Refused(ALREADY_OPEN.into()));
+    }
+    echo_round(&mut ok[0], b"the one");
+}
+
+/// A removal ends the sessions with that Daemon in both directions, and a Relay error
+/// naming it ends both.
+#[test]
+fn sweep_kills_both_directions() {
+    let r = relay();
+    let (mut ring, h) = two_daemons(&r);
+    let g = pair_side(&r, &ring, &ring.daemon);
+    let hp = pair_side(&r, &ring, &h);
+    let (gkey, hkey) = (ring.daemon.sign_key(), h.sign_key());
+    let mut out = g.pair.open(&hkey, &|| false).unwrap();
+    let mut inc = hp.pair.open(&gkey, &|| false).unwrap();
+    echo_round(&mut out, b"out");
+    echo_round(&mut inc, b"in");
+    let g_in = g.accepted.lock().unwrap()[0].1.try_clone();
+    // A Relay error naming H: both of G's directions die.
+    g.pair.error(&ErrorCode::Quota, Some(hkey));
+    assert!(out.wait_closed(WAIT) && g_in.wait_closed(WAIT));
+    assert!(g.pair.inbound().peers().is_empty() && g.pair.outbound().peers().is_empty());
+    // Again, and H is removed from the Ring.
+    let mut out = g.pair.open(&hkey, &|| false).unwrap();
+    inc.close("again");
+    let mut inc = hp.pair.open(&gkey, &|| false).unwrap();
+    echo_round(&mut out, b"out");
+    echo_round(&mut inc, b"in");
+    let g_in = g.accepted.lock().unwrap()[1].1.try_clone();
+    let next = ring.next(|d| {
+        d.remove(&hkey);
+    });
+    let (desk, _) = contract::connect(&r.target(), &ring.up_to(3), ring.desktop.clone());
+    desk.publish_roster(&next).unwrap();
+    assert!(out.wait_closed(WAIT), "G's own session to H lives on");
+    assert!(g_in.wait_closed(WAIT), "H's session to G lives on");
+    wait_until("G's managers forgot H", || {
+        g.pair.inbound().peers().is_empty() && g.pair.outbound().peers().is_empty()
+    });
+    assert!(g.pair.open(&hkey, &|| false).is_err());
+    let _ = &hp.connector;
+}
+
+/// Review of B1, finding 2: a delayed older head (one before H was admitted) does not end
+/// a session a newer head allows.
+#[test]
+fn a_delayed_older_head_does_not_end_newer_sessions() {
+    let r = relay();
+    let (ring, h) = two_daemons(&r);
+    let g = pair_side(&r, &ring, &ring.daemon);
+    let hp = pair_side(&r, &ring, &h);
+    let hkey = h.sign_key();
+    let mut out = g.pair.open(&hkey, &|| false).unwrap();
+    echo_round(&mut out, b"out");
+    let newest = ring.chain.head().clone();
+    g.pair.sweep(&newest);
+    // The head before H was added arrives late.
+    let older = ring.up_to(newest.version() - 1);
+    assert!(older.head().member(&hkey).is_none());
+    g.pair.sweep(older.head());
+    g.pair.sweep_chain(&older);
+    assert!(
+        !out.wait_closed(Duration::from_millis(300)),
+        "an older head ended it"
+    );
+    echo_round(&mut out, b"still");
+    let _ = &hp.connector;
+}
+
+/// P5: this Daemon's own revocation (a head that no longer makes it an effective member)
+/// ends its sessions in both directions at once, while the Relay still routes it and the
+/// other Daemon stays a member; and nothing is installed for it afterwards.
+#[test]
+fn local_revocation_ends_both_directions_with_presence_unchanged() {
+    let r = relay();
+    let (mut ring, h) = two_daemons(&r);
+    let g = pair_side(&r, &ring, &ring.daemon);
+    let hp = pair_side(&r, &ring, &h);
+    let (gkey, hkey) = (ring.daemon.sign_key(), h.sign_key());
+    let mut out = g.pair.open(&hkey, &|| false).unwrap();
+    let mut inc = hp.pair.open(&gkey, &|| false).unwrap();
+    echo_round(&mut out, b"out");
+    echo_round(&mut inc, b"in");
+    let g_in = g.accepted.lock().unwrap()[0].1.try_clone();
+    // G learns it was removed; H is still listed, and the head is not published, so the
+    // Relay keeps both connected.
+    let next = ring.next(|d| {
+        d.remove(&gkey);
+    });
+    assert!(next.member(&hkey).is_some());
+    g.pair.sweep(&next);
+    assert!(out.wait_closed(WAIT), "G's own session to H lives on");
+    assert!(g_in.wait_closed(WAIT), "H's session to G lives on at G");
+    assert!(g.pair.inbound().peers().is_empty() && g.pair.outbound().peers().is_empty());
+    assert_eq!(
+        g.connector.state(),
+        LinkState::Connected { limited: false },
+        "presence unchanged"
+    );
+    // A new session from H is not installed at G.
+    let started = Instant::now();
+    let cancel = move || started.elapsed() > Duration::from_secs(2);
+    assert!(hp.pair.open(&gkey, &cancel).is_err());
+    assert!(g.pair.inbound().peers().is_empty());
 }

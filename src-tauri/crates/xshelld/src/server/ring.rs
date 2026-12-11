@@ -1,6 +1,7 @@
 //! This Host as a Ring member (`daemon` role): its device keys, the Roster chain it trusts,
 //! and the Relay connection ([`Connector`]) that reports it online and carries the Noise
-//! sessions Desktops and Mobiles open to it ([`super::relay_conn`]).
+//! sessions Desktops, Mobiles and other Daemons (as Peers) open to it, and its own to other
+//! Daemons ([`super::relay_conn`], [`super::peer_dial`]).
 //!
 //! State lives in [`Paths::ring_dir`](crate::paths::Paths::ring_dir), 0700:
 //! - `keys.json` `{"v":1,"signSeed":b64u,"noiseSeed":b64u}`, created on first use (the first
@@ -28,7 +29,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use xshell_protocol::msg::{JoinExpect, MEMBERSHIP_CHANGED};
-use xshell_protocol::ring::relay::sessions::Sessions;
+use xshell_protocol::ring::relay::sessions::SessionPair;
 use xshell_protocol::ring::relay::wire::{ErrorCode, MemberPresence};
 use xshell_protocol::ring::relay::{
     ByeReason, Connector, ConnectorConfig, ConnectorEvents, LinkState, RingClientConfig,
@@ -253,12 +254,14 @@ fn write_private_inner(
 }
 
 /// The files one identity reset moves aside, in this order.
-const RESET_FILES: [&str; 4] = [
+const RESET_FILES: [&str; 5] = [
     "roster.json",
     "keys.json",
     "companion.json",
     // A finished standalone obligation belongs to the membership set aside.
     "standalone-adoption.json",
+    // Rights across Hosts of the old Ring (review of B2, finding 6).
+    super::peer_rights::FILE,
 ];
 const RESET_OBLIGATION: &str = "reset-pending.json";
 
@@ -271,7 +274,7 @@ struct ResetObligation {
 #[cfg(test)]
 static RESET_STOP_AFTER: Mutex<Option<usize>> = Mutex::new(None);
 
-fn sync_dir(dir: &Path) -> Result<(), String> {
+pub(crate) fn sync_dir(dir: &Path) -> Result<(), String> {
     #[cfg(unix)]
     fs::File::open(dir)
         .and_then(|f| f.sync_all())
@@ -833,14 +836,21 @@ impl Store {
 
 struct Joined {
     connector: Arc<Connector>,
-    /// The Noise sessions over this Connector.
-    sessions: Sessions,
+    /// The Noise sessions over this Connector: those members open to this Host (inbound)
+    /// and those this Host opens to other Daemons (outbound, ADR-0023 Peers).
+    pair: SessionPair,
 }
 
 /// Told every newly trusted chain with its adoption epoch (the push registrations prune
 /// against it). The hook runs without the chain's lock, so calls can arrive out of order:
 /// the epoch, taken under the lock, orders them, and a lower one is stale.
 pub(crate) type HeadHook = Arc<dyn Fn(u64, &RosterChain) + Send + Sync>;
+
+/// Told the Connector's effective chain (the trusted head with the terminal evidence it
+/// verified, same-head revocations included) after every roster callback: Peers follow
+/// effective membership (E6). Runs without the chain's lock; calls may come out of order,
+/// so a hook only ever removes on what a chain no longer authorizes.
+pub(crate) type MembersHook = Arc<dyn Fn(&RosterChain) + Send + Sync>;
 
 /// The chain the store holds, shared with the Connector's callbacks.
 struct Persist {
@@ -849,8 +859,16 @@ struct Persist {
     store: Store,
     chain: Mutex<Option<RosterChain>>,
     on_head: std::sync::OnceLock<HeadHook>,
+    on_members: std::sync::OnceLock<MembersHook>,
     /// Bumped, with the chain's lock held, every time a chain is adopted.
     epoch: AtomicU64,
+    /// The installed Connector's generation: bumped by every install, set-aside and stop.
+    /// A retired Connector's callbacks (its generation is older) change nothing (review of
+    /// B1, finding 2).
+    gen: AtomicU64,
+    /// Told when the membership is set aside (a reset, a removal): cross-Host authority
+    /// ends with it (E5).
+    on_aside: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
     /// The Ring a local Leave set aside (its id), while no chain is trusted.
     left: Mutex<Option<String>>,
 }
@@ -875,7 +893,7 @@ impl Persist {
     /// fork, which is refused), and swept, all under the trusted chain's lock, which local
     /// joins hold for the same sequence. A chain not newer than the trusted one (a callback
     /// that lost the race to a local join) changes nothing.
-    fn keep_newer(&self, chain: &RosterChain, connector: Option<&Connector>, sessions: &Sessions) {
+    fn keep_newer(&self, chain: &RosterChain, connector: Option<&Connector>, pair: &SessionPair) {
         let _operation = if let Some(admission) = self.admission.get() {
             let Some(admission) = admission.upgrade() else {
                 return;
@@ -922,7 +940,7 @@ impl Persist {
                 c.set_chain(trusted.clone());
             }
         }
-        sessions.sweep(trusted.head());
+        pair.sweep(trusted.head());
         *cur = Some(trusted.clone());
         let epoch = self.adopt();
         drop(cur);
@@ -932,7 +950,9 @@ impl Persist {
 
 struct Events {
     persist: Arc<Persist>,
-    sessions: Sessions,
+    /// The generation this Connector was installed under.
+    gen: u64,
+    pair: SessionPair,
     removal_signal: Arc<AtomicBool>,
     last_refusal: Arc<Mutex<Option<String>>>,
     /// The Connector these events are of (set once it exists).
@@ -941,7 +961,7 @@ struct Events {
 
 impl ConnectorEvents for Events {
     fn state(&self, s: &LinkState) {
-        self.sessions.state(s);
+        self.pair.state(s);
         match s {
             LinkState::Connected { limited } => {
                 crate::log!("INFO", "ring: connected to the relay (limited: {limited})")
@@ -959,20 +979,36 @@ impl ConnectorEvents for Events {
     }
 
     fn roster(&self, chain: &RosterChain) {
+        // A Connector retired by a join, a reset or a stop: its view is not this Host's.
+        let current = || self.persist.gen.load(Ordering::SeqCst) == self.gen;
+        if !current() {
+            return;
+        }
         let c = self.connector.get().and_then(std::sync::Weak::upgrade);
-        self.persist.keep_newer(chain, c.as_deref(), &self.sessions);
+        self.persist.keep_newer(chain, c.as_deref(), &self.pair);
+        // Effective membership (E6), as the Connector holds it now (the newest it merged,
+        // never a delayed older callback's): a same-head terminal observation is not a newer
+        // head, so `keep_newer` would not sweep for it; both directions die either way.
+        let effective = c.as_deref().map_or_else(|| chain.clone(), Connector::chain);
+        self.pair.sweep_chain(&effective);
+        if !current() {
+            return;
+        }
+        if let Some(hook) = self.persist.on_members.get() {
+            hook(&effective);
+        }
     }
 
     fn presence(&self, key: SignKey, p: &MemberPresence) {
-        self.sessions.presence(key, p);
+        self.pair.presence(key, p);
     }
 
     fn envelope(&self, from: SignKey, payload: Vec<u8>) {
-        self.sessions.envelope(from, &payload);
+        self.pair.envelope(from, &payload);
     }
 
     fn error(&self, code: &ErrorCode, to: Option<SignKey>) {
-        self.sessions.error(code, to);
+        self.pair.error(code, to);
     }
 
     fn removed(&self) {
@@ -1082,7 +1118,10 @@ impl Ring {
                 store: Store { dir },
                 chain: Mutex::new(None),
                 on_head: std::sync::OnceLock::new(),
+                on_members: std::sync::OnceLock::new(),
                 epoch: AtomicU64::new(0),
+                gen: AtomicU64::new(0),
+                on_aside: std::sync::OnceLock::new(),
                 left: Mutex::new(None),
             }),
             keys: Mutex::new(None),
@@ -1119,6 +1158,18 @@ impl Ring {
     /// before `resume`.
     pub fn set_on_head(&self, f: HeadHook) {
         let _ = self.persist.on_head.set(f);
+    }
+
+    /// Calls `f` with the Connector's effective chain after every roster callback (see
+    /// [`MembersHook`]). Set once, before `resume`.
+    pub fn set_on_members(&self, f: MembersHook) {
+        let _ = self.persist.on_members.set(f);
+    }
+
+    /// Calls `f` after the membership was set aside (reset, removal, expiry): every Peer
+    /// link and every cross-Host right of the Ring left ends (E5). Set once, before `resume`.
+    pub fn set_on_aside(&self, f: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.persist.on_aside.set(f);
     }
 
     /// The chain this Host trusts, if it is in a Ring.
@@ -1327,12 +1378,16 @@ impl Ring {
         *self.keys.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *cached = None;
         self.persist.adopt();
+        self.persist.gen.fetch_add(1, Ordering::SeqCst);
         let retired = life.joined.take();
         drop(cached);
         drop(life);
         if let Some(old) = retired {
-            old.sessions.stop();
+            old.pair.stop();
             old.connector.stop(ByeReason::quit());
+        }
+        if let Some(f) = self.persist.on_aside.get() {
+            f();
         }
         crate::log!(
             "INFO",
@@ -1434,10 +1489,10 @@ impl Ring {
                     .lock_life()
                     .joined
                     .as_ref()
-                    .map(|j| (j.connector.clone(), j.sessions.clone()));
+                    .map(|j| (j.connector.clone(), j.pair.clone()));
                 let same = newer.head() == chain.head();
-                if let Some((connector, sessions)) = joined {
-                    self.persist.keep_newer(&newer, Some(&connector), &sessions);
+                if let Some((connector, pair)) = joined {
+                    self.persist.keep_newer(&newer, Some(&connector), &pair);
                     if !same {
                         connector.kick();
                     }
@@ -1486,6 +1541,19 @@ impl Ring {
             .unwrap_or_else(|e| e.into_inner())
             .clone()?;
         Some((connector, keys, self.trusted_chain()?))
+    }
+
+    /// What a Peer dial goes through (ADR-0023): the Connector, its session pair and its
+    /// effective chain (the trusted head with verified terminal evidence); `None` while no
+    /// Connector runs.
+    pub fn peer_link(&self) -> Option<(Arc<Connector>, SessionPair, RosterChain)> {
+        let (connector, pair) = {
+            let life = self.lock_life();
+            let j = life.joined.as_ref()?;
+            (j.connector.clone(), j.pair.clone())
+        };
+        let chain = connector.chain();
+        Some((connector, pair, chain))
     }
 
     /// At start: rejoin the stored Ring, if this Host is a member of it.
@@ -1588,7 +1656,7 @@ impl Ring {
             return Err("xshelld is exiting".into());
         }
         if let Some(old) = life.joined.take() {
-            old.sessions.stop();
+            old.pair.stop();
             match std::thread::Builder::new()
                 .name("ring-leave".into())
                 .spawn({
@@ -1600,7 +1668,8 @@ impl Ring {
                 Err(_) => old.connector.stop(ByeReason::quit()),
             }
         }
-        let sessions = self.hub.sessions(keys.clone());
+        let gen = self.persist.gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let pair = self.hub.pair(keys.clone());
         let mut client = RingClientConfig::new(chain, keys);
         client.timeouts = self.timeouts;
         let mut cfg = ConnectorConfig::new(client);
@@ -1610,7 +1679,8 @@ impl Ring {
             cfg,
             Arc::new(Events {
                 persist: self.persist.clone(),
-                sessions: sessions.clone(),
+                gen,
+                pair: pair.clone(),
                 removal_signal: self.removal_signal.clone(),
                 last_refusal: self.last_refusal.clone(),
                 connector: slot.clone(),
@@ -1619,11 +1689,8 @@ impl Ring {
         .map_err(|e| e.to_string())?;
         let connector = Arc::new(c);
         let _ = slot.set(Arc::downgrade(&connector));
-        sessions.attach(&connector);
-        life.joined = Some(Joined {
-            connector,
-            sessions,
-        });
+        pair.attach(&connector);
+        life.joined = Some(Joined { connector, pair });
         Ok(())
     }
 
@@ -1869,7 +1936,7 @@ impl Ring {
                 drop(cur);
                 drop(life);
                 if let Some(failed) = failed {
-                    failed.sessions.stop();
+                    failed.pair.stop();
                     failed.connector.stop(ByeReason::quit());
                 }
                 self.persist.head_changed(epoch, &trusted);
@@ -1898,7 +1965,7 @@ impl Ring {
                         j.connector.kick();
                     }
                 }
-                j.sessions.sweep(trusted.head());
+                j.pair.sweep(trusted.head());
             }
             // Another Ring (or none): replace the Connector.
             _ => self.install(&mut life, trusted.clone(), keys)?,
@@ -1937,10 +2004,11 @@ impl Ring {
         let (joined, retiring) = {
             let mut life = self.lock_life();
             life.stopped = true;
+            self.persist.gen.fetch_add(1, Ordering::SeqCst);
             (life.joined.take(), std::mem::take(&mut life.retiring))
         };
         if let Some(j) = joined {
-            j.sessions.stop();
+            j.pair.stop();
             j.connector.stop(reason);
         }
         for h in retiring {
@@ -2371,7 +2439,13 @@ mod tests {
             let store = Store::new(dir.path().join("ring"));
             store.ensure_dir().unwrap();
             let old = store.load_or_create_keys().unwrap();
-            for name in ["roster.json", "companion.json", "standalone-adoption.json"] {
+            for name in [
+                "roster.json",
+                "companion.json",
+                "standalone-adoption.json",
+                // Rights across Hosts go with the reset (review of B2, finding 6).
+                super::super::peer_rights::FILE,
+            ] {
                 write_private(&store.dir.join(name), b"{}").unwrap();
             }
             write_reset_obligation(&store, "removed", 7).unwrap();
@@ -2974,14 +3048,13 @@ mod tests {
             .map(|r| r.token().to_string())
             .collect();
         assert_eq!(ring.join(&tokens, None).unwrap()["version"], 3);
-        let (connector, sessions) = {
+        let (connector, pair) = {
             let life = ring.lock_life();
             let j = life.joined.as_ref().unwrap();
-            (j.connector.clone(), j.sessions.clone())
+            (j.connector.clone(), j.pair.clone())
         };
         // The callback of the older head arrives after the join.
-        ring.persist
-            .keep_newer(&upto(2), Some(&connector), &sessions);
+        ring.persist.keep_newer(&upto(2), Some(&connector), &pair);
         assert_eq!(connector.chain(), upto(3));
         assert_eq!(
             ring.persist.chain.lock().unwrap().as_ref().unwrap(),

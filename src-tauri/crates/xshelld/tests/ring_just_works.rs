@@ -132,6 +132,11 @@ fn wait_daemon_set_aside(c: &Computer) {
     wait("the Daemon set its membership aside", || {
         !dir.join("roster.json").exists() && files(&dir, "roster.json.removed-") > 0
     });
+    // Every Peer link, session and cross-Host right of that Ring ended with it (E5; review
+    // of B1, finding 2).
+    if let Some(d) = &c.daemon {
+        wait("the Daemon dropped its Peer state", || d.peer_asides() >= 1);
+    }
 }
 
 /// The Desktop registers its current identity with the local Daemon the way the app's

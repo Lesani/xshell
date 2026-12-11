@@ -40,6 +40,11 @@ impl<T> Correlator<T> {
     }
 
     /// Every pending waiter, e.g. to fail them all on disconnect.
+    /// The pending entry `id`, if it is still pending.
+    pub fn get_mut(&mut self, id: u64) -> Option<&mut T> {
+        self.pending.get_mut(&id)
+    }
+
     pub fn drain(&mut self) -> Vec<T> {
         self.pending.drain().map(|(_, w)| w).collect()
     }

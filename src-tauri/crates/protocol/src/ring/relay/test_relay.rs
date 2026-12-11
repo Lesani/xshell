@@ -104,6 +104,11 @@ pub struct TestRelayOptions {
     /// Test hook: a pause between verifying an `entitlement.put` and deciding on it under
     /// the Ring's lock, to place an expiry between the two (default none).
     pub entitlement_put_pause: Duration,
+    /// Test hook: accept membership-v2 rosters as plain signed history (authentication,
+    /// routing, roster puts) instead of refusing them. There is still no activity service
+    /// and no membership request, so the test chooses the policy's activity key and signs
+    /// activity evidence itself (default: refused, use workerd).
+    pub membership_v2_history: bool,
 }
 
 impl Default for TestRelayOptions {
@@ -128,6 +133,7 @@ impl Default for TestRelayOptions {
             push_timeout: PUSH_GATEWAY_TIMEOUT,
             foreground_lease: FOREGROUND_LEASE,
             entitlement_put_pause: Duration::ZERO,
+            membership_v2_history: false,
         }
     }
 }
@@ -1768,7 +1774,7 @@ impl Conn {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        if candidate.iter().any(|r| r.roster().v == 2) {
+        if !self.shared.opts.membership_v2_history && candidate.iter().any(|r| r.roster().v == 2) {
             self.error(
                 ErrorCode::Unsupported,
                 None,
@@ -2019,7 +2025,7 @@ impl Conn {
                         return;
                     }
                 };
-                if r.roster().v == 2 {
+                if r.roster().v == 2 && !self.shared.opts.membership_v2_history {
                     self.error(
                         ErrorCode::Unsupported,
                         Some(id),

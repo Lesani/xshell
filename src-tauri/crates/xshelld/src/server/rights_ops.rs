@@ -167,6 +167,11 @@ impl AgentOps {
         Ok(())
     }
 
+    /// Count one operation of a Peer's caller (its key, `rights_caller::peer_key`).
+    pub(crate) fn hit_op(&self, who: Uuid) -> Result<(), AgentError> {
+        self.hit(who, Kind::Op)
+    }
+
     /// Take back the last use of `kind` by `who` counted by [`AgentOps::hit`]: the use was
     /// refused after all (only admitted sends count, review F10).
     fn refund(&self, who: Uuid, kind: Kind) {
@@ -517,6 +522,7 @@ fn need(op: &AgentOp) -> Need {
         AgentOp::Grant { .. } | AgentOp::Decline { .. } | AgentOp::Control { .. } => Need::User,
         AgentOp::Projects
         | AgentOp::Open { .. }
+        | AgentOp::OpenOn { .. }
         | AgentOp::Close { .. }
         | AgentOp::Name { .. }
         | AgentOp::Relaunch { .. }
@@ -532,15 +538,37 @@ fn need(op: &AgentOp) -> Need {
     }
 }
 
-/// Whether `caller` holds Control.
+/// Whether `caller` holds Control (a Peer: Control across Hosts in this Host's record).
 fn control(caller: &Caller) -> bool {
-    caller.terminal().is_some_and(|t| t.rights().control)
+    match caller {
+        Caller::Peer { control, .. } => control.is_some(),
+        _ => caller.terminal().is_some_and(|t| t.rights().control),
+    }
 }
 
 /// The caller's basis for using `target`, if any, as `target`'s record has it.
 fn basis(caller: &Caller, target: &Terminal) -> Option<Basis> {
     match caller {
         Caller::User { .. } => Some(Basis::User),
+        Caller::Peer { .. } => {
+            // A Peer never uses a shell, whatever its records say (E7).
+            if !is_agent(&target.spec()) {
+                return None;
+            }
+            let link = caller
+                .peer_ref()
+                .and_then(|h| target.rights().inbound_from(&h).cloned())
+                .map(|l| Basis::Link {
+                    answer_prompts: l.answer_prompts,
+                });
+            match link {
+                Some(Basis::Link {
+                    answer_prompts: true,
+                }) => link,
+                _ if control(caller) => Some(Basis::Control),
+                _ => link,
+            }
+        }
         Caller::Terminal { t, .. } => {
             let link = target
                 .rights()
@@ -622,6 +650,15 @@ fn local_arg(a: &TerminalArg) -> Result<(), AgentError> {
 
 impl Ops<'_> {
     fn dispatch(mut self, op: AgentOp) -> Result<Value, AgentError> {
+        // A Terminal on another Host: that Host decides (slice 5); nothing of this Host's
+        // rights applies to it.
+        let op = match super::peer_forward::remote(self.d, op)? {
+            super::peer_forward::Route::Local(op) => op,
+            super::peer_forward::Route::Remote(host, op) => {
+                *self.target = super::peer_forward::audit_target(&host, &op);
+                return super::peer_forward::forward(self.d, self.caller, &host, op, self.cancel);
+            }
+        };
         let need = need(&op);
         if matches!(need, Need::User | Need::Powerful) {
             authorize(self.caller, need, None)?;
@@ -656,8 +693,40 @@ impl Ops<'_> {
             AgentOp::Control { terminal, on } => {
                 self.person_change(&terminal, RightsChange::Control { on })
             }
-            AgentOp::Terminals => self.terminals(),
-            AgentOp::Projects => self.projects(),
+            AgentOp::Terminals => {
+                let local = self.terminals()?;
+                to_value(super::peer_forward::ring_terminals(
+                    self.d,
+                    self.caller,
+                    local,
+                    self.cancel,
+                ))
+            }
+            AgentOp::Projects => {
+                let local = self.projects()?;
+                to_value(super::peer_forward::ring_projects(
+                    self.d,
+                    self.caller,
+                    local,
+                    self.cancel,
+                ))
+            }
+            // `remote` sent every other Host's away: this Host's own key.
+            AgentOp::OpenOn {
+                agent,
+                project,
+                params,
+                first_message,
+                skip_permissions,
+                ..
+            } => self.open(
+                agent,
+                project,
+                params,
+                first_message,
+                false,
+                skip_permissions,
+            ),
             AgentOp::Open {
                 agent,
                 project,
@@ -767,6 +836,25 @@ impl Ops<'_> {
                 project: None,
                 agent_terminal: false,
             },
+            Caller::Peer {
+                host,
+                host_name,
+                terminal,
+                run,
+                name,
+                agent,
+                ..
+            } => Whoami {
+                kind: CallerKind::Terminal,
+                host: Some(host.clone()),
+                host_name: host_name.clone(),
+                terminal: Some(*terminal),
+                run: Some(*run),
+                name: name.clone(),
+                agent: agent.clone(),
+                project: None,
+                agent_terminal: true,
+            },
             Caller::Terminal { t, run } => {
                 let info = t.info();
                 Whoami {
@@ -835,7 +923,9 @@ impl Ops<'_> {
         let reg = self.d.reg.lock().unwrap();
         let me = match current_caller(&reg, self.caller)? {
             Caller::Terminal { t, .. } => t,
-            Caller::User { .. } => unreachable!("a Terminal caller stays one"),
+            Caller::User { .. } | Caller::Peer { .. } => {
+                unreachable!("a Terminal caller stays one")
+            }
         };
         // Its expired requests end first: they neither count against the limit nor answer
         // for a new one.
@@ -952,24 +1042,30 @@ impl Ops<'_> {
 
     fn person_change(&mut self, a: &TerminalArg, c: RightsChange) -> Result<Value, AgentError> {
         let t = self.resolve(a)?;
-        let reg = self.d.reg.lock().unwrap();
+        let mut reg = self.d.reg.lock().unwrap();
         let t = current(&reg, &t)?;
-        to_value(rights::change(self.d, &reg, &Grantor::User, &t, c)?)
+        to_value(rights::change(self.d, &mut reg, &Grantor::User, &t, c)?)
     }
 
-    fn terminals(&mut self) -> Result<Value, AgentError> {
+    /// This Host's Terminals the caller sees. A Peer: agent Terminals only, never another
+    /// Terminal's pending requests (E7).
+    fn terminals(&mut self) -> Result<Vec<TerminalEntry>, AgentError> {
         let reg = self.d.reg.lock().unwrap();
-        let powerful = self.caller.is_user() || control(self.caller);
+        let caller = current_caller(&reg, self.caller)?;
+        let peer = matches!(caller, Caller::Peer { .. });
+        let powerful = caller.is_user() || control(&caller);
         let host = self.d.ring.sign_key_if_any();
         let me = self.me().map(|t| t.id);
+        let holder = me.map(TerminalRef::local).or_else(|| caller.peer_ref());
         let mut out = Vec::new();
         for t in reg.terminals.values() {
-            let link = me.and_then(|m| {
-                t.rights()
-                    .inbound_from(&TerminalRef::local(m))
-                    .map(|l| LinkView {
-                        answer_prompts: l.answer_prompts,
-                    })
+            if peer && !is_agent(&t.spec()) {
+                continue;
+            }
+            let link = holder.as_ref().and_then(|h| {
+                t.rights().inbound_from(h).map(|l| LinkView {
+                    answer_prompts: l.answer_prompts,
+                })
             });
             if !(powerful || Some(t.id) == me || link.is_some()) {
                 continue;
@@ -987,17 +1083,20 @@ impl Ops<'_> {
                 exited: info.exit_code.is_some(),
                 shell: !is_agent(&info.spec),
                 link,
-                requests: if powerful {
+                requests: if powerful && !peer {
                     info.rights.map(|r| r.requests).unwrap_or_default()
                 } else {
                     Vec::new()
                 },
             });
         }
-        to_value(out)
+        Ok(out)
     }
 
-    fn projects(&mut self) -> Result<Value, AgentError> {
+    /// This Host's Projects. For a Peer, shells count for nothing: no shell-only path, no
+    /// shell in a count (E7).
+    fn projects(&mut self) -> Result<Vec<ProjectEntry>, AgentError> {
+        let peer = matches!(self.caller, Caller::Peer { .. });
         let mut by: BTreeMap<String, (Vec<String>, usize)> = BTreeMap::new();
         let mut add = |path: String, agent: Option<&str>, terminal: bool| {
             if path.is_empty() {
@@ -1033,25 +1132,27 @@ impl Ops<'_> {
             let reg = self.d.reg.lock().unwrap();
             for t in reg.terminals.values() {
                 let s = t.spec();
+                if peer && !is_agent(&s) {
+                    continue;
+                }
                 let agent =
                     is_agent(&s).then(|| s.agent.clone().unwrap_or_else(|| "claude".into()));
                 add(s.cwd.clone(), agent.as_deref(), true);
             }
         }
         let host = self.d.ring.sign_key_if_any();
-        to_value(
-            by.into_iter()
-                .map(|(path, (mut agents, terminals))| {
-                    agents.sort();
-                    ProjectEntry {
-                        host: host.clone(),
-                        path,
-                        agents,
-                        terminals,
-                    }
-                })
-                .collect::<Vec<_>>(),
-        )
+        Ok(by
+            .into_iter()
+            .map(|(path, (mut agents, terminals))| {
+                agents.sort();
+                ProjectEntry {
+                    host: host.clone(),
+                    path,
+                    agents,
+                    terminals,
+                }
+            })
+            .collect())
     }
 
     /// Who this caller is as the sender of a message.
@@ -1061,6 +1162,37 @@ impl Ops<'_> {
                 host_name: super::ring::host_name(),
             },
             Caller::Terminal { t, .. } => terminal_sender(t, super::ring::host_name()),
+            // Another Host's Terminal (slice 5): the Host part is always the session's (its
+            // Roster name and verified key's short form, review of B2, finding 8); the
+            // Terminal's name and agent are as that Host gives them, cleaned.
+            Caller::Peer {
+                host,
+                host_name,
+                terminal,
+                name,
+                agent,
+                ..
+            } => ChatSender::Terminal {
+                terminal: TerminalRef {
+                    host: Some(host.clone()),
+                    terminal: *terminal,
+                },
+                name: name
+                    .as_deref()
+                    .map(super::peer_ops::clean_name)
+                    .filter(|n| !n.trim().is_empty())
+                    .unwrap_or_else(|| "unnamed".into()),
+                agent: agent
+                    .as_deref()
+                    .filter(|a| AGENTS.contains(a))
+                    .unwrap_or("agent")
+                    .to_string(),
+                host_name: format!(
+                    "{} [{}]",
+                    super::peer_ops::clean_name(host_name),
+                    super::peer_rights::key8(host)
+                ),
+            },
         }
     }
 
@@ -1092,8 +1224,16 @@ impl Ops<'_> {
                 "skipPermissions is set by a person only",
             ));
         }
-        if let Some(me) = self.me() {
-            self.d.agent_ops.hit(me.id, Kind::Open)?;
+        if let Some(key) = self.caller.limit_key() {
+            self.d.agent_ops.hit(key, Kind::Open)?;
+        }
+        // Another Host's Terminal opens only in a Project this Host knows.
+        if matches!(self.caller, Caller::Peer { .. }) && !role::known_project(&self.d.ctx, &project)
+        {
+            return Err(err(
+                ErrorCode::NotADirectory,
+                format!("{project} is not a Project of this Host"),
+            ));
         }
         let path = std::path::Path::new(&project);
         if !path.is_absolute() || !path.is_dir() {
@@ -1306,11 +1446,14 @@ impl Ops<'_> {
         // At the replacement, under the lock: the caller still may.
         let recheck: Option<super::relaunch::Recheck> = match self.caller {
             Caller::User { .. } => None,
-            Caller::Terminal { .. } => {
+            Caller::Terminal { .. } | Caller::Peer { .. } => {
                 let caller = self.caller.clone();
-                Some(Arc::new(move |reg: &Registry| {
-                    recheck(reg, &caller, Need::Powerful, None).map_err(|e| e.wire())
-                }))
+                Some(super::relaunch::Recheck {
+                    session: self.caller.session().cloned(),
+                    check: Arc::new(move |reg: &Registry| {
+                        recheck(reg, &caller, Need::Powerful, None).map_err(|e| e.wire())
+                    }),
+                })
             }
         };
         let (tx, rx) = mpsc::channel();
@@ -1368,7 +1511,7 @@ impl Ops<'_> {
                 format!("{}'s process has ended", t.id),
             ));
         }
-        let me = self.me().map(|m| m.id);
+        let me = self.caller.limit_key();
         if let Some(me) = me {
             self.d.agent_ops.hit(me, Kind::Send)?;
         }
@@ -1386,10 +1529,7 @@ impl Ops<'_> {
         let check = super::rights_fence::WriteCheck {
             target: t.id,
             target_run: run,
-            sender: match self.caller {
-                Caller::Terminal { t: c, run } => Some((c.id, *run)),
-                Caller::User { .. } => None,
-            },
+            sender: sender(self.caller),
             answer: false,
             reply: Some(reply),
         };
@@ -1527,10 +1667,7 @@ impl Ops<'_> {
         let check = super::rights_fence::WriteCheck {
             target: t.id,
             target_run: t.run,
-            sender: match self.caller {
-                Caller::Terminal { t: c, run } => Some((c.id, *run)),
-                Caller::User { .. } => None,
-            },
+            sender: sender(self.caller),
             answer: true,
             reply: None,
         };
@@ -1584,6 +1721,12 @@ impl Ops<'_> {
             Caller::Terminal { t: me, .. } => Grantor::Terminal {
                 terminal: TerminalRef::local(me.id),
             },
+            Caller::Peer { .. } => {
+                return Err(err(
+                    ErrorCode::RemoteUnsupported,
+                    "a Terminal on another Host gives Links to this Host's Terminals only",
+                ))
+            }
         };
         let reg = self.d.reg.lock().unwrap();
         let (h, t) = (current(&reg, &h)?, current(&reg, &t)?);
@@ -1636,11 +1779,347 @@ impl Ops<'_> {
     }
 }
 
+// ── Serving a Peer (slice 5, E3) ─────────────────────────────────────────
+
+/// A Terminal argument as a Peer names it: relative to this Host (no `host`, or this Host's
+/// own key); any other Host is not this Host's to reach for it.
+fn peer_arg(d: &Daemon, a: TerminalArg) -> Result<TerminalArg, AgentError> {
+    match &a.host {
+        None => Ok(a),
+        Some(h) if d.ring.sign_key_if_any().as_deref() == Some(h.as_str()) => Ok(TerminalArg {
+            host: None,
+            terminal: a.terminal,
+        }),
+        Some(_) => Err(err(
+            ErrorCode::RemoteUnsupported,
+            "a Peer names Terminals of the Host it calls only",
+        )),
+    }
+}
+
+/// `peer.op` for `caller` (a Terminal on another Host, bound by `super::peer_ops`): this
+/// Host's own allowlist of operations, never the user-only or forwarding paths of
+/// [`Ops::dispatch`] (E3). Every right is this Host's records' to give.
+pub(crate) fn serve_peer_op(
+    d: &Arc<Daemon>,
+    caller: &Caller,
+    write: Option<xshell_protocol::peer::PeerWrite>,
+    op: AgentOp,
+    cancel: &AtomicBool,
+    target: &mut String,
+) -> Result<Value, AgentError> {
+    let mut ops = Ops {
+        d,
+        caller,
+        target,
+        cancel,
+    };
+    let unsupported = |what: &str| {
+        Err(err(
+            ErrorCode::Unsupported,
+            format!("{what} is not served to another Host"),
+        ))
+    };
+    match op {
+        AgentOp::Whoami => unsupported("whoami"),
+        AgentOp::Request { .. } => unsupported("request"),
+        // Ring administration is the caller's own Host's, through its xshell app.
+        AgentOp::RingStatus
+        | AgentOp::RingApprove { .. }
+        | AgentOp::RingRemove { .. }
+        | AgentOp::RingRemoval { .. }
+        | AgentOp::RingUpdate { .. } => unsupported("ring administration"),
+        AgentOp::Grant { .. } | AgentOp::Decline { .. } | AgentOp::Control { .. } => Err(err(
+            ErrorCode::PersonOnly,
+            "only a person gives this right (the Desktop, or xshelld ctl on this Host)",
+        )),
+        AgentOp::Open { .. } => Err(err(
+            ErrorCode::BadRequest,
+            "open means the caller's own Host; another Host opens with open-on",
+        )),
+        AgentOp::Rights { of } => {
+            let a = peer_arg(
+                d,
+                of.ok_or_else(|| err(ErrorCode::BadRequest, "name a Terminal with of"))?,
+            )?;
+            authorize(caller, Need::Powerful, None)?;
+            let t = ops.resolve(&a)?;
+            let mut r = t.rights();
+            // Never another Terminal's requests (E7).
+            r.requests.clear();
+            r.answered.clear();
+            to_value(r)
+        }
+        AgentOp::Terminals => to_value(xshell_protocol::agent_control::TerminalList {
+            terminals: ops.terminals()?,
+            hosts: Vec::new(),
+        }),
+        AgentOp::Projects => {
+            authorize(caller, Need::Powerful, None)?;
+            to_value(xshell_protocol::agent_control::ProjectList {
+                projects: ops.projects()?,
+                hosts: Vec::new(),
+            })
+        }
+        AgentOp::OpenOn {
+            host,
+            agent,
+            project,
+            params,
+            first_message,
+            skip_permissions,
+        } => {
+            if d.ring.sign_key_if_any().as_deref() != Some(host.as_str()) {
+                return Err(err(
+                    ErrorCode::RemoteUnsupported,
+                    "open-on names another Host than the one it was sent to",
+                ));
+            }
+            authorize(caller, Need::Powerful, None)?;
+            ops.open(
+                agent,
+                project,
+                params,
+                first_message,
+                false,
+                skip_permissions,
+            )
+        }
+        AgentOp::Close { terminal } => {
+            authorize(caller, Need::Powerful, None)?;
+            ops.close(&peer_arg(d, terminal)?)
+        }
+        AgentOp::Name { terminal, name } => {
+            authorize(caller, Need::Powerful, None)?;
+            ops.name(&peer_arg(d, terminal)?, name)
+        }
+        AgentOp::Relaunch {
+            terminal,
+            params,
+            skip_permissions,
+        } => {
+            authorize(caller, Need::Powerful, None)?;
+            ops.relaunch(&peer_arg(d, terminal)?, params, skip_permissions)
+        }
+        AgentOp::Send { target, text } => ops.send(&peer_arg(d, target)?, text),
+        AgentOp::Read {
+            target,
+            limit,
+            before,
+        } => ops.read(&peer_arg(d, target)?, limit, before),
+        AgentOp::Wait {
+            target,
+            reply,
+            after,
+            run,
+            timeout_s,
+        } => {
+            let target = peer_arg(d, target)?;
+            let t = ops.resolve(&target)?;
+            authorize(caller, Need::Use, Some(&t))?;
+            super::rights_wait::wait(d, caller, &t, target, reply, after, run, timeout_s, cancel)
+                .and_then(to_value)
+        }
+        AgentOp::Answer {
+            target,
+            prompt,
+            option,
+        } => ops.answer(&peer_arg(d, target)?, prompt, option),
+        AgentOp::LinkAdd {
+            holder,
+            target,
+            answer_prompts,
+        } => ops.peer_link(holder, target, Some(answer_prompts), write),
+        AgentOp::LinkRemove { holder, target } => ops.peer_link(holder, target, None, write),
+    }
+}
+
+impl Ops<'_> {
+    /// A Peer gives (`answer: Some`) or removes a Link whose target is on this Host and whose
+    /// holder is on the Peer's own Host (E3): with Control across Hosts, except that it may
+    /// remove exactly its own Link; never Answer prompts; always conditional (`write`).
+    fn peer_link(
+        &mut self,
+        holder: Option<TerminalArg>,
+        target: TerminalArg,
+        answer: Option<bool>,
+        write: Option<xshell_protocol::peer::PeerWrite>,
+    ) -> Result<Value, AgentError> {
+        let me = self.caller.peer_ref().expect("a Peer caller");
+        let host = me.host.clone().unwrap_or_default();
+        if answer == Some(true) {
+            return Err(err(
+                ErrorCode::PersonOnly,
+                "Answer prompts is given by a person only",
+            ));
+        }
+        let write = write.ok_or_else(|| {
+            err(
+                ErrorCode::BadRequest,
+                "a Link across Hosts is written with write {id, expect}",
+            )
+        })?;
+        let holder = match holder {
+            None => me.clone(),
+            Some(h) if h.host.as_deref() == Some(host.as_str()) => TerminalRef {
+                host: Some(host.clone()),
+                terminal: Uuid::parse_str(h.terminal.trim()).map_err(|_| {
+                    err(
+                        ErrorCode::BadRequest,
+                        "a holder on another Host is named by its full id",
+                    )
+                })?,
+            },
+            Some(_) => {
+                return Err(err(
+                    ErrorCode::RemoteUnsupported,
+                    "a Peer gives or removes Links of its own Host's Terminals only",
+                ))
+            }
+        };
+        let own = holder == me;
+        let adding = answer.is_some();
+        if adding || !own {
+            authorize(self.caller, Need::Powerful, None)?;
+        }
+        let t = self.resolve(&peer_arg(self.d, target)?)?;
+        let reg = self.d.reg.lock().unwrap();
+        let t = current(&reg, &t)?;
+        let caller = current_caller(&reg, self.caller)?;
+        let (generation, issued) = match &caller {
+            Caller::Peer {
+                control, issued, ..
+            } => (*control, *issued),
+            _ => (None, None),
+        };
+        if (adding || !own) && generation.is_none() {
+            return Err(err(
+                ErrorCode::NoRight,
+                "this needs Control; request it with request",
+            ));
+        }
+        // A Link given under Control is bound to the generation it was issued under (review
+        // of B2, finding 2): a delayed write from an earlier grant never lands under a later.
+        if adding {
+            match issued {
+                None => {
+                    return Err(err(
+                        ErrorCode::BadRequest,
+                        "a Link write from another Host names the Control generation it was issued under (caller.generation)",
+                    ))
+                }
+                Some(g) if Some(g) != generation => {
+                    return Err(err(
+                        ErrorCode::Conflict,
+                        format!(
+                            "issued under Control generation {g}; Control here is at {}",
+                            generation.map_or("none".to_string(), |g| g.to_string())
+                        ),
+                    ))
+                }
+                Some(_) => {}
+            }
+        }
+        // The closed-holder barrier on this path too (final review, finding 3), under the
+        // registry lock `peer.forget` takes.
+        if adding && reg.peer.is_closed(&holder) {
+            return Err(super::peer_rights::closed_holder());
+        }
+        if adding && !is_agent(&t.spec()) {
+            return Err(err(
+                ErrorCode::NotAgent,
+                format!("the target {} is a shell, not an agent Terminal", t.id),
+            ));
+        }
+        let mut r = t.rights();
+        let wrote = if adding {
+            super::peer_rights::inbound_add(
+                &mut r,
+                &holder,
+                false,
+                Grantor::Terminal { terminal: me },
+                generation,
+                &write,
+            )?
+        } else {
+            // A Peer never fences an empty slot (final review, finding 4): only the person's
+            // path allocates a tombstone where no Link is.
+            super::peer_rights::inbound_remove(&mut r, &holder, &write, false)?
+        };
+        rights::apply(self.d, &reg, vec![(t.clone(), r)])?;
+        let rev = t
+            .rights()
+            .inbound_from(&holder)
+            .map(|l| l.rev)
+            .or_else(|| {
+                t.rights()
+                    .removed
+                    .iter()
+                    .find(|x| x.holder == holder)
+                    .map(|x| x.rev)
+            })
+            .unwrap_or(0);
+        crate::log!(
+            "INFO",
+            "rights: peer {} {} Link {}:{} -> {} rev={rev}",
+            super::peer_rights::key8(&host),
+            if adding { "gives" } else { "removes" },
+            super::peer_rights::key8(&host),
+            holder.terminal,
+            t.id
+        );
+        Ok(serde_json::json!({
+            "outcome": if wrote == super::peer_rights::Wrote::Applied { "applied" } else { "unchanged" },
+            "holder": holder.terminal,
+            "target": t.id,
+            "rev": rev,
+        }))
+    }
+}
+
 /// The caller as the records have it now (registry locked): a Terminal caller is the listed
 /// Terminal in the run that called, not being closed (review F2, F3).
 pub(crate) fn current_caller(reg: &Registry, caller: &Caller) -> Result<Caller, AgentError> {
     match caller {
         Caller::User { pid } => Ok(Caller::User { pid: *pid }),
+        // Its Control as this Host's record has it now (rechecked at every effect).
+        Caller::Peer {
+            host,
+            host_name,
+            terminal,
+            run,
+            name,
+            agent,
+            session,
+            issued,
+            ..
+        } => {
+            if session.0.is_cut() {
+                return Err(err(ErrorCode::Failed, "the Peer session ended"));
+            }
+            // Effective membership at the effect (review of B2, finding 5).
+            if !reg.peer.member(host) {
+                return Err(err(
+                    ErrorCode::UnknownHost,
+                    "the calling Host is no Daemon of this Ring now",
+                ));
+            }
+            let holder = TerminalRef {
+                host: Some(host.clone()),
+                terminal: *terminal,
+            };
+            Ok(Caller::Peer {
+                host: host.clone(),
+                host_name: host_name.clone(),
+                terminal: *terminal,
+                run: *run,
+                name: name.clone(),
+                agent: agent.clone(),
+                control: reg.peer.active(&holder),
+                issued: *issued,
+                session: session.clone(),
+            })
+        }
         Caller::Terminal { t, run } => match reg.terminals.get(&t.id) {
             Some(now) if now.run == *run && !now.close_intent() => Ok(Caller::Terminal {
                 t: now.clone(),
@@ -1699,11 +2178,31 @@ pub(crate) fn terminal_sender(t: &Terminal, host_name: String) -> ChatSender {
 
 fn visible<'a>(reg: &'a Registry, caller: &Caller) -> impl Iterator<Item = &'a Arc<Terminal>> {
     let me = caller.terminal().map(|t| t.id);
+    let holder = me.map(TerminalRef::local).or_else(|| caller.peer_ref());
+    let peer = matches!(caller, Caller::Peer { .. });
     let all = caller.is_user() || control(caller);
     reg.terminals.values().filter(move |t| {
+        // A Peer never sees a shell (E7).
+        if peer && !is_agent(&t.spec()) {
+            return false;
+        }
         all || Some(t.id) == me
-            || me.is_some_and(|m| t.rights().inbound_from(&TerminalRef::local(m)).is_some())
+            || holder
+                .as_ref()
+                .is_some_and(|h| t.rights().inbound_from(h).is_some())
     })
+}
+
+/// Who sends a guarded write.
+fn sender(caller: &Caller) -> super::rights_fence::Sender {
+    use super::rights_fence::Sender;
+    match caller {
+        Caller::Terminal { t, run } => Sender::Local(t.id, *run),
+        Caller::User { .. } => Sender::User,
+        Caller::Peer { session, .. } => {
+            Sender::Peer(caller.peer_ref().expect("a Peer caller"), session.clone())
+        }
+    }
 }
 
 /// Whether a Terminal takes messages from the surface: Claude Code and Codex, run directly.
@@ -1928,7 +2427,9 @@ impl Ops<'_> {
         let reg = self.d.reg.lock().unwrap();
         let (t, run) = match current_caller(&reg, self.caller)? {
             Caller::Terminal { t, run } => (t, run),
-            Caller::User { .. } => unreachable!("a Terminal caller stays one"),
+            Caller::User { .. } | Caller::Peer { .. } => {
+                unreachable!("a Terminal caller stays one")
+            }
         };
         authorize(
             &Caller::Terminal { t: t.clone(), run },

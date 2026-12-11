@@ -22,7 +22,7 @@ export const S = {
   "access.links.add": "Add Link…",
   "access.link.answer.label": "May answer Permission Prompts",
   "access.link.answer.confirm.title": "Allow answers to Permission Prompts?",
-  "access.link.answer.confirm.body": "The agent with this Link can approve actions in the other Terminal, including running commands, without you seeing the Permission Prompt.",
+  "access.link.answer.confirm.body": "{holder} can approve actions in {target}, including running commands, without showing you the Permission Prompt.", // slice 5 final strings
   "access.link.answer.confirm.ok": "Allow answers",
   "access.link.remove": "Remove Link",
   "access.link.by.desktop": "Given on Desktop",
@@ -32,7 +32,7 @@ export const S = {
   "access.inbound.heading": "Who may use this Terminal",
   "access.inbound.desc": "This list shows Links to this Terminal. Agents with Control can also message this agent and read its conversation.",
   "access.inbound.empty": "No other Terminals have a Link to this one.",
-  "access.inbound.disabled.otherHost": "Links from another Host can’t be changed here yet.",
+  "access.inbound.unknownHost": "xshell doesn’t recognize the Host that holds this Link.",
   "access.requests.heading": "Requests",
   "access.requests.empty": "No access requests.",
   "access.request.control": "Asks for Control",
@@ -57,12 +57,25 @@ export const S = {
   "access.picker.search": "Search agent Terminals…",
   "access.picker.empty": "No matching agent Terminals.",
   "access.picker.cancel": "Cancel", // not in the copy table
-  "access.picker.disabled.otherHost": "Links to Terminals on another Host aren’t available yet.",
+  "access.picker.disabled.shell": "Only Terminals running an agent can receive a Link.",
+  "access.picker.disabled.noRing": "Both Hosts must be in your Ring to add this Link.",
+  "access.picker.disabled.holderUnsupported": "Update xshell on this agent’s Host to add Links to other Hosts.",
   "access.picker.disabled.linked": "This agent already has a Link to this Terminal.",
   "access.picker.existing": "Existing Link",
   "access.picker.disabled.offline": "This Host is offline.",
   "access.picker.disabled.unsupported": "Update xshell on this Host to add a Link.",
   "access.picker.unknownHost": "{id} · Unknown Host",
+  "access.ref.otherHost": "{id} · {host}",
+  "access.link.onHost": "On {host}",
+  "access.link.halfLinked": "The agent still has this Link on {target}, but {holder} has no copy. You can remove the Link here.",
+  "access.link.notConfirmed": "Couldn’t confirm this Link on {target}. Don’t assume it’s gone.",
+  "access.link.removalPending": "The agent still has this Link on {host} until xshell can reach that Host and remove it.",
+  "access.control.hostPending": "Turning on Control on {host} has not been confirmed.",
+  "access.control.hostStale": "A newer Control change on {host} blocked this one. Review Agent access before trying again.",
+  "access.control.removalPending": "The agent still has Control on {host} until xshell can reach that Host and remove it.",
+  "access.note.holderLater": "The change took effect, but xshell couldn’t update its copy on {host}.",
+  "access.note.removalPending": "The agent still has this Link on {host} until xshell can reach that Host and remove it.",
+  "access.note.requestOpen": "The Link was given, but xshell couldn’t mark the request as answered.",
   "access.mark.control": "Holds Control",
   "access.mark.links": "Links: {n}",
   "access.mark.asks": "Access requests: {n}",
@@ -81,6 +94,19 @@ export const S = {
   // makes person-only changes. Not in the copy table (implementer's draft).
   "access.err.mainWindowOnly": "On this Mac, only the main xshell window can make this change.",
   "access.err.notConfirmed": "Couldn’t confirm the change. Check Agent access before trying again.",
+  "access.err.halfLinked": "The change may still be in effect on the target’s Host. Check the Link there before trying again.",
+  "access.err.conflict": "Agent access changed. Review it before trying again.",
+  "access.err.bothHosts": "Reconnect both Hosts to make this change.",
+  "access.err.unknownHost": "xshell couldn’t find this Host in your Ring.",
+  "access.err.saveFailed": "xshell couldn’t save the change. Check Agent access before trying again.", // slice 5 final strings
+  "access.addAcross.confirm.title": "Add a Link to another Host?", // slice 5 final strings
+  "access.addAcross.confirm.body": "{holder} on {holderHost} can send messages to {target} on {targetHost}, read its conversation, and wait for a reply.", // slice 5 final strings
+  "access.addAcross.confirm.ok": "Add Link", // slice 5 final strings
+  "access.debt.heading": "Removals not yet confirmed", // slice 5 final strings
+  "access.debt.link": "Link to {target}", // slice 5 final strings
+  "access.debt.control": "Control on {host}", // slice 5 final strings
+  "access.control.remote": "The agent still has Control on {host}.", // slice 5 final strings
+  "access.store.error": "xshell couldn’t save its list of pending changes. Some changes may not be retried: {error}", // slice 5 final strings
   "access.err.failed": "Couldn’t change Agent access: {error}",
   "access.updateNeeded": "Check for xshell updates on Desktop and the Terminal’s Host.",
   "access.pending": "Waiting for Host confirmation…",
