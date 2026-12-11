@@ -55,8 +55,10 @@ mod rights_caller;
 mod rights_fence;
 mod rights_mobile;
 mod rights_ops;
+mod rights_person;
 mod rights_read;
 mod rights_wait;
+mod ring_admin;
 /// What the `reply_ready` test hook says while a reply would wait (internal; never an answer).
 #[doc(hidden)]
 pub use terminal::NOT_YET as REPLY_NOT_YET;
@@ -113,6 +115,8 @@ pub struct Config {
     /// An agent-surface connection with no operation running and nothing received for this
     /// long is closed (ADR-0023, review F10).
     pub surface_idle: Duration,
+    /// Slice 6: how long the Daemon waits for its local Desktop per Ring operation.
+    pub ring_admin_wait: RingAdminWaits,
     pub replay_capacity: usize,
     /// Queued output bytes per connection before output is dropped with a notice.
     pub conn_output_cap: usize,
@@ -650,6 +654,35 @@ pub fn submit_supported() -> bool {
     }
 }
 
+/// How long the Daemon waits for its local Desktop in an agent's Ring operation (slice 6,
+/// R8: an agent's call outlasts the Daemon's wait, which outlasts the Desktop's action).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RingAdminWaits {
+    /// For the nonce of one operation, per Desktop asked.
+    pub nonce: Duration,
+    pub status: Duration,
+    pub approve: Duration,
+    /// For the Desktop's removal after a person's grant.
+    pub remove: Duration,
+    pub update: Duration,
+    /// How long a removal request waits for a person (its deadline, which a grant does not
+    /// extend).
+    pub removal: Duration,
+}
+
+impl Default for RingAdminWaits {
+    fn default() -> Self {
+        RingAdminWaits {
+            nonce: Duration::from_secs(5),
+            status: Duration::from_secs(10),
+            approve: Duration::from_secs(45),
+            remove: Duration::from_secs(40),
+            update: Duration::from_secs(15),
+            removal: Duration::from_millis(xshell_protocol::ring_admin::REMOVAL_TTL_MS),
+        }
+    }
+}
+
 /// `serve --gui-bound --parent-pid N`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GuiBound {
@@ -730,6 +763,7 @@ impl Config {
             write_stall_timeout: Duration::from_secs(60),
             hello_timeout: Duration::from_secs(30),
             surface_idle: Duration::from_secs(300),
+            ring_admin_wait: RingAdminWaits::default(),
             replay_capacity: xshell_core::terminal::replay::DEFAULT_REPLAY_CAPACITY,
             conn_output_cap: 8 * 1024 * 1024,
             conn_total_cap: 16 * 1024 * 1024,

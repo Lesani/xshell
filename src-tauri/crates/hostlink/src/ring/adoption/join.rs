@@ -895,14 +895,46 @@ impl DesktopRing {
         code: &DeviceCode,
         expected: &xshell_protocol::ring::SignKey,
     ) -> Result<ApprovalOutcome, String> {
-        self.approve_device_code_bound(code, Some(expected))
+        self.approve_device_code_bound(code, Some(&ApproveExpect::Key(*expected)))
+    }
+
+    /// [`DesktopRing::approve_device_code`] for an agent (slice 6, R4): only a new
+    /// standalone Daemon or a new Computer (as `kind` says; `None`: either) is approved, and
+    /// never one that would replace or remove an existing enrollment. Checked as soon as the
+    /// joining intent is known, before anything is prepared or signed: another kind is
+    /// refused with [`APPROVE_WRONG_KIND`], a replacing one with [`APPROVE_WOULD_REPLACE`].
+    /// A Relay that throttles pairing opens answers `rate_limited:`. Otherwise the same
+    /// errors as `approve_device_code`.
+    ///
+    /// `deadline` is the Daemon's signed expiry (R8, Sol F3): the pairing ends by then, and
+    /// right before publication the approval is refused once it passed
+    /// ([`APPROVE_DEADLINE`]): the agent has been told `uncertain` and nothing is published.
+    pub fn approve_device_code_for_agent(
+        &self,
+        code: &DeviceCode,
+        kind: Option<xshell_protocol::ring_admin::PairExpect>,
+        deadline: Instant,
+    ) -> Result<ApprovalOutcome, String> {
+        self.approve_device_code_within(code, Some(&ApproveExpect::Agent(kind)), Some(deadline))
     }
 
     fn approve_device_code_bound(
         &self,
         code: &DeviceCode,
-        expected: Option<&xshell_protocol::ring::SignKey>,
+        expected: Option<&ApproveExpect>,
     ) -> Result<ApprovalOutcome, String> {
+        self.approve_device_code_within(code, expected, None)
+    }
+
+    fn approve_device_code_within(
+        &self,
+        code: &DeviceCode,
+        expected: Option<&ApproveExpect>,
+        deadline: Option<Instant>,
+    ) -> Result<ApprovalOutcome, String> {
+        let past_deadline = || deadline.is_some_and(|d| Instant::now() >= d);
+        let late = AtomicBool::new(false);
+        let agent = matches!(expected, Some(ApproveExpect::Agent(_)));
         let _admission = self.reserve_adoption().map_err(|e| format!("busy: {e}"))?;
         if !self.pairing_ipc_owner() {
             return Err("other_window: another window owns approval".into());
@@ -942,7 +974,15 @@ impl DesktopRing {
         {
             return Err("not_approver: approval requires an authorized Computer".into());
         }
-        let until = Instant::now() + self.cfg.pair_ttl.min(Duration::from_secs(600));
+        let mut until = Instant::now() + self.cfg.pair_ttl.min(Duration::from_secs(600));
+        if let Some(d) = deadline {
+            until = until.min(d);
+        }
+        if past_deadline() {
+            return Err(format!(
+                "{APPROVE_DEADLINE}: the wait for this approval ended"
+            ));
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         self.record_driver_cancel(&cancel)?;
         let relay = member.chain.head().roster().relay_url.clone();
@@ -961,6 +1001,8 @@ impl DesktopRing {
             format!("{}: {e}", e.as_code())
         };
         let pipe = PairPipe::open(&relay, &secret.slot(), &options).map_err(|e| match e {
+            // An agent's approval tells the Relay's throttling apart (R7).
+            PairError::RateLimited if agent => format!("rate_limited: {e}"),
             // An approver reports a rate limit as before: it could not reach the slot.
             PairError::Relay(_) | PairError::Timeout | PairError::RateLimited => {
                 format!("offline: {e}")
@@ -992,7 +1034,7 @@ impl DesktopRing {
                 // Bound to one Host (#115): first, before anything is prepared or signed.
                 // A refused (substituted or Computer) code has already used its pairing slot on
                 // the Relay; accepted (Sol's diff review).
-                if let Some(refusal) = expected.and_then(|key| bound_refusal(intent, key)) {
+                if let Some(refusal) = expected.and_then(|e| e.refusal(intent)) {
                     *refused.lock().unwrap_or_else(|e| e.into_inner()) = Some(refusal);
                     return Err(PairError::Payload("not the expected machine".into()));
                 }
@@ -1003,12 +1045,20 @@ impl DesktopRing {
                     .adoption_effective_chain()
                     .map_err(PairError::Relay)?
                     .ok_or(PairError::Cancelled)?;
-                if xshell_protocol::ring::pairing::adoption::standalone_unit_to_replace(
+                let replaces = xshell_protocol::ring::pairing::adoption::standalone_unit_to_replace(
                     head.head(),
                     intent,
-                )?
-                .is_some()
-                {
+                );
+                // R4: an agent never approves an intent that would replace or remove an
+                // existing enrollment, whatever it expected.
+                if agent && !matches!(replaces, Ok(None)) {
+                    *refused.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!(
+                        "{APPROVE_WOULD_REPLACE}: the device would replace one in the Ring; \
+                         approve it in Settings → Ring"
+                    ));
+                    return Err(PairError::Payload("would replace an enrollment".into()));
+                }
+                if replaces?.is_some() {
                     let xshell_protocol::ring::pairing::adoption::JoinTarget::Computer {
                         daemon,
                         ..
@@ -1151,6 +1201,12 @@ impl DesktopRing {
                 self.adoption_test_point(
                     super::super::desktop::AdoptionTestPoint::ApprovalBeforePublish,
                 );
+                // Right before publication: an agent's approval past the Daemon's wait
+                // publishes nothing (Sol F3).
+                if past_deadline() {
+                    late.store(true, Ordering::Release);
+                    return Err(PairError::Cancelled);
+                }
                 if cancel.load(Ordering::Acquire)
                     || now() >= original_expiry
                     || !self.pairing_ipc_owner()
@@ -1212,6 +1268,14 @@ impl DesktopRing {
         if let Some(refusal) = refused.into_inner().unwrap_or_else(|e| e.into_inner()) {
             return Err(refusal);
         }
+        if late.load(Ordering::Acquire) {
+            // Not published by this machine; the journal is resolved as for any approval
+            // whose publication is uncertain.
+            self.kick_reconciler();
+            return Err(format!(
+                "{APPROVE_DEADLINE}: the wait for this approval ended; nothing was published"
+            ));
+        }
         let op = operation.into_inner().unwrap_or_else(|e| e.into_inner());
         if let Some(chain) = published.into_inner().unwrap_or_else(|e| e.into_inner()) {
             // Even a lost guest ACK after this point does not undo known Relay publication.
@@ -1247,6 +1311,69 @@ impl DesktopRing {
     }
 }
 
+/// What an approval accepts besides the words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApproveExpect {
+    /// Only the standalone Daemon with this key (Add to Ring, #115).
+    Key(xshell_protocol::ring::SignKey),
+    /// An agent's approval (slice 6): a new standalone Daemon or Computer as given.
+    Agent(Option<xshell_protocol::ring_admin::PairExpect>),
+}
+
+impl ApproveExpect {
+    fn refusal(
+        &self,
+        intent: &xshell_protocol::ring::pairing::adoption::AdoptionIntent,
+    ) -> Option<String> {
+        match self {
+            ApproveExpect::Key(key) => bound_refusal(intent, key),
+            ApproveExpect::Agent(kind) => agent_refusal(intent, *kind),
+        }
+    }
+}
+
+/// [`DesktopRing::approve_device_code_for_agent`]'s refusal of another kind of device.
+pub const APPROVE_WRONG_KIND: &str = "wrong_kind";
+/// [`DesktopRing::approve_device_code_for_agent`]'s refusal of a replacing intent.
+pub const APPROVE_WOULD_REPLACE: &str = "would_replace";
+/// An agent's approval reached its publication after the Daemon's wait ended (Sol F3).
+pub const APPROVE_DEADLINE: &str = "deadline";
+
+/// Why an agent may not approve this joining intent (R4), in `code: detail` form; `None`
+/// when its kind is the one expected. Whether it would replace an enrollment is checked
+/// against the Roster separately.
+pub fn agent_refusal(
+    intent: &xshell_protocol::ring::pairing::adoption::AdoptionIntent,
+    kind: Option<xshell_protocol::ring_admin::PairExpect>,
+) -> Option<String> {
+    use xshell_protocol::ring::pairing::adoption::JoinTarget;
+    use xshell_protocol::ring_admin::PairExpect;
+    let found = match &intent.target {
+        JoinTarget::StandaloneDaemon { .. } => PairExpect::Daemon,
+        JoinTarget::Computer { .. } => PairExpect::Computer,
+        JoinTarget::Mobile { .. } => {
+            return Some(format!(
+                "{APPROVE_WRONG_KIND}: the words belong to a phone; pair it in Settings → Ring"
+            ))
+        }
+    };
+    match kind {
+        Some(k) if k != found => Some(format!(
+            "{APPROVE_WRONG_KIND}: the words belong to a {}, not a {}",
+            expect_name(found),
+            expect_name(k)
+        )),
+        _ => None,
+    }
+}
+
+fn expect_name(k: xshell_protocol::ring_admin::PairExpect) -> &'static str {
+    match k {
+        xshell_protocol::ring_admin::PairExpect::Daemon => "headless Daemon",
+        xshell_protocol::ring_admin::PairExpect::Computer => "computer with the xshell app",
+    }
+}
+
 /// [`DesktopRing::approve_device_code_for`]'s refusal of a Computer enrollment.
 pub const APPROVE_COMPUTER_INTENT: &str = "computer_intent";
 /// [`DesktopRing::approve_device_code_for`]'s refusal of another machine's words.
@@ -1273,6 +1400,44 @@ pub fn bound_refusal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R4: an agent never approves a phone, and `expect` refuses the other kind.
+    #[test]
+    fn agent_refusal_by_intent_kind() {
+        use xshell_protocol::ring::pairing::adoption::{
+            AdoptionIntent, JoinTarget, PublicIdentity,
+        };
+        use xshell_protocol::ring_admin::PairExpect;
+        let id = |seed: u8| {
+            let k = xshell_protocol::ring::DeviceKeys::from_seeds(&[seed; 32], &[seed + 1; 32]);
+            PublicIdentity {
+                sign_key: k.sign_key(),
+                noise_key: k.noise_key(),
+                name: "n".into(),
+            }
+        };
+        let intent = |target| AdoptionIntent {
+            operation: String::new(),
+            expires_at: 0,
+            target,
+        };
+        let daemon = intent(JoinTarget::StandaloneDaemon { daemon: id(1) });
+        let computer = intent(JoinTarget::Computer {
+            desktop: id(3),
+            daemon: id(5),
+        });
+        let phone = intent(JoinTarget::Mobile { phone: id(7) });
+        let wrong = |r: Option<String>| r.is_some_and(|e| e.starts_with(APPROVE_WRONG_KIND));
+        for k in [None, Some(PairExpect::Daemon), Some(PairExpect::Computer)] {
+            assert!(wrong(agent_refusal(&phone, k)), "{k:?}");
+        }
+        assert_eq!(agent_refusal(&daemon, None), None);
+        assert_eq!(agent_refusal(&daemon, Some(PairExpect::Daemon)), None);
+        assert!(wrong(agent_refusal(&daemon, Some(PairExpect::Computer))));
+        assert_eq!(agent_refusal(&computer, Some(PairExpect::Computer)), None);
+        assert!(wrong(agent_refusal(&computer, Some(PairExpect::Daemon))));
+    }
+
     struct Observer;
     impl crate::ring::RingObserver for Observer {
         fn changed(&self, _: &crate::ring::RingView) {}

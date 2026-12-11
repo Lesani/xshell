@@ -493,6 +493,127 @@ own; removing another Terminal's needs Control.",
         example: r#"{"target":"a41d0000"}"#,
         ctl: "link remove --target a41d0000",
     },
+    ToolDef {
+        name: "xshell_ring_status",
+        description: "List Ring devices, keys, presence and updates. Requires Control and xshell on this Host.",
+        schema: || schema(json!({}), &[]),
+        to_op: |_| Ok(AgentOp::RingStatus),
+        example: "{}",
+        ctl: "ring status",
+    },
+    ToolDef {
+        name: "xshell_ring_approve",
+        description: "Pair a Computer Device or standalone Daemon using a Device Code from the user. Requires \
+Control and local xshell. Codes are single use, expire and may appear in tool history. Never \
+repeat them. Phones and replacements are not supported.",
+        schema: || {
+            schema(
+                json!({
+                    "code": prop("string", "the eight Device Code words, separated by spaces or dashes"),
+                    "expect": {"type": "string", "enum": ["daemon", "computer"], "description": "refuse a code of the other kind"},
+                }),
+                &["code"],
+            )
+        },
+        to_op: |a| {
+            use xshell_protocol::ring_admin::{DeviceCodeWords, PairExpect};
+            let code = match a.get("code") {
+                Some(Value::String(s)) => DeviceCodeWords::new(s.clone()),
+                Some(_) => return Err("code must be a string".into()),
+                None => return Err("code is required".into()),
+            };
+            let expect = match opt_str(a, "expect")?.as_deref() {
+                None => None,
+                Some("daemon") => Some(PairExpect::Daemon),
+                Some("computer") => Some(PairExpect::Computer),
+                Some(_) => return Err("expect is daemon or computer".into()),
+            };
+            Ok(AgentOp::RingApprove { code, expect })
+        },
+        example: r#"{"code":"abacus abdomen abide ability able abrasion abreast abroad","expect":"daemon"}"#,
+        ctl: "ring approve --expect daemon -",
+    },
+    ToolDef {
+        name: "xshell_ring_remove",
+        description: "Request removal by device key. Requires Control and Desktop approval within ten minutes. \
+Returns a removal ID.",
+        schema: || {
+            schema(
+                json!({
+                    "member": prop("string", "the member's key from xshell_ring_status"),
+                    "reason": prop("string", "why, shown to the user (at most 500 characters)"),
+                }),
+                &["member"],
+            )
+        },
+        to_op: |a| {
+            Ok(AgentOp::RingRemove {
+                member: str_arg(a, "member")?,
+                reason: opt_str(a, "reason")?,
+            })
+        },
+        example: r#"{"member":"Zk3q9x2LmN","reason":"the laptop was sold"}"#,
+        ctl: "ring remove Zk3q9x2LmN --reason 'the laptop was sold'",
+    },
+    ToolDef {
+        name: "xshell_ring_removal",
+        description: "Wait for a removal outcome. On timeout, check again with the same ID.",
+        schema: || {
+            schema(
+                json!({
+                    "removal": prop("string", "the removal id from xshell_ring_remove"),
+                    "timeoutS": prop("integer", "seconds, at most 50"),
+                }),
+                &["removal"],
+            )
+        },
+        to_op: |a| {
+            let removal = str_arg(a, "removal")?
+                .parse::<Uuid>()
+                .map_err(|_| "removal is not a full id".to_string())?;
+            Ok(AgentOp::RingRemoval {
+                removal,
+                timeout_s: opt_u64(a, "timeoutS")?.map(|t| t.min(WAIT_MAX_S)),
+            })
+        },
+        example: r#"{"removal":"6f1c4b9e-0000-4000-8000-000000000002","timeoutS":60}"#,
+        ctl: "ring removal 6f1c4b9e-0000-4000-8000-000000000002 --timeout 50",
+    },
+    ToolDef {
+        name: "xshell_ring_update",
+        description: "Start updates by Ring device key, or for all eligible machines except this one. Reports \
+started and skipped updates.",
+        schema: || {
+            schema(
+                json!({
+                    "members": {"type": "array", "items": {"type": "string"}, "description": "member keys"},
+                    "all": prop("boolean", "every other computer in the Ring"),
+                }),
+                &[],
+            )
+        },
+        to_op: |a| {
+            let members = match a.get("members") {
+                None | Some(Value::Null) => vec![],
+                Some(Value::Array(v)) => v
+                    .iter()
+                    .map(|m| {
+                        m.as_str()
+                            .map(str::to_string)
+                            .ok_or_else(|| "members are strings".to_string())
+                    })
+                    .collect::<Result<_, _>>()?,
+                Some(_) => return Err("members must be a list".into()),
+            };
+            let all = opt_bool(a, "all")?.unwrap_or(false);
+            if all == !members.is_empty() {
+                return Err("give members or all".into());
+            }
+            Ok(AgentOp::RingUpdate { members, all })
+        },
+        example: r#"{"members":["Zk3q9x2LmN","Pq7r8s9tUv"]}"#,
+        ctl: "ring update Zk3q9x2LmN Pq7r8s9tUv",
+    },
 ];
 
 pub fn find(name: &str) -> Option<&'static ToolDef> {

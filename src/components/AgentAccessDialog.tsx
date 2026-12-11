@@ -3,9 +3,9 @@ import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import type { Tab } from "../types";
 import type { RegistrySnapshot } from "../hosts/registry";
-import type { RightRequest } from "../hosts/types";
-import type { AccessDialogState, AgentAccessController } from "../rights/controller";
-import { accessUnavailable, grantorLabel, infoOf, linkCandidates, nameOfRef, requestView, wireOfRef, type AccessTerminal, type LinkCandidate } from "../rights/model";
+import type { AnsweredRequest, RightRequest } from "../hosts/types";
+import { ringRemoveOutcome, type AccessDialogState, type AgentAccessController } from "../rights/controller";
+import { accessUnavailable, grantorLabel, infoOf, linkCandidates, nameOfRef, requestView, ringRemoveView, timeLeft, wireOfRef, type AccessTerminal, type LinkCandidate, type RequestView } from "../rights/model";
 import { fmt } from "../rights/strings";
 import { timeAgo } from "../utils";
 import { ConfirmDialog } from "./ConfirmDialog";
@@ -25,6 +25,23 @@ function Switch({ checked, disabled, label, testId, onChange }: { checked: boole
 }
 
 type Picker = { mode: "add" } | { mode: "grant"; request: string };
+
+type RingRemoveView = Extract<RequestView, { kind: "ring-remove" }>;
+
+// The device a Ring removal names: name, role and the start of its key.
+const deviceLine = (v: RingRemoveView) => fmt("access.ask.ringRemove.device", { name: v.device, role: v.role, key: v.shortKey });
+
+// The clock for Ring removal countdowns: ticks each second while one is pending.
+function useNow(active: boolean): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return;
+    setNow(Date.now());
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [active]);
+  return now;
+}
 
 // What a Link grant's confirmation says: a new Link, or what it does to the Link the holder
 // already has (it adds Answer prompts, or leaves the Link as it is).
@@ -59,6 +76,9 @@ export function AgentAccessDialog({ dialog, tab, tabs, snap, controller, returnF
   const grantGroups = linkCandidates(holder, tabs, snap, "grant");
   const name = (ref: Parameters<typeof nameOfRef>[0]) => nameOfRef(ref, dialog.wire, tabs, snap);
   const by = (g: Parameters<typeof grantorLabel>[0]) => grantorLabel(g, dialog.wire, tabs, snap);
+  const now = useNow(!!rights.requests?.some(q => q.right.kind === "ring-remove"));
+  // Ended Ring removals stay readable (the agent's answered list): removed, declined or expired.
+  const answeredRemovals = (rights.answered ?? []).filter((a): a is AnsweredRequest & { right: { kind: "ring-remove" } } => a.right.kind === "ring-remove");
 
   const grantLink = (req: RightRequest, c: LinkCandidate) => controller.requestGrant(req.id, { target: c.ref, holderName, targetName: c.name, answerPrompts: !!answerChoice[req.id], ...(c.existing ? { existing: c.existing } : {}) });
   const onPick = (c: LinkCandidate) => {
@@ -72,6 +92,8 @@ export function AgentAccessDialog({ dialog, tab, tabs, snap, controller, returnF
 
   const c = dialog.confirm;
   const confirm = !c ? null
+    : c.kind === "ring-remove"
+      ? { title: fmt("access.ask.ringRemove.confirm.title", { device: c.device }), body: fmt("access.ask.ringRemove.warning"), ok: fmt("access.ask.ringRemove.approve"), testId: "access-confirm-ring-remove" }
     : c.kind === "control" || c.kind === "grant-control"
       ? { title: fmt("access.control.confirm.title"), body: fmt("access.control.confirm.body"), ok: fmt("access.control.confirm.ok"), testId: c.kind === "control" ? "access-confirm-control" : "access-confirm-grant" }
       : c.kind === "link-answer"
@@ -149,9 +171,34 @@ export function AgentAccessDialog({ dialog, tab, tabs, snap, controller, returnF
 
         <section className="access-section" aria-labelledby={`${id}-requests`} data-testid="access-requests">
           <h3 id={`${id}-requests`}>{fmt("access.requests.heading")}</h3>
-          {!rights.requests?.length && <p className="access-empty">{fmt("access.requests.empty")}</p>}
+          {!rights.requests?.length && !answeredRemovals.length && <p className="access-empty">{fmt("access.requests.empty")}</p>}
           {rights.requests?.map(req => {
-            const view = requestView(req, holder, grantGroups, snap);
+            const view = requestView(req, holder, grantGroups, snap, now);
+            if (view.kind === "ring-remove") {
+              const removing = dialog.pending?.change.op === "grant" && dialog.pending.change.request === req.id;
+              return <div key={req.id} className="access-request" data-testid="access-request-row" data-request={req.id} data-kind="ring-remove">
+                <div className="access-row-title">{fmt("access.ask.ringRemove.title", { tab: holderName, device: view.device })}</div>
+                <div className="access-row-detail" data-testid="access-ring-remove-device">{deviceLine(view)}</div>
+                {req.reason && <div className="access-row-detail access-reason">{fmt("access.ask.ringRemove.reason", { reason: req.reason })}</div>}
+                {view.expired
+                  ? <div className="access-row-reason" data-testid="access-ring-remove-expired">{fmt("access.ask.ringRemove.expired")}</div>
+                  : <div className="access-row-detail" data-testid="access-ring-remove-expires">{fmt("access.ask.ringRemove.expiresIn", { time: timeLeft(view.expiresAtMs, now) })}</div>}
+                {removing && <div className="access-row-detail" role="status" data-testid="access-ring-remove-busy">{fmt("access.ask.ringRemove.removing")}</div>}
+                <div className="access-actions">
+                  {!view.expired && <button className="btn btn-primary" disabled={busy} data-testid="access-request-grant" onClick={() => controller.grantRingRemove(req.id)}>{fmt("access.ask.ringRemove.approve")}</button>}
+                  <button className="btn btn-ghost" disabled={busy} data-testid="access-request-decline" onClick={() => controller.change({ op: "decline", request: req.id })}>{fmt("access.ask.ringRemove.decline")}</button>
+                </div>
+              </div>;
+            }
+            if (view.kind === "unknown") {
+              return <div key={req.id} className="access-request" data-testid="access-request-row" data-request={req.id} data-kind="unknown">
+                <div className="access-row-title">{fmt("access.request.unknown")}</div>
+                {req.reason && <div className="access-row-detail access-reason">{fmt("access.request.reason", { reason: req.reason })}</div>}
+                <div className="access-actions">
+                  <button className="btn btn-ghost" disabled={busy} data-testid="access-request-decline" onClick={() => controller.change({ op: "decline", request: req.id })}>{fmt("access.request.decline")}</button>
+                </div>
+              </div>;
+            }
             const what = view.kind === "control" ? fmt("access.request.control")
               : view.kind === "link-hint" ? fmt("access.request.linkHint", { hint: view.hint })
               : fmt("access.request.link", { target: view.candidate?.name ?? (req.right.kind === "link" && req.right.target ? name(req.right.target) : "") });
@@ -176,6 +223,15 @@ export function AgentAccessDialog({ dialog, tab, tabs, snap, controller, returnF
                     onClick={() => view.kind === "link-named" && view.candidate ? grantLink(req, view.candidate) : controller.requestGrant(req.id)}>{fmt("access.request.grant")}</button>}
                 <button className="btn btn-ghost" disabled={busy} data-testid="access-request-decline" onClick={() => controller.change({ op: "decline", request: req.id })}>{fmt("access.request.decline")}</button>
               </div>
+            </div>;
+          })}
+          {answeredRemovals.map(a => {
+            const view = ringRemoveView(a.right, now);
+            const outcome = ringRemoveOutcome(a.state, a.outcome);
+            return <div key={a.id} className="access-request access-answered" data-testid="access-answered-row" data-request={a.id} data-state={a.state} data-outcome={a.outcome?.state}>
+              <div className="access-row-title">{fmt("access.ask.ringRemove.title", { tab: holderName, device: view.device })}</div>
+              <div className="access-row-detail">{deviceLine(view)}</div>
+              <div className="access-row-detail" data-testid="access-answered-outcome">{outcome}</div>
             </div>;
           })}
         </section>

@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { Tab, Group } from "../types";
 import type { TerminalInfo } from "../hosts/types";
-import { attentionKey, attentionRing, decodeCompletionSeen, markCompletionSeen, persistedCompletionSeen, pruneCompletionSeen, removeCompletionSeenHost, visibleTerminalIds } from "./attention";
+import { attentionKey, attentionRing, decodeCompletionSeen, markCompletionSeen, persistedCompletionSeen, pruneCompletionSeen, removeCompletionSeenHost, ringRemoveAsks, visibleTerminalIds } from "./attention";
+import { accessMarks } from "../rights/model";
 
 const tab: Tab = { id: "a", type: "terminal", title: "A", host: "h_aaaaaaaa", terminal: "terminal" };
 const f = "00000000-0000-4000-8000-000000000001", g = "00000000-0000-4000-8000-000000000002";
@@ -71,5 +72,16 @@ describe("Desktop completion attention", () => {
     expect(attentionRing(null, info, undefined, undefined, false, true, 1)).toBeNull();
     expect(attentionRing(null, { ...info, exitCode: 0 }, undefined, undefined, false, false, 1)).toBeNull();
     expect(attentionRing(null, info, undefined, undefined, false, false, 0)).toBeNull();
+  });
+  it("a pending Ring removal counts as an ask (asks-access ring) and is named for the tooltip", () => {
+    const rights = { requests: [{ id: g, atMs: 1, right: { kind: "ring-remove" as const, member: { key: "k", name: "Old laptop", role: "desktop", kind: "computer" },
+      enrollment: "e", ring: "r", expiresAtMs: 10, removal: f } }] };
+    const asks = accessMarks(rights).asks;
+    expect(asks).toBe(1);
+    expect(ringRemoveAsks(rights)).toBe(1);
+    expect(ringRemoveAsks({ requests: [{ id: g, atMs: 1, right: { kind: "control" } }] })).toBe(0);
+    expect(ringRemoveAsks(null)).toBe(0);
+    expect(attentionRing(null, info, undefined, undefined, false, false, asks)).toBe("asks-access");
+    expect(attentionRing({ status: "working", stale: false }, info, undefined, f, false, false, asks)).toBe("asks-access");
   });
 });

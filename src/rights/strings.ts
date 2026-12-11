@@ -49,8 +49,8 @@ export const S = {
   "access.grant.confirm.title": "Give this Link?",
   "access.grant.confirm.body.link": "{holder} can message {target}, read its conversation and wait for it. Answering Permission Prompts is not included.",
   "access.grant.confirm.body.linkAnswer": "{holder} can message {target}, read its conversation and wait for it. {holder} can also approve actions in that Terminal, including running commands, without you seeing the Permission Prompt.",
-  "access.grant.confirm.body.existing": "{holder} already has a Link to {target}. Giving access leaves that Link as it is.", // not in the copy table (review finding 1)
-  "access.grant.confirm.body.existingAnswer": "{holder} already has a Link to {target}. Giving access adds answering Permission Prompts: {holder} can approve actions in that Terminal, including running commands, without you seeing the Permission Prompt.", // not in the copy table (review finding 1)
+  "access.grant.confirm.body.existing": "{holder} already has a Link to {target}. Giving access won’t change that Link.",
+  "access.grant.confirm.body.existingAnswer": "{holder} already has a Link to {target}. Giving access lets {holder} answer Permission Prompts. It can approve actions in that Terminal, including running commands, without you seeing the Permission Prompt.",
   "access.grant.confirm.ok": "Give Link",
   "access.picker.title.add": "Choose a Terminal for this Link",
   "access.picker.title.grant": "Choose a Terminal for this request",
@@ -59,7 +59,7 @@ export const S = {
   "access.picker.cancel": "Cancel", // not in the copy table
   "access.picker.disabled.otherHost": "Links to Terminals on another Host aren’t available yet.",
   "access.picker.disabled.linked": "This agent already has a Link to this Terminal.",
-  "access.picker.existing": "Already linked", // not in the copy table (review finding 1)
+  "access.picker.existing": "Existing Link",
   "access.picker.disabled.offline": "This Host is offline.",
   "access.picker.disabled.unsupported": "Update xshell on this Host to add a Link.",
   "access.picker.unknownHost": "{id} · Unknown Host",
@@ -77,10 +77,40 @@ export const S = {
   "access.err.remote": "You can’t change Links between Hosts yet.",
   "access.err.exited": "The agent has exited.",
   "access.err.personOnly": "Only a person can make this change.",
+  // Sol F1 (slice 6): macOS reads no process tree, so only the window that runs the Daemon
+  // makes person-only changes. Not in the copy table (implementer's draft).
+  "access.err.mainWindowOnly": "On this Mac, only the main xshell window can make this change.",
   "access.err.notConfirmed": "Couldn’t confirm the change. Check Agent access before trying again.",
   "access.err.failed": "Couldn’t change Agent access: {error}",
   "access.updateNeeded": "Check for xshell updates on Desktop and the Terminal’s Host.",
   "access.pending": "Waiting for Host confirmation…",
+  // Slice 6: an agent with Control asks to remove a device from the Ring. Final copy from
+  // Sol's review (sol-s6.md, "Final strings"); the device's role uses the Settings → Ring words.
+  "access.request.unknown": "Update xshell to review this request.",
+  "access.ask.ringRemove.title": "“{tab}” asks to remove “{device}” from the Ring",
+  "access.ask.ringRemove.device": "{name} · {role} · {key}",
+  "access.ask.ringRemove.reason": "Reason: {reason}",
+  "access.ask.ringRemove.expiresIn": "Expires in {time}",
+  "access.ask.ringRemove.expired": "This request has expired.",
+  "access.ask.ringRemove.confirm.title": "Remove “{device}” from the Ring?",
+  "access.ask.ringRemove.warning": "This device will lose Ring access immediately. You can’t undo this here. To add it back, pair it again.",
+  "access.ask.ringRemove.approve": "Remove",
+  "access.ask.ringRemove.decline": "Decline",
+  "access.ask.ringRemove.removing": "Removing…",
+  "access.ask.ringRemove.approved": "Removal approved",
+  "access.ask.ringRemove.removed": "Removed from the Ring", // not in Sol's table (implementer's draft)
+  "access.ask.ringRemove.declined": "Declined",
+  "access.ask.ringRemove.err.offline": "Couldn’t reach the Relay.",
+  "access.ask.ringRemove.err.conflict": "The Ring changed during removal.",
+  "access.ask.ringRemove.err.uncertain": "Couldn’t confirm removal. Check Settings → Ring.",
+  "access.ask.ringRemove.err.busy": "Another Ring change is in progress.",
+  "access.ask.ringRemove.err.noDesktop": "Open xshell on the agent’s Host.",
+  "access.ask.ringRemove.err.noRight": "The agent no longer has Control.",
+  "access.ask.ringRemove.err.staleRun": "The agent’s Terminal was relaunched or closed.",
+  "access.ask.ringRemove.err.changed": "The device’s Ring membership changed.",
+  "access.ask.ringRemove.err.expired": "The removal deadline passed.",
+  "access.ask.ringRemove.err.failed": "Couldn’t remove the device: {error}",
+  "tabs.attention.ringRemove": "Asks to remove a device from the Ring",
 } as const;
 
 export type AccessStringKey = keyof typeof S;

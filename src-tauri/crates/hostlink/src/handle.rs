@@ -359,6 +359,12 @@ pub(crate) struct State {
     /// (the Daemon marks the owner at the hello): delivered once by [`Shared::adopt`],
     /// dropped when the generation closes or a newer one begins.
     owner_pending: Vec<crate::link::OwnerPush>,
+    /// Slice 6: agents' Ring operations this generation's Daemon sent before the supervisor
+    /// adopted its link, as `owner_pending`.
+    ring_pending: Vec<crate::link::RingAdminPush>,
+    /// Slice 6 (R1): the nonce issued per operation on this generation's link, until it is
+    /// used once or expires. Cleared with the generation.
+    ring_nonces: HashMap<Uuid, (String, Instant)>,
     pub close_reason: Option<String>,
     /// The generation of the newest `terminals` list.
     pub list_gen: u64,
@@ -587,6 +593,8 @@ impl Shared {
                 link: None,
                 link_closed: false,
                 owner_pending: Vec::new(),
+                ring_pending: Vec::new(),
+                ring_nonces: HashMap::new(),
                 close_reason: None,
                 list_gen: 0,
                 atts: HashMap::new(),
@@ -788,6 +796,8 @@ impl Shared {
         }
         st.link_closed = false;
         st.owner_pending.clear();
+        st.ring_pending.clear();
+        st.ring_nonces.clear();
         st.close_reason = None;
         self.child_pid
             .store(child_pid.unwrap_or(0), Ordering::SeqCst);
@@ -882,14 +892,72 @@ impl Shared {
         self.publish(&mut st);
         self.cv.notify_all();
         let pending = std::mem::take(&mut st.owner_pending);
+        let ring_pending = std::mem::take(&mut st.ring_pending);
         let owner_link = self.local_host.load(Ordering::SeqCst) && self.relay.is_none();
         drop(st);
         if owner_link {
             for push in pending {
                 self.dispatch_owner(link, push);
             }
+            for push in ring_pending {
+                self.dispatch_ring_admin(gen, link, push);
+            }
         }
         Some(left)
+    }
+
+    /// Slice 6: an agent's Ring operation from this machine's own Daemon on `link` (of
+    /// generation `gen`). A nonce is issued here, once per operation; a request is handed
+    /// to the observer only with the nonce issued for its op on this generation, which is
+    /// used up (R1: the observer then verifies the Daemon's signature over it).
+    fn dispatch_ring_admin(&self, gen: u64, link: &Arc<Link>, push: crate::link::RingAdminPush) {
+        use xshell_protocol::ring_admin::{RingAdminOutcome, NONCE_TTL_MS};
+        let now = Instant::now();
+        match push {
+            crate::link::RingAdminPush::Nonce { op } => {
+                let nonce = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+                {
+                    let mut st = self.lock();
+                    if st.gen != gen {
+                        return;
+                    }
+                    st.ring_nonces.retain(|_, (_, at)| {
+                        now.duration_since(*at) < Duration::from_millis(NONCE_TTL_MS)
+                    });
+                    if st.ring_nonces.len() >= RING_NONCES_MAX || st.ring_nonces.contains_key(&op) {
+                        return;
+                    }
+                    st.ring_nonces.insert(op, (nonce.clone(), now));
+                }
+                crate::manager::RingAdminCall::send_result(
+                    Arc::downgrade(link),
+                    op,
+                    RingAdminOutcome::Nonce { nonce },
+                );
+            }
+            crate::link::RingAdminPush::Request { op, request, auth } => {
+                let issued = {
+                    let mut st = self.lock();
+                    if st.gen != gen {
+                        return;
+                    }
+                    st.ring_nonces.remove(&op)
+                };
+                let fresh = issued.is_some_and(|(n, at)| {
+                    n == auth.nonce && now.duration_since(at) < Duration::from_millis(NONCE_TTL_MS)
+                });
+                if !fresh {
+                    xshell_protocol::diag!(
+                        "xshell: host {}: ignored a Ring request without a nonce of this link",
+                        self.id
+                    );
+                    return;
+                }
+                let call =
+                    crate::manager::RingAdminCall::new(Arc::downgrade(link), op, request, auth);
+                self.mc.observer.ring_admin(call);
+            }
+        }
     }
 
     /// Hand owner update `push` to the Desktop; its answers go back on `link`.
@@ -1299,6 +1367,35 @@ impl LinkEvents for LinkObs {
         sh.dispatch_owner(&link, push);
     }
 
+    fn ring_admin(&self, push: crate::link::RingAdminPush) {
+        let Some(sh) = self.sh.upgrade() else { return };
+        // Only this machine's own Daemon, on the current Local Host link: the same message
+        // over the Ring or SSH is ignored. Held until the link is adopted.
+        let link = {
+            let mut st = sh.lock();
+            let ours =
+                st.gen == self.gen && sh.local_host.load(Ordering::SeqCst) && sh.relay.is_none();
+            match st.link().cloned() {
+                Some(link) if ours => Some(link),
+                None if ours && !st.link_closed => {
+                    if st.ring_pending.len() < RING_PENDING_MAX {
+                        st.ring_pending.push(push);
+                    }
+                    return;
+                }
+                _ => None,
+            }
+        };
+        let Some(link) = link else {
+            xshell_protocol::diag!(
+                "xshell: host {}: ignored a Ring request that did not come from this machine's own Daemon",
+                sh.id
+            );
+            return;
+        };
+        sh.dispatch_ring_admin(self.gen, &link, push);
+    }
+
     fn term_exit(&self, t: Uuid, code: i32) {
         let Some(sh) = self.sh.upgrade() else { return };
         let st = sh.lock();
@@ -1338,6 +1435,8 @@ impl LinkEvents for LinkObs {
         }
         st.link_closed = true;
         st.owner_pending.clear();
+        st.ring_pending.clear();
+        st.ring_nonces.clear();
         st.close_reason = Some(why);
         sh.set_link(&mut st, None);
         sh.cv.notify_all();
@@ -2515,12 +2614,19 @@ impl HostHandle {
                     )));
                 }
                 let o = once.clone();
+                // Slice 6 (R8): a grant of a removal is answered after the removal.
+                let timeout = match change {
+                    xshell_protocol::agent_control::RightsChange::Grant { .. } => {
+                        self.sh.mc.term_timeout.max(GRANT_TIMEOUT)
+                    }
+                    _ => self.sh.mc.term_timeout,
+                };
                 l.request(
                     ClientMsg::TermRights {
                         terminal: t,
                         change: change.clone(),
                     },
-                    self.sh.mc.term_timeout,
+                    timeout,
                     Box::new(move |r: Reply| {
                         o.call(
                             r.map_err(|e| {
@@ -2545,6 +2651,25 @@ impl HostHandle {
         if let Err(e) = sent {
             once.call(Err(e));
         }
+    }
+
+    /// `desktop.origin` (slice 6, R2): whether local process `pid` runs inside one of this
+    /// Host's Terminals. Answers `Ok(true)`/`Ok(false)`; an error when it cannot be told or
+    /// the Daemon has no agent control. Asked of the local Host only, by the Host broker.
+    pub fn desktop_origin(&self, pid: u32, w: Box<dyn FnOnce(Result<bool, HostError>) + Send>) {
+        self.gated(
+            ClientMsg::DesktopOrigin { pid },
+            &[xshell_protocol::cap::AGENT_CONTROL],
+            crate::errors::RIGHTS_UNSUPPORTED,
+            None,
+            Box::new(move |r| {
+                w(r.and_then(|v| {
+                    v.get("inTerminal").and_then(Value::as_bool).ok_or_else(|| {
+                        HostError::remote("the Daemon's origin answer is unreadable")
+                    })
+                }))
+            }),
+        );
     }
 
     /// A request sent only when the Daemon of the current link advertises every one of
@@ -3632,6 +3757,12 @@ pub fn owner_unavailable(name: &str) -> String {
 /// At most this many owner updates are held for a link not adopted yet (the Daemon sends one
 /// at a time; the bound only keeps a misbehaving peer from growing the buffer).
 const OWNER_PENDING_MAX: usize = 4;
+/// How long a `term.rights` grant may take: a removal's is answered once the Desktop removed
+/// the device, which the Daemon waits up to 45 s for (slice 6, R8).
+pub(crate) const GRANT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Ring operations held before adoption, and nonces open at once, per link (slice 6).
+const RING_PENDING_MAX: usize = 8;
+const RING_NONCES_MAX: usize = 16;
 
 fn owner_update_wait() -> Duration {
     Duration::from_secs(xshell_protocol::msg::OWNER_UPDATE_WAIT_SECS + 60)
@@ -4968,6 +5099,99 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(rec.0.lock().unwrap().len(), 2);
+    }
+
+    /// Records the Ring operations handed to the observer (slice 6).
+    #[derive(Default)]
+    struct RingRec(Mutex<Vec<Uuid>>);
+    impl crate::Observer for RingRec {
+        fn status(&self, _: &HostStatus) {}
+        fn terminals(&self, _: &str, _: &[TerminalInfo]) {}
+        fn ring_admin(&self, call: crate::manager::RingAdminCall) {
+            self.0.lock().unwrap().push(call.op);
+        }
+    }
+
+    fn ring_request(op: Uuid, nonce: &str) -> ServerMsg {
+        ServerMsg::DesktopRingAdmin {
+            op,
+            request: xshell_protocol::ring_admin::RingAdminRequest::Status,
+            auth: xshell_protocol::ring_admin::RingAdminAuth {
+                ring: "r".into(),
+                nonce: nonce.into(),
+                expires_at_ms: 1,
+                key: "k".into(),
+                sig: "s".into(),
+            },
+        }
+    }
+
+    fn nonce_of(peer: &mut Peer, op: Uuid) -> String {
+        let r = peer.expect("desktop.ring-admin-result");
+        assert_eq!(r["op"], op.to_string());
+        assert_eq!(r["outcome"]["kind"], "nonce");
+        r["outcome"]["nonce"].as_str().unwrap().to_string()
+    }
+
+    fn wait_ring(rec: &RingRec, n: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while rec.0.lock().unwrap().len() < n {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "ring request not delivered"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Slice 6 (R1): a Ring request reaches the observer only with the nonce this link
+    /// issued for its op, once; held before adoption; never from another Host's link.
+    #[test]
+    fn ring_admin_heard_only_on_local_host_link_with_its_nonce_once() {
+        let rec = Arc::new(RingRec::default());
+        let obs = rec.clone();
+        let sh = shared_with(move |mc| mc.observer = obs);
+        let (mut peer, link, gen) = local_unadopted(&sh);
+        // Before adoption: held, then answered.
+        let op = Uuid::new_v4();
+        peer.write(&msg_frame(&ServerMsg::DesktopRingAdminNonce { op }));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while sh.lock().ring_pending.len() != 1 {
+            assert!(std::time::Instant::now() < deadline, "not held");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        sh.adopt(gen, &link, |st| st.status.set_kind(StatusKind::Connected))
+            .expect("adopted");
+        let nonce = nonce_of(&mut peer, op);
+        assert_eq!(nonce.len(), 64);
+        // A request without a nonce, with another op's nonce, or a wrong one: ignored.
+        peer.write(&msg_frame(&ring_request(Uuid::new_v4(), &nonce)));
+        let op2 = Uuid::new_v4();
+        peer.write(&msg_frame(&ServerMsg::DesktopRingAdminNonce { op: op2 }));
+        let nonce2 = nonce_of(&mut peer, op2);
+        assert_ne!(nonce, nonce2);
+        peer.write(&msg_frame(&ring_request(op2, "guess")));
+        // The right one, then the same again (used up), then op2 with its nonce (used up by
+        // the wrong guess).
+        peer.write(&msg_frame(&ring_request(op, &nonce)));
+        peer.write(&msg_frame(&ring_request(op, &nonce)));
+        peer.write(&msg_frame(&ring_request(op2, &nonce2)));
+        // A fresh op delivered after all of them proves they were read.
+        let op3 = Uuid::new_v4();
+        peer.write(&msg_frame(&ServerMsg::DesktopRingAdminNonce { op: op3 }));
+        let nonce3 = nonce_of(&mut peer, op3);
+        peer.write(&msg_frame(&ring_request(op3, &nonce3)));
+        wait_ring(&rec, 2);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(*rec.0.lock().unwrap(), vec![op, op3]);
+        // Another Host's link (not this machine's own Daemon): no nonce, nothing delivered.
+        sh.local_host.store(false, Ordering::SeqCst);
+        let op4 = Uuid::new_v4();
+        peer.write(&msg_frame(&ServerMsg::DesktopRingAdminNonce { op: op4 }));
+        peer.write(&msg_frame(&ring_request(op4, "x")));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(sh.lock().ring_nonces.is_empty());
         assert_eq!(rec.0.lock().unwrap().len(), 2);
     }
 

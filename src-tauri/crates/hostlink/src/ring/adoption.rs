@@ -29,8 +29,9 @@ pub use reconcile::{
 };
 mod join;
 pub use join::{
-    bound_refusal, ApprovalOutcome, JoinOffer, JoinOfferInput, JoinStatus, APPROVE_COMPUTER_INTENT,
-    APPROVE_SUBSTITUTED,
+    agent_refusal, bound_refusal, ApprovalOutcome, ApproveExpect, JoinOffer, JoinOfferInput,
+    JoinStatus, APPROVE_COMPUTER_INTENT, APPROVE_SUBSTITUTED, APPROVE_WOULD_REPLACE,
+    APPROVE_WRONG_KIND,
 };
 mod ui;
 pub use ui::MembershipState;

@@ -148,6 +148,10 @@ impl Shown {
                 target_hint: None,
                 answer_prompts: *answer_prompts,
             },
+            // A Ring removal (slice 6) reads as the Desktop has it: the device it is about
+            // (key, name, role, kind), the Ring, the deadline. A Mobile shows it and may
+            // decline it, but never grants it (`term_rights`); its outcome (`answered[]`)
+            // passes unchanged.
             r => r.clone(),
         }
     }
@@ -284,6 +288,19 @@ pub(crate) fn term_rights(d: &Daemon, holder: Uuid, change: RightsChange) -> Res
         RightsChange::LinkAdd { target, .. }
         | RightsChange::LinkSetAnswer { target, .. }
         | RightsChange::LinkRemove { target } => shown_target(&shown, target)?,
+        // Slice 6: a Ring removal is approved only at a Desktop, which carries it out; a
+        // Mobile may decline it.
+        RightsChange::Grant { request, .. }
+            if t.rights().requests.iter().any(|q| {
+                q.id == *request && matches!(q.right, RequestedRight::RingRemove { .. })
+            }) =>
+        {
+            return Err(AgentError::new(
+                ErrorCode::PersonOnly,
+                "a device removal is approved in xshell on a computer",
+            )
+            .wire());
+        }
         RightsChange::Grant {
             target: Some(target),
             ..

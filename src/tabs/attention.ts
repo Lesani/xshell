@@ -1,5 +1,5 @@
 import type { Tab, Group } from "../types";
-import type { TerminalInfo } from "../hosts/types";
+import type { TerminalInfo, TerminalRights } from "../hosts/types";
 import { daemonHost } from "../hosts/localHost";
 import { collectLeafIds } from "../layout";
 import type { TabAgentStatus } from "./agentStatus";
@@ -50,6 +50,11 @@ export function visibleTerminalIds(tabs: readonly Tab[], groups: readonly Group[
   if (group) return new Set(collectLeafIds(group.layout));
   const tab = tabs.find(t => t.id === active && t.type === "terminal" && !t.groupId);
   return new Set(tab ? [tab.id] : []);
+}
+// Pending requests to remove a device from the Ring (slice 6). They count among `asks` like
+// every other request (the Daemon lists them in `requests`); this names them in the tooltip.
+export function ringRemoveAsks(rights: TerminalRights | null | undefined): number {
+  return rights?.requests?.filter(q => q.right.kind === "ring-remove").length ?? 0;
 }
 export type AttentionRing = "working" | "unread" | "needs-you" | "asks-access" | null;
 // `asks`: the Terminal's pending Agent access requests (ADR-0023). They rank with needs you

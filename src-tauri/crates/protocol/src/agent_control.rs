@@ -278,13 +278,130 @@ pub struct InboundLink {
 }
 
 /// A right a Terminal asks for.
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
-#[serde(tag = "kind", rename_all = "kebab-case")]
+///
+/// Tagged by `kind`. A kind this side does not know (a newer peer's) decodes as
+/// [`RequestedRight::Other`], keeping only its kind: the rest of the rights stays readable,
+/// and the request is shown read-only and can only be declined. A known kind whose fields do
+/// not parse is an error, never `Other`, so nothing malformed reads as a Link or Control.
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum RequestedRight {
     /// A Link to `target`, or to the Terminal `targetHint` describes to the person (at least
     /// one of them). A Terminal without rights sees no other Terminal, so it may name its
     /// target in words; the Daemon never resolves a hint, and answers a request alike whether
     /// or not its target exists (no oracle). The person who grants picks the target.
+    Link {
+        target: Option<TerminalRef>,
+        target_hint: Option<String>,
+        answer_prompts: bool,
+    },
+    Control,
+    /// Remove a device from the Ring (slice 6): asked by a Control Terminal's `ring-remove`,
+    /// given only by a person at a Desktop (a Mobile may only decline it), for this exact
+    /// device and enrollment, until `expiresAtMs`. Never kept across a Daemon restart.
+    RingRemove {
+        member: crate::ring_admin::RemovalMember,
+        enrollment: String,
+        ring: String,
+        expires_at_ms: u64,
+        /// The removal's id (`ring-removal`).
+        removal: Uuid,
+    },
+    /// A kind this side does not know, with only its name (at most [`OTHER_KIND_MAX`]
+    /// characters). Never granted (`bad_request`); declining it is allowed.
+    Other {
+        kind: String,
+    },
+}
+
+/// The longest kind name an [`RequestedRight::Other`] keeps.
+pub const OTHER_KIND_MAX: usize = 64;
+
+const KNOWN_KINDS: [&str; 3] = ["link", "control", "ring-remove"];
+
+impl Serialize for RequestedRight {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let known = match self.clone() {
+            RequestedRight::Link {
+                target,
+                target_hint,
+                answer_prompts,
+            } => KnownRight::Link {
+                target,
+                target_hint,
+                answer_prompts,
+            },
+            RequestedRight::Control => KnownRight::Control,
+            RequestedRight::RingRemove {
+                member,
+                enrollment,
+                ring,
+                expires_at_ms,
+                removal,
+            } => KnownRight::RingRemove {
+                member,
+                enrollment,
+                ring,
+                expires_at_ms,
+                removal,
+            },
+            RequestedRight::Other { kind } => {
+                use serde::ser::SerializeMap;
+                let mut m = s.serialize_map(Some(1))?;
+                m.serialize_entry("kind", &kind)?;
+                return m.end();
+            }
+        };
+        known.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for RequestedRight {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let v = Value::deserialize(d)?;
+        let kind = v
+            .get("kind")
+            .and_then(Value::as_str)
+            .ok_or_else(|| D::Error::custom("a requested right needs a kind"))?;
+        if !KNOWN_KINDS.contains(&kind) {
+            return Ok(RequestedRight::Other {
+                kind: kind.chars().take(OTHER_KIND_MAX).collect(),
+            });
+        }
+        Ok(
+            match serde_json::from_value::<KnownRight>(v).map_err(D::Error::custom)? {
+                KnownRight::Link {
+                    target,
+                    target_hint,
+                    answer_prompts,
+                } => RequestedRight::Link {
+                    target,
+                    target_hint,
+                    answer_prompts,
+                },
+                KnownRight::Control => RequestedRight::Control,
+                KnownRight::RingRemove {
+                    member,
+                    enrollment,
+                    ring,
+                    expires_at_ms,
+                    removal,
+                } => RequestedRight::RingRemove {
+                    member,
+                    enrollment,
+                    ring,
+                    expires_at_ms,
+                    removal,
+                },
+            },
+        )
+    }
+}
+
+/// The wire form of the kinds this side knows ([`RequestedRight`] without `Other`).
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+enum KnownRight {
     #[serde(rename_all = "camelCase")]
     Link {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -295,6 +412,14 @@ pub enum RequestedRight {
         answer_prompts: bool,
     },
     Control,
+    #[serde(rename_all = "camelCase")]
+    RingRemove {
+        member: crate::ring_admin::RemovalMember,
+        enrollment: String,
+        ring: String,
+        expires_at_ms: u64,
+        removal: Uuid,
+    },
 }
 
 /// A pending request of this Terminal, waiting for a person to grant or decline it. It does
@@ -335,6 +460,27 @@ pub struct AnsweredRequest {
     pub at_ms: u64,
     #[serde(default)]
     pub answered_at_ms: u64,
+    /// What came of a given request that is carried out afterwards (a Ring removal: slice
+    /// 6, Sol F7); absent while it runs and for other rights.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<AnsweredOutcome>,
+}
+
+/// What came of a given request: `removed`, `failed` (with the error code) or `uncertain`.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct AnsweredOutcome {
+    pub state: OutcomeState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "kebab-case")]
+pub enum OutcomeState {
+    Removed,
+    Failed,
+    Uncertain,
 }
 
 /// A Terminal's rights, part of its record in its Daemon. Empty by default.
@@ -347,10 +493,20 @@ pub struct TerminalRights {
     pub inbound: Vec<InboundLink>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub control: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// An entry this side cannot read (a request kind of a newer peer) is left out, the
+    /// rest kept.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "lenient_entries"
+    )]
     pub requests: Vec<RightRequest>,
     /// Its recent requests that have ended, newest last (pending ones are in `requests`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "lenient_entries"
+    )]
     pub answered: Vec<AnsweredRequest>,
 }
 
@@ -379,6 +535,7 @@ impl TerminalRights {
             state,
             at_ms: req.at_ms,
             answered_at_ms: now_ms,
+            outcome: None,
         });
         self.prune(now_ms);
         Some(req)
@@ -402,6 +559,7 @@ impl TerminalRights {
                 state: RequestState::Expired,
                 at_ms: r.at_ms,
                 answered_at_ms: r.at_ms.saturating_add(REQUEST_TTL_MS),
+                outcome: None,
             });
         }
         self.answered
@@ -430,6 +588,16 @@ pub fn lenient_rights<'de, D: serde::Deserializer<'de>>(
 ) -> Result<Option<TerminalRights>, D::Error> {
     let v = Option::<Value>::deserialize(d)?;
     Ok(v.and_then(|v| serde_json::from_value(v).ok()))
+}
+
+/// A list whose entries this side cannot read are left out (a request kind added later).
+fn lenient_entries<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    d: D,
+) -> Result<Vec<T>, D::Error> {
+    let v = Vec::<Value>::deserialize(d)?;
+    Ok(v.into_iter()
+        .filter_map(|e| serde_json::from_value(e).ok())
+        .collect())
 }
 
 /// [`lenient_rights`] for a field that is not optional.
@@ -587,6 +755,38 @@ pub enum AgentOp {
         holder: Option<TerminalArg>,
         target: TerminalArg,
     },
+    /// The Ring as the Desktop on this Host sees it (slice 6):
+    /// [`crate::ring_admin::RingStatusView`].
+    RingStatus,
+    /// Approve a Device Code (words from the user): [`crate::ring_admin::Approved`]. The
+    /// words never appear in `Debug` output.
+    RingApprove {
+        code: crate::ring_admin::DeviceCodeWords,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect: Option<crate::ring_admin::PairExpect>,
+    },
+    /// Ask a person to remove a device (`member`: a member's sign key, or a computer's
+    /// Daemon key): [`crate::ring_admin::RemovalState`], `pending`.
+    RingRemove {
+        member: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Wait for a removal this Terminal asked for: [`crate::ring_admin::RemovalState`].
+    #[serde(rename_all = "camelCase")]
+    RingRemoval {
+        removal: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_s: Option<u64>,
+    },
+    /// Update the Daemons of `members`, or of every Host (`all`); exactly one of them:
+    /// [`crate::ring_admin::Updates`].
+    RingUpdate {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        members: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        all: bool,
+    },
 }
 
 impl AgentOp {
@@ -611,6 +811,11 @@ impl AgentOp {
             AgentOp::Answer { .. } => "answer",
             AgentOp::LinkAdd { .. } => "link-add",
             AgentOp::LinkRemove { .. } => "link-remove",
+            AgentOp::RingStatus => "ring-status",
+            AgentOp::RingApprove { .. } => "ring-approve",
+            AgentOp::RingRemove { .. } => "ring-remove",
+            AgentOp::RingRemoval { .. } => "ring-removal",
+            AgentOp::RingUpdate { .. } => "ring-update",
         }
     }
 }
@@ -652,6 +857,21 @@ pub enum RightsChange {
     Decline {
         request: Uuid,
     },
+}
+
+impl RightsChange {
+    /// Whether only a person may make this change (ADR-0023; slice 6 amendment R2): Control
+    /// on, Answer prompts on, and every grant of a request. A Desktop connection whose
+    /// process runs inside a Terminal is refused these (`person_only`).
+    pub fn person_only(&self) -> bool {
+        match self {
+            RightsChange::Control { on } => *on,
+            RightsChange::LinkAdd { answer_prompts, .. }
+            | RightsChange::LinkSetAnswer { answer_prompts, .. } => *answer_prompts,
+            RightsChange::Grant { .. } => true,
+            RightsChange::LinkRemove { .. } | RightsChange::Decline { .. } => false,
+        }
+    }
 }
 
 // ── Results ───────────────────────────────────────────────────────────────
@@ -927,6 +1147,9 @@ error_codes! {
     NotLocal => "not_local",
     NoRight => "no_right",
     PersonOnly => "person_only",
+    // macOS (no process is inspected): a person-only change comes only from the xshell
+    // window whose app runs this Daemon, not from a second window (slice 6, Sol F1).
+    MainWindowOnly => "main_window_only",
     UnknownTerminal => "unknown_terminal",
     AmbiguousTerminal => "ambiguous_terminal",
     RemoteUnsupported => "remote_unsupported",
@@ -952,6 +1175,21 @@ error_codes! {
     BadOption => "bad_option",
     SaveFailed => "save_failed",
     Failed => "failed",
+    NoDesktop => "no_desktop",
+    DesktopBusy => "desktop_busy",
+    NotInRing => "not_in_ring",
+    RelayOffline => "relay_offline",
+    RelayBusy => "relay_busy",
+    Uncertain => "uncertain",
+    Conflict => "conflict",
+    BadCode => "bad_code",
+    CodeRefused => "code_refused",
+    WrongKind => "wrong_kind",
+    WouldReplace => "would_replace",
+    UnknownMember => "unknown_member",
+    OwnHost => "own_host",
+    MemberChanged => "member_changed",
+    Expired => "expired",
 }
 
 impl fmt::Display for ErrorCode {
@@ -1419,6 +1657,122 @@ mod tests {
         assert_eq!(e.message, "terminal has exited");
         let r = AgentError::new(ErrorCode::RateLimited, "retry after 1500 ms");
         assert_eq!(r.retry_after_ms(), Some(1500));
+    }
+
+    /// A request kind this side does not know reads as `Other` with only its kind, inside a
+    /// whole `TerminalInfo`; the rest of `rights` is intact. A malformed known kind is never
+    /// `Other` (that entry alone is left out). `Other` round-trips as its kind only.
+    #[test]
+    fn an_unknown_request_kind_reads_as_other_and_keeps_the_rest() {
+        let t = Uuid::from_u128(7);
+        let info: crate::msg::TerminalInfo = serde_json::from_value(json!({
+            "terminal": t,
+            "spec": {"cwd": "/w"},
+            "meta": {},
+            "createdAtMs": 1,
+            "rights": {
+                "links": [{"target": {"terminal": Uuid::from_u128(2)}, "answerPrompts": true,
+                           "by": {"kind": "desktop"}, "atMs": 1}],
+                "control": true,
+                "requests": [
+                    {"id": Uuid::from_u128(3), "right": {"kind": "teleport", "where": "mars",
+                     "secret": "s3cr3t"}, "reason": "go", "atMs": 1},
+                    {"id": Uuid::from_u128(4), "right": {"kind": "control"}, "atMs": 2},
+                    {"id": Uuid::from_u128(5), "right": {"kind": "link", "target": 5}, "atMs": 3}
+                ],
+                "answered": [
+                    {"id": Uuid::from_u128(6), "right": {"kind": "teleport"}, "state": "declined",
+                     "answeredAtMs": 3}
+                ]
+            }
+        }))
+        .unwrap();
+        let r = info.rights.expect("rights kept");
+        assert!(r.control);
+        assert_eq!(r.links.len(), 1);
+        assert_eq!(r.requests.len(), 2, "{r:?}");
+        let other = RequestedRight::Other {
+            kind: "teleport".into(),
+        };
+        assert_eq!(r.requests[0].right, other);
+        assert_eq!(r.requests[0].reason.as_deref(), Some("go"));
+        assert_eq!(r.requests[1].right, RequestedRight::Control);
+        assert_eq!(r.answered[0].right, other);
+        // Only the kind goes back out.
+        assert_eq!(
+            serde_json::to_value(&r.requests[0].right).unwrap(),
+            json!({"kind": "teleport"})
+        );
+        let long: RequestedRight =
+            serde_json::from_value(json!({"kind": "x".repeat(500)})).unwrap();
+        assert_eq!(
+            long,
+            RequestedRight::Other {
+                kind: "x".repeat(OTHER_KIND_MAX)
+            }
+        );
+        assert!(serde_json::from_value::<RequestedRight>(json!({"target": 1})).is_err());
+        // The known kinds round-trip as before.
+        for v in [
+            json!({"kind": "control"}),
+            json!({"kind": "link", "targetHint": "the api one", "answerPrompts": false}),
+        ] {
+            let k: RequestedRight = serde_json::from_value(v.clone()).unwrap();
+            assert_eq!(serde_json::to_value(k).unwrap(), v);
+        }
+    }
+
+    /// Slice 6, R2: the changes only a person may make.
+    #[test]
+    fn person_only_changes() {
+        let t = TerminalRef::local(Uuid::nil());
+        let r = Uuid::nil();
+        for (change, person) in [
+            (RightsChange::Control { on: true }, true),
+            (RightsChange::Control { on: false }, false),
+            (
+                RightsChange::LinkAdd {
+                    target: t.clone(),
+                    answer_prompts: true,
+                },
+                true,
+            ),
+            (
+                RightsChange::LinkAdd {
+                    target: t.clone(),
+                    answer_prompts: false,
+                },
+                false,
+            ),
+            (
+                RightsChange::LinkSetAnswer {
+                    target: t.clone(),
+                    answer_prompts: true,
+                },
+                true,
+            ),
+            (
+                RightsChange::LinkSetAnswer {
+                    target: t.clone(),
+                    answer_prompts: false,
+                },
+                false,
+            ),
+            (RightsChange::LinkRemove { target: t.clone() }, false),
+            (
+                RightsChange::Grant {
+                    request: r,
+                    target: None,
+                    answer_prompts: false,
+                },
+                true,
+            ),
+            (RightsChange::Decline { request: r }, false),
+        ] {
+            assert_eq!(change.person_only(), person, "{change:?}");
+        }
+        let m = crate::msg::decode_inbound(br#"{"t":"desktop.origin","id":3,"pid":42}"#).unwrap();
+        assert_eq!(m.msg, crate::msg::ClientMsg::DesktopOrigin { pid: 42 });
     }
 
     #[test]

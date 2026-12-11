@@ -621,6 +621,22 @@ pub const REMOVE_UNCERTAIN: &str =
 /// A v2 membership change (removal, phone enrollment) waited for another one in progress
 /// (an adoption, another phone, a removal) and gave up: nothing was sent.
 pub const MEMBERSHIP_BUSY: &str = "busy: another change to your devices is in progress; try again";
+/// An agent's removal: the device is no longer in the enrollment the person approved.
+pub const REMOVE_MEMBER_CHANGED: &str = "member_changed";
+/// An agent's removal of this computer's own enrollment.
+pub const REMOVE_OWN_HOST: &str =
+    "own_host: this computer can't be removed by an agent; remove it in Settings → Ring";
+
+/// The checks an agent's removal runs around each publication attempt (slice 6, R3).
+pub(crate) struct RemovalGuard<'a> {
+    /// On the effective head, under the commit lock (this app's key given).
+    pub identity: &'a dyn Fn(&RosterChain, &SignKey) -> Result<(), String>,
+    /// Before every enqueue of the publication (Sol F2): the Daemon's lease, until when the
+    /// enqueue may happen; its refusal publishes nothing.
+    pub confirm: &'a dyn Fn() -> Result<Instant, String>,
+    /// The last moment to publish: the Daemon's signed expiry (R8).
+    pub until: Instant,
+}
 
 /// [`DesktopRing::set_relay_url`] on an enrolled format-v2 Ring: the Relay is part of the
 /// Ring's identity there.
@@ -3479,11 +3495,76 @@ impl DesktopRing {
         self.remove_member_reserved(key)
     }
 
+    /// An agent's removal (slice 6, R3): the enrollment unit `enrollment` of Ring `ring`
+    /// that holds `key`, only while it still does. Checked under the commit lock on the
+    /// effective head before the candidate is built, again on every retry after a conflict
+    /// (the same key under another enrollment is [`REMOVE_MEMBER_CHANGED`]); this computer's
+    /// own unit is [`REMOVE_OWN_HOST`]. `confirm` asks the Daemon right before each
+    /// publication whether the removal still stands (the person's grant, the requester's run
+    /// and Control, the deadline); its refusal publishes nothing. A format-v1 Ring is
+    /// refused. Otherwise the errors of [`DesktopRing::remove_member`].
+    pub fn remove_member_in(
+        &self,
+        key: &SignKey,
+        enrollment: &str,
+        ring: &RingId,
+        until: Instant,
+        confirm: &dyn Fn() -> Result<Instant, String>,
+    ) -> Result<RosterChain, String> {
+        let v2 = self
+            .lock()
+            .state
+            .as_ref()
+            .is_some_and(|s| s.chain.head().roster().v == 2);
+        if !v2 {
+            return Err("failed: this Ring's format does not support removal by an agent".into());
+        }
+        let _reservation = self
+            .reserve_membership_mutation(Instant::now() + self.cfg.pair_publish_wait)
+            .ok_or(MEMBERSHIP_BUSY)?;
+        let identity = |effective: &RosterChain, own: &SignKey| -> Result<(), String> {
+            if effective.ring_id() != ring {
+                return Err(format!("{REMOVE_MEMBER_CHANGED}: the Ring changed"));
+            }
+            let membership = effective
+                .head()
+                .roster()
+                .membership()
+                .map_err(|e| format!("failed: {e}"))?;
+            let unit = membership
+                .unit_for(key)
+                .filter(|u| u.id == enrollment)
+                .ok_or_else(|| {
+                    format!("{REMOVE_MEMBER_CHANGED}: the device is no longer that enrollment")
+                })?;
+            if unit.members.contains(own) {
+                return Err(REMOVE_OWN_HOST.to_string());
+            }
+            Ok(())
+        };
+        self.remove_member_guarded(
+            key,
+            Some(&RemovalGuard {
+                identity: &identity,
+                confirm,
+                until,
+            }),
+        )
+    }
+
     /// [`DesktopRing::remove_member_v2`] for a caller that already holds the membership
     /// mutation reservation (an approval replacing a standalone Daemon unit).
     pub(in crate::ring) fn remove_member_reserved(
         &self,
         key: &SignKey,
+    ) -> Result<RosterChain, String> {
+        self.remove_member_guarded(key, None)
+    }
+
+    fn remove_member_guarded(
+        &self,
+        key: &SignKey,
+        guard: Option<&RemovalGuard<'_>>,
     ) -> Result<RosterChain, String> {
         // Removing this computer's own unit: the Relay's removed close that follows is
         // expected; the self-removal sets the membership aside (without a notice).
@@ -3506,6 +3587,9 @@ impl DesktopRing {
                 let _c = self.lock_commit();
                 let s = self.pairing_state()?;
                 let effective = self.adoption_effective_chain()?.ok_or(PAIR_NOT_ENABLED)?;
+                if let Some(g) = guard {
+                    (g.identity)(&effective, &s.keys.sign_key())?;
+                }
                 let Some((candidate, unit_keys)) =
                     removal_candidate(&effective, &s.keys, key, now())?
                 else {
@@ -3522,8 +3606,35 @@ impl DesktopRing {
                 (candidate, unit_keys, effective, connector, epoch)
             };
             self.adoption_test_point(AdoptionTestPoint::RemoveBeforePublish);
-            let deadline = Instant::now() + self.cfg.pair_publish_wait;
-            match connector.publish_fenced_until(&candidate, deadline, None) {
+            let mut deadline = Instant::now() + self.cfg.pair_publish_wait;
+            // An agent's removal: never past the Daemon's deadline, and every enqueue
+            // admitted by the Daemon right before it (Sol F2).
+            let refusal: std::cell::RefCell<Option<String>> = Default::default();
+            let admit = |g: &RemovalGuard<'_>| -> Result<Instant, RingError> {
+                (g.confirm)().map_err(|e| {
+                    *refusal.borrow_mut() = Some(e);
+                    RingError::Invalid("the removal was not admitted".into())
+                })
+            };
+            let admit_guarded = guard.map(|g| move || admit(g));
+            if let Some(g) = guard {
+                deadline = deadline.min(g.until);
+                if Instant::now() >= deadline {
+                    return Err("expired: the removal's deadline passed".into());
+                }
+            }
+            let published = connector.publish_admitted_until(
+                &candidate,
+                deadline,
+                None,
+                admit_guarded
+                    .as_ref()
+                    .map(|a| a as &dyn Fn() -> Result<Instant, RingError>),
+            );
+            if let Some(e) = refusal.borrow_mut().take() {
+                return Err(e);
+            }
+            match published {
                 Ok(()) => {
                     return self
                         .commit_removal(&effective, &candidate, &unit_keys, &connector, epoch)
@@ -3605,6 +3716,44 @@ impl DesktopRing {
         }
         self.emit();
         Ok(chain)
+    }
+
+    /// The Ring and the Daemon key of this computer's own Computer Device, as the effective
+    /// verified membership says (the Connector's newer evidence merged in, terminal units
+    /// excluded), not the cached UI view (slice 6, Sol F4): both this app's key and that
+    /// Daemon key must be authorized members. `Err("not_in_ring")` without a usable Ring,
+    /// `Err("unauthenticated")` without such a Daemon.
+    pub fn verified_own_daemon(&self) -> Result<(RingId, SignKey), &'static str> {
+        let me = {
+            let l = self.lock();
+            if l.problem.is_some() {
+                return Err("not_in_ring");
+            }
+            match l.state.as_ref() {
+                Some(s) => s.keys.sign_key(),
+                None => return Err("not_in_ring"),
+            }
+        };
+        let chain = self
+            .adoption_effective_chain()
+            .map_err(|_| "unauthenticated")?
+            .ok_or("not_in_ring")?;
+        let head = chain.head();
+        let membership = head.roster().membership().map_err(|_| "unauthenticated")?;
+        let unit = membership
+            .unit_for(&me)
+            .filter(|u| u.kind == EnrollmentKind::Computer)
+            .ok_or("unauthenticated")?;
+        let daemon = unit
+            .members
+            .iter()
+            .copied()
+            .find(|k| *k != me)
+            .ok_or("unauthenticated")?;
+        if chain.authorized_member(&me).is_none() || chain.authorized_member(&daemon).is_none() {
+            return Err("unauthenticated");
+        }
+        Ok((head.ring_id().clone(), daemon))
     }
 
     /// The chain held, if a Ring exists.
@@ -8279,6 +8428,66 @@ mod v2_edits_tests {
         assert_eq!(stored(&t).chain.head().version(), 3, "nothing committed");
         assert_eq!(x.ring.chain().unwrap().head().version(), 3);
         assert!(connector.chain().authorized_member(&x.me).is_none());
+        x.ring.quit();
+    }
+
+    /// Slice 6, Sol F4: an agent's request is authenticated against the effective verified
+    /// membership. Once the Connector holds evidence that ends this computer's own unit,
+    /// its Daemon key no longer authenticates, though the cached view still lists it.
+    #[test]
+    fn verified_own_daemon_follows_the_effective_membership() {
+        use xshell_protocol::ring::activity::{policy_hash, ActivityEvidence, UnitActivity};
+        use xshell_protocol::ring::relay::ChainPin;
+        let t = tempfile::tempdir().unwrap();
+        let x = v2_ring_with(&t, None, Duration::from_secs(60));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while x.ring.view().connection != "waiting" {
+            assert!(Instant::now() < deadline, "{:?}", x.ring.view().connection);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (ring, daemon) = x.ring.verified_own_daemon().unwrap();
+        assert_eq!(daemon, x.my_daemon.sign_key());
+        assert_eq!(&ring, x.ring.chain().unwrap().ring_id());
+        let connector = x.ring.lock().connector.clone().unwrap();
+        let head = x.ring.chain().unwrap().head().clone();
+        let m = head.roster().membership().unwrap();
+        let evidence = ActivityEvidence {
+            ring_id: head.ring_id().clone(),
+            relay_url: RELAY.into(),
+            policy_head_hash: head.hash(),
+            policy_hash: policy_hash(&m.policy),
+            observed_at: head.roster().issued_at + 31 * 24 * 3600,
+            units: vec![UnitActivity {
+                enrollment_id: eid(1),
+                member_keys: vec![x.me, x.my_daemon.sign_key()],
+                online: false,
+                last_active: 1000,
+                terminal_expired: true,
+            }],
+        }
+        .sign(&*x.keys)
+        .unwrap();
+        connector
+            .test_with_stable_attempt(|| {
+                connector.test_observe_activity(
+                    &ChainPin {
+                        version: head.version(),
+                        hash: head.hash(),
+                    },
+                    x.me,
+                    &evidence,
+                    || {},
+                )
+            })
+            .unwrap();
+        let v = x.ring.view();
+        assert!(
+            v.members
+                .iter()
+                .any(|m| m.this_app && m.daemon_key == Some(x.my_daemon.sign_key())),
+            "the cached view still lists it"
+        );
+        assert_eq!(x.ring.verified_own_daemon(), Err("unauthenticated"));
         x.ring.quit();
     }
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { RightRequest } from "../hosts/types";
-import { accessMarks, accessTerminalOf, accessUnavailable, accessUnavailableReason, asksByProject, grantorLabel, linkCandidates, nameOfRef, requestView, filterCandidates } from "./model";
+import { accessMarks, accessTerminalOf, accessUnavailable, accessUnavailableReason, asksByProject, grantorLabel, linkCandidates, nameOfRef, requestView, filterCandidates, ringRemoveExpired, timeLeft } from "./model";
 import { hostStatus, KEY_LOCAL, KEY_REMOTE, REMOTE, snapshot, tabOf, term, uuid } from "./testKit";
 
 const holderInfo = term(1, { name: "Holder" });
@@ -89,6 +89,29 @@ describe("requestView", () => {
   });
   it("hint only", () => {
     expect(requestView(req({ kind: "link", targetHint: "the claude one" }), holder, groups, snap)).toEqual({ kind: "link-hint", hint: "the claude one", asksAnswer: false });
+  });
+  const ringRemove = (role: string, kind: string, expiresAtMs = 10_000): RightRequest["right"] => ({ kind: "ring-remove",
+    member: { key: "abcdef0123456789", name: "Old laptop", role, kind }, enrollment: "e1", ring: "r1", expiresAtMs, removal: uuid(11) });
+  it("ring-remove: device name, role as Settings → Ring says it, short key, expiry and removal id", () => {
+    expect(requestView(req(ringRemove("desktop", "computer")), holder, groups, snap, 1_000)).toEqual({
+      kind: "ring-remove", device: "Old laptop", role: "Machine", shortKey: "abcdef01", expiresAtMs: 10_000, expired: false, removal: uuid(11) });
+    expect(requestView(req(ringRemove("daemon", "daemon")), holder, groups, snap, 1_000)).toMatchObject({ role: "Machine without a window" });
+    expect(requestView(req(ringRemove("mobile", "mobile")), holder, groups, snap, 1_000)).toMatchObject({ role: "Phone" });
+  });
+  it("ring-remove expires at expiresAtMs exactly", () => {
+    expect(requestView(req(ringRemove("desktop", "computer")), holder, groups, snap, 9_999)).toMatchObject({ expired: false });
+    expect(requestView(req(ringRemove("desktop", "computer")), holder, groups, snap, 10_000)).toMatchObject({ expired: true });
+    expect(ringRemoveExpired(10_000, 10_001)).toBe(true);
+  });
+  it("an unknown kind is never shown as Control", () => {
+    const v = requestView(req({ kind: "something-new" } as unknown as RightRequest["right"]), holder, groups, snap);
+    expect(v).toEqual({ kind: "unknown" });
+  });
+  it("timeLeft: m:ss, rounded up, never negative", () => {
+    expect(timeLeft(600_000, 0)).toBe("10:00");
+    expect(timeLeft(61_500, 0)).toBe("1:02");
+    expect(timeLeft(1, 0)).toBe("0:01");
+    expect(timeLeft(0, 5_000)).toBe("0:00");
   });
 });
 

@@ -271,6 +271,10 @@ impl crate::Observer for PublicObserver {
     fn owner_update(&self, push: crate::link::OwnerPush, answer: crate::manager::OwnerAnswer) {
         self.inner.owner_update(push, answer);
     }
+    // Slice 6: the same for agents' Ring operations (the default answers `unavailable`).
+    fn ring_admin(&self, call: crate::manager::RingAdminCall) {
+        self.inner.ring_admin(call);
+    }
 }
 
 #[cfg(test)]
@@ -320,6 +324,42 @@ mod tests {
             "the push reaches the Desktop"
         );
         assert_eq!(*answered.lock().unwrap(), 1, "and its answer goes back");
+    }
+
+    /// Slice 6: an agent's Ring operation reaches the Desktop's observer too.
+    #[test]
+    fn public_observer_forwards_ring_admin() {
+        use std::sync::Mutex;
+        #[derive(Default)]
+        struct Seen(Mutex<Vec<uuid::Uuid>>);
+        impl crate::Observer for Seen {
+            fn status(&self, _: &HostStatus) {}
+            fn terminals(&self, _: &str, _: &[xshell_protocol::msg::TerminalInfo]) {}
+            fn ring_admin(&self, call: crate::manager::RingAdminCall) {
+                self.0.lock().unwrap().push(call.op);
+            }
+        }
+        let seen = Arc::new(Seen::default());
+        let public = PublicObserver {
+            targets: ActionTargets::default(),
+            inner: seen.clone(),
+        };
+        let op = uuid::Uuid::new_v4();
+        crate::Observer::ring_admin(
+            &public,
+            crate::manager::RingAdminCall::for_test(
+                op,
+                xshell_protocol::ring_admin::RingAdminRequest::Status,
+                xshell_protocol::ring_admin::RingAdminAuth {
+                    ring: "r".into(),
+                    nonce: "n".into(),
+                    expires_at_ms: 0,
+                    key: "k".into(),
+                    sig: "s".into(),
+                },
+            ),
+        );
+        assert_eq!(*seen.0.lock().unwrap(), vec![op]);
     }
     fn row(key: SignKey) -> AvailableHost {
         AvailableHost {

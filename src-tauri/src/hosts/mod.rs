@@ -820,6 +820,11 @@ impl Observer for TauriObserver {
             .name("machine-restart".into())
             .spawn(move || machine_restart(&app, channel));
     }
+    fn ring_admin(&self, call: xshell_hostlink::RingAdminCall) {
+        // Slice 6: hostlink heard it from this machine's own Daemon with this link's nonce;
+        // the Ring module verifies the signature before acting.
+        crate::ring::agent_admin(&self.0, call);
+    }
     fn owner_update(&self, push: xshell_hostlink::OwnerPush, answer: xshell_hostlink::OwnerAnswer) {
         // Slice 5: this machine's own Daemon hands an update another Desktop asked for (the
         // Local Host link only; hostlink checked that). Off the reader thread: the download

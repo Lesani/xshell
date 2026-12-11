@@ -478,7 +478,7 @@ fn mcp_child_process_full_session() {
     m.write(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     let i = m.req("tools/list", json!({}));
     let tools = m.answer(i)["result"]["tools"].as_array().unwrap().len();
-    assert_eq!(tools, 15);
+    assert_eq!(tools, 20);
 
     // Bound by the claim: the process is no child of A's shell.
     let who = m.call("xshell_whoami", json!({}));
@@ -516,7 +516,7 @@ fn mcp_child_process_full_session() {
     let p = m.req("ping", json!({}));
     assert_eq!(m.answer(p)["result"], json!({}));
     let l = m.req("tools/list", json!({}));
-    assert_eq!(m.answer(l)["result"]["tools"].as_array().unwrap().len(), 15);
+    assert_eq!(m.answer(l)["result"]["tools"].as_array().unwrap().len(), 20);
     w.status(&b, AgentStatus::Working);
     std::thread::sleep(ms(100));
     w.status(&b, AgentStatus::Finished);

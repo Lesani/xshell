@@ -28,6 +28,8 @@ pub(super) struct Events {
     pub(super) available: Mutex<Vec<Vec<AvailableHost>>>,
     pub(super) statuses: Mutex<std::collections::HashMap<String, HostStatus>>,
     pub(super) sync: Mutex<Option<&'static xshell_hostlink::ring::HostSync>>,
+    /// Slice 6: carries out agents' Ring operations this machine's Daemon asks for.
+    pub(super) ring_admin: Mutex<Option<Arc<xshell_hostlink::ring::agent_admin::RingAdmin>>>,
 }
 impl Observer for Events {
     fn status(&self, status: &HostStatus) {
@@ -42,6 +44,17 @@ impl Observer for Events {
     fn terminals(&self, _: &str, _: &[TerminalInfo]) {}
     fn available(&self, hosts: &[AvailableHost]) {
         self.available.lock().unwrap().push(hosts.to_vec());
+    }
+    fn ring_admin(&self, call: xshell_hostlink::RingAdminCall) {
+        match self.ring_admin.lock().unwrap().clone() {
+            Some(admin) => {
+                std::thread::spawn(move || admin.handle(call));
+            }
+            None => call.answer(xshell_protocol::ring_admin::RingAdminOutcome::Refused {
+                code: "unavailable".into(),
+                detail: None,
+            }),
+        }
     }
 }
 pub(super) struct Quiet;

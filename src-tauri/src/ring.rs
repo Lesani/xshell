@@ -76,6 +76,8 @@ pub struct RingState {
     pub membership: std::sync::Mutex<&'static str>,
     /// `RingStatus.busy`, cached the same way.
     pub busy: std::sync::Mutex<bool>,
+    /// Carries out agents' Ring operations this machine's own Daemon asks for (slice 6).
+    pub agent_admin: Option<Arc<xshell_hostlink::ring::agent_admin::RingAdmin>>,
     _pairing_ipc: Option<xshell_pairing_access::local::Server>,
 }
 
@@ -317,11 +319,27 @@ pub fn setup(app: &AppHandle) {
     };
     #[cfg(not(target_os = "linux"))]
     let pairing_ipc: Option<xshell_pairing_access::local::Server> = None;
+    let agent_admin = app.try_state::<crate::hosts::Hosts>().map(|h| {
+        let changed = app.clone();
+        Arc::new(xshell_hostlink::ring::agent_admin::RingAdmin::new(
+            worker.ring.clone(),
+            Arc::downgrade(&h.manager),
+            app.package_info().version.to_string(),
+            Box::new(move || {
+                HOST_SYNC.poke_all();
+                join::refresh_approval(&changed);
+                if let Some(r) = changed.try_state::<RingState>() {
+                    let _ = changed.emit("ring:status", status_of(&changed, r.worker.ring.view()));
+                }
+            }),
+        ))
+    });
     app.manage(RingState {
         worker: worker.clone(),
         joins: Arc::default(),
         membership: std::sync::Mutex::new("none"),
         busy: std::sync::Mutex::new(false),
+        agent_admin,
         _pairing_ipc: pairing_ipc,
     });
     join::refresh_approval(app);
@@ -334,6 +352,27 @@ pub fn setup(app: &AppHandle) {
     }
     if let Err(e) = worker.start() {
         crate::log!("WARN", "xshell: cannot start the ring worker: {e}");
+    }
+}
+
+/// An agent's Ring operation from this machine's own Daemon (slice 6): carried out on a
+/// thread of its own; `unavailable` while the Ring is not set up.
+pub fn agent_admin(app: &AppHandle, call: xshell_hostlink::RingAdminCall) {
+    let admin = app
+        .try_state::<RingState>()
+        .and_then(|r| r.agent_admin.clone());
+    let Some(admin) = admin else {
+        call.answer(xshell_protocol::ring_admin::RingAdminOutcome::Refused {
+            code: "unavailable".into(),
+            detail: None,
+        });
+        return;
+    };
+    let r = std::thread::Builder::new()
+        .name("ring-admin".into())
+        .spawn(move || admin.handle(call));
+    if r.is_err() {
+        crate::log!("WARN", "xshell: no thread for an agent's Ring operation");
     }
 }
 

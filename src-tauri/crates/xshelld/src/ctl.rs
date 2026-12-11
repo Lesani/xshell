@@ -97,7 +97,13 @@ pub fn ctl_main(
             } else {
                 let _ = write!(out, "{}", human::render(op.name(), &result));
             }
-            if matches!(op, AgentOp::Wait { .. }) && result["done"] == Value::Bool(false) {
+            let timed_out = match op {
+                AgentOp::Wait { .. } => result["done"] == Value::Bool(false),
+                // No outcome yet: check again with the same removal ID (Sol F7).
+                AgentOp::RingRemoval { .. } => result["state"] == "timeout",
+                _ => false,
+            };
+            if timed_out {
                 EXIT_TIMEOUT
             } else {
                 EXIT_OK
@@ -480,6 +486,252 @@ mod tests {
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["ok"], false);
         assert_eq!(v["error"]["code"], "usage");
+    }
+
+    const WORDS: &str = "abacus abdomen abide ability able abrasion abreast abroad";
+
+    /// `ctl_main` with `stdin` as standard input.
+    fn run_stdin(
+        args: &str,
+        stdin: &str,
+        reply: Result<Value, CallError>,
+    ) -> (i32, String, String, Vec<AgentOp>) {
+        let calls = Mutex::new(vec![]);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let send = |_: &std::path::Path, _: Option<&CallerClaim>, op: &AgentOp, _| {
+            calls.lock().unwrap().push(op.clone());
+            reply.clone()
+        };
+        let code = ctl_main(
+            &os(args),
+            &|_| None,
+            Some(PathBuf::from("/default.sock")),
+            &mut stdin.as_bytes(),
+            &send,
+            &mut out,
+            &mut err,
+        );
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+            calls.into_inner().unwrap(),
+        )
+    }
+
+    #[test]
+    fn ring_ops_parse_and_take_the_code_from_stdin_only() {
+        use xshell_protocol::ring_admin::{DeviceCodeWords, PairExpect};
+        assert_eq!(parsed("ring status"), AgentOp::RingStatus);
+        assert_eq!(
+            parsed("ring remove Zk3q --reason 'sold it'"),
+            AgentOp::RingRemove {
+                member: "Zk3q".into(),
+                reason: Some("sold it".into())
+            }
+        );
+        assert_eq!(
+            parsed("ring removal 6f1c4b9e-0000-4000-8000-000000000001 --timeout 5"),
+            AgentOp::RingRemoval {
+                removal: "6f1c4b9e-0000-4000-8000-000000000001".parse().unwrap(),
+                timeout_s: Some(5)
+            }
+        );
+        assert_eq!(
+            parsed("ring update --all"),
+            AgentOp::RingUpdate {
+                members: vec![],
+                all: true
+            }
+        );
+        assert_eq!(
+            parsed("ring update a b"),
+            AgentOp::RingUpdate {
+                members: vec!["a".into(), "b".into()],
+                all: false
+            }
+        );
+        // Words over several lines and dashes are kept as given (whitespace collapsed).
+        let (code, _, _, calls) = run_stdin(
+            "ring approve --expect computer -",
+            &format!("  {}\n", WORDS.replace(' ', "\n")),
+            Ok(json!({"names": ["box"], "version": 4})),
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            calls,
+            vec![AgentOp::RingApprove {
+                code: DeviceCodeWords::new(WORDS.into()),
+                expect: Some(PairExpect::Computer)
+            }]
+        );
+        // The Debug of the operation never shows the words.
+        assert!(!format!("{:?}", calls[0]).contains("abacus"));
+        for bad in [
+            "ring",
+            "ring update",
+            "ring update --all a",
+            "ring approve",
+            "ring frob",
+        ] {
+            let (code, _, _, calls) = run_stdin(bad, "", Ok(json!({})));
+            assert_eq!(code, EXIT_USAGE, "{bad}");
+            assert!(calls.is_empty());
+        }
+    }
+
+    /// R6: on every error path the words appear in no output.
+    #[test]
+    fn device_code_words_never_appear_in_output() {
+        // Given on the command line: refused, not echoed.
+        for (json, args) in [
+            ("", format!("'{WORDS}'")),
+            ("--json ", format!("- {WORDS}")),
+            ("", WORDS.to_string()),
+        ] {
+            let (code, out, err, calls) =
+                run_stdin(&format!("{json}ring approve {args}"), "", Ok(json!({})));
+            assert_eq!(code, EXIT_USAGE);
+            assert!(calls.is_empty());
+            assert!(
+                !out.contains("abacus") && !err.contains("abacus"),
+                "{out}{err}"
+            );
+        }
+        // Malformed input on standard input, and every refusal from the Daemon.
+        let inputs = [
+            WORDS.to_string(),
+            "abacus abdomen zzzz".to_string(),
+            format!("{WORDS} {WORDS}"),
+            "abacus\u{0}abdomen".to_string(),
+            "x".repeat(5000),
+        ];
+        let refusals = [
+            ErrorCode::BadCode,
+            ErrorCode::CodeRefused,
+            ErrorCode::WrongKind,
+            ErrorCode::WouldReplace,
+            ErrorCode::RelayBusy,
+            ErrorCode::RateLimited,
+            ErrorCode::Uncertain,
+        ];
+        for input in &inputs {
+            for json in ["", "--json "] {
+                for code in refusals {
+                    let e = AgentError::new(code, "refused");
+                    let (_, out, err, _) = run_stdin(
+                        &format!("{json}ring approve -"),
+                        input,
+                        Err(CallError::Refused(e)),
+                    );
+                    for w in ["abacus", "abdomen", "zzzz", "xxxxxxxx"] {
+                        assert!(!out.contains(w) && !err.contains(w), "{w}: {out}{err}");
+                    }
+                }
+            }
+        }
+        // Bytes that are not UTF-8.
+        let calls = Mutex::new(0);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let send = |_: &std::path::Path, _: Option<&CallerClaim>, _: &AgentOp, _| {
+            *calls.lock().unwrap() += 1;
+            Ok(json!({}))
+        };
+        let code = ctl_main(
+            &os("ring approve -"),
+            &|_| None,
+            None,
+            &mut &b"abacus \xff abdomen"[..],
+            &send,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, EXIT_USAGE);
+        assert_eq!(*calls.lock().unwrap(), 0);
+        let all = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out),
+            String::from_utf8_lossy(&err)
+        );
+        assert!(!all.contains("abacus"), "{all}");
+    }
+
+    #[test]
+    fn ring_human_output() {
+        let removal = json!({"removal": "6f1c4b9e-0000-4000-8000-000000000001", "state": "pending",
+            "member": {"key": "Zk3q", "name": "old laptop", "role": "computer"}, "expiresAtMs": 1});
+        let (code, out, _, _) = run_stdin("ring remove Zk3q", "", Ok(removal));
+        assert_eq!(code, 0);
+        assert_eq!(
+            out,
+            "Waiting for Desktop approval. Removal ID: 6f1c4b9e-0000-4000-8000-000000000001.\n"
+        );
+        let (_, out, _, _) = run_stdin(
+            "ring update --all",
+            "",
+            Ok(
+                json!({"started": [{"member": "a", "name": "box", "version": "1.6.0", "channel": "dev"}],
+                "skipped": [{"member": "b", "name": "nas", "reason": "offline"}]}),
+            ),
+        );
+        assert_eq!(
+            out,
+            "Started updating box to 1.6.0 (dev).\nSkipped nas: offline.\n"
+        );
+        for (state, extra, text) in [
+            ("removed", json!({"version": 7}), "Removed old laptop.\n"),
+            ("declined", json!({}), "Removal declined.\n"),
+            ("expired", json!({}), "Removal expired.\n"),
+            (
+                "timeout",
+                json!({}),
+                "No outcome yet. Check again with 6f1c4b9e-0000-4000-8000-000000000001.\n",
+            ),
+            (
+                "failed",
+                json!({"error": {"code": "no_right", "message": "the requester no longer holds Control"}}),
+                "Removal failed: the requester no longer holds Control.\n",
+            ),
+            (
+                "failed",
+                json!({"error": {"code": "uncertain", "message": "x"}}),
+                "Removal unconfirmed. Check `ring status`.\n",
+            ),
+        ] {
+            let mut v = json!({"removal": "6f1c4b9e-0000-4000-8000-000000000001", "state": state,
+                "member": {"key": "Zk3q", "name": "old laptop", "role": "computer"}, "expiresAtMs": 1});
+            for (k, x) in extra.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            let (_, out, _, _) = run_stdin(
+                "ring removal 6f1c4b9e-0000-4000-8000-000000000001",
+                "",
+                Ok(v),
+            );
+            assert_eq!(out, text, "{state}");
+        }
+        let (_, out, _, _) = run_stdin(
+            "ring approve -",
+            "abacus abdomen abide ability able abrasion abreast absence",
+            Ok(json!({"names": ["nas"], "version": 4})),
+        );
+        assert_eq!(out, "Paired nas.\n");
+        let (_, out, _, _) = run_stdin("ring status", "", Ok(json!({"inRing": false})));
+        assert_eq!(out, "this computer is in no Ring\n");
+    }
+
+    /// Sol F7: a removal wait that ends without an outcome exits 4, like `wait`.
+    #[test]
+    fn ring_removal_timeout_exits_4() {
+        let id = "6f1c4b9e-0000-4000-8000-000000000001";
+        let timeout = json!({"removal": id, "state": "timeout",
+            "member": {"key": "Zk3q", "name": "old laptop", "role": "computer"}, "expiresAtMs": 1});
+        let (code, _, _, _) = run_stdin(&format!("ring removal {id}"), "", Ok(timeout));
+        assert_eq!(code, EXIT_TIMEOUT);
+        let removed = json!({"removal": id, "state": "removed", "version": 7,
+            "member": {"key": "Zk3q", "name": "old laptop", "role": "computer"}, "expiresAtMs": 1});
+        let (code, _, _, _) = run_stdin(&format!("ring removal {id}"), "", Ok(removed));
+        assert_eq!(code, EXIT_OK);
     }
 
     #[test]

@@ -48,6 +48,142 @@ pub trait Observer: Send + Sync {
     /// `answer` sends the `desktop.update-result` on that link. Called on the link's reader
     /// thread, outside every Host lock; must not block (work goes to a thread of its own).
     fn owner_update(&self, _push: crate::link::OwnerPush, _answer: OwnerAnswer) {}
+    /// This machine's own Daemon (the Local Host link only) asks this Desktop to carry out
+    /// an agent's Ring operation (slice 6), with the nonce this link issued for it. The
+    /// implementation verifies `call.auth` against this computer's Daemon key in the
+    /// verified Roster before it acts (R1), and answers once. Called on the link's reader
+    /// thread, outside every Host lock; must not block. Without an implementation the
+    /// answer is `unavailable`.
+    fn ring_admin(&self, call: RingAdminCall) {
+        call.answer(xshell_protocol::ring_admin::RingAdminOutcome::Refused {
+            code: "unavailable".into(),
+            detail: None,
+        });
+    }
+}
+
+/// One agent's Ring operation from this machine's own Daemon (slice 6).
+pub struct RingAdminCall {
+    link: std::sync::Weak<crate::link::Link>,
+    pub op: uuid::Uuid,
+    pub request: xshell_protocol::ring_admin::RingAdminRequest,
+    pub auth: xshell_protocol::ring_admin::RingAdminAuth,
+}
+
+impl std::fmt::Debug for RingAdminCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RingAdminCall")
+            .field("op", &self.op)
+            .field("kind", &self.request.kind())
+            .finish_non_exhaustive()
+    }
+}
+
+impl RingAdminCall {
+    pub(crate) fn new(
+        link: std::sync::Weak<crate::link::Link>,
+        op: uuid::Uuid,
+        request: xshell_protocol::ring_admin::RingAdminRequest,
+        auth: xshell_protocol::ring_admin::RingAdminAuth,
+    ) -> Self {
+        RingAdminCall {
+            link,
+            op,
+            request,
+            auth,
+        }
+    }
+
+    pub(crate) fn send_result(
+        link: std::sync::Weak<crate::link::Link>,
+        op: uuid::Uuid,
+        outcome: xshell_protocol::ring_admin::RingAdminOutcome,
+    ) {
+        let Some(link) = link.upgrade() else { return };
+        let _ = link.request(
+            xshell_protocol::msg::ClientMsg::DesktopRingAdminResult { op, outcome },
+            Duration::from_secs(30),
+            Box::new(|r| {
+                if let Err(e) = r {
+                    xshell_protocol::diag!(
+                        "xshell: the Daemon refused a Ring operation result: {}",
+                        e.message
+                    );
+                }
+            }),
+        );
+    }
+
+    /// Answer the Daemon (consumes the call: once).
+    pub fn answer(self, outcome: xshell_protocol::ring_admin::RingAdminOutcome) {
+        Self::send_result(self.link.clone(), self.op, outcome);
+    }
+
+    /// The last moment this call may change anything (R8, Sol F2/F3): the Daemon's signed
+    /// expiry, which lies within the Daemon's own wait. Past it the Daemon has told the agent
+    /// `uncertain` or given up, and nothing may be published.
+    pub fn deadline(&self) -> Instant {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(u64::MAX);
+        Instant::now() + Duration::from_millis(self.auth.expires_at_ms.saturating_sub(now))
+    }
+
+    /// R3: right before publishing a removal, ask the Daemon whether it still stands. `Ok`:
+    /// the end of the lease the Daemon gave (counted from before the question), within which
+    /// the publication may be enqueued (Sol F2). `Err` with the Daemon's `<code>: <message>`,
+    /// or when the link is gone or silent.
+    pub fn check(&self) -> Result<Instant, String> {
+        let asked = Instant::now();
+        let Some(link) = self.link.upgrade() else {
+            return Err("expired: the link to this computer's Daemon closed".into());
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wait = self
+            .deadline()
+            .saturating_duration_since(asked)
+            .min(Duration::from_secs(5));
+        if wait.is_zero() {
+            return Err("expired: the removal's deadline passed".into());
+        }
+        link.request(
+            xshell_protocol::msg::ClientMsg::DesktopRingAdminCheck { op: self.op },
+            wait,
+            Box::new(move |r| {
+                let _ = tx.send(r.map_err(|e| e.message));
+            }),
+        )
+        .map_err(|e| format!("expired: {}", e.message))?;
+        let v = rx
+            .recv_timeout(wait + Duration::from_secs(1))
+            .unwrap_or_else(|_| Err("expired: the Daemon did not confirm the removal".into()))?;
+        lease_end(asked, &v, self.deadline())
+    }
+
+    /// A call for tests, answering into `link`.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        op: uuid::Uuid,
+        request: xshell_protocol::ring_admin::RingAdminRequest,
+        auth: xshell_protocol::ring_admin::RingAdminAuth,
+    ) -> Self {
+        Self::new(std::sync::Weak::new(), op, request, auth)
+    }
+}
+
+/// The end of the lease in a `desktop.ring-admin-check` answer (`{"leaseMs": n}`), counted
+/// from `asked`, never past `deadline`.
+pub(crate) fn lease_end(
+    asked: Instant,
+    v: &serde_json::Value,
+    deadline: Instant,
+) -> Result<Instant, String> {
+    let ms = v
+        .get("leaseMs")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or("expired: the Daemon's answer carries no lease")?;
+    Ok((asked + Duration::from_millis(ms)).min(deadline))
 }
 
 /// What the owning Desktop sends back for an owner update (slice 5).
@@ -477,6 +613,11 @@ impl Manager {
         self.local.lock().unwrap().clone()
     }
 
+    /// The local Host's handle, when this Desktop has one.
+    pub(crate) fn local_handle(&self) -> Option<Arc<HostHandle>> {
+        self.local()
+    }
+
     pub fn host(&self, id: &str) -> Option<Arc<HostHandle>> {
         let resolved = self.aliases.lock().unwrap().get(id).cloned();
         let target = resolved
@@ -849,6 +990,13 @@ impl Manager {
             reachability: Reachability::Unknown,
         });
         host
+    }
+
+    /// Test hook: `h` as this Desktop's local Host handle.
+    #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn test_set_local_handle(&self, h: Arc<HostHandle>) {
+        *self.local.lock().unwrap() = Some(h);
     }
 
     pub fn available_hosts(&self) -> Vec<AvailableHost> {
@@ -3436,5 +3584,22 @@ mod sync_lookup_tests {
         m.configure(vec![cfg.clone()]).unwrap();
         assert!(m.sync_host(&cfg.id).is_some());
         m.shutdown();
+    }
+
+    /// Sol F2: a removal's lease counts from before the question and never outlasts the
+    /// Daemon's deadline; an answer without one admits nothing.
+    #[test]
+    fn ring_admin_lease_is_bounded_by_the_deadline() {
+        let asked = Instant::now();
+        let far = asked + Duration::from_secs(60);
+        let v = serde_json::json!({ "leaseMs": 1500 });
+        assert_eq!(
+            super::lease_end(asked, &v, far).unwrap(),
+            asked + Duration::from_millis(1500)
+        );
+        let near = asked + Duration::from_millis(200);
+        assert_eq!(super::lease_end(asked, &v, near).unwrap(), near);
+        let e = super::lease_end(asked, &serde_json::Value::Null, far).unwrap_err();
+        assert!(e.starts_with("expired"), "{e}");
     }
 }

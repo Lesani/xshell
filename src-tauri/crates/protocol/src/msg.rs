@@ -478,6 +478,29 @@ pub enum ClientMsg {
         terminal: Uuid,
         change: crate::agent_control::RightsChange,
     },
+    /// Whether local process `pid` runs inside one of this Host's Terminals (slice 6, R2):
+    /// asked by the Desktop window that serves other windows (the Host broker) before it
+    /// forwards a change only a person may make for one of them. Answered
+    /// `{"inTerminal": bool}`, or `caller_unverified: …` when it cannot be told. Only on a
+    /// local Desktop connection that is itself outside every Terminal; capability
+    /// `agent.control`.
+    #[serde(rename = "desktop.origin")]
+    DesktopOrigin { pid: u32 },
+    /// A Desktop's answer to `desktop.ring-admin-nonce` or `desktop.ring-admin` for
+    /// operation `op` (slice 6): accepted only from the connection that was asked, for that
+    /// op, of the kind expected, once. Answered `null`.
+    #[serde(rename = "desktop.ring-admin-result")]
+    DesktopRingAdminResult {
+        op: Uuid,
+        outcome: crate::ring_admin::RingAdminOutcome,
+    },
+    /// Right before it publishes the Roster that removes a device for operation `op` (and
+    /// before every retry after a conflict), the Desktop asks the Daemon whether the removal
+    /// still stands (R3): the person's grant, the requester's run and Control, the deadline.
+    /// Answered `null`, or `<code>: <message>` (`expired`, `caller_stale_run`, `no_right`,
+    /// `not_found`); the Desktop then publishes nothing.
+    #[serde(rename = "desktop.ring-admin-check")]
+    DesktopRingAdminCheck { op: Uuid },
 }
 
 /// Where a Chat View reply is ([`ClientMsg::TermSubmit`]), tagged `state`.
@@ -1324,6 +1347,9 @@ const CLIENT_TYPES: &[&str] = &[
     "term.submit-cancel",
     "agent.op",
     "term.rights",
+    "desktop.origin",
+    "desktop.ring-admin-result",
+    "desktop.ring-admin-check",
 ];
 
 /// The longest `firstMessage` a `term.open` may carry, in bytes of UTF-8.
@@ -1531,6 +1557,20 @@ pub enum ServerMsg {
         #[serde(default, skip_serializing_if = "is_false", rename = "leftInInput")]
         left_in_input: bool,
     },
+    /// Ring administration by an agent (slice 6, [`crate::ring_admin`]), step one: the
+    /// Daemon asks its local Desktop (capability `ring.admin`) for a fresh nonce for
+    /// operation `op`. Answered with `desktop.ring-admin-result` `{kind:"nonce"}`.
+    #[serde(rename = "desktop.ring-admin-nonce")]
+    DesktopRingAdminNonce { op: Uuid },
+    /// Step two: the request, signed with the Daemon's Ring device key over that nonce
+    /// (R1). Answered with `desktop.ring-admin-result` carrying the outcome. Sent only on
+    /// the local socket, never over the Relay or SSH.
+    #[serde(rename = "desktop.ring-admin")]
+    DesktopRingAdmin {
+        op: Uuid,
+        request: crate::ring_admin::RingAdminRequest,
+        auth: crate::ring_admin::RingAdminAuth,
+    },
 }
 
 const SERVER_TYPES: &[&str] = &[
@@ -1547,6 +1587,8 @@ const SERVER_TYPES: &[&str] = &[
     "desktop.update",
     "desktop.update-commit",
     "term.submit-state",
+    "desktop.ring-admin-nonce",
+    "desktop.ring-admin",
 ];
 
 /// `{"t":"res","id":7,"ok":<any>}` or `{"t":"res","id":7,"err":"…"}`.
@@ -1624,14 +1666,42 @@ fn split(json: &[u8]) -> Result<(Value, String, Option<u64>), DecodeError> {
     Ok((v, t, id))
 }
 
+/// Whether message `t` (its JSON `v`) may carry Device Code words: `desktop.ring-admin`, and
+/// `agent.op` `ring-approve` (slice 6, R6).
+pub fn secret_bearing(t: &str, v: &Value) -> bool {
+    t == "desktop.ring-admin"
+        || (t == "agent.op" && v.get("op").and_then(Value::as_str) == Some("ring-approve"))
+}
+
+/// Wipe every string in `v` (object keys stay): what a secret-bearing message decoded into
+/// before it is dropped.
+fn wipe_value(v: &mut Value) {
+    match v {
+        Value::String(s) => crate::ring_admin::wipe_string(s),
+        Value::Array(a) => a.iter_mut().for_each(wipe_value),
+        Value::Object(o) => o.values_mut().for_each(wipe_value),
+        _ => {}
+    }
+}
+
 fn typed<T: serde::de::DeserializeOwned>(
-    v: Value,
+    mut v: Value,
     t: String,
     id: Option<u64>,
     known: &[&str],
 ) -> Result<T, DecodeError> {
     if !known.contains(&t.as_str()) {
         return Err(DecodeError::UnknownType { id, t });
+    }
+    if secret_bearing(&t, &v) {
+        // A fixed error that never quotes a field (Sol F6), and the parsed copy wiped.
+        let r = T::deserialize(&v).map_err(|_| DecodeError::Invalid {
+            id,
+            t,
+            error: "invalid fields".into(),
+        });
+        wipe_value(&mut v);
+        return r;
     }
     serde_json::from_value(v).map_err(|e| DecodeError::Invalid {
         id,
@@ -4286,6 +4356,32 @@ mod agent_control_tests {
             TerminalRef::local(Uuid::from_u128(2))
         );
         assert!(TerminalRights::default().is_empty());
+    }
+
+    /// Slice 6, Sol F6: a malformed secret-bearing message is refused with a fixed error
+    /// that quotes no field (serde would echo an unknown variant's text).
+    #[test]
+    fn secret_bearing_decode_errors_quote_nothing() {
+        let words = "alpha bravo charlie delta";
+        for raw in [
+            serde_json::json!({"t": "agent.op", "id": 1, "op": "ring-approve",
+                "args": {"code": "x", "expect": words}}),
+            serde_json::json!({"t": "desktop.ring-admin", "op": "00000000-0000-0000-0000-000000000000",
+                "request": {"kind": "approve", "code": "x", "expect": words}, "auth": words}),
+        ] {
+            let b = raw.to_string();
+            let e = if raw["t"] == "agent.op" {
+                decode_inbound(b.as_bytes()).map(|_| ()).unwrap_err()
+            } else {
+                decode_server(b.as_bytes()).map(|_| ()).unwrap_err()
+            };
+            let text = e.to_string();
+            assert!(!text.contains("alpha"), "{text}");
+            assert!(text.ends_with("invalid fields"), "{text}");
+        }
+        // Other messages keep serde's explanation.
+        let e = decode_inbound(br#"{"t":"term.resize","id":6,"terminal":"bad"}"#).unwrap_err();
+        assert!(!e.to_string().ends_with("invalid fields"));
     }
 
     /// The agent-origin marker (ADR-0023, xshell-mobile#4): additive and optional on every
