@@ -6,6 +6,7 @@ import type { RegistrySnapshot } from "../hosts/registry";
 import type { TerminalRights } from "../hosts/types";
 import type { Tab } from "../types";
 import { AgentAccessController } from "../rights/controller";
+import { fmt } from "../rights/strings";
 import { KEY_REMOTE, REMOTE, snapshot, tabOf, term, uuid } from "../rights/testKit";
 import { AgentAccessDialog } from "./AgentAccessDialog";
 import { focusables } from "./useModal";
@@ -225,7 +226,7 @@ describe("AgentAccessDialog", () => {
       enrollment: "e1", ring: "r1", expiresAtMs, removal: uuid(11) });
     const pending = (expiresAtMs = Date.now() + 600_000) => setRights(A, { control: true, requests: [{ id: R, right: right(expiresAtMs), reason: "it was sold", atMs: Date.now() }] });
 
-    it("shows who asks, the device, the reason, the time left and the warning", () => {
+    it("shows who asks, the device, the reason and the time left (the warning is in the confirmation)", () => {
       pending();
       const row = q("[data-testid=access-request-row]")!;
       expect(row.dataset.kind).toBe("ring-remove");
@@ -233,17 +234,30 @@ describe("AgentAccessDialog", () => {
       expect(q("[data-testid=access-ring-remove-device]")?.textContent).toBe("Old laptop · Machine · abcdef01");
       expect(row.textContent).toContain("Reason: it was sold");
       expect(q("[data-testid=access-ring-remove-expires]")?.textContent).toMatch(/^Expires in (10:00|9:5\d)$/);
-      expect(q("[data-testid=access-ring-remove-warning]")?.textContent).toContain("loses access to your Ring at once");
+      expect(q("[data-testid=access-ring-remove-warning]")).toBeNull();
       expect(Array.from(row.querySelectorAll("button")).map(b => b.textContent)).toEqual(["Remove", "Decline"]);
       expect(q("[data-testid=access-request-answer]")).toBeNull();
     });
 
-    it("approve: sent at once without a target, Removing… and every button disabled while it runs, then the outcome from the list", async () => {
+    it("Remove asks first: the device and the warning, Cancel focused; Cancel sends nothing", () => {
+      pending();
+      click(q("[data-testid=access-request-grant]"));
+      const dlg = q("[data-testid=access-confirm-ring-remove]")!;
+      expect(dlg.textContent).toContain("Remove “Old laptop” from the Ring?");
+      expect(dlg.textContent).toContain(fmt("access.ask.ringRemove.warning"));
+      expect(document.activeElement).toBe(q("[data-testid=access-confirm-ring-remove-cancel]"));
+      click(q("[data-testid=access-confirm-ring-remove-cancel]"));
+      expect(q("[data-testid=access-confirm-ring-remove]")).toBeNull();
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it("approve: confirmed, sent without a target, Removing… and every button disabled while it runs, then the outcome from the list", async () => {
       let done!: (v: unknown) => void;
       send.mockImplementationOnce(() => new Promise(r => { done = r; }));
       pending();
       click(q("[data-testid=access-request-grant]"));
-      expect(q("[data-testid=access-confirm-grant]")).toBeNull();
+      expect(send).not.toHaveBeenCalled();
+      click(q("[data-testid=access-confirm-ring-remove-confirm]"));
       expect(send).toHaveBeenCalledWith("host_term_rights", { host: "local", terminal: A, change: { op: "grant", request: R } });
       expect(q("[data-testid=access-ring-remove-busy]")?.textContent).toBe("Removing…");
       expect(q<HTMLButtonElement>("[data-testid=access-request-grant]")!.disabled).toBe(true);
@@ -256,7 +270,22 @@ describe("AgentAccessDialog", () => {
       expect(q("[data-testid=access-pending]")).toBeNull();
       expect(q("[data-testid=access-request-row]")).toBeNull();
       expect(q("[data-testid=access-answered-row]")?.dataset.state).toBe("given");
-      expect(q("[data-testid=access-answered-outcome]")?.textContent).toBe("You approved this removal.");
+      expect(q("[data-testid=access-answered-outcome]")?.textContent).toBe(fmt("access.ask.ringRemove.approved"));
+    });
+
+    it("the answered row shows what came of the removal, also when reopened", () => {
+      const row = (outcome?: { state: "removed" | "failed" | "uncertain"; code?: string }) =>
+        ({ id: R, right: right(1), state: "given" as const, atMs: 1, answeredAtMs: 2, ...(outcome ? { outcome } : {}) });
+      for (const [outcome, text] of [
+        [{ state: "removed" as const }, fmt("access.ask.ringRemove.removed")],
+        [{ state: "failed" as const, code: "no_right" }, fmt("access.ask.ringRemove.err.noRight")],
+        [{ state: "failed" as const, code: "odd" }, fmt("access.ask.ringRemove.err.failed", { error: "odd" })],
+        [{ state: "uncertain" as const }, fmt("access.ask.ringRemove.err.uncertain")],
+      ] as const) {
+        setRights(A, { answered: [row(outcome)] });
+        expect(q("[data-testid=access-answered-row]")?.dataset.outcome).toBe(outcome.state);
+        expect(q("[data-testid=access-answered-outcome]")?.textContent).toBe(text);
+      }
     });
 
     it("decline is sent at once", () => {
@@ -289,7 +318,8 @@ describe("AgentAccessDialog", () => {
     ])("an error is shown by its key (%o)", async (err, text) => {
       send.mockImplementationOnce(() => Promise.reject(err));
       pending();
-      await act(async () => { click(q("[data-testid=access-request-grant]")); });
+      click(q("[data-testid=access-request-grant]"));
+      await act(async () => { click(q("[data-testid=access-confirm-ring-remove-confirm]")); });
       render();
       expect(q("[data-testid=access-error]")?.textContent).toBe(text);
       expect(q("[data-testid=access-ring-remove-busy]")).toBeNull();

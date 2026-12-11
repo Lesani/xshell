@@ -4,7 +4,7 @@ import { X } from "lucide-react";
 import type { Tab } from "../types";
 import type { RegistrySnapshot } from "../hosts/registry";
 import type { AnsweredRequest, RightRequest } from "../hosts/types";
-import type { AccessDialogState, AgentAccessController } from "../rights/controller";
+import { ringRemoveOutcome, type AccessDialogState, type AgentAccessController } from "../rights/controller";
 import { accessUnavailable, grantorLabel, infoOf, linkCandidates, nameOfRef, requestView, ringRemoveView, timeLeft, wireOfRef, type AccessTerminal, type LinkCandidate, type RequestView } from "../rights/model";
 import { fmt } from "../rights/strings";
 import { timeAgo } from "../utils";
@@ -92,6 +92,8 @@ export function AgentAccessDialog({ dialog, tab, tabs, snap, controller, returnF
 
   const c = dialog.confirm;
   const confirm = !c ? null
+    : c.kind === "ring-remove"
+      ? { title: fmt("access.ask.ringRemove.confirm.title", { device: c.device }), body: fmt("access.ask.ringRemove.warning"), ok: fmt("access.ask.ringRemove.approve"), testId: "access-confirm-ring-remove" }
     : c.kind === "control" || c.kind === "grant-control"
       ? { title: fmt("access.control.confirm.title"), body: fmt("access.control.confirm.body"), ok: fmt("access.control.confirm.ok"), testId: c.kind === "control" ? "access-confirm-control" : "access-confirm-grant" }
       : c.kind === "link-answer"
@@ -180,10 +182,7 @@ export function AgentAccessDialog({ dialog, tab, tabs, snap, controller, returnF
                 {req.reason && <div className="access-row-detail access-reason">{fmt("access.ask.ringRemove.reason", { reason: req.reason })}</div>}
                 {view.expired
                   ? <div className="access-row-reason" data-testid="access-ring-remove-expired">{fmt("access.ask.ringRemove.expired")}</div>
-                  : <>
-                    <div className="access-row-detail" data-testid="access-ring-remove-expires">{fmt("access.ask.ringRemove.expiresIn", { time: timeLeft(view.expiresAtMs, now) })}</div>
-                    <div className="access-row-reason" data-testid="access-ring-remove-warning">{fmt("access.ask.ringRemove.warning")}</div>
-                  </>}
+                  : <div className="access-row-detail" data-testid="access-ring-remove-expires">{fmt("access.ask.ringRemove.expiresIn", { time: timeLeft(view.expiresAtMs, now) })}</div>}
                 {removing && <div className="access-row-detail" role="status" data-testid="access-ring-remove-busy">{fmt("access.ask.ringRemove.removing")}</div>}
                 <div className="access-actions">
                   {!view.expired && <button className="btn btn-primary" disabled={busy} data-testid="access-request-grant" onClick={() => controller.grantRingRemove(req.id)}>{fmt("access.ask.ringRemove.approve")}</button>}
@@ -228,8 +227,8 @@ export function AgentAccessDialog({ dialog, tab, tabs, snap, controller, returnF
           })}
           {answeredRemovals.map(a => {
             const view = ringRemoveView(a.right, now);
-            const outcome = a.state === "given" ? fmt("access.ask.ringRemove.approved") : a.state === "declined" ? fmt("access.ask.ringRemove.declined") : fmt("access.ask.ringRemove.expired");
-            return <div key={a.id} className="access-request access-answered" data-testid="access-answered-row" data-request={a.id} data-state={a.state}>
+            const outcome = ringRemoveOutcome(a.state, a.outcome);
+            return <div key={a.id} className="access-request access-answered" data-testid="access-answered-row" data-request={a.id} data-state={a.state} data-outcome={a.outcome?.state}>
               <div className="access-row-title">{fmt("access.ask.ringRemove.title", { tab: holderName, device: view.device })}</div>
               <div className="access-row-detail">{deviceLine(view)}</div>
               <div className="access-row-detail" data-testid="access-answered-outcome">{outcome}</div>

@@ -663,6 +663,16 @@ fn removal(srv: &ServerHandle, who: &Agent, id: Uuid, timeout_s: u64) -> Value {
     .unwrap()
 }
 
+/// The outcome recorded on the agent's answered request `request` (Sol F7).
+fn answered_outcome(srv: &ServerHandle, who: &Agent, request: Uuid) -> Value {
+    let r = op(srv, Some(who), AgentOp::Rights { of: None }).unwrap();
+    r["answered"]
+        .as_array()
+        .and_then(|a| a.iter().find(|x| x["id"] == request.to_string()))
+        .map(|x| x["outcome"].clone())
+        .unwrap_or(Value::Null)
+}
+
 fn grant(srv: &ServerHandle, t: Uuid, request: Uuid) -> Result<Value, String> {
     rights(
         srv,
@@ -712,6 +722,11 @@ fn removal_needs_one_grant_from_a_person_then_happens_once() {
     assert_eq!(done["state"], "removed", "{done}");
     assert!(done["version"].as_u64().is_some());
     assert!(!members(&a).contains(&x.key));
+    // The person's answered row says it was removed (Sol F7).
+    assert_eq!(
+        answered_outcome(s, &x.ctl, x.request),
+        serde_json::json!({"state": "removed"})
+    );
     // This computer: refused at once, whichever of its keys.
     let own = common::ring::identity(s).0.to_string();
     let e = op(
@@ -768,6 +783,10 @@ fn control_revoked_before_publication_publishes_nothing() {
     assert_eq!(a.ring.view().version, version);
     let st = removal(s, &x.ctl, x.removal, 5);
     assert_eq!(st["state"], "failed", "{st}");
+    assert_eq!(
+        answered_outcome(s, &x.ctl, x.request),
+        serde_json::json!({"state": "failed", "code": "no_right"})
+    );
 }
 
 /// R3: held past the deadline the grant set: the Daemon's answer is `uncertain` (it cannot

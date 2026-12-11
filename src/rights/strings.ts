@@ -96,6 +96,8 @@ export const S = {
   "access.ask.ringRemove.decline": "Decline",
   "access.ask.ringRemove.removing": "Removing…",
   "access.ask.ringRemove.approved": "You approved this removal.",
+  "access.ask.ringRemove.removed": "Removed from the Ring", // not in Sol's table (implementer's draft)
+  "access.ask.ringRemove.confirm.title": "Remove “{device}” from the Ring?",
   "access.ask.ringRemove.declined": "Declined.",
   "access.ask.ringRemove.warning": "If you approve, this device loses access to your Ring at once. To add it again, pair it again.",
   "access.ask.ringRemove.err.offline": "Couldn’t reach the Relay. The device was not removed. Try again when you’re online.",

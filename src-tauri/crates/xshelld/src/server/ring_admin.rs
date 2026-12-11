@@ -34,7 +34,8 @@ use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 use xshell_protocol::agent_control::{
-    AgentError, ErrorCode, RequestState, RequestedRight, RightRequest, RightsChange,
+    AgentError, AnsweredOutcome, ErrorCode, OutcomeState, RequestState, RequestedRight,
+    RightRequest, RightsChange,
 };
 use xshell_protocol::msg::ServerMsg;
 use xshell_protocol::ring_admin::{
@@ -637,6 +638,8 @@ pub(crate) type Claim = Result<GrantClaim, AgentError>;
 pub(crate) struct GrantClaim {
     removal: Uuid,
     holder: Arc<Terminal>,
+    /// The `ring-remove` request the person granted.
+    asked: Uuid,
     request: RingAdminRequest,
 }
 
@@ -740,6 +743,9 @@ fn claim(
         ra.removals_cv.notify_all();
         drop(table);
         end_request(d, reg, holder, req.id, state);
+        if state != RequestState::Expired {
+            set_outcome(d, reg, holder.id, req.id, outcome_of(Err(&e)));
+        }
         return Err(e);
     }
     // Claimed: nobody else can grant it from now on. It is carried out before the request's
@@ -775,6 +781,7 @@ fn claim(
     Ok(GrantClaim {
         removal,
         holder: holder.clone(),
+        asked: req.id,
         request,
     })
 }
@@ -898,7 +905,50 @@ fn carry_out(d: &Arc<Daemon>, c: &GrantClaim) -> Result<(), AgentError> {
         );
     }
     ra.removals_cv.notify_all();
+    drop(table);
+    // The person's answered row shows what came of it (Sol F7).
+    let reg = d.reg.lock().unwrap();
+    set_outcome(d, &reg, c.holder.id, c.asked, outcome_of(out.as_ref()));
+    drop(reg);
     out
+}
+
+/// What a carried-out (or refused) removal ends as on the granted request.
+fn outcome_of(r: Result<&(), &AgentError>) -> AnsweredOutcome {
+    match r {
+        Ok(()) => AnsweredOutcome {
+            state: OutcomeState::Removed,
+            code: None,
+        },
+        Err(e) if e.code == ErrorCode::Uncertain => AnsweredOutcome {
+            state: OutcomeState::Uncertain,
+            code: None,
+        },
+        Err(e) => AnsweredOutcome {
+            state: OutcomeState::Failed,
+            code: Some(e.code.as_str().into()),
+        },
+    }
+}
+
+/// Record `outcome` on answered request `request` of Terminal `holder` (under the registry
+/// lock), if both are still there.
+fn set_outcome(d: &Daemon, reg: &Registry, holder: Uuid, request: Uuid, outcome: AnsweredOutcome) {
+    let Some(t) = reg.terminals.get(&holder) else {
+        return;
+    };
+    let mut next = t.rights();
+    let Some(a) = next.answered.iter_mut().find(|a| a.id == request) else {
+        return;
+    };
+    a.outcome = Some(outcome);
+    if let Err(e) = super::rights::apply(d, reg, vec![(t.clone(), next)]) {
+        crate::log!(
+            "WARN",
+            "could not record the outcome of removal request {request}: {}",
+            e.message
+        );
+    }
 }
 
 /// `desktop.ring-admin-check`: right before it publishes (R3), the Desktop asked for op

@@ -199,6 +199,13 @@ export interface AnsweredRequest {
   state: "given" | "declined" | "expired";
   atMs: number;
   answeredAtMs: number;
+  // What came of a given request carried out afterwards (a Ring removal); absent while it runs.
+  outcome?: AnsweredOutcome;
+}
+
+export interface AnsweredOutcome {
+  state: "removed" | "failed" | "uncertain";
+  code?: string;
 }
 
 export interface TerminalRights {

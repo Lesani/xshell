@@ -448,6 +448,7 @@ fn a_restore_ends_overdue_requests_and_bounds_the_history() {
         state: RequestState::Declined,
         at_ms: 1,
         answered_at_ms,
+        outcome: None,
     };
     save_atomic(
         &h.paths().state,

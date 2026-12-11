@@ -97,7 +97,13 @@ pub fn ctl_main(
             } else {
                 let _ = write!(out, "{}", human::render(op.name(), &result));
             }
-            if matches!(op, AgentOp::Wait { .. }) && result["done"] == Value::Bool(false) {
+            let timed_out = match op {
+                AgentOp::Wait { .. } => result["done"] == Value::Bool(false),
+                // No outcome yet: check again with the same removal ID (Sol F7).
+                AgentOp::RingRemoval { .. } => result["state"] == "timeout",
+                _ => false,
+            };
+            if timed_out {
                 EXIT_TIMEOUT
             } else {
                 EXIT_OK
@@ -668,6 +674,20 @@ mod tests {
         assert_eq!(out, "updating box to 1.6.0\nskipped nas: offline\n");
         let (_, out, _, _) = run_stdin("ring status", "", Ok(json!({"inRing": false})));
         assert_eq!(out, "this computer is in no Ring\n");
+    }
+
+    /// Sol F7: a removal wait that ends without an outcome exits 4, like `wait`.
+    #[test]
+    fn ring_removal_timeout_exits_4() {
+        let id = "6f1c4b9e-0000-4000-8000-000000000001";
+        let timeout = json!({"removal": id, "state": "timeout",
+            "member": {"key": "Zk3q", "name": "old laptop", "role": "computer"}, "expiresAtMs": 1});
+        let (code, _, _, _) = run_stdin(&format!("ring removal {id}"), "", Ok(timeout));
+        assert_eq!(code, EXIT_TIMEOUT);
+        let removed = json!({"removal": id, "state": "removed", "version": 7,
+            "member": {"key": "Zk3q", "name": "old laptop", "role": "computer"}, "expiresAtMs": 1});
+        let (code, _, _, _) = run_stdin(&format!("ring removal {id}"), "", Ok(removed));
+        assert_eq!(code, EXIT_OK);
     }
 
     #[test]

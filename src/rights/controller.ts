@@ -33,6 +33,7 @@ export type AccessConfirm =
   | { kind: "control" }
   | { kind: "link-answer"; holder: string; target: TerminalRef; inbound: boolean }
   | { kind: "grant-control"; request: string }
+  | { kind: "ring-remove"; request: string; device: string }
   | { kind: "grant-link"; request: string; target: TerminalRef; answerPrompts: boolean; holderName: string; targetName: string; existing?: { answerPrompts: boolean } };
 
 export interface AccessPending {
@@ -116,6 +117,18 @@ const RING_REMOVE_KEYS: Record<string, AccessStringKey> = {
   "update-needed": "access.updateNeeded",
   offline: "access.menu.unavailable.offline",
 };
+
+// What the answered row of a granted Ring removal says came of it (persisted by the Daemon).
+export function ringRemoveOutcome(state: "given" | "declined" | "expired", outcome?: { state: string; code?: string }): string {
+  if (outcome?.state === "removed") return fmt("access.ask.ringRemove.removed");
+  if (outcome?.state === "uncertain") return fmt("access.ask.ringRemove.err.uncertain");
+  if (outcome?.state === "failed") {
+    const key = outcome.code ? RING_REMOVE_KEYS[outcome.code] : undefined;
+    return key ? fmt(key) : fmt("access.ask.ringRemove.err.failed", { error: outcome.code ?? "" });
+  }
+  if (state === "given") return fmt("access.ask.ringRemove.approved");
+  return state === "declined" ? fmt("access.ask.ringRemove.declined") : fmt("access.ask.ringRemove.expired");
+}
 
 // Codes whose change may or may not have happened.
 const UNCONFIRMED = new Set(["timeout", "indeterminate", "uncertain"]);
@@ -240,16 +253,16 @@ export class AgentAccessController {
     this.patch({ confirm: { kind: "grant-link", request, ...pick }, error: null });
   };
 
-  // Approve a `ring-remove` request: sent at once (the row itself carries the warning). It may
-  // take up to ~45 s: the Desktop on the requester's Host removes the device through the Relay
-  // before the Daemon answers. Nothing is sent once the request has expired.
+  // Approve a `ring-remove` request: always confirmed first (destructive; Cancel has the focus).
+  // Once confirmed it may take up to ~45 s: the Desktop on the requester's Host removes the
+  // device through the Relay before the Daemon answers. Nothing is sent once it has expired.
   grantRingRemove = (request: string, now = Date.now()) => {
     const d = this.state.dialog;
     if (!d || d.pending || d.confirm) return;
     const req = infoOf(this.snapshot(), d.wire, d.terminal)?.rights?.requests?.find(q => q.id === request);
     if (!req || req.right.kind !== "ring-remove") { this.patch({ error: fmt("access.err.requestGone") }); return; }
     if (now >= req.right.expiresAtMs) { this.patch({ error: fmt("access.ask.ringRemove.err.expired") }); return; }
-    void this.submit(d.terminal, { op: "grant", request }, true);
+    this.patch({ confirm: { kind: "ring-remove", request, device: req.right.member.name }, error: null });
   };
 
   cancelConfirm = () => { this.patch({ confirm: null }); };
@@ -273,6 +286,12 @@ export class AgentAccessController {
       return this.submit(c.holder, { op: "link-set-answer", target: c.target, answerPrompts: true });
     }
     if (!rights?.requests?.some(q => q.id === c.request)) { this.patch({ confirm: null, error: fmt("access.err.requestGone") }); return; }
+    if (c.kind === "ring-remove") {
+      const req = rights.requests.find(q => q.id === c.request);
+      if (req?.right.kind !== "ring-remove") { this.patch({ confirm: null, error: fmt("access.err.requestGone") }); return; }
+      if (Date.now() >= req.right.expiresAtMs) { this.patch({ confirm: null, error: fmt("access.ask.ringRemove.err.expired") }); return; }
+      return this.submit(d.terminal, { op: "grant", request: c.request }, true);
+    }
     if (c.kind === "grant-control") return this.submit(d.terminal, { op: "grant", request: c.request });
     const holder = { host: d.host, wire: d.wire, terminal: d.terminal };
     const target = c.target;

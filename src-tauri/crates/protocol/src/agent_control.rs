@@ -189,6 +189,27 @@ pub struct AnsweredRequest {
     pub at_ms: u64,
     #[serde(default)]
     pub answered_at_ms: u64,
+    /// What came of a given request that is carried out afterwards (a Ring removal: slice
+    /// 6, Sol F7); absent while it runs and for other rights.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<AnsweredOutcome>,
+}
+
+/// What came of a given request: `removed`, `failed` (with the error code) or `uncertain`.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct AnsweredOutcome {
+    pub state: OutcomeState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "kebab-case")]
+pub enum OutcomeState {
+    Removed,
+    Failed,
+    Uncertain,
 }
 
 /// A Terminal's rights, part of its record in its Daemon. Empty by default.
@@ -233,6 +254,7 @@ impl TerminalRights {
             state,
             at_ms: req.at_ms,
             answered_at_ms: now_ms,
+            outcome: None,
         });
         self.prune(now_ms);
         Some(req)
@@ -256,6 +278,7 @@ impl TerminalRights {
                 state: RequestState::Expired,
                 at_ms: r.at_ms,
                 answered_at_ms: r.at_ms.saturating_add(REQUEST_TTL_MS),
+                outcome: None,
             });
         }
         self.answered
