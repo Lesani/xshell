@@ -168,7 +168,11 @@ fn text_item(from: Speaker, text: &str) -> Option<ChatItem> {
     }
     let (text, truncated) = cap(text, CHAT_TEXT_MAX_CHARS);
     Some(match from {
-        Speaker::User => ChatItem::User { text, truncated },
+        Speaker::User => ChatItem::User {
+            text,
+            truncated,
+            from: None,
+        },
         Speaker::Agent => ChatItem::Agent { text, truncated },
     })
 }
@@ -550,9 +554,10 @@ fn fit_line(es: &mut Vec<ChatEntry>, budget: usize) {
             continue;
         }
         match &mut e.item {
-            ChatItem::User { text, truncated } | ChatItem::Agent { text, truncated } => {
-                cut(text, long, truncated)
+            ChatItem::User {
+                text, truncated, ..
             }
+            | ChatItem::Agent { text, truncated } => cut(text, long, truncated),
             ChatItem::ToolCall {
                 call,
                 name,
@@ -1161,6 +1166,7 @@ mod tests {
         ChatItem::User {
             text: t.into(),
             truncated: false,
+            from: None,
         }
     }
 
@@ -1742,7 +1748,10 @@ mod tests {
     #[test]
     fn caps_cut_on_char_boundary() {
         let long = "é".repeat(40 * 1024);
-        let [ChatItem::User { text, truncated }] = &claude(&user(&long))[..] else {
+        let [ChatItem::User {
+            text, truncated, ..
+        }] = &claude(&user(&long))[..]
+        else {
             panic!()
         };
         assert!(*truncated);

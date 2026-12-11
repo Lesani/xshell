@@ -74,6 +74,7 @@ pub const CAPABILITIES: &[&str] = &[
     cap::TERM_SUBMIT_FILES,
     cap::AGENT_CONTROL,
     cap::RING_ADMIN,
+    cap::TERM_RIGHTS_MOBILE,
 ];
 
 /// The names in [`CAPABILITIES`], so peers gate on a constant instead of a string literal.
@@ -232,6 +233,13 @@ pub mod cap {
     /// local socket, rights per Terminal (`TerminalInfo.rights`) and a Desktop's
     /// `term.rights`.
     pub const AGENT_CONTROL: &str = "agent.control";
+    /// A Mobile may change rights with `term.rights` (ADR-0023, xshell-mobile#4): every
+    /// `change` a Desktop may send, on the Terminals it is shown. The Daemon records the
+    /// grantor as `{"kind":"mobile"}`; the biometric confirmation is the app's alone.
+    pub const TERM_RIGHTS_MOBILE: &str = "term.rights.mobile";
+    /// Listed in a Mobile's hello: the app reads the push status `asks-access`, so its
+    /// `push.register` may turn on `triggers.asksAccess`. Never in a Daemon's hello.
+    pub const PUSH_ASKS_ACCESS: &str = "push.asks-access";
     /// Listed in the hello of an agent-surface client (`xshelld ctl`, `xshelld mcp`), never
     /// in a Daemon's: the connection carries `agent.op` only, and is sent nothing else.
     pub const AGENT_SURFACE: &str = "agent.surface";

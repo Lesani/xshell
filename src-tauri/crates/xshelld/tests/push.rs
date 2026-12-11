@@ -120,6 +120,7 @@ impl Phone {
                 triggers: PushTriggers {
                     needs_you,
                     finished,
+                    asks_access: false,
                 },
             },
         )
@@ -559,6 +560,7 @@ fn push_register_mobile_only_and_validated() {
         triggers: PushTriggers {
             needs_you: true,
             finished: true,
+            asks_access: false,
         },
     };
     let sk = p.phone.seal_key().to_b64();
@@ -579,6 +581,7 @@ fn push_register_mobile_only_and_validated() {
         triggers: PushTriggers {
             needs_you: true,
             finished: true,
+            asks_access: false,
         },
     };
     let d = p.s.daemon;
@@ -1462,4 +1465,215 @@ fn attendance_is_a_capability_a_daemon_may_not_offer() {
     // Today's behaviour: the push goes out.
     p.event(t, NeedsYou);
     p.exactly(1);
+}
+
+// ---- Access requests (ADR-0023, slice 7: `asks-access`) ------------------------------------
+
+/// The claim of Terminal `t` in Project `name`, as its fake logged it.
+fn claim(p: &P, name: &str, t: Uuid) -> xshell_protocol::agent_control::CallerClaim {
+    let log = fs::read_to_string(p.s.h.project(name).join("env.log")).unwrap();
+    let get = |k: &str| {
+        log.lines()
+            .rev()
+            .find_map(|l| l.strip_prefix(k).map(str::to_string))
+            .unwrap()
+    };
+    let id = get("XSHELL_TERMINAL_ID=");
+    let (u, run) = id.split_once('.').unwrap();
+    assert_eq!(u, t.to_string());
+    xshell_protocol::agent_control::CallerClaim {
+        terminal: t,
+        run: run.parse().unwrap(),
+        key: get("XSHELL_TERMINAL_KEY="),
+    }
+}
+
+/// Terminal `t` (Project `name`) asks a person for `right`; the request's id.
+fn ask(p: &P, name: &str, t: Uuid, right: xshell_protocol::agent_control::RequestedRight) -> Uuid {
+    // The agent surface: its hello gets no `terminals` list.
+    let mut c = Client::in_process_raw(&p.s.srv, Role::Desktop);
+    c.send(
+        &ClientMsg::Hello(xshell_protocol::msg::Hello {
+            protocol: range(1, 1),
+            version: "test".into(),
+            capabilities: vec!["agent.surface".into()],
+            build: None,
+            desktop: None,
+        }),
+        None,
+    );
+    c.expect_msg("hello", |m| {
+        matches!(m, xshell_protocol::msg::ServerMsg::Hello(_))
+    });
+    let r = c
+        .request(&ClientMsg::AgentOp {
+            caller: Some(claim(p, name, t)),
+            op: xshell_protocol::agent_control::AgentOp::Request {
+                right,
+                reason: None,
+            },
+        })
+        .expect("request");
+    r["request"].as_str().unwrap().parse().unwrap()
+}
+
+fn control() -> xshell_protocol::agent_control::RequestedRight {
+    xshell_protocol::agent_control::RequestedRight::Control
+}
+
+fn link_to(hint: &str) -> xshell_protocol::agent_control::RequestedRight {
+    xshell_protocol::agent_control::RequestedRight::Link {
+        target: None,
+        target_hint: Some(hint.into()),
+        answer_prompts: false,
+    }
+}
+
+fn decline(p: &mut P, t: Uuid, request: Uuid) {
+    p.desk
+        .request(&ClientMsg::TermRights {
+            terminal: t,
+            change: xshell_protocol::agent_control::RightsChange::Decline { request },
+        })
+        .expect("decline");
+}
+
+/// The phone registers with `asks_access` from an app whose hello lists `caps`.
+fn register_access(p: &P, asks_access: bool, caps: &[&str]) -> Result<Value, String> {
+    let mut c = p.phone.peer.client_with(&p.s.daemon, caps);
+    let r = c.request(&ClientMsg::PushRegister {
+        blob: p.phone.blob.clone(),
+        seal_key: p.phone.seal_key().to_b64(),
+        triggers: PushTriggers {
+            needs_you: true,
+            finished: true,
+            asks_access,
+        },
+    });
+    c.shutdown();
+    r
+}
+
+fn stored_asks_access(p: &P) -> Value {
+    let k = p.s.mobile.sign_key().to_string();
+    p.push_json()["mobiles"][&k]["triggers"]
+        .get("asksAccess")
+        .cloned()
+        .unwrap_or(Value::Bool(false))
+}
+
+#[test]
+fn an_access_request_pushes_asks_access_to_an_app_that_reads_it() {
+    let mut p = harness();
+    register_access(&p, true, &["push.asks-access"]).unwrap();
+    assert_eq!(stored_asks_access(&p), Value::Bool(true));
+    let t = p.open("app", "claude");
+    ask(&p, "app", t.0, control());
+    let got = p.exactly(1);
+    let (_, payload) = open(&p.phone, &p.ring_id(), &got[0]);
+    assert_eq!(payload.status, PushStatus::AsksAccess);
+    assert_eq!(payload.terminal, t.0);
+    assert_eq!(payload.project, p.cwd("app"));
+    // Status pushes go on as before.
+    p.event(t, NeedsYou);
+    p.exactly(2);
+    assert_eq!(p.opened(&p.phone)[1].status, PushStatus::NeedsYou);
+}
+
+/// M7: an app that does not say it reads `asks-access` never gets it: its registration
+/// cannot set the trigger, and a registration from it stores it off. A hello alone changes
+/// nothing. An old registration file has none.
+#[test]
+fn an_app_that_cannot_read_asks_access_never_gets_it() {
+    let mut p = harness();
+    // The harness registered like an old app: no trigger stored.
+    assert_eq!(stored_asks_access(&p), Value::Bool(false));
+    assert!(p.push_json().to_string().find("asksAccess").is_none());
+    // An app without the capability asking for it: refused silently, stored off.
+    register_access(&p, true, &[]).unwrap();
+    assert_eq!(stored_asks_access(&p), Value::Bool(false));
+    let t = p.open("app", "claude");
+    ask(&p, "app", t.0, control());
+    p.exactly(0);
+    // Registered by an app that reads it: a connection of an old app does not clear it.
+    register_access(&p, true, &["push.asks-access"]).unwrap();
+    assert_eq!(stored_asks_access(&p), Value::Bool(true));
+    p.phone.peer.client(&p.s.daemon).shutdown();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(stored_asks_access(&p), Value::Bool(true));
+    ask(&p, "app", t.0, link_to("the build agent"));
+    p.exactly(1);
+    assert_eq!(p.opened(&p.phone)[0].status, PushStatus::AsksAccess);
+    // The old app registering again turns it off.
+    register_access(&p, true, &[]).unwrap();
+    assert_eq!(stored_asks_access(&p), Value::Bool(false));
+    ask(&p, "app", t.0, link_to("the reviewer"));
+    p.exactly(1);
+}
+
+#[test]
+fn asks_access_off_sends_none() {
+    let mut p = harness();
+    register_access(&p, false, &["push.asks-access"]).unwrap();
+    let t = p.open("app", "claude");
+    ask(&p, "app", t.0, control());
+    p.exactly(0);
+}
+
+#[test]
+fn no_asks_access_in_the_foreground_attended_or_for_a_hidden_agent() {
+    let mut p = harness();
+    register_access(&p, true, &["push.asks-access"]).unwrap();
+    let t = p.open("app", "claude");
+    // In the foreground.
+    p.phone.peer.connector.set_foreground(true);
+    foreground_at_relay(&p, true);
+    ask(&p, "app", t.0, control());
+    std::thread::sleep(QUIET);
+    assert!(p.requests().is_empty());
+    p.phone.peer.connector.set_foreground(false);
+    foreground_at_relay(&p, false);
+    // Attended on a Desktop.
+    let mut viewer = desktop(&p);
+    attend(&mut viewer, &[t.0], 60_000);
+    ask(&p, "app", t.0, link_to("the tests"));
+    std::thread::sleep(QUIET);
+    assert!(p.requests().is_empty());
+    attend(&mut viewer, &[], 0);
+    // An agent the Mobile is not shown.
+    let w = p.open_with("hidden", "claude", |s| LaunchSpec {
+        launch_prefix: Some(vec!["env".into()]),
+        ..s
+    });
+    ask(&p, "hidden", w.0, control());
+    p.exactly(0);
+}
+
+/// A request answered while its push waits for the window is not pushed.
+#[test]
+fn a_request_answered_before_it_goes_out_is_not_pushed() {
+    let mut p = harness();
+    register_access(&p, true, &["push.asks-access"]).unwrap();
+    let t = p.open("app", "claude");
+    p.event(t, NeedsYou);
+    p.gw.wait_requests(1, T);
+    // Inside the window: kept, then declined.
+    let r = ask(&p, "app", t.0, control());
+    decline(&mut p, t.0, r);
+    p.exactly(1);
+}
+
+/// M6: a newer request answered first does not take an older one still pending with it.
+#[test]
+fn the_still_pending_request_is_kept_when_a_newer_one_is_answered() {
+    let mut p = harness();
+    register_access(&p, true, &["push.asks-access"]).unwrap();
+    let t = p.open("app", "claude");
+    p.event(t, NeedsYou);
+    p.gw.wait_requests(1, T);
+    let _older = ask(&p, "app", t.0, control());
+    let newer = ask(&p, "app", t.0, link_to("the reviewer"));
+    decline(&mut p, t.0, newer);
+    p.exactly(2);
+    assert_eq!(p.opened(&p.phone)[1].status, PushStatus::AsksAccess);
 }

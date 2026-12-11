@@ -1810,14 +1810,21 @@ impl Host for DaemonHost {
         if !mobile {
             return;
         }
+        // A message the agent surface typed carries its sender, as a Mobile is shown it, and
+        // says when its text waits in the input box (ADR-0023).
+        let sender = d.agent_ops.sender_of(reply);
+        let reg = d.reg.lock().unwrap();
+        let from = sender.map(|s| super::rights_mobile::Shown::of(&reg).sender(&s));
+        let left_in_input = from.is_some() && *state == ReplyState::Unconfirmed;
         let Some(f) = super::registry::frame(&xshell_protocol::msg::ServerMsg::TermSubmitState {
             terminal,
             reply,
             state: state.clone(),
+            from,
+            left_in_input,
         }) else {
             return;
         };
-        let reg = d.reg.lock().unwrap();
         for p in reg.conns.values() {
             if p.role == super::Role::Mobile {
                 p.ob.push_control(f.clone());

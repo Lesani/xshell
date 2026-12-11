@@ -289,7 +289,15 @@ pub(crate) fn last_line_in_window(path: &Path, window: u64) -> Option<LastLine> 
 
 /// [`last_line_in`] for a file already opened (and checked).
 pub(crate) fn last_line_from(f: &mut std::fs::File, window: u64) -> Option<LastLine> {
-    crate::last_line::newest_in_tail(f, window, |json| message(json).map(|m| (m.from, m.text)))
+    last_line_at_from(f, window).map(|(l, _, _)| l)
+}
+
+/// [`last_line_from`], with the byte offset of its session line and the line itself.
+pub(crate) fn last_line_at_from(
+    f: &mut std::fs::File,
+    window: u64,
+) -> Option<(LastLine, u64, serde_json::Value)> {
+    crate::last_line::newest_in_tail_at(f, window, |json| message(json).map(|m| (m.from, m.text)))
 }
 
 /// A user or agent message of a Codex rollout.

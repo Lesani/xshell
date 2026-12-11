@@ -231,24 +231,6 @@ fn only_agent_terminals_hold_rights() {
 }
 
 #[test]
-fn a_mobile_cannot_change_rights() {
-    let mut e = env();
-    let (a, b) = (e.claude(), e.claude());
-    let mut mob = Client::in_process(&e.srv, Role::Mobile);
-    let err = mob
-        .request(&ClientMsg::TermRights {
-            terminal: a,
-            change: RightsChange::LinkAdd {
-                target: local(b),
-                answer_prompts: false,
-            },
-        })
-        .unwrap_err();
-    assert!(err.contains("forbidden for mobile"), "{err}");
-    assert!(e.listed(a, |_| true).is_empty());
-}
-
-#[test]
 fn closing_either_end_ends_the_link() {
     let mut e = env();
     let (a, b, c) = (e.claude(), e.claude(), e.claude());
