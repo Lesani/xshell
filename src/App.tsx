@@ -60,6 +60,7 @@ import { accessUnavailable, asksByProject } from "./rights/model";
 import { AgentAccessController } from "./rights/controller";
 import { fmt as accessFmt } from "./rights/strings";
 import { AgentAccessDialog } from "./components/AgentAccessDialog";
+import { useCrossView } from "./rights/crossView";
 import type { HostConfig, HostId, TerminalInfo } from "./hosts/types";
 import { AppNotice } from "./components/AppNotice";
 import { NO_MIGRATION, groupsToPersist, migrateLocalTabsOnce, migrationNotice, renderedGroups, type MigrationOutcome } from "./hosts/localMigration";
@@ -1323,6 +1324,7 @@ export default function App() {
   const agentAccessState = useSyncExternalStore(agentAccess.subscribe, agentAccess.getSnapshot);
   useEffect(() => { agentAccess.invalidate(); }, [agentAccess, tabs, hostsSnap, closingTabIds]);
   const agentAccessTab = agentAccessState.dialog ? agentAccess.currentTab() : undefined;
+  const accessCross = useCrossView(!!agentAccessState.dialog);
   // Where keyboard focus goes when the dialog closes: from the Tab menu, the active Tab's terminal
   // (the menu item that had focus is gone by then); from a Project-page row, that row.
   const accessReturnRef = useRef<HTMLElement | null>(null);
@@ -2104,7 +2106,7 @@ export default function App() {
         return <ProjectEditorDialog project={proj} settings={settings} onSave={(s) => handleSaveProjectSettings(editingProjectKey, s)} onClose={() => setEditingProjectKey(null)} />;
       })()}
       {showRemovedNotice && <RingRemovedNotice onJoin={() => openRingSetup("join")} onDismiss={() => setRemovedDismissedAt(removedAt)} />}
-      {agentAccessState.dialog && agentAccessTab && <AgentAccessDialog dialog={agentAccessState.dialog} tab={agentAccessTab} tabs={accessTabsRef.current} snap={hostsSnap} controller={agentAccess} returnFocus={accessReturnRef.current} />}
+      {agentAccessState.dialog && agentAccessTab && <AgentAccessDialog dialog={agentAccessState.dialog} tab={agentAccessTab} tabs={accessTabsRef.current} snap={hostsSnap} controller={agentAccess} returnFocus={accessReturnRef.current} cross={accessCross} />}
       <AppNotice notice={notice} onDismiss={dismissNotice} />
       <QuitPrompt />
       <LocalFailedView info={local.info} retry={local.retry} />

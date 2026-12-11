@@ -4,7 +4,7 @@ import type { RightsChange, TerminalRights } from "../hosts/types";
 import type { Tab } from "../types";
 import { accessError, AgentAccessController, LIST_REFRESH_MS, LIST_WAIT_MS } from "./controller";
 import { linkCandidates, accessTerminalOf } from "./model";
-import { KEY_REMOTE, REMOTE, snapshot, tabOf, term, uuid } from "./testKit";
+import { KEY_LOCAL, KEY_REMOTE, REMOTE, snapshot, tabOf, term, uuid } from "./testKit";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
@@ -310,14 +310,95 @@ describe("a remote Host (D5)", () => {
     void ctl.confirm();
     expect(lastCall()).toEqual(["host_term_rights", { host: REMOTE, terminal: A, change: { op: "grant", request: R, target: { terminal: B }, answerPrompts: false } }]);
   });
-  it("a target on another Host cannot be granted (otherHost)", async () => {
+  it("a target on another Host: one confirmation, then the two-Host sequence with the request (E10)", async () => {
     snap = snapshot([term(1, { name: "A", rights: { requests: [linkRequest({ target: { host: KEY_REMOTE, terminal: B } })] } })], [term(2, { name: "B" })]);
     tabs = [tabOf(snap.live.local![0])];
     ctl = new AgentAccessController(() => tabs, () => snap, send);
     ctl.open(tabs[0]);
-    ctl.requestGrant(R, { target: { host: KEY_REMOTE, terminal: B }, holderName: "A", targetName: "B", answerPrompts: false });
-    void ctl.confirm();
+    ctl.requestGrant(R, { target: { host: KEY_REMOTE, terminal: B }, holderName: "A", targetName: "B", answerPrompts: true });
     expect(send).not.toHaveBeenCalled();
+    void ctl.confirm();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(lastCall()).toEqual(["host_link_across", { ends: { holderHost: "local", holder: A, targetHost: REMOTE, target: B }, change: { op: "add", answerPrompts: true, request: R } }]);
+    await reply({ holderError: { code: "failed", message: "x" } });
+    expect(ctl.getSnapshot().dialog?.note).toBe("The Link is given, but the request couldn’t be marked as answered.");
+  });
+  it("a target on another Host already linked: grant-given only (no second Link)", async () => {
+    const inb = { holder: { host: KEY_LOCAL, terminal: A }, answerPrompts: false, by: { kind: "desktop" as const }, atMs: 1, rev: 1 };
+    snap = snapshot([term(1, { name: "A", rights: { requests: [linkRequest({ target: { host: KEY_REMOTE, terminal: B } })] } })], [term(2, { name: "B", rights: { inbound: [inb] } })]);
+    tabs = [tabOf(snap.live.local![0])];
+    ctl = new AgentAccessController(() => tabs, () => snap, send);
+    ctl.open(tabs[0]);
+    ctl.requestGrant(R, { target: { host: KEY_REMOTE, terminal: B }, holderName: "A", targetName: "B", answerPrompts: false, existing: { answerPrompts: false } });
+    void ctl.confirm();
+    await Promise.resolve();
+    expect(lastCall()).toEqual(["host_term_rights", { host: "local", terminal: A, change: { op: "grant-given", request: R, target: { host: KEY_REMOTE, terminal: B } } }]);
+  });
+});
+
+describe("Links and Control across Hosts", () => {
+  const holderRef = { host: KEY_LOCAL, terminal: A };
+  const inb = (answerPrompts = false) => ({ holder: holderRef, answerPrompts, by: { kind: "desktop" as const }, atMs: 1, rev: 1 });
+  beforeEach(() => {
+    snap = snapshot([term(1, { name: "A" })], [term(2, { name: "B" })]);
+    tabs = [tabOf(snap.live.local![0])];
+    ctl = new AgentAccessController(() => tabs, () => snap, send);
+    ctl.open(tabs[0]);
+  });
+  const ends = { holderHost: "local", holder: A, targetHost: REMOTE, target: B };
+  it("add, set Answer prompts off and remove go to host_link_across with both ends", () => {
+    ctl.change({ op: "link-add", target: { host: KEY_REMOTE, terminal: B } });
+    expect(lastCall()).toEqual(["host_link_across", { ends, change: { op: "add", answerPrompts: false } }]);
+  });
+  it("Answer prompts on asks once, then one call; settles when the target's Host shows it", async () => {
+    snap = { ...snap, live: { ...snap.live, local: [term(1, { name: "A", rights: { links: [{ target: { host: KEY_REMOTE, terminal: B }, answerPrompts: false, by: { kind: "desktop" }, atMs: 1 }] } })], [REMOTE]: [term(2, { name: "B", rights: { inbound: [inb()] } })] } };
+    ctl.change({ op: "link-set-answer", target: { host: KEY_REMOTE, terminal: B }, answerPrompts: true });
+    expect(send).not.toHaveBeenCalled();
+    expect(ctl.getSnapshot().dialog?.confirm).toMatchObject({ kind: "link-answer" });
+    void ctl.confirm();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(lastCall()).toEqual(["host_link_across", { ends, change: { op: "set-answer", answerPrompts: true } }]);
+    await reply({});
+    expect(ctl.getSnapshot().dialog?.pending).toMatchObject({ replied: true, watch: REMOTE });
+    // The holder's copy alone does not settle it; the target's record does.
+    setRights(A, { links: [{ target: { host: KEY_REMOTE, terminal: B }, answerPrompts: true, by: { kind: "desktop" }, atMs: 1 }] });
+    expect(ctl.getSnapshot().dialog?.pending).not.toBeNull();
+    setRights(B, { inbound: [inb(true)] }, REMOTE);
+    expect(ctl.getSnapshot().dialog?.pending).toBeNull();
+  });
+  it("an inbound Link from another Host is changed on this Terminal's Host via host_link_across", () => {
+    snap = snapshot([], [term(2, { name: "B", rights: { inbound: [{ holder: { host: KEY_LOCAL, terminal: A }, answerPrompts: false, by: { kind: "desktop" }, atMs: 1, rev: 1 }] } })]);
+    snap = { ...snap, live: { ...snap.live, local: [term(1, { name: "A" })] } };
+    tabs = [tabOf(snap.live[REMOTE]![0], REMOTE)];
+    ctl = new AgentAccessController(() => tabs, () => snap, send);
+    expect(ctl.open(tabs[0])).toBe(true);
+    ctl.change({ op: "link-remove", target: { terminal: B } }, A, "local");
+    expect(lastCall()).toEqual(["host_link_across", { ends: { holderHost: "local", holder: A, targetHost: REMOTE, target: B }, change: { op: "remove" } }]);
+  });
+  it("half-linked, conflict and an offline Host read as their messages; a pending removal is a note", async () => {
+    ctl.change({ op: "link-add", target: { host: KEY_REMOTE, terminal: B } });
+    await refuse({ code: "half-linked", message: "x" });
+    expect(ctl.getSnapshot().dialog?.error).toBe("Couldn’t finish the Link on both Hosts or undo it. Remove it to clean up.");
+    ctl.change({ op: "link-add", target: { host: KEY_REMOTE, terminal: B } });
+    await refuse({ code: "conflict", message: "x" });
+    expect(ctl.getSnapshot().dialog?.error).toBe("Agent access changed on another device. Check it and try again.");
+    ctl.change({ op: "link-add", target: { host: KEY_REMOTE, terminal: B } });
+    await refuse({ code: "offline", message: "x" });
+    expect(ctl.getSnapshot().dialog?.error).toBe("Reconnect both Hosts to change this Link.");
+    ctl.change({ op: "link-remove", target: { host: KEY_REMOTE, terminal: B } });
+    await reply({ pending: true });
+    expect(ctl.getSnapshot().dialog?.note).toBe("The Link will be removed when Studio is back online. Until then it still works.");
+  });
+  it("Control on every Host: confirmed once, one host_control_across; off at once", async () => {
+    ctl.change({ op: "control", on: true });
+    expect(send).not.toHaveBeenCalled();
+    void ctl.confirm();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(lastCall()).toEqual(["host_control_across", { host: "local", terminal: A, on: true }]);
+    await reply({ on: true, generation: 1, hosts: [] });
+    await vi.waitFor(() => expect(ctl.getSnapshot().dialog?.pending).toBeNull(), { timeout: LIST_WAIT_MS + 500 });
+    ctl.change({ op: "control", on: false });
+    expect(lastCall()).toEqual(["host_control_across", { host: "local", terminal: A, on: false }]);
   });
 });
 

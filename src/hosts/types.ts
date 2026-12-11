@@ -171,6 +171,18 @@ export interface InboundLink {
   answerPrompts: boolean;
   by: Grantor;
   atMs: number;
+  // A holder on another Host (slice 5): the revision of its slot, which every write across Hosts
+  // names; the Control generation it was given under by a Terminal.
+  rev?: number;
+  write?: string;
+  control?: number;
+}
+
+// The tombstone of an inbound Link from another Host (keeps the slot's revision).
+export interface RemovedLink {
+  holder: TerminalRef;
+  rev: number;
+  write?: string;
 }
 
 export type RequestedRight =
@@ -200,6 +212,7 @@ export interface TerminalRights {
   control?: boolean;
   requests?: RightRequest[];
   answered?: AnsweredRequest[];
+  removed?: RemovedLink[];
 }
 
 // A Desktop's change of a Terminal's rights (`host_term_rights`, sent as `term.rights`). Link
@@ -211,7 +224,9 @@ export type RightsChange =
   | { op: "link-remove"; target: TerminalRef }
   | { op: "control"; on: boolean }
   | { op: "grant"; request: string; target?: TerminalRef; answerPrompts?: boolean }
-  | { op: "decline"; request: string };
+  | { op: "decline"; request: string }
+  // On the holder's Host (slice 5, E10): a request given with a Link across Hosts.
+  | { op: "grant-given"; request: string; target?: TerminalRef };
 
 // Who wrote a Terminal's last line (Rust `Speaker`) and the line itself, whitespace collapsed.
 export interface LastLine {
