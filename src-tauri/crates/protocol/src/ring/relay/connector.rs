@@ -1115,6 +1115,22 @@ impl Connector {
         until: Instant,
         cancel: Option<&AtomicBool>,
     ) -> Result<(), RingError> {
+        self.publish_admitted_until(next, until, cancel, None)
+    }
+
+    /// [`Connector::publish_fenced_until`] where every enqueue also needs a fresh admission:
+    /// `admit` runs before each upload attempt (the first and every retry after a lost
+    /// connection), outside every lock, and answers until when an enqueue is allowed (or
+    /// refuses, which ends the publication with its error). That moment is checked again
+    /// under this Connector's state lock right before the enqueue; past it the attempt asks
+    /// again. An agent's removal is admitted by its Daemon this way (slice 6, Sol F2).
+    pub fn publish_admitted_until(
+        &self,
+        next: &SignedRoster,
+        until: Instant,
+        cancel: Option<&AtomicBool>,
+        admit: Option<&dyn Fn() -> Result<Instant, RingError>>,
+    ) -> Result<(), RingError> {
         let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
         let halted = || cancelled() || lock(&self.inner.st).stop.is_some();
         let closed = || RingError::Closed(CloseReason::Local);
@@ -1139,10 +1155,22 @@ impl Connector {
                     if Instant::now() >= until {
                         return Err(last.unwrap_or_else(closed));
                     }
+                    let lease = match admit {
+                        Some(a) => Some(a()?.min(until)),
+                        None => None,
+                    };
                     let ticket = {
                         let st = lock(&self.inner.st);
                         owner_fence(&st.chain, next)?;
-                        c.publish_roster_start_fenced(next, &st.chain)
+                        if lease.is_some_and(|l| Instant::now() >= l) {
+                            // Admitted too long ago: ask again, nothing enqueued.
+                            None
+                        } else {
+                            Some(c.publish_roster_start_fenced(next, &st.chain))
+                        }
+                    };
+                    let Some(ticket) = ticket else {
+                        continue;
                     };
                     let r = ticket.and_then(|t| t.wait_until(until, || halted() || c.is_closed()));
                     if halted() {

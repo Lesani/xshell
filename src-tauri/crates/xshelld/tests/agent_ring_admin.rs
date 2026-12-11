@@ -748,6 +748,37 @@ fn a_removal_held_past_its_deadline_publishes_nothing() {
     assert_eq!(a.ring.view().version, version);
 }
 
+/// Sol F2: a grant shortly before the request's own deadline does not extend it. The
+/// Desktop, held before it publishes until that deadline passed, publishes nothing.
+#[test]
+fn a_late_grant_does_not_extend_the_deadline() {
+    let relay = Relay::start();
+    let gate = Gate::default();
+    let hook = gate.hook();
+    let a = desktop_with(
+        &relay,
+        |c| c.ring_admin_wait.removal = Duration::from_secs(4),
+        move |c| c.adoption_test_hook = Some(hook),
+    );
+    let x = ask_removal(&a, &relay);
+    let asked = Instant::now();
+    let s = srv(&a);
+    let version = a.ring.view().version;
+    std::thread::scope(|scope| {
+        let g = scope.spawn(|| grant(s, x.ctl.id, x.request));
+        gate.reached();
+        // Well within the Daemon's 40 s for a removal, past the request's 4 s.
+        std::thread::sleep(Duration::from_secs(4).saturating_sub(asked.elapsed()));
+        std::thread::sleep(Duration::from_millis(500));
+        gate.release();
+        let e = g.join().unwrap().unwrap_err();
+        assert!(matches!(code(&e), "uncertain" | "expired"), "{e}");
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(members(&a).contains(&x.key));
+    assert_eq!(a.ring.view().version, version);
+}
+
 /// R3: the device changed after the agent asked (the person removed it in Settings, and
 /// it was paired again): the grant removes nothing (`member_changed`).
 #[test]

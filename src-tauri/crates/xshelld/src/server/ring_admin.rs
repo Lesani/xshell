@@ -41,7 +41,7 @@ use xshell_protocol::ring_admin::{
     signed_bytes, RemovalError, RemovalMember, RemovalPhase, RemovalResume, RemovalState,
     RingAdminAuth, RingAdminOutcome, RingAdminRequest, RingStatusView,
     APPROVE_FAILURES_PER_DAEMON_MINUTE, APPROVE_FAILURES_PER_TERMINAL, REMOVAL_REASON_MAX_CHARS,
-    REMOVAL_TTL_MS, REMOVAL_WAIT_DEFAULT_S, REMOVAL_WAIT_MAX_S, REQUEST_TTL_MS,
+    REMOVAL_WAIT_DEFAULT_S, REMOVAL_WAIT_MAX_S, REQUEST_TTL_MS,
 };
 
 fn err(code: ErrorCode, message: impl Into<String>) -> AgentError {
@@ -49,6 +49,9 @@ fn err(code: ErrorCode, message: impl Into<String>) -> AgentError {
 }
 
 /// Ended removals are kept this long for `ring-removal`.
+/// How long a positive `desktop.ring-admin-check` lets the Desktop enqueue the removal's
+/// publication (Sol F2).
+pub(crate) const CHECK_LEASE_MS: u64 = 1_500;
 const ENDED_KEEP: Duration = Duration::from_secs(3600);
 /// At most this many removals are remembered.
 const REMOVALS_MAX: usize = 256;
@@ -276,14 +279,14 @@ fn no_desktop() -> AgentError {
 }
 
 /// Ask this machine's Desktop to carry out `req` within `wait`. `dispatched(op)` runs right
-/// before the signed request is sent under `op`. After dispatch a lost answer is
+/// before the signed request is sent under `op`; its error ends the ask, nothing sent. After dispatch a lost answer is
 /// `uncertain` (the action may have happened), except for `status`.
 pub(crate) fn ask(
     d: &Arc<Daemon>,
     req: &RingAdminRequest,
     wait: Duration,
     cancel: &AtomicBool,
-    dispatched: &dyn Fn(Uuid),
+    dispatched: &dyn Fn(Uuid) -> Result<(), AgentError>,
 ) -> Result<RingAdminOutcome, AgentError> {
     let ra = &d.agent_ops.ring_admin;
     let t0 = Instant::now();
@@ -326,7 +329,10 @@ pub(crate) fn ask(
             }
         };
         ra.register(op, conn, Want::Answer(answer_kind(req)));
-        dispatched(op);
+        if let Err(e) = dispatched(op) {
+            ra.asks.lock().unwrap().remove(&op);
+            return Err(e);
+        }
         let sent = push(
             &ob,
             &ServerMsg::DesktopRingAdmin {
@@ -701,11 +707,10 @@ fn claim(
         end_request(d, reg, holder, req.id, state);
         return Err(e);
     }
-    // Claimed: nobody else can grant it from now on.
+    // Claimed: nobody else can grant it from now on. It is carried out before the request's
+    // own deadline: a late grant does not extend it (Sol F2).
     r.phase = RemovalPhase::Removing;
-    r.commit_by_ms = now
-        + d.cfg.ring_admin_wait.remove.as_millis() as u64
-        + d.cfg.ring_admin_wait.nonce.as_millis() as u64;
+    r.commit_by_ms = r.expires_at_ms;
     let request = RingAdminRequest::Remove {
         member: r.member.key.clone(),
         enrollment: r.enrollment.clone(),
@@ -799,12 +804,29 @@ fn carry_out(d: &Arc<Daemon>, c: &GrantClaim) -> Result<(), AgentError> {
     let ra = &d.agent_ops.ring_admin;
     let removal = c.removal;
     let cancel = AtomicBool::new(false);
-    let wait = d.cfg.ring_admin_wait.remove + d.cfg.ring_admin_wait.nonce;
-    let r = ask(d, &c.request, wait, &cancel, &|op| {
-        if let Some(r) = ra.removals.lock().unwrap().get_mut(&removal) {
-            r.op = Some(op);
-        }
-    });
+    // The Desktop's signed expiry, and so its last moment to publish, is within this wait:
+    // never past the request's deadline.
+    let commit_by = ra
+        .removals
+        .lock()
+        .unwrap()
+        .get(&removal)
+        .map_or(0, |r| r.commit_by_ms);
+    let left = Duration::from_millis(commit_by.saturating_sub(now_ms()));
+    let wait = (d.cfg.ring_admin_wait.remove + d.cfg.ring_admin_wait.nonce).min(left);
+    let r = if wait.is_zero() {
+        Err(err(
+            ErrorCode::Expired,
+            "the removal was not carried out in time",
+        ))
+    } else {
+        ask(d, &c.request, wait, &cancel, &|op| {
+            if let Some(r) = ra.removals.lock().unwrap().get_mut(&removal) {
+                r.op = Some(op);
+            }
+            Ok(())
+        })
+    };
     let mut table = ra.removals.lock().unwrap();
     let out = match r {
         Ok(RingAdminOutcome::Removed { version }) => {
@@ -848,8 +870,12 @@ fn carry_out(d: &Arc<Daemon>, c: &GrantClaim) -> Result<(), AgentError> {
 /// `op` asks whether the removal still stands: claimed, dispatched under that op to that
 /// connection, before its deadline, the requester listed in the same run, not closing, and
 /// holding Control. Under the registry lock, as every rights change is: a revocation is
-/// either seen here or ordered after this answer.
-pub(crate) fn check(d: &Daemon, conn: ConnId, op: Uuid) -> Result<(), AgentError> {
+/// either seen here or ordered after this answer. The answer is a lease (Sol F2): the
+/// Desktop enqueues the publication only before it ends (checked under the Connector's
+/// state lock, right before the enqueue) and asks again before every further attempt, so a
+/// revocation, Relaunch or deadline seen here stops every enqueue that starts more than
+/// [`CHECK_LEASE_MS`] later. The lease never outlasts the request's deadline.
+pub(crate) fn check(d: &Daemon, conn: ConnId, op: Uuid) -> Result<u64, AgentError> {
     let ra = &d.agent_ops.ring_admin;
     let asked = ra
         .asks
@@ -874,12 +900,14 @@ pub(crate) fn check(d: &Daemon, conn: ConnId, op: Uuid) -> Result<(), AgentError
             "no such removal is being carried out",
         ));
     }
-    if now_ms() >= r.commit_by_ms {
+    let now = now_ms();
+    if now >= r.commit_by_ms {
         return Err(err(
             ErrorCode::Expired,
             "the removal was not carried out in time",
         ));
     }
+    let lease = (r.commit_by_ms - now).min(CHECK_LEASE_MS);
     match reg.terminals.get(&r.requester) {
         Some(t) if t.run == r.run && !t.close_intent() => {
             if !t.rights().control {
@@ -896,7 +924,7 @@ pub(crate) fn check(d: &Daemon, conn: ConnId, op: Uuid) -> Result<(), AgentError
             ))
         }
     }
-    Ok(())
+    Ok(lease)
 }
 
 /// A person declined removal request `request` (`term.rights` decline).
@@ -1004,7 +1032,7 @@ pub(crate) fn request_removal(
     let id = Uuid::new_v4();
     let request = Uuid::new_v4();
     let at = now_ms();
-    let expires_at_ms = at + REMOVAL_TTL_MS;
+    let expires_at_ms = at + d.cfg.ring_admin_wait.removal.as_millis() as u64;
     let mut next = t.rights();
     next.prune(at);
     next.requests.push(RightRequest {

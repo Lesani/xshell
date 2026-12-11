@@ -663,6 +663,9 @@ pub struct RingAdminWaits {
     /// For the Desktop's removal after a person's grant.
     pub remove: Duration,
     pub update: Duration,
+    /// How long a removal request waits for a person (its deadline, which a grant does not
+    /// extend).
+    pub removal: Duration,
 }
 
 impl Default for RingAdminWaits {
@@ -673,6 +676,7 @@ impl Default for RingAdminWaits {
             approve: Duration::from_secs(45),
             remove: Duration::from_secs(40),
             update: Duration::from_secs(15),
+            removal: Duration::from_millis(xshell_protocol::ring_admin::REMOVAL_TTL_MS),
         }
     }
 }

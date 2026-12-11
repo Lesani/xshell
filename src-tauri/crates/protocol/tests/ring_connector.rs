@@ -551,6 +551,58 @@ fn publish_until_is_bounded_while_puts_go_unanswered() {
     c.stop(ByeReason::quit());
 }
 
+/// Slice 6, Sol F2: an admitted publication asks before every upload, the retry after an
+/// unanswered one included, and a refusal ends it with nothing more enqueued; an admission
+/// already past when the enqueue comes is asked again, never used.
+#[test]
+fn admitted_publication_asks_before_every_upload() {
+    use std::sync::atomic::AtomicUsize;
+    let r = relay();
+    let mut ring = TestRing::new(&r.url());
+    let (c, rec) = start(cfg(&r, &ring.chain, ring.desktop.clone()));
+    assert!(rec.connected());
+    let before = r.head_version(&ring.ring_id());
+    let next = ring.next(|_| {});
+    r.ignore_roster_puts(true);
+    let asked = AtomicUsize::new(0);
+    let revoked = || -> Result<Instant, RingError> {
+        if asked.fetch_add(1, Ordering::SeqCst) == 0 {
+            Ok(Instant::now() + Duration::from_secs(60))
+        } else {
+            Err(RingError::Invalid("revoked".into()))
+        }
+    };
+    // The Relay leaves the upload unanswered, then drops the connection: a retry.
+    let e = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while asked.load(Ordering::SeqCst) == 0 {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(r.kick(&ring.ring_id(), &ring.desktop.sign_key(), 1011));
+        });
+        c.publish_admitted_until(&next, Instant::now() + WAIT, None, Some(&revoked))
+            .unwrap_err()
+    });
+    assert!(matches!(e, RingError::Invalid(_)), "{e:?}");
+    assert_eq!(asked.load(Ordering::SeqCst), 2, "asked again before the retry");
+    assert_eq!(r.head_version(&ring.ring_id()), before, "nothing published");
+    r.ignore_roster_puts(false);
+    let asked = AtomicUsize::new(0);
+    let stale_first = || -> Result<Instant, RingError> {
+        if asked.fetch_add(1, Ordering::SeqCst) == 0 {
+            Ok(Instant::now() - Duration::from_millis(1))
+        } else {
+            Ok(Instant::now() + Duration::from_secs(60))
+        }
+    };
+    c.publish_admitted_until(&next, Instant::now() + WAIT, None, Some(&stale_first))
+        .expect("published under the second admission");
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+    assert_eq!(r.head_version(&ring.ring_id()), Some(next.version()));
+    c.stop(ByeReason::quit());
+}
+
 #[test]
 fn publish_until_waits_for_the_versions_before_it() {
     let r = relay();

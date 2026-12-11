@@ -1545,7 +1545,7 @@ impl Conn {
             }
             ClientMsg::DesktopRingAdminCheck { op } => {
                 let r = super::ring_admin::check(&d, self.id, op)
-                    .map(|()| Value::Null)
+                    .map(|lease| json!({ "leaseMs": lease }))
                     .map_err(|e| e.wire());
                 reply(&self.ob, id, r);
             }

@@ -119,23 +119,46 @@ impl RingAdminCall {
         Self::send_result(self.link.clone(), self.op, outcome);
     }
 
-    /// R3: right before publishing a removal, ask the Daemon whether it still stands.
-    /// `Err` with the Daemon's `<code>: <message>`, or when the link is gone or silent.
-    pub fn check(&self) -> Result<(), String> {
+    /// The last moment this call may change anything (R8, Sol F2/F3): the Daemon's signed
+    /// expiry, which lies within the Daemon's own wait. Past it the Daemon has told the agent
+    /// `uncertain` or given up, and nothing may be published.
+    pub fn deadline(&self) -> Instant {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(u64::MAX);
+        Instant::now() + Duration::from_millis(self.auth.expires_at_ms.saturating_sub(now))
+    }
+
+    /// R3: right before publishing a removal, ask the Daemon whether it still stands. `Ok`:
+    /// the end of the lease the Daemon gave (counted from before the question), within which
+    /// the publication may be enqueued (Sol F2). `Err` with the Daemon's `<code>: <message>`,
+    /// or when the link is gone or silent.
+    pub fn check(&self) -> Result<Instant, String> {
+        let asked = Instant::now();
         let Some(link) = self.link.upgrade() else {
             return Err("expired: the link to this computer's Daemon closed".into());
         };
         let (tx, rx) = std::sync::mpsc::channel();
+        let wait = self
+            .deadline()
+            .saturating_duration_since(asked)
+            .min(Duration::from_secs(5));
+        if wait.is_zero() {
+            return Err("expired: the removal's deadline passed".into());
+        }
         link.request(
             xshell_protocol::msg::ClientMsg::DesktopRingAdminCheck { op: self.op },
-            Duration::from_secs(5),
+            wait,
             Box::new(move |r| {
-                let _ = tx.send(r.map(|_| ()).map_err(|e| e.message));
+                let _ = tx.send(r.map_err(|e| e.message));
             }),
         )
         .map_err(|e| format!("expired: {}", e.message))?;
-        rx.recv_timeout(Duration::from_secs(6))
-            .unwrap_or_else(|_| Err("expired: the Daemon did not confirm the removal".into()))
+        let v = rx
+            .recv_timeout(wait + Duration::from_secs(1))
+            .unwrap_or_else(|_| Err("expired: the Daemon did not confirm the removal".into()))?;
+        lease_end(asked, &v, self.deadline())
     }
 
     /// A call for tests, answering into `link`.
@@ -147,6 +170,20 @@ impl RingAdminCall {
     ) -> Self {
         Self::new(std::sync::Weak::new(), op, request, auth)
     }
+}
+
+/// The end of the lease in a `desktop.ring-admin-check` answer (`{"leaseMs": n}`), counted
+/// from `asked`, never past `deadline`.
+pub(crate) fn lease_end(
+    asked: Instant,
+    v: &serde_json::Value,
+    deadline: Instant,
+) -> Result<Instant, String> {
+    let ms = v
+        .get("leaseMs")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or("expired: the Daemon's answer carries no lease")?;
+    Ok((asked + Duration::from_millis(ms)).min(deadline))
 }
 
 /// What the owning Desktop sends back for an owner update (slice 5).
@@ -3547,5 +3584,22 @@ mod sync_lookup_tests {
         m.configure(vec![cfg.clone()]).unwrap();
         assert!(m.sync_host(&cfg.id).is_some());
         m.shutdown();
+    }
+
+    /// Sol F2: a removal's lease counts from before the question and never outlasts the
+    /// Daemon's deadline; an answer without one admits nothing.
+    #[test]
+    fn ring_admin_lease_is_bounded_by_the_deadline() {
+        let asked = Instant::now();
+        let far = asked + Duration::from_secs(60);
+        let v = serde_json::json!({ "leaseMs": 1500 });
+        assert_eq!(
+            super::lease_end(asked, &v, far).unwrap(),
+            asked + Duration::from_millis(1500)
+        );
+        let near = asked + Duration::from_millis(200);
+        assert_eq!(super::lease_end(asked, &v, near).unwrap(), near);
+        let e = super::lease_end(asked, &serde_json::Value::Null, far).unwrap_err();
+        assert!(e.starts_with("expired"), "{e}");
     }
 }

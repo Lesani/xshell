@@ -631,8 +631,11 @@ pub const REMOVE_OWN_HOST: &str =
 pub(crate) struct RemovalGuard<'a> {
     /// On the effective head, under the commit lock (this app's key given).
     pub identity: &'a dyn Fn(&RosterChain, &SignKey) -> Result<(), String>,
-    /// Right before publishing.
-    pub confirm: &'a dyn Fn() -> Result<(), String>,
+    /// Before every enqueue of the publication (Sol F2): the Daemon's lease, until when the
+    /// enqueue may happen; its refusal publishes nothing.
+    pub confirm: &'a dyn Fn() -> Result<Instant, String>,
+    /// The last moment to publish: the Daemon's signed expiry (R8).
+    pub until: Instant,
 }
 
 /// [`DesktopRing::set_relay_url`] on an enrolled format-v2 Ring: the Relay is part of the
@@ -3505,7 +3508,8 @@ impl DesktopRing {
         key: &SignKey,
         enrollment: &str,
         ring: &RingId,
-        confirm: &dyn Fn() -> Result<(), String>,
+        until: Instant,
+        confirm: &dyn Fn() -> Result<Instant, String>,
     ) -> Result<RosterChain, String> {
         let v2 = self
             .lock()
@@ -3543,6 +3547,7 @@ impl DesktopRing {
             Some(&RemovalGuard {
                 identity: &identity,
                 confirm,
+                until,
             }),
         )
     }
@@ -3601,11 +3606,35 @@ impl DesktopRing {
                 (candidate, unit_keys, effective, connector, epoch)
             };
             self.adoption_test_point(AdoptionTestPoint::RemoveBeforePublish);
+            let mut deadline = Instant::now() + self.cfg.pair_publish_wait;
+            // An agent's removal: never past the Daemon's deadline, and every enqueue
+            // admitted by the Daemon right before it (Sol F2).
+            let refusal: std::cell::RefCell<Option<String>> = Default::default();
+            let admit = |g: &RemovalGuard<'_>| -> Result<Instant, RingError> {
+                (g.confirm)().map_err(|e| {
+                    *refusal.borrow_mut() = Some(e);
+                    RingError::Invalid("the removal was not admitted".into())
+                })
+            };
+            let admit_guarded = guard.map(|g| move || admit(g));
             if let Some(g) = guard {
-                (g.confirm)()?;
+                deadline = deadline.min(g.until);
+                if Instant::now() >= deadline {
+                    return Err("expired: the removal's deadline passed".into());
+                }
             }
-            let deadline = Instant::now() + self.cfg.pair_publish_wait;
-            match connector.publish_fenced_until(&candidate, deadline, None) {
+            let published = connector.publish_admitted_until(
+                &candidate,
+                deadline,
+                None,
+                admit_guarded
+                    .as_ref()
+                    .map(|a| a as &dyn Fn() -> Result<Instant, RingError>),
+            );
+            if let Some(e) = refusal.borrow_mut().take() {
+                return Err(e);
+            }
+            match published {
                 Ok(()) => {
                     return self
                         .commit_removal(&effective, &candidate, &unit_keys, &connector, epoch)

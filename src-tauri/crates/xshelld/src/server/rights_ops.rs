@@ -1723,7 +1723,7 @@ impl Ops<'_> {
             &xshell_protocol::ring_admin::RingAdminRequest::Status,
             wait,
             cancel,
-            &|_| {},
+            &|_| Ok(()),
         )? {
             xshell_protocol::ring_admin::RingAdminOutcome::Status { status } => {
                 super::ring_admin::value(*status)
@@ -1771,7 +1771,7 @@ impl Ops<'_> {
             &req,
             self.d.cfg.ring_admin_wait.approve,
             self.cancel,
-            &|_| {},
+            &|_| Ok(()),
         );
         drop(req);
         match r? {
@@ -1828,7 +1828,7 @@ impl Ops<'_> {
             &xshell_protocol::ring_admin::RingAdminRequest::Status,
             self.d.cfg.ring_admin_wait.status,
             self.cancel,
-            &|_| {},
+            &|_| Ok(()),
         )? {
             xshell_protocol::ring_admin::RingAdminOutcome::Status { status } => *status,
             xshell_protocol::ring_admin::RingAdminOutcome::Refused { code, detail } => {
@@ -1886,7 +1886,7 @@ impl Ops<'_> {
             &xshell_protocol::ring_admin::RingAdminRequest::Update { members, all },
             self.d.cfg.ring_admin_wait.update,
             self.cancel,
-            &|_| {},
+            &|_| Ok(()),
         )? {
             xshell_protocol::ring_admin::RingAdminOutcome::Updates(u) => {
                 super::ring_admin::value(u)

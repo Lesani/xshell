@@ -147,9 +147,13 @@ impl RingAdmin {
                     return refused("member_changed");
                 };
                 let confirm = || call.check();
-                match self
-                    .ring
-                    .remove_member_in(&key, enrollment, ring_id, &confirm)
+                match self.ring.remove_member_in(
+                    &key,
+                    enrollment,
+                    ring_id,
+                    call.deadline(),
+                    &confirm,
+                )
                 {
                     Ok(chain) => {
                         (self.after_change)();
