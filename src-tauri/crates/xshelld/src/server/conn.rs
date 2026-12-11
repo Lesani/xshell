@@ -1514,12 +1514,22 @@ impl Conn {
                 )
                 .wire()),
             ),
-            // A Mobile's: judged and projected on its own (`rights_mobile`).
-            // Only when negotiated on this connection.
+            // A Mobile's: judged and projected on its own (`rights_mobile`), only when
+            // negotiated on this connection. A Mobile is a Ring member authenticated over the
+            // Relay (in process: tests), a person's device: the Terminal-origin guard of
+            // `rights_person` (R2) is for local connections and does not apply to it. No
+            // local connection is ever a Mobile; one would be refused here. A Mobile never
+            // grants a Ring removal (`rights_mobile::term_rights`).
             ClientMsg::TermRights { terminal, change } if self.role == Role::Mobile => reply(
                 &self.ob,
                 id,
-                if self.rights_mobile {
+                if !matches!(self.ingress, Ingress::Relay | Ingress::InProcess) {
+                    Err(xshell_protocol::agent_control::AgentError::new(
+                        xshell_protocol::agent_control::ErrorCode::PersonOnly,
+                        "a Mobile changes rights over the Relay only",
+                    )
+                    .wire())
+                } else if self.rights_mobile {
                     super::rights_mobile::term_rights(&d, terminal, change)
                 } else {
                     Err("term.rights unsupported: term.rights.mobile was not negotiated".into())

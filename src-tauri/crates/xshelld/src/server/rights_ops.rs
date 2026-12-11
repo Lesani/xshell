@@ -849,6 +849,12 @@ impl Ops<'_> {
                     "a removal is asked with ring-remove, not request",
                 ))
             }
+            RequestedRight::Other { kind } => {
+                return Err(err(
+                    ErrorCode::BadRequest,
+                    format!("unknown right kind {kind:?}: ask for link or control"),
+                ))
+            }
             RequestedRight::Control => {
                 if mine.control {
                     return Err(err(ErrorCode::AlreadyHeld, "this Terminal holds Control"));

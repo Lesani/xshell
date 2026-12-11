@@ -282,6 +282,7 @@ pub(crate) fn check(role: Role, ctx: &HostCtx, msg: &ClientMsg) -> Result<(), St
         ClientMsg::AgentOp { .. } => Err(forbidden("agent.op")),
         // A person at a Mobile changes rights after the app's biometric confirmation; the
         // holder and every target are judged in `rights_mobile` under the change's lock.
+        // It never grants a Ring removal (slice 6, `rights_mobile::term_rights`).
         ClientMsg::TermRights { .. } => Ok(()),
         // Ring administration by agents and the person-only origin check: a Desktop's.
         ClientMsg::DesktopOrigin { .. }

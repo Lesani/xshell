@@ -685,6 +685,22 @@ fn grant(srv: &ServerHandle, t: Uuid, request: Uuid) -> Result<Value, String> {
     )
 }
 
+/// A Mobile that negotiated `term.rights.mobile` (slice 7), in process.
+fn mobile(srv: &ServerHandle) -> (Client, Vec<xshell_protocol::msg::TerminalInfo>) {
+    let mut c = Client::in_process_raw(srv, Role::Mobile);
+    let list = c
+        .hello_with(range(1, 1), &["call", "term", "term.rights.mobile"])
+        .1;
+    (c, list)
+}
+
+/// Terminal `t`'s rights as a Mobile is shown them, as JSON.
+fn mobile_rights(srv: &ServerHandle, t: Uuid) -> Value {
+    let (_, list) = mobile(srv);
+    let i = list.into_iter().find(|i| i.terminal == t).expect("shown");
+    serde_json::to_value(i.rights.expect("rights")).unwrap()
+}
+
 /// A removal waits for a person; two grants at once remove the device once; the agent
 /// reads the outcome; this computer itself is never removed by an agent.
 #[test]
@@ -727,6 +743,22 @@ fn removal_needs_one_grant_from_a_person_then_happens_once() {
         answered_outcome(s, &x.ctl, x.request),
         serde_json::json!({"state": "removed"})
     );
+    // A Mobile reads the same outcome (slice 7 projection).
+    let m = mobile_rights(s, x.ctl.id);
+    let row = m["answered"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == x.request.to_string())
+        .expect("answered row")
+        .clone();
+    assert_eq!(row["right"]["kind"], "ring-remove", "{row}");
+    assert_eq!(row["state"], "given", "{row}");
+    assert_eq!(
+        row["outcome"],
+        serde_json::json!({"state": "removed"}),
+        "{row}"
+    );
     // This computer: refused at once, whichever of its keys.
     let own = common::ring::identity(s).0.to_string();
     let e = op(
@@ -757,6 +789,53 @@ fn a_declined_removal_changes_nothing() {
         code(&grant(s, x.ctl.id, x.request).unwrap_err()),
         "not_found"
     );
+    assert!(members(&a).contains(&x.key));
+}
+
+/// A Mobile is shown a removal request as its own kind with the device, may decline it,
+/// and never grants it (`person_only`): the Desktop carries it out.
+#[test]
+fn a_mobile_sees_a_removal_and_may_only_decline_it() {
+    let relay = Relay::start();
+    let a = desktop(&relay);
+    let x = ask_removal(&a, &relay);
+    let s = srv(&a);
+    let m = mobile_rights(s, x.ctl.id);
+    let q = m["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == x.request.to_string())
+        .expect("the request")
+        .clone();
+    assert_eq!(q["right"]["kind"], "ring-remove", "{q}");
+    assert_eq!(q["right"]["member"]["key"], x.key.to_string(), "{q}");
+    assert!(q["right"]["member"]["name"].is_string(), "{q}");
+    assert!(q["right"]["expiresAtMs"].as_u64().is_some(), "{q}");
+    assert_eq!(q["reason"], "sold it", "{q}");
+    let (mut c, _) = mobile(s);
+    let e = c
+        .request(&ClientMsg::TermRights {
+            terminal: x.ctl.id,
+            change: RightsChange::Grant {
+                request: x.request,
+                target: None,
+                answer_prompts: false,
+            },
+        })
+        .unwrap_err();
+    assert_eq!(code(&e), "person_only", "{e}");
+    assert_eq!(removal(s, &x.ctl, x.removal, 1)["state"], "timeout");
+    assert!(members(&a).contains(&x.key));
+    // Still pending for a Desktop; the Mobile declines it.
+    let r = c
+        .request(&ClientMsg::TermRights {
+            terminal: x.ctl.id,
+            change: RightsChange::Decline { request: x.request },
+        })
+        .unwrap();
+    assert_eq!(r["answered"][0]["state"], "declined", "{r}");
+    assert_eq!(removal(s, &x.ctl, x.removal, 5)["state"], "declined");
     assert!(members(&a).contains(&x.key));
 }
 

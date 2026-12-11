@@ -331,6 +331,12 @@ fn grant_request(
             ErrorCode::PersonOnly,
             "a removal is approved by a person in the xshell app",
         )),
+        // A kind this Daemon does not know (only read from a newer peer's record): it can
+        // only be declined.
+        RequestedRight::Other { .. } => Err(err(
+            ErrorCode::BadRequest,
+            "this request is of a kind this xshell does not know; it can only be declined",
+        )),
         RequestedRight::Control => {
             draft.of(holder).control = true;
             Ok(())

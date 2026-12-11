@@ -1021,7 +1021,7 @@ pub(crate) fn declined(d: &Daemon, right: &RequestedRight) {
     if let Some(r) = ra.removals.lock().unwrap().get_mut(removal) {
         if r.phase == RemovalPhase::Pending {
             r.end(RemovalPhase::Declined);
-            crate::log!("INFO", "ring-removal {removal} declined by=desktop");
+            crate::log!("INFO", "ring-removal {removal} declined by=person");
         }
     }
     ra.removals_cv.notify_all();
@@ -1151,6 +1151,8 @@ pub(crate) fn request_removal(
         at_ms: at,
     });
     super::rights::apply(d, reg, vec![(t.clone(), next)])?;
+    // It needs a person: pushed as `asks-access` like any other request (slice 7 rules).
+    d.push.notify_access(t.id, run, request);
     let removal = Removal {
         id,
         requester: t.id,

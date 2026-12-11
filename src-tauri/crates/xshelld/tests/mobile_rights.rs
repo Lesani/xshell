@@ -776,3 +776,59 @@ fn a_hidden_only_edit_sends_a_mobile_nothing() {
             if list.iter().any(|i| i.terminal == a && i.rights.is_some())))
         .is_some());
 }
+
+/// A request of a kind this Daemon does not know (a newer peer's record) is shown, never
+/// granted (`bad_request`, from a Desktop or a Mobile), and may be declined.
+#[test]
+fn a_request_of_an_unknown_kind_can_only_be_declined() {
+    let h = TestHome::new();
+    let cwd = h.project("app");
+    Fake::in_dir(&cwd);
+    let (a, request) = (Uuid::new_v4(), Uuid::new_v4());
+    save_atomic(
+        &h.paths().state,
+        &[persisted(
+            a,
+            claude_spec(&cwd, None),
+            TerminalRights {
+                control: true,
+                requests: vec![RightRequest {
+                    id: request,
+                    right: RequestedRight::Other {
+                        kind: "teleport".into(),
+                    },
+                    reason: Some("to go".into()),
+                    at_ms: now_ms() - 1000,
+                }],
+                ..Default::default()
+            },
+        )],
+    )
+    .unwrap();
+    let mut e = env_in(h);
+    let shown = serde_json::to_value(e.rights(Role::Mobile, a)).unwrap();
+    assert_eq!(shown["requests"][0]["right"], json!({"kind": "teleport"}));
+    assert_eq!(shown["control"], json!(true));
+    let grant = RightsChange::Grant {
+        request,
+        target: None,
+        answer_prompts: false,
+    };
+    let err = e.mob(a, grant.clone()).unwrap_err();
+    assert_eq!(code(&err), "bad_request", "{err}");
+    let err = e
+        .desk
+        .request(&ClientMsg::TermRights {
+            terminal: a,
+            change: grant,
+        })
+        .unwrap_err();
+    assert_eq!(code(&err), "bad_request", "{err}");
+    let r = e.mob(a, RightsChange::Decline { request }).unwrap();
+    assert_eq!(r["answered"][0]["state"], json!("declined"), "{r}");
+    assert_eq!(
+        r["answered"][0]["right"],
+        json!({"kind": "teleport"}),
+        "{r}"
+    );
+}
