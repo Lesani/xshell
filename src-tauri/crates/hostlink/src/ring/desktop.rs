@@ -3718,6 +3718,44 @@ impl DesktopRing {
         Ok(chain)
     }
 
+    /// The Ring and the Daemon key of this computer's own Computer Device, as the effective
+    /// verified membership says (the Connector's newer evidence merged in, terminal units
+    /// excluded), not the cached UI view (slice 6, Sol F4): both this app's key and that
+    /// Daemon key must be authorized members. `Err("not_in_ring")` without a usable Ring,
+    /// `Err("unauthenticated")` without such a Daemon.
+    pub fn verified_own_daemon(&self) -> Result<(RingId, SignKey), &'static str> {
+        let me = {
+            let l = self.lock();
+            if l.problem.is_some() {
+                return Err("not_in_ring");
+            }
+            match l.state.as_ref() {
+                Some(s) => s.keys.sign_key(),
+                None => return Err("not_in_ring"),
+            }
+        };
+        let chain = self
+            .adoption_effective_chain()
+            .map_err(|_| "unauthenticated")?
+            .ok_or("not_in_ring")?;
+        let head = chain.head();
+        let membership = head.roster().membership().map_err(|_| "unauthenticated")?;
+        let unit = membership
+            .unit_for(&me)
+            .filter(|u| u.kind == EnrollmentKind::Computer)
+            .ok_or("unauthenticated")?;
+        let daemon = unit
+            .members
+            .iter()
+            .copied()
+            .find(|k| *k != me)
+            .ok_or("unauthenticated")?;
+        if chain.authorized_member(&me).is_none() || chain.authorized_member(&daemon).is_none() {
+            return Err("unauthenticated");
+        }
+        Ok((head.ring_id().clone(), daemon))
+    }
+
     /// The chain held, if a Ring exists.
     pub fn chain(&self) -> Option<RosterChain> {
         self.lock().state.as_ref().map(|s| s.chain.clone())
@@ -8390,6 +8428,66 @@ mod v2_edits_tests {
         assert_eq!(stored(&t).chain.head().version(), 3, "nothing committed");
         assert_eq!(x.ring.chain().unwrap().head().version(), 3);
         assert!(connector.chain().authorized_member(&x.me).is_none());
+        x.ring.quit();
+    }
+
+    /// Slice 6, Sol F4: an agent's request is authenticated against the effective verified
+    /// membership. Once the Connector holds evidence that ends this computer's own unit,
+    /// its Daemon key no longer authenticates, though the cached view still lists it.
+    #[test]
+    fn verified_own_daemon_follows_the_effective_membership() {
+        use xshell_protocol::ring::activity::{policy_hash, ActivityEvidence, UnitActivity};
+        use xshell_protocol::ring::relay::ChainPin;
+        let t = tempfile::tempdir().unwrap();
+        let x = v2_ring_with(&t, None, Duration::from_secs(60));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while x.ring.view().connection != "waiting" {
+            assert!(Instant::now() < deadline, "{:?}", x.ring.view().connection);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (ring, daemon) = x.ring.verified_own_daemon().unwrap();
+        assert_eq!(daemon, x.my_daemon.sign_key());
+        assert_eq!(&ring, x.ring.chain().unwrap().ring_id());
+        let connector = x.ring.lock().connector.clone().unwrap();
+        let head = x.ring.chain().unwrap().head().clone();
+        let m = head.roster().membership().unwrap();
+        let evidence = ActivityEvidence {
+            ring_id: head.ring_id().clone(),
+            relay_url: RELAY.into(),
+            policy_head_hash: head.hash(),
+            policy_hash: policy_hash(&m.policy),
+            observed_at: head.roster().issued_at + 31 * 24 * 3600,
+            units: vec![UnitActivity {
+                enrollment_id: eid(1),
+                member_keys: vec![x.me, x.my_daemon.sign_key()],
+                online: false,
+                last_active: 1000,
+                terminal_expired: true,
+            }],
+        }
+        .sign(&*x.keys)
+        .unwrap();
+        connector
+            .test_with_stable_attempt(|| {
+                connector.test_observe_activity(
+                    &ChainPin {
+                        version: head.version(),
+                        hash: head.hash(),
+                    },
+                    x.me,
+                    &evidence,
+                    || {},
+                )
+            })
+            .unwrap();
+        let v = x.ring.view();
+        assert!(
+            v.members
+                .iter()
+                .any(|m| m.this_app && m.daemon_key == Some(x.my_daemon.sign_key())),
+            "the cached view still lists it"
+        );
+        assert_eq!(x.ring.verified_own_daemon(), Err("unauthenticated"));
         x.ring.quit();
     }
 }

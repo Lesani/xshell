@@ -103,7 +103,11 @@ impl RingAdmin {
 
     fn outcome(&self, call: &RingAdminCall) -> RingAdminOutcome {
         let view = self.ring.view();
-        if let Err(code) = authenticate(&view, call.op, &call.request, &call.auth) {
+        let own = self
+            .ring
+            .verified_own_daemon()
+            .map(|(ring, key)| (ring.to_string(), key));
+        if let Err(code) = authenticate(own, call.op, &call.request, &call.auth) {
             if code == "unauthenticated" {
                 xshell_protocol::diag!(
                     "xshell: ring-admin op={}: refused a request this computer's Daemon did not sign",
@@ -269,18 +273,27 @@ impl RingAdmin {
     }
 }
 
-/// R1: `auth` is this computer's own Daemon's signature over the request, fresh.
+/// The Ring and this computer's own Daemon key in the cached UI view (tests; the Desktop
+/// authenticates against [`DesktopRing::verified_own_daemon`]).
+#[cfg(test)]
+pub(crate) fn own_of_view(view: &RingView) -> Result<(String, SignKey), &'static str> {
+    let Some(ring) = view.ring_id.as_ref().filter(|_| view.enabled) else {
+        return Err("not_in_ring");
+    };
+    let own = own_daemon_key(view).ok_or("unauthenticated")?;
+    Ok((ring.to_string(), own))
+}
+
+/// R1: `auth` is this computer's own Daemon's signature over the request, fresh. `own` is
+/// the Ring and that Daemon's key in the effective verified membership (Sol F4), or why
+/// there is none.
 pub(crate) fn authenticate(
-    view: &RingView,
+    own: Result<(String, SignKey), &'static str>,
     op: uuid::Uuid,
     req: &RingAdminRequest,
     auth: &RingAdminAuth,
 ) -> Result<(), &'static str> {
-    let Some(ring) = view.ring_id.as_ref().filter(|_| view.enabled) else {
-        return Err("not_in_ring");
-    };
-    let ring = ring.to_string();
-    let own = own_daemon_key(view).ok_or("unauthenticated")?;
+    let (ring, own) = own?;
     let now = now_ms();
     let fresh =
         auth.expires_at_ms > now && auth.expires_at_ms <= now + REQUEST_TTL_MS + EXPIRY_SLACK_MS;
@@ -773,13 +786,13 @@ mod tests {
         let op = uuid::Uuid::new_v4();
         let req = RingAdminRequest::Status;
         assert_eq!(
-            authenticate(&v, op, &req, &signed(&req, op, &keys(2), &ring)),
+            authenticate(own_of_view(&v), op, &req, &signed(&req, op, &keys(2), &ring)),
             Ok(())
         );
         // Another member's Daemon, this computer's Desktop key, an outsider.
         for k in [4, 1, 9] {
             assert_eq!(
-                authenticate(&v, op, &req, &signed(&req, op, &keys(k), &ring)),
+                authenticate(own_of_view(&v), op, &req, &signed(&req, op, &keys(k), &ring)),
                 Err("unauthenticated"),
                 "{k}"
             );
@@ -787,27 +800,27 @@ mod tests {
         // A forged key field with another signer.
         let mut a = signed(&req, op, &keys(9), &ring);
         a.key = keys(2).sign_key().to_string();
-        assert_eq!(authenticate(&v, op, &req, &a), Err("unauthenticated"));
+        assert_eq!(authenticate(own_of_view(&v), op, &req, &a), Err("unauthenticated"));
         // Bound to the op, the request, the nonce, the expiry and the Ring.
         let good = signed(&req, op, &keys(2), &ring);
         assert_eq!(
-            authenticate(&v, uuid::Uuid::new_v4(), &req, &good),
+            authenticate(own_of_view(&v), uuid::Uuid::new_v4(), &req, &good),
             Err("unauthenticated")
         );
         let other = RingAdminRequest::Update {
             members: vec![],
             all: true,
         };
-        assert_eq!(authenticate(&v, op, &other, &good), Err("unauthenticated"));
+        assert_eq!(authenticate(own_of_view(&v), op, &other, &good), Err("unauthenticated"));
         let mut n = good.clone();
         n.nonce = "nonce-2".into();
-        assert_eq!(authenticate(&v, op, &req, &n), Err("unauthenticated"));
+        assert_eq!(authenticate(own_of_view(&v), op, &req, &n), Err("unauthenticated"));
         let mut e = good.clone();
         e.expires_at_ms += 1;
-        assert_eq!(authenticate(&v, op, &req, &e), Err("unauthenticated"));
+        assert_eq!(authenticate(own_of_view(&v), op, &req, &e), Err("unauthenticated"));
         let mut r = good.clone();
         r.ring = "B".repeat(43);
-        assert_eq!(authenticate(&v, op, &req, &r), Err("unauthenticated"));
+        assert_eq!(authenticate(own_of_view(&v), op, &req, &r), Err("unauthenticated"));
         // Expired, or too far ahead.
         let mut old = signed(&req, op, &keys(2), &ring);
         old.expires_at_ms = now_ms() - 1;
@@ -823,7 +836,7 @@ mod tests {
                 .unwrap(),
         )
         .to_string();
-        assert_eq!(authenticate(&v, op, &req, &old), Err("unauthenticated"));
+        assert_eq!(authenticate(own_of_view(&v), op, &req, &old), Err("unauthenticated"));
         let far = now_ms() + REQUEST_TTL_MS + EXPIRY_SLACK_MS + 60_000;
         let mut f = good.clone();
         f.expires_at_ms = far;
@@ -833,16 +846,16 @@ mod tests {
                 .unwrap(),
         )
         .to_string();
-        assert_eq!(authenticate(&v, op, &req, &f), Err("unauthenticated"));
+        assert_eq!(authenticate(own_of_view(&v), op, &req, &f), Err("unauthenticated"));
         // Garbage signature.
         let mut g = good;
         g.sig = "not base64!".into();
-        assert_eq!(authenticate(&v, op, &req, &g), Err("unauthenticated"));
+        assert_eq!(authenticate(own_of_view(&v), op, &req, &g), Err("unauthenticated"));
         // Not in a Ring.
         let mut off = view();
         off.ring_id = None;
         assert_eq!(
-            authenticate(&off, op, &req, &signed(&req, op, &keys(2), &ring)),
+            authenticate(own_of_view(&off), op, &req, &signed(&req, op, &keys(2), &ring)),
             Err("not_in_ring")
         );
     }
