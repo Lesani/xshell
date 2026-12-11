@@ -1581,8 +1581,8 @@ fn an_access_request_pushes_asks_access_to_an_app_that_reads_it() {
 }
 
 /// M7: an app that does not say it reads `asks-access` never gets it: its registration
-/// cannot set the trigger, and a registration that had it loses it when such an app
-/// connects (an older build installed again). An old registration file has none.
+/// cannot set the trigger, and a registration from it stores it off. A hello alone changes
+/// nothing. An old registration file has none.
 #[test]
 fn an_app_that_cannot_read_asks_access_never_gets_it() {
     let mut p = harness();
@@ -1595,15 +1595,20 @@ fn an_app_that_cannot_read_asks_access_never_gets_it() {
     let t = p.open("app", "claude");
     ask(&p, "app", t.0, control());
     p.exactly(0);
-    // Registered by an app that reads it, then the phone runs an older app again.
+    // Registered by an app that reads it: a connection of an old app does not clear it.
     register_access(&p, true, &["push.asks-access"]).unwrap();
     assert_eq!(stored_asks_access(&p), Value::Bool(true));
     p.phone.peer.client(&p.s.daemon).shutdown();
-    wait_until("the trigger cleared", T, || {
-        stored_asks_access(&p) == Value::Bool(false)
-    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(stored_asks_access(&p), Value::Bool(true));
     ask(&p, "app", t.0, link_to("the build agent"));
-    p.exactly(0);
+    p.exactly(1);
+    assert_eq!(p.opened(&p.phone)[0].status, PushStatus::AsksAccess);
+    // The old app registering again turns it off.
+    register_access(&p, true, &[]).unwrap();
+    assert_eq!(stored_asks_access(&p), Value::Bool(false));
+    ask(&p, "app", t.0, link_to("the reviewer"));
+    p.exactly(1);
 }
 
 #[test]

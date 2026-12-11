@@ -389,18 +389,13 @@ pub(crate) fn handle_from(
             }
         }
     }
-    // A Mobile app that cannot read `asks-access` (an older one, or one rolled back) is
-    // never sent it, whatever its registration says (M7).
+    // Only an app that says it reads `asks-access` may turn it on, in its `push.register`
+    // (M7); a hello alone changes no registration.
     let reads_asks_access = role == Role::Mobile
         && theirs
             .capabilities
             .iter()
             .any(|c| c == xshell_protocol::cap::PUSH_ASKS_ACCESS);
-    if role == Role::Mobile && !reads_asks_access {
-        if let Some(p) = peer.as_ref() {
-            d.push.cannot_read_asks_access(p);
-        }
-    }
     let rights_mobile = role == Role::Mobile
         && offered(&d.cfg, xshell_protocol::cap::TERM_RIGHTS_MOBILE)
         && theirs

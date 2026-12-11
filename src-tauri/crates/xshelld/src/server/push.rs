@@ -16,8 +16,9 @@
 //!   the others of this Host still push. An event dropped for attendance is gone: the end
 //!   of the lease sends nothing, and the next status change pushes as usual.
 //! - **Access requests** (ADR-0023): an agent's `request` is pushed as `asks-access` to a
-//!   Mobile whose registration turned it on, which only an app whose hello lists
-//!   `push.asks-access` can do (M7; a connection of an app without it turns it off again).
+//!   Mobile whose stored registration has it on. Only `push.register` sets or clears it, and
+//!   only from a connection whose hello lists `push.asks-access` is it stored on (M7). An
+//!   older app installed again without registering again still gets it until it does.
 //!   It is kept apart from the status (one per Terminal and kind) and merges the requests
 //!   of a kept one, so it goes out while any of them is still pending (M6).
 //! - **Debounce** per (Host, Mobile), leading plus trailing over [`Config::push_window`]
@@ -759,31 +760,6 @@ impl Push {
         st.queue.push_back(ev);
         drop(st);
         self.inner.cv.notify_all();
-    }
-
-    /// A Mobile app connected that cannot read `asks-access` (M7): its registration stops
-    /// asking for it.
-    pub fn cannot_read_asks_access(&self, peer: &Member) {
-        let changed = {
-            let mut st = lock(&self.inner);
-            match st.file.mobiles.get_mut(&peer.sign_key) {
-                Some(r) if r.triggers.asks_access => {
-                    r.triggers.asks_access = false;
-                    true
-                }
-                _ => false,
-            }
-        };
-        if changed {
-            crate::log!(
-                "INFO",
-                "push: {} cannot read asks-access; not sent to it",
-                peer.name
-            );
-            if let Err(e) = self.inner.save() {
-                crate::log!("ERROR", "push: cannot save the registrations: {e}");
-            }
-        }
     }
 
     /// `term.attended` from connection `conn`: the Terminals `attendant` attends there, for
