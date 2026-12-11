@@ -312,6 +312,12 @@ impl PeerServe {
         let mut frames = FrameDecoder::with_max(PEER_FRAME_MAX as u32);
         let mut buf = vec![0u8; 16 * 1024];
         let mut idle = Instant::now();
+        // The inbound traffic budget (review of B1, finding 4): every frame and byte counts,
+        // before it is decoded, whether it is then served, refused or invalid.
+        let mut traffic = Traffic::new(
+            me.d.cfg.peer_frames_per_minute,
+            me.d.cfg.peer_bytes_per_minute,
+        );
         crate::log!(
             "INFO",
             "conn {}: Peer {} ({})",
@@ -344,13 +350,22 @@ impl PeerServe {
                 Err(_) => break,
             };
             idle = Instant::now();
+            if !traffic.bytes(n) {
+                over_budget(&me, "bytes");
+                break;
+            }
             frames.feed(&buf[..n]);
             loop {
                 // What was buffered before the session ended is never served.
                 if gate.is_cut() {
                     break 'conn;
                 }
-                let j = match frames.next_frame() {
+                let next = frames.next_frame();
+                if matches!(next, Ok(Some(_))) && !traffic.frame() {
+                    over_budget(&me, "requests");
+                    break 'conn;
+                }
+                let j = match next {
                     Ok(Some(Frame::Json(j))) => j,
                     Ok(Some(Frame::Unknown { .. })) => continue,
                     Ok(None) => break,
@@ -381,18 +396,30 @@ impl PeerServe {
                     Err(DecodeError::Malformed(e)) => {
                         crate::log!(
                             "INFO",
-                            "conn {}: malformed Peer message ({e}); closing",
-                            me.conn
+                            "conn {}: malformed Peer message ({}); closing",
+                            me.conn,
+                            super::peer_ops::clean_name(&e)
                         );
                         break 'conn;
                     }
-                    Err(
-                        e @ (DecodeError::UnknownType { id, .. } | DecodeError::Invalid { id, .. }),
-                    ) => answer(
+                    // Refused in words of this Host's own: nothing the Peer wrote is echoed.
+                    Err(DecodeError::UnknownType { id, .. }) => answer(
                         &gate,
                         &me.ob,
                         id,
-                        Err(AgentError::new(ErrorCode::BadRequest, e.to_string())),
+                        Err(AgentError::new(
+                            ErrorCode::BadRequest,
+                            "unknown message type",
+                        )),
+                    ),
+                    Err(DecodeError::Invalid { id, t, .. }) => answer(
+                        &gate,
+                        &me.ob,
+                        id,
+                        Err(AgentError::new(
+                            ErrorCode::BadRequest,
+                            format!("invalid {}: bad fields", known_type(&t)),
+                        )),
                     ),
                 }
             }
@@ -545,6 +572,80 @@ impl PeerServe {
             t0.elapsed().as_millis()
         );
         r
+    }
+}
+
+/// A message type for a refusal: one this build knows, else nothing of what was sent.
+fn known_type(t: &str) -> &'static str {
+    ["peer.op", "peer.forget", "peer.links"]
+        .into_iter()
+        .find(|k| *k == t)
+        .unwrap_or("message")
+}
+
+fn over_budget(me: &PeerServe, what: &str) {
+    crate::log!(
+        "INFO",
+        "conn {}: Peer {} sends too many {what}; closing",
+        me.conn,
+        key8(&me.member.sign_key)
+    );
+    super::conn::push_error(
+        &me.ob,
+        ErrorCode::RateLimited.as_str(),
+        format!("{}: too many {what} on this Peer connection", ErrorCode::RateLimited),
+    );
+}
+
+/// One Peer connection's inbound frames and bytes in the last minute, in one-second
+/// buckets (at most 60 kept, whatever the Peer sends).
+struct Traffic {
+    buckets: VecDeque<(Instant, usize, usize)>,
+    frames: usize,
+    bytes: usize,
+    max_frames: usize,
+    max_bytes: usize,
+}
+
+impl Traffic {
+    fn new(max_frames: u32, max_bytes: usize) -> Traffic {
+        Traffic {
+            buckets: VecDeque::new(),
+            frames: 0,
+            bytes: 0,
+            max_frames: max_frames as usize,
+            max_bytes,
+        }
+    }
+
+    fn add(&mut self, frames: usize, bytes: usize) -> bool {
+        let now = Instant::now();
+        while let Some((t, f, b)) = self.buckets.front().copied() {
+            if now.duration_since(t) < Duration::from_secs(60) {
+                break;
+            }
+            self.frames -= f;
+            self.bytes -= b;
+            self.buckets.pop_front();
+        }
+        match self.buckets.back_mut() {
+            Some((t, f, b)) if now.duration_since(*t) < Duration::from_secs(1) => {
+                *f += frames;
+                *b += bytes;
+            }
+            _ => self.buckets.push_back((now, frames, bytes)),
+        }
+        self.frames += frames;
+        self.bytes += bytes;
+        self.frames <= self.max_frames && self.bytes <= self.max_bytes
+    }
+
+    fn frame(&mut self) -> bool {
+        self.add(1, 0)
+    }
+
+    fn bytes(&mut self, n: usize) -> bool {
+        self.add(0, n)
     }
 }
 

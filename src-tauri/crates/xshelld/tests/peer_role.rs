@@ -416,6 +416,42 @@ fn session_cut_cancels_the_serving_workers() {
     assert!(!session.is_killed());
 }
 
+/// Review of B1, finding 4: refusals echo nothing a Peer wrote, and every frame counts
+/// against the connection's traffic budget before it is decoded, refused or not.
+#[test]
+fn refused_traffic_is_budgeted_and_echoes_nothing() {
+    let (s, _, peer) = peer_setup(|c| {
+        fast(c);
+        c.peer_frames_per_minute = 20;
+    });
+    let (mut p, session) = peer_client(&peer.sessions, &s.daemon, PEER);
+    let secret = "PEER-WROTE-THIS".repeat(50);
+    // An unknown type and a known type with bad fields.
+    let id = p.request_id();
+    p.send_json(&json!({"t": secret, "id": id}));
+    let e = p.wait_res(id).unwrap_err();
+    assert!(!e.contains("PEER-WROTE"), "{e}");
+    assert!(e.len() < 200, "{e}");
+    let id = p.request_id();
+    p.send_json(&json!({"t": "peer.op", "id": id, "op": secret}));
+    let e = p.wait_res(id).unwrap_err();
+    assert!(e.starts_with("bad_request: invalid peer.op"), "{e}");
+    assert!(!e.contains("PEER-WROTE"), "{e}");
+    // Refused messages count too: the connection ends past the budget (its last word,
+    // `rate_limited`, may be cut off by the requests still arriving).
+    for _ in 0..30 {
+        let id = p.request_id();
+        p.send(&ClientMsg::RingIdentity, Some(id));
+    }
+    assert!(session.wait_closed(T));
+    p.drain_for(Duration::from_millis(300));
+    let answered = p.summary().iter().filter(|m| m.starts_with("Res(")).count();
+    assert_eq!(answered, 20, "{:?}", p.summary());
+    wait_until("the Peer connection ended", T, || {
+        s.srv.peer_connections() == 0
+    });
+}
+
 /// Review of B1, findings 1 and 8: a receiver-side hard cut (this Host ends the session, as
 /// a revocation does) cancels a worker in flight at once, while the reader is still busy,
 /// and a request read before the cut but not yet admitted is never dispatched or answered.

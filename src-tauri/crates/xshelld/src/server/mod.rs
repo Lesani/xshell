@@ -298,6 +298,11 @@ pub struct Config {
     /// Requests per minute this Host takes from one Peer Host
     /// ([`xshell_protocol::peer::PEER_OPS_PER_MINUTE`]).
     pub peer_ops_per_minute: u32,
+    /// Frames per minute one Peer connection may send, whatever they are (counted before
+    /// they are decoded; past it the connection is closed `rate_limited`).
+    pub peer_frames_per_minute: u32,
+    /// Bytes per minute one Peer connection may send (likewise).
+    pub peer_bytes_per_minute: usize,
     /// A stage (`daemon.stage-*`) that gets nothing for this long is removed.
     pub stage_idle: Duration,
     /// The release server `daemon.update-latest` asks: `XSHELL_GET_URL` when set and not
@@ -831,6 +836,8 @@ impl Config {
             peer_host_workers: xshell_protocol::peer::PEER_INFLIGHT_MAX,
             peer_workers: 4 * xshell_protocol::peer::PEER_INFLIGHT_MAX,
             peer_ops_per_minute: xshell_protocol::peer::PEER_OPS_PER_MINUTE,
+            peer_frames_per_minute: 2 * xshell_protocol::peer::PEER_OPS_PER_MINUTE,
+            peer_bytes_per_minute: 32 * 1024 * 1024,
             stage_idle: Duration::from_secs(120),
             get_base: std::env::var(crate::GET_URL_ENV)
                 .ok()
