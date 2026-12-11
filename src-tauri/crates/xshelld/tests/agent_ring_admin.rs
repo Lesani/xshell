@@ -721,6 +721,19 @@ fn removal_needs_one_grant_from_a_person_then_happens_once() {
     )
     .unwrap_err();
     assert_eq!(code(&e), "limit_reached");
+    // `grant-given` never marks a removal approved without running it (final review,
+    // finding 6): refused, still pending.
+    let e = rights(
+        s,
+        x.ctl.id,
+        RightsChange::GrantGiven {
+            request: x.request,
+            target: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(code(&e), "bad_request", "{e}");
+    assert_eq!(removal_request(s, &x.ctl), x.request);
     // Two persons grant at once: one removal.
     let (r1, r2) = std::thread::scope(|scope| {
         let g1 = scope.spawn(|| grant(s, x.ctl.id, x.request));

@@ -866,3 +866,137 @@ fn a_request_of_an_unknown_kind_can_only_be_declined() {
         "{r}"
     );
 }
+
+/// Final review, finding 6: `grant-given` records only a Link request granted across Hosts,
+/// and only with its display copy here; any other kind is `bad_request` and stays pending
+/// (a Ring removal: `agent_ring_admin`; a restart expires a stored one).
+/// And the missing regression: a Mobile's `grant` without a target of a request naming a
+/// Terminal on another Host is refused (a Mobile writes no Link across Hosts).
+#[test]
+fn grant_given_is_only_for_a_link_across_hosts_and_a_mobile_cannot_grant_one() {
+    let h = TestHome::new();
+    let cwd = h.project("app");
+    Fake::in_dir(&cwd);
+    let a = Uuid::new_v4();
+    let (link_req, ctl_req, other_req, ring_req) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    );
+    let remote = TerminalRef {
+        host: Some("aG9zdC1rZXktb2YtYW5vdGhlci1kYWVtb24tMzJieXQ".into()),
+        terminal: Uuid::new_v4(),
+    };
+    let req = |id, right| RightRequest {
+        id,
+        right,
+        reason: None,
+        at_ms: now_ms() - 1000,
+    };
+    save_atomic(
+        &h.paths().state,
+        &[persisted(
+            a,
+            claude_spec(&cwd, None),
+            TerminalRights {
+                requests: vec![
+                    req(
+                        link_req,
+                        RequestedRight::Link {
+                            target: Some(remote.clone()),
+                            target_hint: None,
+                            answer_prompts: false,
+                        },
+                    ),
+                    req(ctl_req, RequestedRight::Control),
+                    req(
+                        other_req,
+                        RequestedRight::Other {
+                            kind: "teleport".into(),
+                        },
+                    ),
+                    req(
+                        ring_req,
+                        RequestedRight::RingRemove {
+                            member: xshell_protocol::ring_admin::RemovalMember {
+                                key: "k".into(),
+                                name: "n".into(),
+                                role: "daemon".into(),
+                                kind: "daemon".into(),
+                            },
+                            enrollment: "e".into(),
+                            ring: "r".into(),
+                            expires_at_ms: u64::MAX,
+                            removal: Uuid::new_v4(),
+                        },
+                    ),
+                ],
+                ..Default::default()
+            },
+        )],
+    )
+    .unwrap();
+    let mut e = env_in(h);
+    let given = |request, target: Option<TerminalRef>| RightsChange::GrantGiven { request, target };
+    let requests = |e: &Env| -> Vec<Uuid> {
+        e.rights(Role::Desktop, a)
+            .requests
+            .iter()
+            .map(|r| r.id)
+            .collect()
+    };
+    let before = requests(&e);
+    assert!(before.contains(&link_req), "{before:?}");
+    // The Mobile: a request naming a Terminal on another Host is never granted from it.
+    let err = e
+        .mob(
+            a,
+            RightsChange::Grant {
+                request: link_req,
+                target: None,
+                answer_prompts: false,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(code(&err), "remote_unsupported", "{err}");
+    // Any other kind, from a Desktop: refused, still pending.
+    for (request, target) in [
+        (ctl_req, None),
+        (other_req, None),
+        (ctl_req, Some(remote.clone())),
+    ] {
+        let err = e
+            .desk
+            .request(&ClientMsg::TermRights {
+                terminal: a,
+                change: given(request, target),
+            })
+            .unwrap_err();
+        assert_eq!(code(&err), "bad_request", "{err}");
+    }
+    // The Link request without its display copy here: refused.
+    let err = e
+        .desk
+        .request(&ClientMsg::TermRights {
+            terminal: a,
+            change: given(link_req, None),
+        })
+        .unwrap_err();
+    assert_eq!(code(&err), "bad_request", "{err}");
+    assert_eq!(requests(&e), before);
+    // With the display copy: given.
+    e.desk_rights(
+        a,
+        RightsChange::LinkAdd {
+            target: remote.clone(),
+            answer_prompts: false,
+        },
+    );
+    let r = e.desk_rights(a, given(link_req, None));
+    assert!(!r.requests.iter().any(|q| q.id == link_req), "{r:?}");
+    assert!(r
+        .answered
+        .iter()
+        .any(|q| q.id == link_req && q.state == RequestState::Given));
+}

@@ -584,17 +584,40 @@ pub(crate) fn change(
         }
         // On the holder's Host (E10): the request was given with a Link across Hosts the
         // Desktop already wrote on both Hosts; it ends `given`, and no Link is made here.
-        RightsChange::GrantGiven { request, .. } => {
-            if draft
-                .of(holder)
-                .end_request(request, RequestState::Given, now_ms())
-                .is_none()
-            {
+        // Only a Link request, and only with its display copy here (final review, finding
+        // 6): any other kind is granted through `grant` (a Ring removal runs its removal).
+        RightsChange::GrantGiven { request, target } => {
+            let Some(req) = holder
+                .rights()
+                .requests
+                .iter()
+                .find(|r| r.id == request)
+                .cloned()
+            else {
                 return Err(err(
                     ErrorCode::NotFound,
                     format!("{} has no request {request}", holder.id),
                 ));
+            };
+            let RequestedRight::Link { target: named, .. } = &req.right else {
+                return Err(err(
+                    ErrorCode::BadRequest,
+                    "grant-given records only a Link request granted across Hosts; grant this request with grant",
+                ));
+            };
+            let target = target.or_else(|| named.clone());
+            let copied = target.as_ref().is_some_and(|t| {
+                !localize(t.clone()).is_local() && draft.of(holder).link_to(t).is_some()
+            });
+            if !copied {
+                return Err(err(
+                    ErrorCode::BadRequest,
+                    "grant-given needs the Link to the Terminal on another Host recorded here first (link-add)",
+                ));
             }
+            draft
+                .of(holder)
+                .end_request(request, RequestState::Given, now_ms());
         }
     }
     let edits = draft.edits();
