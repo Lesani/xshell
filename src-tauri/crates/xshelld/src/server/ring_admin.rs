@@ -293,6 +293,7 @@ pub(crate) fn ask(
     if cands.is_empty() {
         return Err(no_desktop());
     }
+    let mut last_unavailable = false;
     for (conn, ob) in cands {
         if Instant::now() >= until || cancel.load(Ordering::SeqCst) {
             break;
@@ -347,8 +348,13 @@ pub(crate) fn ask(
             Waited::Gone
         };
         let outcome = match w {
-            Waited::Outcome(RingAdminOutcome::Refused { code, .. }) if code == "not_owner" => {
-                audit(op, kind, conn, "not_owner", t0);
+            // Another window owns the Ring connection, or this connection has no handler
+            // (another link of a Desktop process): the next one, nothing was done.
+            Waited::Outcome(RingAdminOutcome::Refused { code, .. })
+                if code == "not_owner" || code == "unavailable" =>
+            {
+                audit(op, kind, conn, &code, t0);
+                last_unavailable = code == "unavailable";
                 continue;
             }
             Waited::Outcome(o) => o,
@@ -370,6 +376,9 @@ pub(crate) fn ask(
         };
         audit(op, kind, conn, code, t0);
         return Ok(outcome);
+    }
+    if last_unavailable {
+        return Err(refused("unavailable", None));
     }
     Err(no_desktop())
 }
