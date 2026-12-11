@@ -220,6 +220,18 @@ fn summary(path: &Path, agent: &str) -> Option<Summary> {
     let mut f = crate::last_line::open_no_follow(path)?;
     let m = f.metadata().ok()?;
     let (modified, len) = (m.modified().ok()?, m.len());
+    // A projected summary (a Mobile's call) is neither taken from the cache nor put in it:
+    // the cache holds what the Host itself reads.
+    let projected = crate::text_projection::active();
+    if projected {
+        let (head, tail) = read_windows(&mut f, len).ok()?;
+        let mut lines = json_lines(&head).chain(json_lines(&tail));
+        return Some(if agent == CODEX {
+            codex_summary(&mut lines)
+        } else {
+            claude_summary(&mut lines)
+        });
+    }
     if let Ok(cache) = summary_cache().lock() {
         if let Some((t, l, s)) = cache.get(path) {
             if *t == modified && *l == len {
@@ -335,7 +347,7 @@ fn codex_summary(lines: &mut dyn Iterator<Item = serde_json::Value>) -> Summary 
                 if let Some(m) = codex::message(&json).filter(|m| m.from == Speaker::User) {
                     s.message_count = s.message_count.saturating_add(1);
                     if s.title.is_empty() {
-                        s.title = m.text.trim().chars().take(120).collect();
+                        s.title = crate::text_projection::clip(m.text.trim(), 120);
                     }
                 }
             }

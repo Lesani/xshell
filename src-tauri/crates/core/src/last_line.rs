@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use xshell_protocol::msg::{LastLine, Speaker, LAST_LINE_MAX_CHARS};
+use xshell_protocol::msg::{ChatEntry, ChatItem, LastLine, Speaker, LAST_LINE_MAX_CHARS};
 use xshell_protocol::LaunchSpec;
 
 /// How much of a session file's end is read for its last line.
@@ -29,20 +29,55 @@ pub fn last_line_and_title(
     spec: &LaunchSpec,
     title: bool,
 ) -> (Option<LastLine>, Option<String>) {
+    let (at, title) = last_line_at_and_title(ctx, spec, title);
+    (at.map(|a| a.line), title)
+}
+
+/// A [`LastLine`] with the conversation entry it shows, when that is a user message: as the
+/// Chat View reads it (`chat::items_from_line`, generation 0), so who typed it can be told
+/// the same way (ADR-0023).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LastLineAt {
+    pub line: LastLine,
+    pub entry: Option<ChatEntry>,
+    /// The session file it was read from and that file's identity (device, inode).
+    pub file: Option<(chat::SessionFile, (u64, u64))>,
+}
+
+/// [`last_line_and_title`], with the entry of the last line.
+pub fn last_line_at_and_title(
+    ctx: &HostCtx,
+    spec: &LaunchSpec,
+    title: bool,
+) -> (Option<LastLineAt>, Option<String>) {
     let Some(sf) = chat::session_file(ctx, spec) else {
         return (None, None);
     };
     let Some(mut f) = chat::open(&sf) else {
         return (None, None);
     };
-    let line = match sf.agent {
-        ChatAgent::Claude => claude::last_line_from(&mut f, TAIL_WINDOW),
-        ChatAgent::Codex => codex::last_line_from(&mut f, TAIL_WINDOW),
+    let at = match sf.agent {
+        ChatAgent::Claude => claude::last_line_at_from(&mut f, TAIL_WINDOW),
+        ChatAgent::Codex => codex::last_line_at_from(&mut f, TAIL_WINDOW),
     };
+    let at = at.map(|(line, offset, json)| {
+        let entry = (line.from == Speaker::User)
+            .then(|| {
+                chat::items_from_line(sf.agent, &json, 0, offset)
+                    .into_iter()
+                    .find(|e| matches!(e.item, ChatItem::User { .. }))
+            })
+            .flatten();
+        LastLineAt {
+            line,
+            entry,
+            file: chat::identity(&f).map(|id| (sf.clone(), id)),
+        }
+    });
     let title = title
         .then(|| title_from(ctx, sf.agent, chat::stream_session(spec)?, &mut f))
         .flatten();
-    (line, title)
+    (at, title)
 }
 
 /// The automatic title a session listing falls back to for session `sid` without a prompt:
@@ -255,28 +290,42 @@ pub fn normalize(text: &str) -> Option<String> {
 /// The newest entry in the last `window` bytes of `f` that `pick` turns into non-empty
 /// text. The first line is dropped when the window starts mid-file (it may be partial), and
 /// lines that are not JSON (a line still being written) are skipped.
-pub(crate) fn newest_in_tail(
+pub(crate) fn newest_in_tail_at(
     f: &mut File,
     window: u64,
     pick: impl Fn(&Value) -> Option<(Speaker, String)>,
-) -> Option<LastLine> {
+) -> Option<(LastLine, u64, Value)> {
     let len = f.metadata().ok()?.len();
     let start = len.saturating_sub(window);
     f.seek(SeekFrom::Start(start)).ok()?;
     let mut buf = Vec::new();
     f.take(window).read_to_end(&mut buf).ok()?;
+    let mut base = start;
     let mut body = &buf[..];
     if start > 0 {
         let nl = body.iter().position(|&b| b == b'\n')?;
         body = &body[nl + 1..];
+        base += nl as u64 + 1;
     }
-    body.split(|&b| b == b'\n').rev().find_map(|line| {
+    // Each line with its offset in the file, newest first.
+    let mut lines = Vec::new();
+    let mut at = 0usize;
+    for line in body.split(|&b| b == b'\n') {
+        lines.push((base + at as u64, line));
+        at += line.len() + 1;
+    }
+    lines.into_iter().rev().find_map(|(offset, line)| {
         let json: Value = serde_json::from_slice(line).ok()?;
         let (from, text) = pick(&json)?;
-        Some(LastLine {
-            from,
-            text: normalize(&text)?,
-        })
+        Some((
+            LastLine {
+                from,
+                text: normalize(&text)?,
+                sender: None,
+            },
+            offset,
+            json,
+        ))
     })
 }
 
@@ -325,6 +374,7 @@ mod tests {
         Some(LastLine {
             from,
             text: text.into(),
+            sender: None,
         })
     }
 

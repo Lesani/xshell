@@ -83,6 +83,10 @@ pub(super) fn offered(cfg: &super::Config, c: &str) -> bool {
         "term.submit-files" => !cfg.submit || !cfg.submit_files,
         // A Mobile rename is a custom-name update: never without the base capability.
         "term.custom-title.mobile" => !offered(cfg, xshell_protocol::cap::TERM_CUSTOM_TITLE),
+        // A Mobile's rights change is a rights change: never without the base capability.
+        xshell_protocol::cap::TERM_RIGHTS_MOBILE => {
+            !offered(cfg, xshell_protocol::cap::AGENT_CONTROL)
+        }
         _ => false,
     };
     !off && !cfg.hide_capabilities.iter().any(|h| h == c)
@@ -128,6 +132,11 @@ struct Conn {
     carry: HashMap<Uuid, InputCarry>,
     /// The peer process of a local, unbridged connection (pid, uid), read at accept.
     cred: Option<super::desktop::Cred>,
+    /// A Mobile whose hello lists `push.asks-access`: its app reads that push status.
+    reads_asks_access: bool,
+    /// A Mobile that negotiated `term.rights.mobile` (offered here, listed in its hello):
+    /// only then may it change rights.
+    rights_mobile: bool,
 }
 
 pub(crate) fn handle(
@@ -380,11 +389,26 @@ pub(crate) fn handle_from(
             }
         }
     }
+    // Only an app that says it reads `asks-access` may turn it on, in its `push.register`
+    // (M7); a hello alone changes no registration.
+    let reads_asks_access = role == Role::Mobile
+        && theirs
+            .capabilities
+            .iter()
+            .any(|c| c == xshell_protocol::cap::PUSH_ASKS_ACCESS);
+    let rights_mobile = role == Role::Mobile
+        && offered(&d.cfg, xshell_protocol::cap::TERM_RIGHTS_MOBILE)
+        && theirs
+            .capabilities
+            .iter()
+            .any(|c| c == xshell_protocol::cap::TERM_RIGHTS_MOBILE);
     let mut c = Conn {
         d: d.clone(),
         id,
         role,
         peer,
+        reads_asks_access,
+        rights_mobile,
         ingress,
         ob: ob.clone(),
         touched: HashSet::new(),
@@ -1254,7 +1278,9 @@ impl Conn {
                 triggers,
             } => {
                 let peer = self.peer.as_ref().filter(|_| self.role == Role::Mobile);
-                let r = d.push.register(peer, &blob, &seal_key, triggers);
+                let r = d
+                    .push
+                    .register(peer, &blob, &seal_key, triggers, self.reads_asks_access);
                 reply(&self.ob, id, r)
             }
             // Answered by the session-stream worker.
@@ -1470,8 +1496,18 @@ impl Conn {
                 )
                 .wire()),
             ),
+            // A Mobile's: judged and projected on its own (`rights_mobile`).
+            // Only when negotiated on this connection.
+            ClientMsg::TermRights { terminal, change } if self.role == Role::Mobile => reply(
+                &self.ob,
+                id,
+                if self.rights_mobile {
+                    super::rights_mobile::term_rights(&d, terminal, change)
+                } else {
+                    Err("term.rights unsupported: term.rights.mobile was not negotiated".into())
+                },
+            ),
             ClientMsg::TermRights { terminal, change } => {
-                // `role::check` refused it from a Mobile.
                 let reg = d.reg.lock().unwrap();
                 let r = match role::listed(&reg, self.role, &terminal).cloned() {
                     // A Terminal that is gone: the code the Desktop maps (slice 4).
@@ -1720,6 +1756,7 @@ pub(super) fn close_listed(
                 d.touch_idle(reg);
                 d.broadcast_terminals(reg);
                 d.replies.closed(terminal);
+                d.attribution.forget(terminal);
                 close_saved(terminal, r)
             }
         }

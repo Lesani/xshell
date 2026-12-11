@@ -24,11 +24,11 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 use xshell_core::launch::LaunchSpec;
 use xshell_protocol::agent_control::{
-    AgentError, AgentOp, Answered, CallerClaim, CallerKind, Closed, ErrorCode, Grantor, LinkView,
-    Named, Opened, ProjectEntry, ReadPage, Relaunched, RequestedRight, RightRequest, RightsChange,
-    SendState, Sent, TerminalArg, TerminalEntry, TerminalRef, Whoami, OPENS_PER_MINUTE,
-    OPS_PER_MINUTE, REASON_MAX_CHARS, REQUESTS_MAX, REQUESTS_PER_HOUR, SENDER_NAME_MAX_CHARS,
-    SENDS_PER_MINUTE, SEND_HEADER_RESERVE, TARGET_HINT_MAX_CHARS,
+    AgentError, AgentOp, Answered, CallerClaim, CallerKind, ChatSender, Closed, ErrorCode, Grantor,
+    LinkView, Named, Opened, ProjectEntry, ReadPage, Relaunched, RequestedRight, RightRequest,
+    RightsChange, SendState, Sent, TerminalArg, TerminalEntry, TerminalRef, Whoami,
+    OPENS_PER_MINUTE, OPS_PER_MINUTE, REASON_MAX_CHARS, REQUESTS_MAX, REQUESTS_PER_HOUR,
+    SENDER_NAME_MAX_CHARS, SENDS_PER_MINUTE, SEND_HEADER_RESERVE, TARGET_HINT_MAX_CHARS,
 };
 use xshell_protocol::frame::{Frame, FrameDecoder, MAX_FRAME_LEN};
 use xshell_protocol::msg::{
@@ -84,6 +84,10 @@ pub(crate) struct SendRecord {
     /// Once its Enter was written: the target's run and its `statusAtMs` right after.
     pub typed: Option<(u64, u64)>,
     pub at: Instant,
+    /// What it is remembered by once typed (`super::attribution`); taken at its Enter.
+    pub mark: Option<super::attribution::Typed>,
+    /// Its sender, for `term.submit-state` (projected for each Mobile there).
+    pub from: Option<xshell_protocol::agent_control::ChatSender>,
 }
 
 /// The agent surface's state in the Daemon.
@@ -204,12 +208,24 @@ impl AgentOps {
     }
 
     /// Message `reply`'s Enter was written to the target's run `run`; every status after it
-    /// is stamped above `at_ms` (called under the target's status lock).
-    pub fn typed(&self, reply: Uuid, run: u64, at_ms: u64) {
-        if let Some(r) = self.sends.lock().unwrap().get_mut(&reply) {
+    /// is stamped above `at_ms` (called under the target's status lock). What it is
+    /// remembered by, the first time, for the caller to record without locks held.
+    pub fn typed(&self, reply: Uuid, run: u64, at_ms: u64) -> Option<super::attribution::Typed> {
+        let mark = self.sends.lock().unwrap().get_mut(&reply).and_then(|r| {
             r.typed.get_or_insert((run, at_ms));
-        }
+            r.mark.take()
+        });
         self.waits.notify();
+        mark
+    }
+
+    /// The sender of message `reply`, if it is one of the surface's.
+    pub fn sender_of(&self, reply: Uuid) -> Option<xshell_protocol::agent_control::ChatSender> {
+        self.sends
+            .lock()
+            .unwrap()
+            .get(&reply)
+            .and_then(|r| r.from.clone())
     }
 }
 
@@ -835,6 +851,9 @@ impl Ops<'_> {
         });
         rights::apply(self.d, &reg, vec![(me.clone(), next)])?;
         crate::log!("INFO", "terminal {} asks for a right (request {id})", me.id);
+        // A Mobile that asked to be told may be pushed (`asks-access`); a Terminal it is not
+        // shown never pushes (checked when it goes out).
+        self.d.push.notify_access(me.id, me.run, id);
         to_value(xshell_protocol::agent_control::Requested {
             request: id,
             pending: true,
@@ -945,26 +964,19 @@ impl Ops<'_> {
         )
     }
 
+    /// Who this caller is as the sender of a message.
+    fn sender(&self) -> ChatSender {
+        match self.caller {
+            Caller::User { .. } => ChatSender::User {
+                host_name: super::ring::host_name(),
+            },
+            Caller::Terminal { t, .. } => terminal_sender(t, super::ring::host_name()),
+        }
+    }
+
     /// The first line of a message or first message from this caller.
     fn header(&self) -> String {
-        let host = super::ring::host_name();
-        match self.caller {
-            Caller::User { .. } => format!("From the user (xshelld ctl, {host}):"),
-            Caller::Terminal { t, .. } => {
-                let info = t.info();
-                let name = tab_name(&info.meta)
-                    .and_then(|n| xshell_protocol::terminal_meta::normalize_custom_title(&n).ok())
-                    .unwrap_or_else(|| "unnamed".into());
-                let name: String = name
-                    .chars()
-                    .filter(|c| *c != '"' && !c.is_control())
-                    .take(SENDER_NAME_MAX_CHARS)
-                    .collect();
-                let agent = info.spec.agent.clone().unwrap_or_else(|| "agent".into());
-                let id8 = &t.id.simple().to_string()[..8];
-                format!("From xshell Terminal \"{name}\" ({agent}, {host}, {id8}):")
-            }
-        }
+        self.sender().line()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1270,7 +1282,15 @@ impl Ops<'_> {
         if let Some(me) = me {
             self.d.agent_ops.hit(me, Kind::Send)?;
         }
-        let full = format!("{}\n{text}", self.header());
+        let from = self.sender();
+        let full = format!("{}\n{text}", from.line());
+        let spec = t.spec();
+        let mark = self.d.attribution.typed_as(
+            &full,
+            from.clone(),
+            xshell_core::chat::stream_session(&spec).map(str::to_string),
+            xshell_core::chat::session_file_within(&self.d.ctx, &spec, 100_000),
+        );
         let reply = Uuid::new_v4();
         let run = t.run;
         let check = super::rights_fence::WriteCheck {
@@ -1290,6 +1310,8 @@ impl Ops<'_> {
                 run,
                 typed: None,
                 at: Instant::now(),
+                mark: Some(mark),
+                from: Some(from),
             },
         );
         let status_at_ms = t.info().status_at_ms;
@@ -1390,6 +1412,21 @@ impl Ops<'_> {
         }
         let limit = (limit.map_or(READ_DEFAULT, |l| l as usize)).clamp(1, CHAT_PAGE_MAX as usize);
         super::rights_read::page(self.d, &t, &info.spec, limit, before, &mut page)?;
+        // A sender this caller may not see is "another agent" (its sender line, which the
+        // text keeps, says only what the Daemon typed).
+        let reg = self.d.reg.lock().unwrap();
+        let seen: std::collections::HashSet<Uuid> =
+            visible(&reg, self.caller).map(|t| t.id).collect();
+        drop(reg);
+        for e in &mut page.entries {
+            if let xshell_protocol::msg::ChatItem::User { from: Some(f), .. } = &mut e.item {
+                if matches!(f, ChatSender::Terminal { terminal, .. }
+                    if !terminal.is_local() || !seen.contains(&terminal.terminal))
+                {
+                    *f = ChatSender::OtherAgent;
+                }
+            }
+        }
         to_value(page)
     }
 
@@ -1550,6 +1587,26 @@ fn current(reg: &Registry, t: &Arc<Terminal>) -> Result<Arc<Terminal>, AgentErro
 
 /// The Terminals `caller` sees (registry locked): all for the user and Control; else itself
 /// and its Links' targets.
+/// Terminal `t` as the sender of a message typed now, on Host `host_name`.
+pub(crate) fn terminal_sender(t: &Terminal, host_name: String) -> ChatSender {
+    let info = t.info();
+    let name = tab_name(&info.meta)
+        .and_then(|n| xshell_protocol::terminal_meta::normalize_custom_title(&n).ok())
+        .unwrap_or_else(|| "unnamed".into());
+    let name: String = name
+        .chars()
+        .filter(|c| *c != '"' && !c.is_control())
+        .take(SENDER_NAME_MAX_CHARS)
+        .collect();
+    let agent = info.spec.agent.clone().unwrap_or_else(|| "agent".into());
+    ChatSender::Terminal {
+        terminal: TerminalRef::local(t.id),
+        name,
+        agent,
+        host_name,
+    }
+}
+
 fn visible<'a>(reg: &'a Registry, caller: &Caller) -> impl Iterator<Item = &'a Arc<Terminal>> {
     let me = caller.terminal().map(|t| t.id);
     let all = caller.is_user() || control(caller);
@@ -1695,6 +1752,8 @@ mod tests {
                     run: 1,
                     typed: None,
                     at: Instant::now(),
+                    mark: None,
+                    from: None,
                 },
             );
         }

@@ -15,6 +15,12 @@
 //!   crashed or sleeping Desktop never silences the phone. Only that Terminal is held back;
 //!   the others of this Host still push. An event dropped for attendance is gone: the end
 //!   of the lease sends nothing, and the next status change pushes as usual.
+//! - **Access requests** (ADR-0023): an agent's `request` is pushed as `asks-access` to a
+//!   Mobile whose stored registration has it on. Only `push.register` sets or clears it, and
+//!   only from a connection whose hello lists `push.asks-access` is it stored on (M7). An
+//!   older app installed again without registering again still gets it until it does.
+//!   It is kept apart from the status (one per Terminal and kind) and merges the requests
+//!   of a kept one, so it goes out while any of them is still pending (M6).
 //! - **Debounce** per (Host, Mobile), leading plus trailing over [`Config::push_window`]
 //!   ([`Debounce`]): the first change in a quiet window goes out at once, later ones wait
 //!   for the window's end and only the newest still-current one goes out.
@@ -105,15 +111,58 @@ pub(crate) struct PushConfig {
     pub hooks: PushHooks,
 }
 
-/// An Agent Status change an agent reported itself.
+/// What an event says.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum What {
+    /// An Agent Status change an agent reported itself.
+    Status(AgentStatus),
+    /// The agent asked for access (ADR-0023): these requests of its, each still pending
+    /// when it was queued. Kept apart from the status, and merged with a kept one, so a
+    /// newer request answered first never drops an older one still pending (M6).
+    Access(Vec<Uuid>),
+}
+
+impl What {
+    fn same_kind(&self, o: &What) -> bool {
+        matches!(
+            (self, o),
+            (What::Status(_), What::Status(_)) | (What::Access(_), What::Access(_))
+        )
+    }
+}
+
+/// Something about a Terminal a Mobile may be told.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct AgentEvent {
     pub terminal: Uuid,
     pub run: u64,
-    pub status: AgentStatus,
+    pub what: What,
     /// Unix ms of the change.
     pub at: u64,
 }
+
+impl AgentEvent {
+    /// Whether `n` replaces `self` where events are kept: the same Terminal and kind.
+    fn replaced_by(&self, n: &AgentEvent) -> bool {
+        self.terminal == n.terminal && self.what.same_kind(&n.what)
+    }
+
+    /// `n`, with the requests of `self` it replaces still in it (M6).
+    fn merged_into(&self, mut n: AgentEvent) -> AgentEvent {
+        if let (What::Access(old), What::Access(new)) = (&self.what, &mut n.what) {
+            for r in old {
+                if !new.contains(r) {
+                    new.push(*r);
+                }
+            }
+            new.truncate(REQUESTS_MAX);
+        }
+        n
+    }
+}
+
+/// The requests one access event names at most.
+const REQUESTS_MAX: usize = 16;
 
 // ---- Debounce ---------------------------------------------------------------------------
 
@@ -357,11 +406,13 @@ impl Default for PushFile {
     }
 }
 
-fn wants(t: &PushTriggers, s: AgentStatus) -> bool {
-    match s {
-        AgentStatus::NeedsYou => t.needs_you,
-        AgentStatus::Finished => t.finished,
-        AgentStatus::Working | AgentStatus::Ended => false,
+fn wants(t: &PushTriggers, w: &What) -> bool {
+    match w {
+        What::Status(AgentStatus::NeedsYou) => t.needs_you,
+        What::Status(AgentStatus::Finished) => t.finished,
+        What::Status(AgentStatus::Working | AgentStatus::Ended) => false,
+        // Set only by an app that said it reads it (`push.asks-access`, M7).
+        What::Access(_) => t.asks_access,
     }
 }
 
@@ -439,7 +490,7 @@ impl St {
             .filter(|r| {
                 r.gen == cand.gen
                     && r.dormant.is_none()
-                    && wants(&r.triggers, cand.ev.status)
+                    && wants(&r.triggers, &cand.ev.what)
                     && listed_mobile(chain, key, &r.noise_key)
             })
             .cloned()
@@ -671,20 +722,42 @@ impl Push {
         if !matches!(status, AgentStatus::NeedsYou | AgentStatus::Finished) {
             return;
         }
+        self.queue(AgentEvent {
+            terminal,
+            run,
+            what: What::Status(status),
+            at: now_ms(),
+        });
+    }
+
+    /// Agent Terminal `terminal` (run `run`) asked for access with request `request`
+    /// (ADR-0023). Never blocks (callers hold the registry lock).
+    pub fn notify_access(&self, terminal: Uuid, run: u64, request: Uuid) {
+        self.queue(AgentEvent {
+            terminal,
+            run,
+            what: What::Access(vec![request]),
+            at: now_ms(),
+        });
+    }
+
+    /// A newer event replaces a queued one of the same Terminal and kind (requests merged),
+    /// and the oldest is dropped past the queue's cap.
+    fn queue(&self, ev: AgentEvent) {
         let mut st = lock(&self.inner);
         if st.stop || st.file.mobiles.is_empty() {
             return;
         }
-        st.queue.retain(|e| e.terminal != terminal);
+        let mut ev = ev;
+        if let Some(i) = st.queue.iter().position(|e| e.replaced_by(&ev)) {
+            if let Some(old) = st.queue.remove(i) {
+                ev = old.merged_into(ev);
+            }
+        }
         if st.queue.len() >= QUEUE_CAP {
             st.queue.pop_front();
         }
-        st.queue.push_back(AgentEvent {
-            terminal,
-            run,
-            status,
-            at: now_ms(),
-        });
+        st.queue.push_back(ev);
         drop(st);
         self.inner.cv.notify_all();
     }
@@ -777,9 +850,12 @@ impl Push {
         peer: Option<&Member>,
         blob: &str,
         seal_key: &str,
-        triggers: PushTriggers,
+        mut triggers: PushTriggers,
+        reads_asks_access: bool,
     ) -> Result<Value, String> {
         let peer = peer.filter(|m| m.role == Role::Mobile).ok_or(MOBILE_ONLY)?;
+        // Only an app that said it reads `asks-access` is sent it (M7).
+        triggers.asks_access &= reads_asks_access;
         if !blob_well_formed(blob) {
             return Err("push.register: not a push blob".into());
         }
@@ -822,10 +898,11 @@ impl Push {
         }
         crate::log!(
             "INFO",
-            "push: {} registered (needs you: {}, finished: {})",
+            "push: {} registered (needs you: {}, finished: {}, asks access: {})",
             peer.name,
             triggers.needs_you,
-            triggers.finished
+            triggers.finished,
+            triggers.asks_access
         );
         self.inner
             .save()
@@ -1066,7 +1143,7 @@ impl Inner {
                 .file
                 .mobiles
                 .iter()
-                .filter(|(_, r)| r.dormant.is_none() && wants(&r.triggers, ev.status))
+                .filter(|(_, r)| r.dormant.is_none() && wants(&r.triggers, &ev.what))
                 .map(|(k, r)| (*k, r.gen))
                 .collect();
             let mut go = Vec::new();
@@ -1076,14 +1153,13 @@ impl Inner {
                     deb: Debounce::new(window),
                     retry: None,
                 });
-                let c = Cand {
-                    ev: ev.clone(),
-                    gen,
+                // A kept access event's requests go on in this one (M6).
+                let ev = match slot.deb.pending.iter().find(|p| p.ev.replaced_by(&ev)) {
+                    Some(p) => p.ev.merged_into(ev.clone()),
+                    None => ev.clone(),
                 };
-                if let Some(c) = slot
-                    .deb
-                    .offer(now, c, |a, b| a.ev.terminal == b.ev.terminal, id)
-                {
+                let c = Cand { ev, gen };
+                if let Some(c) = slot.deb.offer(now, c, |a, b| a.ev.replaced_by(&b.ev), id) {
                     go.push((k, c, id));
                 }
             }
@@ -1094,14 +1170,22 @@ impl Inner {
         }
     }
 
-    /// The Terminal `ev` is about, if it is still listed with that run and status.
+    /// The Terminal `ev` is about, if it is still listed with that run and status (for an
+    /// access event: with one of its requests still pending).
     fn current_in(reg: &Registry, ev: &AgentEvent) -> Option<Snap> {
         if reg.frozen {
             return None;
         }
         let t = reg.terminals.get(&ev.terminal)?;
-        if t.run != ev.run || t.agent_status() != Some(ev.status) {
+        if t.run != ev.run {
             return None;
+        }
+        match &ev.what {
+            What::Status(s) if t.agent_status() != Some(*s) => return None,
+            What::Access(ids) if !t.rights().requests.iter().any(|q| ids.contains(&q.id)) => {
+                return None
+            }
+            _ => {}
         }
         let info = t.info();
         // Only what the Mobile's Inbox lists: a direct agent (ADR-0004). A wrapped agent's
@@ -1122,6 +1206,9 @@ impl Inner {
                 t.agent_status() == Some(AgentStatus::NeedsYou) && t.spec().is_direct_agent()
             })
             .count();
+        // A title that is a first prompt may begin with a sender line the Mobile may not
+        // see: projected before the payload clips it (review 1).
+        let shown = super::rights_mobile::Shown::of(reg);
         Some(Snap {
             agent,
             project: info.spec.cwd.clone(),
@@ -1129,7 +1216,7 @@ impl Inner {
                 .meta
                 .get("title")
                 .and_then(Value::as_str)
-                .map(str::to_string),
+                .map(|t| shown.project(t).unwrap_or_else(|| t.to_string())),
             needs_you: needs_you.min(u32::MAX as usize) as u32,
         })
     }
@@ -1201,7 +1288,14 @@ impl Inner {
                 (Some(_), Some(_)) => {
                     // At capacity: back into the pending slot, out when a send finishes.
                     slot.deb.done(id);
-                    slot.deb.keep(cand, |a, b| a.ev.terminal == b.ev.terminal);
+                    let cand = match slot.deb.pending.iter().find(|p| p.ev.replaced_by(&cand.ev)) {
+                        Some(p) => Cand {
+                            ev: p.ev.merged_into(cand.ev.clone()),
+                            gen: cand.gen,
+                        },
+                        None => cand,
+                    };
+                    slot.deb.keep(cand, |a, b| a.ev.replaced_by(&b.ev));
                     None
                 }
                 _ => {
@@ -1258,9 +1352,10 @@ impl Inner {
         let payload = PushPayload {
             host,
             terminal: r.cand.ev.terminal,
-            status: match r.cand.ev.status {
-                AgentStatus::NeedsYou => PushStatus::NeedsYou,
-                _ => PushStatus::Finished,
+            status: match r.cand.ev.what {
+                What::Status(AgentStatus::NeedsYou) => PushStatus::NeedsYou,
+                What::Status(_) => PushStatus::Finished,
+                What::Access(_) => PushStatus::AsksAccess,
             },
             agent: r.snap.agent,
             project: r.snap.project.clone(),
@@ -1672,6 +1767,7 @@ mod tests {
             triggers: PushTriggers {
                 needs_you: true,
                 finished: true,
+                asks_access: false,
             },
             registered_at: 1,
             dormant: None,
@@ -1758,18 +1854,19 @@ mod tests {
         let tr = PushTriggers {
             needs_you: true,
             finished: true,
+            asks_access: false,
         };
         // No head adopted yet: refused, nothing stored.
-        assert!(p.register(Some(&m), "xpb1.k.AAAA", &sk, tr).is_err());
+        assert!(p.register(Some(&m), "xpb1.k.AAAA", &sk, tr, false).is_err());
         assert!(lock(&p.inner).file.ring_id.is_none());
         p.on_head(3, &c);
-        assert!(p.register(Some(&m), "xpb1.k.AAAA", &sk, tr).is_ok());
+        assert!(p.register(Some(&m), "xpb1.k.AAAA", &sk, tr, false).is_ok());
         // Another Ring adopted, then the old Ring's late callback: the store follows the
         // newer adoption and a registration for the old Ring is refused.
         let other = chain(&[], 50);
         p.on_head(4, &other);
         p.on_head(3, &c);
-        assert!(p.register(Some(&m), "xpb1.k.AAAA", &sk, tr).is_err());
+        assert!(p.register(Some(&m), "xpb1.k.AAAA", &sk, tr, false).is_err());
         assert!(lock(&p.inner).file.mobiles.is_empty());
         assert_eq!(lock(&p.inner).file.ring_id.as_ref(), Some(other.ring_id()));
     }
@@ -1804,11 +1901,13 @@ mod tests {
         let t = PushTriggers {
             needs_you: true,
             finished: false,
+            asks_access: false,
         };
-        assert!(wants(&t, AgentStatus::NeedsYou));
-        assert!(!wants(&t, AgentStatus::Finished));
-        assert!(!wants(&t, AgentStatus::Working));
-        assert!(!wants(&t, AgentStatus::Ended));
+        assert!(wants(&t, &What::Status(AgentStatus::NeedsYou)));
+        assert!(!wants(&t, &What::Status(AgentStatus::Finished)));
+        assert!(!wants(&t, &What::Status(AgentStatus::Working)));
+        assert!(!wants(&t, &What::Status(AgentStatus::Ended)));
+        assert!(!wants(&t, &What::Access(vec![])));
     }
 
     /// A listed Terminal without a process, running `spec`, whose current run needs you.
@@ -1840,7 +1939,7 @@ mod tests {
         AgentEvent {
             terminal: t.id,
             run: t.run,
-            status: AgentStatus::NeedsYou,
+            what: What::Status(AgentStatus::NeedsYou),
             at: 0,
         }
     }
@@ -1878,7 +1977,7 @@ mod tests {
             let event = AgentEvent {
                 terminal: t.id,
                 run: t.run,
-                status,
+                what: What::Status(status),
                 at: 0,
             };
             assert!(Inner::current_in(&d.reg.lock().unwrap(), &event).is_none());
@@ -1924,5 +2023,30 @@ mod tests {
         assert_eq!(s.title.as_deref(), Some("seen"));
         // Three Terminals need you; the Mobile is shown one.
         assert_eq!(s.needs_you, 1);
+    }
+
+    /// Review 1: a title that is a first prompt beginning with a hidden sender's line is
+    /// pushed with that line replaced, before the payload clips it.
+    #[test]
+    fn a_pushed_title_hides_a_sender_the_mobile_is_not_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon(dir.path());
+        let header = "From xshell Terminal \"secret\" (claude, elsewhere, 0123abcd):";
+        let t = needs_you(
+            &d,
+            LaunchSpec {
+                agent: Some("claude".into()),
+                shell_mode: Some("claude".into()),
+                cwd: "/direct".into(),
+                ..Default::default()
+            },
+            &format!("{header}\ndeploy it"),
+        );
+        let reg = d.reg.lock().unwrap();
+        let s = Inner::current_in(&reg, &ev(&t)).unwrap();
+        assert_eq!(
+            s.title.as_deref(),
+            Some("From another xshell agent:\ndeploy it")
+        );
     }
 }

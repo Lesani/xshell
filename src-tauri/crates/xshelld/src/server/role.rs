@@ -13,6 +13,13 @@
 //!
 //! A Mobile is never told about a Terminal it may not act on: `terminals` lists and
 //! `term.exit` leave them out ([`sees`]).
+//!
+//! A Mobile may change rights (ADR-0023, capability `term.rights.mobile`): `term.rights`
+//! with every change a Desktop may send, on the Terminals it sees. Its holder and targets
+//! are judged in `super::rights_mobile`, where a Terminal it does not see is refused like a
+//! missing one, and what it is shown of rights is projected the same way. The fresh
+//! biometric confirmation of an enabling change is the app's; the Daemon cannot observe it.
+//! The agent surface (`agent.op`) stays this Host's own.
 
 use super::registry::Registry;
 use super::terminal::Terminal;
@@ -271,10 +278,11 @@ pub(crate) fn check(role: Role, ctx: &HostCtx, msg: &ClientMsg) -> Result<(), St
         | ClientMsg::TermSubmitStatus { .. }
         | ClientMsg::TermSubmitCancel { .. }
         | ClientMsg::TermInputHandled { .. } => Ok(()),
-        // The agent surface is this Host's own (ADR-0023); rights are given by a person at a
-        // computer Desktop (a Mobile's confirmed change is a later slice).
+        // The agent surface is this Host's own (ADR-0023).
         ClientMsg::AgentOp { .. } => Err(forbidden("agent.op")),
-        ClientMsg::TermRights { .. } => Err(forbidden("term.rights")),
+        // A person at a Mobile changes rights after the app's biometric confirmation; the
+        // holder and every target are judged in `rights_mobile` under the change's lock.
+        ClientMsg::TermRights { .. } => Ok(()),
     }
 }
 
@@ -1006,6 +1014,7 @@ pub(crate) mod tests {
             triggers: xshell_protocol::msg::PushTriggers {
                 needs_you: true,
                 finished: true,
+                asks_access: false,
             },
         };
         for m in [&reg, &ClientMsg::PushUnregister] {
@@ -1046,9 +1055,22 @@ pub(crate) mod tests {
                 terminal: t,
                 reply: t,
             },
+            // Rights changes too (ADR-0023, xshell-mobile#4): judged in `rights_mobile`.
+            ClientMsg::TermRights {
+                terminal: t,
+                change: xshell_protocol::agent_control::RightsChange::Control { on: true },
+            },
         ] {
             assert_eq!(check(Role::Mobile, &ctx, &m), Ok(()));
         }
+        // The agent surface stays this Host's own.
+        let op = ClientMsg::AgentOp {
+            caller: None,
+            op: xshell_protocol::agent_control::AgentOp::Whoami,
+        };
+        assert!(check(Role::Mobile, &ctx, &op)
+            .unwrap_err()
+            .starts_with(FORBIDDEN));
     }
 
     pub(crate) fn daemon(dir: &Path) -> Arc<Daemon> {
@@ -1072,6 +1094,8 @@ pub(crate) mod tests {
             };
         Arc::new(Daemon {
             agent_ops: Default::default(),
+            attribution: crate::server::attribution::Attribution::load(None),
+            mobile_list: Default::default(),
             cfg: Config::new(dir.into(), paths),
             ctx: Arc::new(HostCtx::with_home(dir, dir)),
             drops: crate::server::drops::Drops::new(std::time::Duration::from_secs(600)),

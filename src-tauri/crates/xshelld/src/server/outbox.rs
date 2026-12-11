@@ -386,15 +386,23 @@ impl Outbox {
     }
 
     /// Queue a `terminals` list, replacing a list still waiting in the queue. The new one
-    /// goes to the end so it never overtakes an event it already reflects.
+    /// goes to the end so it never overtakes an event it already reflects. A waiting list
+    /// with a response or another control frame behind it stays: that frame may answer the
+    /// change the list shows (a `term.rights` answer comes after its list, D7).
     pub fn push_terminals(&self, f: Arc<[u8]>) {
         let mut g = self.inner.lock().unwrap();
         if g.state != State::Open {
             return;
         }
-        if let Some(i) = g.q.iter().position(|o| matches!(o, Out::Terminals(_))) {
-            let old = g.q.remove(i).unwrap();
-            g.total_bytes -= old.len();
+        if let Some(i) = g.q.iter().rposition(|o| matches!(o, Out::Terminals(_))) {
+            let barrier =
+                g.q.iter()
+                    .skip(i + 1)
+                    .any(|o| matches!(o, Out::Control(_) | Out::About { .. }));
+            if !barrier {
+                let old = g.q.remove(i).unwrap();
+                g.total_bytes -= old.len();
+            }
         }
         self.push_locked(&mut g, Out::Terminals(f));
     }
@@ -1406,11 +1414,27 @@ mod tests {
     fn terminals_coalesced() {
         let ob = Outbox::new(100, 10_000, None);
         ob.push_terminals(bytes(b"L1"));
-        ob.push_control(bytes(b"ctl"));
         ob.push_terminals(bytes(b"L2"));
+        assert_eq!(queued(&ob), vec![('l', b"L2".to_vec())]);
+    }
+
+    /// Review 6 (D7): with the writer stalled, a list followed by the answer to the change it
+    /// shows stays ahead of that answer when a competing edit queues a newer list; only a
+    /// list with nothing but output behind it is replaced.
+    #[test]
+    fn a_list_before_an_answer_is_never_replaced_behind_it() {
+        let ob = Outbox::new(100, 10_000, None);
+        ob.push_terminals(bytes(b"L1"));
+        ob.push_control(bytes(b"res"));
+        ob.push_terminals(bytes(b"L2"));
+        ob.push_terminals(bytes(b"L3"));
         assert_eq!(
             queued(&ob),
-            vec![('c', b"ctl".to_vec()), ('l', b"L2".to_vec())]
+            vec![
+                ('l', b"L1".to_vec()),
+                ('c', b"res".to_vec()),
+                ('l', b"L3".to_vec())
+            ]
         );
     }
 
