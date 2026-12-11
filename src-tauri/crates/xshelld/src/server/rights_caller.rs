@@ -205,6 +205,7 @@ pub(crate) fn bind(
 /// What reading a process's membership found.
 pub(crate) enum Seen {
     /// It runs in this listed Terminal.
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     In(Arc<Terminal>),
     /// Verified: in none of them.
     Outside,

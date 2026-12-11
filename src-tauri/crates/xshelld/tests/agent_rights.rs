@@ -502,6 +502,7 @@ fn surface(srv: &ServerHandle) -> Client {
 }
 
 /// A surface connection as if from process `pid`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn surface_from(srv: &ServerHandle, pid: u32) -> Client {
     let mut c = Client::over(srv.connect_in_process_from(Role::Desktop, pid).unwrap());
     surface_hello(&mut c);
