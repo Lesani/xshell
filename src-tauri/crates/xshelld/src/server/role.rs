@@ -99,6 +99,7 @@ pub(crate) fn msg_name(msg: &ClientMsg) -> &'static str {
         ClientMsg::TermSubmitCancel { .. } => "term.submit-cancel",
         ClientMsg::AgentOp { .. } => "agent.op",
         ClientMsg::TermRights { .. } => "term.rights",
+        ClientMsg::TermRightsRead { .. } => "term.rights.read",
         ClientMsg::PeerOp { .. } => "peer.op",
         ClientMsg::PeerForget { .. } => "peer.forget",
         ClientMsg::PeerLinks { .. } => "peer.links",
@@ -350,6 +351,9 @@ pub(crate) fn check(role: Role, ctx: &HostCtx, msg: &ClientMsg) -> Result<(), St
         // computer Desktop (a Mobile's confirmed change is a later slice).
         ClientMsg::AgentOp { .. } => Err(forbidden("agent.op")),
         ClientMsg::TermRights { .. } => Err(forbidden("term.rights")),
+        // A Mobile reads the rights of the Terminals it sees (`listed`, in the handler),
+        // without requests.
+        ClientMsg::TermRightsRead { .. } => Ok(()),
         // Daemons meet as Peers (slice 5): only a Peer connection carries `peer.*`, and
         // Control across Hosts is a person's at a computer Desktop.
         ClientMsg::PeerOp { .. } => Err(forbidden("peer.op")),
@@ -833,6 +837,7 @@ pub(crate) mod tests {
                 terminal: t,
                 change: RightsChange::Control { on: true },
             },
+            ClientMsg::TermRightsRead { terminal: t },
             ClientMsg::PeerOp {
                 caller: None,
                 write: None,
@@ -903,6 +908,7 @@ pub(crate) mod tests {
                 ClientMsg::PeerForget { .. } => 43,
                 ClientMsg::PeerLinks { .. } => 44,
                 ClientMsg::RingControl { .. } => 45,
+                ClientMsg::TermRightsRead { .. } => 46,
             };
             assert!(seen.insert(kind), "two samples of {}", msg_name(&m));
             let e = check(Role::Peer, &ctx, &m).unwrap_err();

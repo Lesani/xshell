@@ -217,6 +217,7 @@ fn what(msg: &ClientMsg) -> &'static str {
         ClientMsg::PeerForget { .. } => "peer.forget",
         ClientMsg::PeerLinks { .. } => "peer.links",
         ClientMsg::RingControl { .. } => "ring.control",
+        ClientMsg::TermRightsRead { .. } => "term.rights.read",
     }
 }
 

@@ -1565,6 +1565,31 @@ impl Conn {
                 )
                 .wire()),
             ),
+            // One Terminal's rights as held now, under the registry lock (a Mobile: only a
+            // Terminal it sees, without requests).
+            ClientMsg::TermRightsRead { terminal } => {
+                let reg = d.reg.lock().unwrap();
+                let r = match role::listed(&reg, self.role, &terminal).cloned() {
+                    Err(_) if !reg.terminals.contains_key(&terminal) => {
+                        Err(xshell_protocol::agent_control::AgentError::new(
+                            xshell_protocol::agent_control::ErrorCode::UnknownTerminal,
+                            format!("unknown terminal {terminal}"),
+                        )
+                        .wire())
+                    }
+                    Err(e) => Err(e),
+                    Ok(t) => {
+                        let mut read = super::peer_rights::read(&reg, &t);
+                        if self.role == Role::Mobile {
+                            read.rights.requests.clear();
+                            read.rights.answered.clear();
+                        }
+                        serde_json::to_value(read).map_err(|e| e.to_string())
+                    }
+                };
+                drop(reg);
+                reply(&self.ob, id, r);
+            }
             // Control across Hosts, a person's at a computer Desktop (`role::check` refused it
             // from a Mobile and a Peer).
             ClientMsg::RingControl { change } => {

@@ -304,6 +304,8 @@ pub(crate) fn ring_control(
         .unwrap_or_default();
     commit(d, &mut reg, before, edits)?;
     drop(fence);
+    // Person clients see what changed, cleanup included (Part C review, addition B).
+    d.broadcast_terminals(&reg);
     crate::log!(
         "INFO",
         "ring.control {} holder={}:{} outcome={outcome:?}",
@@ -570,6 +572,9 @@ pub(crate) fn forget(
     }
     commit(d, &mut reg, before, edits)?;
     drop(fence);
+    if n > 0 {
+        d.broadcast_terminals(&reg);
+    }
     Ok(n)
 }
 
@@ -593,6 +598,54 @@ pub(crate) fn links_of(d: &Daemon, host: &str, holders: &[Uuid]) -> PeerLinkList
         }
     }
     PeerLinkList { links }
+}
+
+// ── The authoritative read (term.rights.read) ───────────────────────────────
+
+/// Terminal `t`'s rights as held now (registry locked): its record, its slots of holders on
+/// other Hosts (live and tombstoned), and every Control across Hosts this Host keeps.
+pub(crate) fn read(reg: &Registry, t: &Terminal) -> xshell_protocol::peer::RightsRead {
+    use xshell_protocol::peer::{ControlState, RightsSlot};
+    let rights = t.rights();
+    let mut slots: Vec<RightsSlot> = rights
+        .inbound
+        .iter()
+        .filter(|l| l.holder.host.is_some())
+        .map(|l| RightsSlot {
+            holder: l.holder.clone(),
+            rev: l.rev,
+            write: l.write,
+            removed: false,
+            answer_prompts: l.answer_prompts,
+            control: l.control,
+        })
+        .collect();
+    slots.extend(rights.removed.iter().map(|x| RightsSlot {
+        holder: x.holder.clone(),
+        rev: x.rev,
+        write: x.write,
+        removed: true,
+        answer_prompts: false,
+        control: None,
+    }));
+    xshell_protocol::peer::RightsRead {
+        terminal: t.id,
+        rights,
+        slots,
+        control: reg
+            .peer
+            .control
+            .iter()
+            .map(|c| ControlState {
+                holder: c.holder.clone(),
+                active: c.record.active,
+                removed: c.record.removed,
+                by: c.by.clone(),
+                at_ms: c.at_ms,
+            })
+            .collect(),
+        bound: reg.peer.bound,
+    }
 }
 
 // ── Membership and the Ring ─────────────────────────────────────────────────
@@ -702,6 +755,7 @@ pub(crate) fn on_membership(d: &Daemon, chain: &RosterChain, me: Option<String>)
         reg.peer.hosts = hosts;
         reg.peer.bound = true;
         drop(fence);
+        d.broadcast_terminals(&reg);
         if changed {
             let st = reg.peer.clone();
             if let Err(e) = save(d, &st) {
@@ -724,6 +778,7 @@ pub(crate) fn on_aside(d: &Daemon) {
     let fence = d.agent_ops.fence.change();
     reg.peer = PeerState::default();
     drop(fence);
+    d.broadcast_terminals(&reg);
     if let Err(e) = save(d, &reg.peer) {
         crate::log!(
             "ERROR",
@@ -865,6 +920,7 @@ fn deliver(w: &Weak<Daemon>) {
                     if let Err(e) = save(&d, &reg.peer) {
                         crate::log!("WARN", "rights across Hosts: {}", e.message);
                     }
+                    d.broadcast_terminals(&reg);
                     crate::log!(
                         "INFO",
                         "rights across Hosts: {} told {} Terminals were closed",

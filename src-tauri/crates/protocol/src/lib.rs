@@ -74,6 +74,7 @@ pub const CAPABILITIES: &[&str] = &[
     cap::TERM_SUBMIT_FILES,
     cap::AGENT_CONTROL,
     cap::AGENT_PEER,
+    cap::TERM_RIGHTS_READ,
 ];
 
 /// The names in [`CAPABILITIES`], so peers gate on a constant instead of a string literal.
@@ -240,6 +241,10 @@ pub mod cap {
     /// and in the hello of the Peer client a Daemon sends over a session it opened to
     /// another Daemon. A Daemon whose hello lacks it needs an update (`host_needs_update`).
     pub const AGENT_PEER: &str = "agent.peer";
+    /// `term.rights.read`: one Terminal's rights as the Daemon holds them now, read under
+    /// its registry lock (slice 5, for a person's client to verify its writes): a Desktop
+    /// for any Terminal, a Mobile for the Terminals it sees (without requests).
+    pub const TERM_RIGHTS_READ: &str = "term.rights.read";
     /// The file-transfer `call` methods: `file_stat`, `file_read`, `make_dir` and
     /// `upload_begin`/`upload_chunk`/`upload_commit`/`upload_abort` (Desktop only).
     pub const FILE_TRANSFER: &str = "file.transfer";

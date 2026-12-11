@@ -261,6 +261,63 @@ pub struct ControlHolders {
     pub holders: Vec<ControlHolder>,
 }
 
+/// The answer to `term.rights.read` ([`crate::cap::TERM_RIGHTS_READ`]): one Terminal's
+/// rights as its Daemon holds them at the moment of the read, taken under the registry lock
+/// (never a cached list). A person's client verifies its own writes against it: a slot's
+/// `write` is the id of the write that produced its current revision.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RightsRead {
+    pub terminal: Uuid,
+    /// Its record: `links` (as holder; a target on another Host is a display copy),
+    /// `inbound` (authoritative, with `rev`/`write`/`control`), `removed` (tombstones), its
+    /// own `control` flag, `requests` and `answered` (none for a Mobile).
+    pub rights: crate::agent_control::TerminalRights,
+    /// Every slot of a holder on another Host on this Terminal: live (`removed: false`, the
+    /// Link's revision) or tombstoned (`removed: true`, the removal's revision).
+    pub slots: Vec<RightsSlot>,
+    /// Control across Hosts this Host keeps for other Hosts' Terminals: every holder it has a
+    /// record of, active or ended (an ended one is a barrier: `removed` ≥ any generation set
+    /// again is `stale`; a forgotten, closed holder has `removed` = 2^64-1).
+    pub control: Vec<ControlState>,
+    /// Rights across Hosts are bound to the running Ring and this Host's enrollment; until
+    /// then nothing of another Host is served.
+    pub bound: bool,
+}
+
+/// One slot of [`RightsRead::slots`].
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct RightsSlot {
+    pub holder: TerminalRef,
+    pub rev: u64,
+    /// The write that produced `rev` (absent: made by cleanup, not by a write).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write: Option<Uuid>,
+    pub removed: bool,
+    #[serde(default)]
+    pub answer_prompts: bool,
+    /// The Control generation a live Link was given under by a Terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<u64>,
+}
+
+/// One holder's Control across Hosts in [`RightsRead::control`].
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlState {
+    pub holder: TerminalRef,
+    /// The active generation, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<u64>,
+    /// The highest generation removed.
+    #[serde(default)]
+    pub removed: u64,
+    pub by: Grantor,
+    #[serde(default)]
+    pub at_ms: u64,
+}
+
 /// The answer to a `peer.forget`.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Forgot {

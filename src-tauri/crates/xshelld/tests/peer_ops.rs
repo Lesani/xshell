@@ -1218,3 +1218,169 @@ fn reconciliation_drops_only_the_copy_it_saw() {
     let (c, v) = t1.ctl(&format!("send {kb}:{} again", t2.id));
     assert_eq!(c, 0, "{v}");
 }
+
+/// Part C addition A: `term.rights.read` answers one Terminal's rights straight from the
+/// registry: live and tombstoned slots with their revisions and the write that produced
+/// each, every Control record, whether rights across Hosts are bound; a Mobile only for a
+/// Terminal it sees, without requests.
+#[test]
+fn term_rights_read_is_the_authoritative_read() {
+    let mut f = fake(|_| {});
+    let mut desk = Client::in_process(&f.s.srv, Role::Desktop);
+    let g = agent(&f.s.h, &f.s.srv, &mut desk, "g");
+    let shell = Uuid::new_v4();
+    desk.open(shell, sh_spec(&f.s.h.project("sh")));
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    let (wa, wr) = (write(0), write(1));
+    for change in [
+        RightsChange::InboundAdd {
+            holder: f.holder(a),
+            answer_prompts: true,
+            write: wa,
+        },
+        RightsChange::InboundAdd {
+            holder: f.holder(b),
+            answer_prompts: false,
+            write: write(0),
+        },
+        RightsChange::InboundRemove {
+            holder: f.holder(b),
+            write: wr,
+        },
+    ] {
+        desk.request(&ClientMsg::TermRights {
+            terminal: g.id,
+            change,
+        })
+        .unwrap();
+    }
+    f.control(ControlChange::Set {
+        holder: f.holder(a),
+        generation: 9,
+    });
+    let v = desk
+        .request(&ClientMsg::TermRightsRead { terminal: g.id })
+        .unwrap();
+    assert_eq!(v["terminal"], json!(g.id), "{v}");
+    assert_eq!(v["bound"], json!(true), "{v}");
+    let slot = |h: Uuid| {
+        v["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["holder"]["terminal"] == json!(h))
+            .cloned()
+            .unwrap_or_else(|| panic!("no slot of {h}: {v}"))
+    };
+    let sa = slot(a);
+    assert_eq!(
+        (
+            sa["rev"].clone(),
+            sa["removed"].clone(),
+            sa["write"].clone()
+        ),
+        (json!(1), json!(false), json!(wa.id)),
+        "{v}"
+    );
+    assert_eq!(sa["answerPrompts"], json!(true), "{v}");
+    let sb = slot(b);
+    assert_eq!(
+        (
+            sb["rev"].clone(),
+            sb["removed"].clone(),
+            sb["write"].clone()
+        ),
+        (json!(2), json!(true), json!(wr.id)),
+        "{v}"
+    );
+    let c = &v["control"][0];
+    assert_eq!(
+        (c["holder"]["terminal"].clone(), c["active"].clone()),
+        (json!(a), json!(9)),
+        "{v}"
+    );
+    assert_eq!(v["rights"]["inbound"][0]["rev"], json!(1), "{v}");
+    // Gone, and a Mobile's view.
+    let e = desk
+        .request(&ClientMsg::TermRightsRead {
+            terminal: Uuid::new_v4(),
+        })
+        .unwrap_err();
+    assert_eq!(code(&e), "unknown_terminal", "{e}");
+    let mut mobile = Client::in_process(&f.s.srv, Role::Mobile);
+    let m = mobile
+        .request(&ClientMsg::TermRightsRead { terminal: g.id })
+        .unwrap();
+    assert_eq!(m["slots"], v["slots"], "{m}");
+    assert!(
+        m["rights"]["requests"]
+            .as_array()
+            .is_none_or(|r| r.is_empty()),
+        "{m}"
+    );
+    assert!(mobile
+        .request(&ClientMsg::TermRightsRead { terminal: shell })
+        .is_err());
+    // The capability is in the hello.
+    let (hello, _) = Client::in_process_raw(&f.s.srv, Role::Desktop).hello(range(1, 1));
+    assert!(hello
+        .capabilities
+        .iter()
+        .any(|c| c == xshell_protocol::cap::TERM_RIGHTS_READ));
+}
+
+/// Part C addition B: every commit that changes rights publishes the Terminal list to
+/// person clients, the cleanup commits across Hosts included (a Control removal's cleanup,
+/// `peer.forget`).
+#[test]
+fn rights_cleanup_across_hosts_is_published() {
+    let mut f = fake(|_| {});
+    let mut desk = Client::in_process(&f.s.srv, Role::Desktop);
+    let g = agent(&f.s.h, &f.s.srv, &mut desk, "g");
+    let mut p = f.client();
+    let me = Uuid::new_v4();
+    let add = AgentOp::LinkAdd {
+        holder: None,
+        target: arg(g.id),
+        answer_prompts: false,
+    };
+    let mut watch = Client::in_process(&f.s.srv, Role::Desktop);
+    let inbound_of = |m: &xshell_protocol::msg::ServerMsg, n: usize| match m {
+        xshell_protocol::msg::ServerMsg::Terminals { list } => list
+            .iter()
+            .any(|i| i.terminal == g.id && i.rights.as_ref().map_or(0, |r| r.inbound.len()) == n),
+        _ => false,
+    };
+    // Given under Control, then dropped by the removal's cleanup: both published.
+    f.control(ControlChange::Set {
+        holder: f.holder(me),
+        generation: 1,
+    });
+    op_at(&mut p, Some(me), Some(1), Some(write(0)), add.clone()).unwrap();
+    watch.expect_msg("the Link published", |m| inbound_of(m, 1));
+    f.control(ControlChange::Remove {
+        holder: f.holder(me),
+        generation: 1,
+        at_ms: 1,
+    });
+    watch.expect_msg("the cleanup published", |m| inbound_of(m, 0));
+    // A Link given by a person, then forgotten by the holder's Host: published.
+    let other = Uuid::new_v4();
+    desk.request(&ClientMsg::TermRights {
+        terminal: g.id,
+        change: RightsChange::InboundAdd {
+            holder: f.holder(other),
+            answer_prompts: false,
+            write: write(0),
+        },
+    })
+    .unwrap();
+    watch.expect_msg("the person's Link published", |m| inbound_of(m, 1));
+    p.request(&ClientMsg::PeerForget {
+        terminals: vec![other],
+        control: true,
+        links: true,
+    })
+    .unwrap();
+    watch.expect_msg("the forget published", |m| inbound_of(m, 0));
+}
