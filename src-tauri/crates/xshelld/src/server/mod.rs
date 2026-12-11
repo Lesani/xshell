@@ -1369,23 +1369,35 @@ impl ServerHandle {
         op: xshell_protocol::agent_control::AgentOp,
         timeout: Duration,
     ) -> Result<serde_json::Value, xshell_protocol::agent_control::AgentError> {
-        let host = xshell_protocol::ring::SignKey::parse(host).map_err(|e| {
-            xshell_protocol::agent_control::AgentError::new(
-                xshell_protocol::agent_control::ErrorCode::BadRequest,
-                e.to_string(),
-            )
-        })?;
-        let cancel = AtomicBool::new(false);
-        self.d.peers.call(
-            &host,
+        self.peer_send(
+            host,
             xshell_protocol::msg::ClientMsg::PeerOp {
                 caller,
                 write: None,
                 op,
             },
             timeout,
-            &cancel,
+            &AtomicBool::new(false),
         )
+    }
+
+    /// Test hook: any Peer request (`peer.op`, `peer.forget`, `peer.links`) this Host sends
+    /// the Daemon `host`, given up when `cancel` is set.
+    #[doc(hidden)]
+    pub fn peer_send(
+        &self,
+        host: &str,
+        msg: xshell_protocol::msg::ClientMsg,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<serde_json::Value, xshell_protocol::agent_control::AgentError> {
+        let host = xshell_protocol::ring::SignKey::parse(host).map_err(|e| {
+            xshell_protocol::agent_control::AgentError::new(
+                xshell_protocol::agent_control::ErrorCode::BadRequest,
+                e.to_string(),
+            )
+        })?;
+        self.d.peers.call(&host, msg, timeout, cancel)
     }
 
     /// Test hook: how many dials this Host started to other Hosts so far.

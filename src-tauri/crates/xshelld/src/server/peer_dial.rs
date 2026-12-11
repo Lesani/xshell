@@ -56,11 +56,32 @@ struct PeerLink {
     link: Arc<Link>,
     stream: SessionStream,
     name: String,
+    /// Requests using it; reserved under the links' lock, so the reaper never retires a
+    /// link a caller just took (review of B1, finding 5).
     busy: AtomicUsize,
     used: Mutex<Instant>,
+    /// Requests in a row that were sent and got no answer.
+    misses: AtomicUsize,
 }
 
+/// Unanswered requests in a row after which a link is retired and its Host backed off.
+const MISSES_MAX: usize = 3;
+
 impl PeerLink {
+    /// The guard of a use reserved by [`Peers::link`].
+    fn busy(&self) -> Busy<'_> {
+        Busy(self)
+    }
+
+    fn answered(&self) {
+        self.misses.store(0, Ordering::SeqCst);
+    }
+
+    /// One more sent request without an answer; how many in a row.
+    fn unanswered(&self) -> usize {
+        self.misses.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
     fn alive(&self) -> bool {
         !self.link.is_closed() && self.stream.is_open()
     }
@@ -86,6 +107,8 @@ impl PeerLink {
 enum Slot {
     Dialing,
     Up(Arc<PeerLink>),
+    /// Being torn down: kept until its session is closed, so no dial meets `ALREADY_OPEN`.
+    Closing,
 }
 
 #[derive(Default)]
@@ -201,27 +224,60 @@ impl Peers {
     ) -> Result<Value, AgentError> {
         let d = self.daemon()?;
         let deadline = Instant::now() + timeout;
+        let changes = changes(&msg);
+        let cancelled = || err(ErrorCode::Failed, "cancelled");
+        if cancel.load(Ordering::SeqCst) {
+            return Err(cancelled());
+        }
         let pl = self.link(&d, host, deadline, cancel)?;
-        pl.busy.fetch_add(1, Ordering::SeqCst);
-        pl.touch();
-        let _busy = Busy(&pl);
-        let (tx, rx) = mpsc::channel();
+        let _busy = pl.busy();
+        // Nothing is sent for a caller that gave up or ran out of time meanwhile
+        // (review of B1, finding 3).
+        if cancel.load(Ordering::SeqCst) {
+            return Err(cancelled());
+        }
+        let late = || {
+            err(
+                ErrorCode::HostOffline,
+                format!("{} did not answer in time", pl.name),
+            )
+        };
         let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(late());
+        }
+        let (tx, rx) = mpsc::channel();
+        let written = Arc::new(AtomicBool::new(false));
         pl.link
-            .request(
+            .request_marked(
                 msg,
-                left.max(Duration::from_millis(1)),
+                left,
                 Box::new(move |r| {
                     let _ = tx.send(r);
                 }),
+                Some(written.clone()),
             )
             .map_err(|e| host_error(&pl.name, e))?;
+        // Once the request went out, a change that is not answered may have been done.
+        let uncertain = |e: AgentError| -> AgentError {
+            if changes && written.load(Ordering::SeqCst) {
+                err(
+                    ErrorCode::Indeterminate,
+                    format!(
+                        "{} did not answer, so it is not known whether it was done: read its state again ({})",
+                        pl.name, e.message
+                    ),
+                )
+            } else {
+                e
+            }
+        };
         let r = loop {
             match rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(r) => break r,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if cancel.load(Ordering::SeqCst) {
-                        return Err(err(ErrorCode::Failed, "cancelled"));
+                        return Err(uncertain(cancelled()));
                     }
                     // The link's own deadline answers first; this is a backstop.
                     if Instant::now() > deadline + Duration::from_secs(5) {
@@ -233,7 +289,25 @@ impl Peers {
                 }
             }
         };
-        r.map_err(|e| host_error(&pl.name, e))
+        match r {
+            Ok(v) => {
+                pl.answered();
+                Ok(v)
+            }
+            Err(e) if e.code == HostErrorCode::Remote => {
+                pl.answered();
+                Err(host_error(&pl.name, e))
+            }
+            Err(e) => {
+                if e.code == HostErrorCode::Timeout
+                    && written.load(Ordering::SeqCst)
+                    && pl.unanswered() >= MISSES_MAX
+                {
+                    self.retire(host, &pl);
+                }
+                Err(uncertain(host_error(&pl.name, e)))
+            }
+        }
     }
 
     /// The effective Daemon members of the Ring other than this Host, with their presence.
@@ -303,7 +377,6 @@ impl Peers {
                 ))
             }
         };
-        let mut stale = Vec::new();
         let mut checked_presence = false;
         loop {
             {
@@ -312,13 +385,21 @@ impl Peers {
                     return Err(err(ErrorCode::ShuttingDown, "xshelld is exiting"));
                 }
                 match st.links.get(host) {
-                    Some(Slot::Up(l)) if l.alive() => return Ok(l.clone()),
-                    Some(Slot::Up(_)) => {
-                        if let Some(Slot::Up(l)) = st.links.remove(host) {
-                            stale.push(l);
-                        }
+                    Some(Slot::Up(l)) if l.alive() => {
+                        l.busy.fetch_add(1, Ordering::SeqCst);
+                        l.touch();
+                        return Ok(l.clone());
                     }
-                    Some(Slot::Dialing) => {
+                    Some(Slot::Up(_)) => {
+                        if let Some(Slot::Up(l)) = st.links.insert(*host, Slot::Closing) {
+                            drop(st);
+                            l.close("gone");
+                            self.inner.lock().links.remove(host);
+                            self.inner.cv.notify_all();
+                        }
+                        continue;
+                    }
+                    Some(Slot::Dialing | Slot::Closing) => {
                         // Share the dial that runs.
                         if cancel.load(Ordering::SeqCst) {
                             return Err(err(ErrorCode::Failed, "cancelled"));
@@ -350,22 +431,15 @@ impl Peers {
             }
             // Never dial a Host the Relay says is offline (outside the lock: the
             // Connector's own lock is taken).
-            if let Err(e) = presence(&connector, host, &name) {
-                for l in stale {
-                    l.close("gone");
-                }
-                return Err(e);
-            }
+            presence(&connector, host, &name)?;
             checked_presence = true;
-        }
-        for l in stale {
-            l.close("replaced");
         }
         self.inner.dials.fetch_add(1, Ordering::SeqCst);
         let r = dial(d, &pair, host, &name, deadline, cancel);
         let mut st = self.inner.lock();
         let out = match r {
             Ok(l) if !st.stopped => {
+                l.busy.fetch_add(1, Ordering::SeqCst);
                 st.links.insert(*host, Slot::Up(l.clone()));
                 st.down.remove(host);
                 let start_reaper = !st.reaper;
@@ -411,32 +485,40 @@ impl Peers {
                 let Some(inner) = inner.upgrade() else {
                     return;
                 };
-                let gone: Vec<(Arc<PeerLink>, &str)> = {
+                let gone: Vec<(SignKey, Arc<PeerLink>, &str)> = {
                     let mut st = inner.lock();
                     if st.stopped {
                         return;
                     }
                     let mut gone = Vec::new();
-                    st.links.retain(|_, slot| match slot {
-                        Slot::Up(l) if !l.alive() => {
-                            gone.push((l.clone(), "gone"));
-                            false
+                    for (k, slot) in st.links.iter_mut() {
+                        let why = match slot {
+                            Slot::Up(l) if !l.alive() => "gone",
+                            Slot::Up(l)
+                                if l.busy.load(Ordering::SeqCst) == 0
+                                    && l.idle_for() >= idle =>
+                            {
+                                "idle"
+                            }
+                            _ => continue,
+                        };
+                        if let Slot::Up(l) = std::mem::replace(slot, Slot::Closing) {
+                            gone.push((*k, l, why));
                         }
-                        Slot::Up(l)
-                            if l.busy.load(Ordering::SeqCst) == 0 && l.idle_for() >= idle =>
-                        {
-                            gone.push((l.clone(), "idle"));
-                            false
-                        }
-                        _ => true,
-                    });
+                    }
                     gone
                 };
-                for (l, why) in gone {
+                for (k, l, why) in gone {
                     if why == "idle" {
                         crate::log!("INFO", "peer: link to {} idle; closing", l.name);
                     }
                     l.close(why);
+                    let mut st = inner.lock();
+                    if matches!(st.links.get(&k), Some(Slot::Closing)) {
+                        st.links.remove(&k);
+                    }
+                    drop(st);
+                    inner.cv.notify_all();
                 }
             });
     }
@@ -448,7 +530,7 @@ impl Peers {
             st.down.remove(host);
             // A dial in flight is failed by the pair's sweep (`NotMember`).
             if matches!(st.links.get(host), Some(Slot::Up(_))) {
-                match st.links.remove(host) {
+                match st.links.insert(*host, Slot::Closing) {
                     Some(Slot::Up(l)) => Some(l),
                     _ => None,
                 }
@@ -458,6 +540,46 @@ impl Peers {
         };
         if let Some(l) = l {
             l.close("removed from the ring");
+            let mut st = self.inner.lock();
+            if matches!(st.links.get(host), Some(Slot::Closing)) {
+                st.links.remove(host);
+            }
+        }
+        self.inner.cv.notify_all();
+    }
+
+    /// Retires the link to `host` that kept sending requests nobody answered, and backs the
+    /// Host off for `peer_dial_backoff` (review of B1, finding 5).
+    fn retire(&self, host: &SignKey, pl: &Arc<PeerLink>) {
+        let mine = {
+            let mut st = self.inner.lock();
+            let mine = matches!(st.links.get(host), Some(Slot::Up(l)) if Arc::ptr_eq(l, pl));
+            if mine {
+                st.links.insert(*host, Slot::Closing);
+                st.down.insert(
+                    *host,
+                    (
+                        Instant::now(),
+                        err(
+                            ErrorCode::HostOffline,
+                            format!("{} does not answer", pl.name),
+                        ),
+                    ),
+                );
+            }
+            mine
+        };
+        if mine {
+            crate::log!(
+                "INFO",
+                "peer: {} left {MISSES_MAX} requests in a row unanswered; link closed",
+                pl.name
+            );
+            pl.close("no answers");
+            let mut st = self.inner.lock();
+            if matches!(st.links.get(host), Some(Slot::Closing)) {
+                st.links.remove(host);
+            }
         }
         self.inner.cv.notify_all();
     }
@@ -505,7 +627,7 @@ impl Peers {
                 .drain()
                 .filter_map(|(_, s)| match s {
                     Slot::Up(l) => Some(l),
-                    Slot::Dialing => None,
+                    Slot::Dialing | Slot::Closing => None,
                 })
                 .collect()
         };
@@ -645,6 +767,7 @@ fn dial(
                 name: name.to_string(),
                 busy: AtomicUsize::new(0),
                 used: Mutex::new(Instant::now()),
+                misses: AtomicUsize::new(0),
             }))
         }
         Err(e) => {
@@ -664,6 +787,25 @@ fn dial(
                 ))
             }
         }
+    }
+}
+
+/// Whether `msg` changes something on the other Host (its outcome is uncertain when it is
+/// sent and not answered).
+fn changes(msg: &ClientMsg) -> bool {
+    use xshell_protocol::agent_control::AgentOp as O;
+    match msg {
+        ClientMsg::PeerOp { op, .. } => !matches!(
+            op,
+            O::Whoami
+                | O::Rights { .. }
+                | O::Terminals
+                | O::Projects
+                | O::Read { .. }
+                | O::Wait { .. }
+        ),
+        ClientMsg::PeerForget { .. } => true,
+        _ => false,
     }
 }
 

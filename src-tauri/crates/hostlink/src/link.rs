@@ -111,7 +111,9 @@ const NOISE_LIMIT: usize = 64 * 1024;
 const HELLO_MARK: &[u8] = b"\x00{\"t\":\"hello\"";
 
 struct Queue {
-    frames: VecDeque<Vec<u8>>,
+    /// Each frame with the request it carries, if any: a request no longer pending when the
+    /// writer comes to it (timed out, failed) is never written.
+    frames: VecDeque<(Option<u64>, Vec<u8>)>,
     bytes: usize,
     closed: bool,
 }
@@ -120,6 +122,8 @@ struct PendingReq {
     deadline: Instant,
     what: &'static str,
     waiter: Waiter,
+    /// Set when the writer starts to write the request ([`Link::request_marked`]).
+    written: Option<Arc<AtomicBool>>,
 }
 
 struct Pending {
@@ -364,6 +368,10 @@ impl Link {
     }
 
     fn enqueue(&self, frame: Vec<u8>) -> Result<(), HostError> {
+        self.enqueue_for(None, frame)
+    }
+
+    fn enqueue_for(&self, id: Option<u64>, frame: Vec<u8>) -> Result<(), HostError> {
         let mut q = self.q.lock().unwrap();
         if q.closed {
             return Err(HostError::offline("not connected"));
@@ -372,7 +380,7 @@ impl Link {
             return Err(HostError::busy());
         }
         q.bytes += frame.len();
-        q.frames.push_back(frame);
+        q.frames.push_back((id, frame));
         drop(q);
         self.q_cv.notify_one();
         Ok(())
@@ -381,6 +389,19 @@ impl Link {
     /// Send `msg` with an id. `w` gets the response, a timeout, or the connection loss. On
     /// `Err` the request was not sent and `w` is dropped without being called.
     pub fn request(&self, msg: ClientMsg, timeout: Duration, w: Waiter) -> Result<(), HostError> {
+        self.request_marked(msg, timeout, w, None)
+    }
+
+    /// [`Link::request`], and `written` is set once the writer starts to write it: a request
+    /// that times out or fails before that was never sent (its frame is dropped unwritten),
+    /// one that fails after it may have been done (review of B1, finding 3).
+    pub fn request_marked(
+        &self,
+        msg: ClientMsg,
+        timeout: Duration,
+        w: Waiter,
+        written: Option<Arc<AtomicBool>>,
+    ) -> Result<(), HostError> {
         if self.is_closed() {
             return Err(HostError::offline("not connected"));
         }
@@ -398,13 +419,14 @@ impl Link {
                 deadline,
                 what: label,
                 waiter: w,
+                written,
             });
             p.deadlines.insert((deadline, id));
             id
         };
         let sent = encode_msg(&msg, Some(id))
             .map_err(|e| HostError::invalid(e.to_string()))
-            .and_then(|f| self.enqueue(f));
+            .and_then(|f| self.enqueue_for(Some(id), f));
         if let Err(e) = sent {
             let mut p = self.pending.lock().unwrap();
             if p.corr.complete(id).is_some() {
@@ -471,7 +493,7 @@ impl Link {
 
     fn writer_loop(&self, w: &mut dyn Write) {
         loop {
-            let batch: Vec<Vec<u8>> = {
+            let batch: Vec<(Option<u64>, Vec<u8>)> = {
                 let mut q = self.q.lock().unwrap();
                 while q.frames.is_empty() && !q.closed {
                     q = self.q_cv.wait(q).unwrap();
@@ -483,7 +505,19 @@ impl Link {
                 q.frames.drain(..).collect()
             };
             let mut res = Ok(());
-            for f in &batch {
+            for (id, f) in &batch {
+                if let Some(id) = id {
+                    // Only a request still waiting for its answer goes out.
+                    let mut p = self.pending.lock().unwrap();
+                    match p.corr.get_mut(*id) {
+                        Some(r) => {
+                            if let Some(m) = &r.written {
+                                m.store(true, Ordering::SeqCst);
+                            }
+                        }
+                        None => continue,
+                    }
+                }
                 res = w.write_all(f);
                 if res.is_err() {
                     break;
@@ -1160,6 +1194,67 @@ mod tests {
         peer.reply(id2, Ok(json!(2)));
         assert_eq!(r2.recv_timeout(T5).unwrap(), Ok(json!(2)));
         assert!(r.try_recv().is_err());
+    }
+
+    /// Review of B1, finding 3: a request whose waiter timed out before the writer came to
+    /// it is never written, and `written` tells a sent request from an unsent one.
+    #[test]
+    fn an_expired_request_is_never_written() {
+        struct Held {
+            w: Box<dyn Write + Send>,
+            hold: Arc<AtomicBool>,
+        }
+        impl Write for Held {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                while self.hold.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                self.w.write(b)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.w.flush()
+            }
+        }
+        let (io, mut peer) = pair();
+        let hold = Arc::new(AtomicBool::new(false));
+        let io = LinkIo {
+            read: io.read,
+            write: Box::new(Held {
+                w: io.write,
+                hold: hold.clone(),
+            }),
+        };
+        peer.greet();
+        let link = up(io, &Rec::new());
+        hold.store(true, Ordering::SeqCst);
+        let (wa, ra) = slot();
+        let a = Arc::new(AtomicBool::new(false));
+        link.request_marked(ClientMsg::DaemonUpgrade, T5, wa, Some(a.clone()))
+            .unwrap();
+        // The writer is in A's write; B waits behind it and times out.
+        std::thread::sleep(Duration::from_millis(50));
+        let (wb, rb) = slot();
+        let b = Arc::new(AtomicBool::new(false));
+        link.request_marked(
+            ClientMsg::RingIdentity,
+            Duration::from_millis(100),
+            wb,
+            Some(b.clone()),
+        )
+        .unwrap();
+        assert_eq!(rb.recv_timeout(T5).unwrap().unwrap_err().code, HostErrorCode::Timeout);
+        hold.store(false, Ordering::SeqCst);
+        let id = peer.expect("daemon.upgrade")["id"].as_u64().unwrap();
+        peer.reply(id, Ok(json!(1)));
+        assert_eq!(ra.recv_timeout(T5).unwrap(), Ok(json!(1)));
+        // The next frame on the wire is C, not B.
+        let (wc, _rc) = slot();
+        link.request(ClientMsg::RingIdentity, T5, wc).unwrap();
+        let next = peer.read_json();
+        assert_eq!(next["t"], "ring.identity", "{next}");
+        assert_ne!(next["id"].as_u64(), Some(id + 1), "B went out: {next}");
+        assert!(a.load(Ordering::SeqCst));
+        assert!(!b.load(Ordering::SeqCst));
     }
 
     #[test]

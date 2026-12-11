@@ -703,3 +703,77 @@ fn roster_removal_drops_the_sessions_both_ways() {
     });
     assert!(call(t.b(), &t.ka).is_err());
 }
+
+/// Review of B1, findings 3 and 5: a call given up before it is sent sends nothing; a
+/// change sent and not answered is `indeterminate` (a read: `host_offline`); a link that
+/// leaves requests unanswered three times in a row is retired and its Host backed off.
+#[test]
+fn unanswered_and_cancelled_calls() {
+    let (marked, held) = (Uuid::new_v4(), Uuid::new_v4());
+    let admitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hold = Arc::new(AtomicBool::new(true));
+    let (a2, h2) = (admitted.clone(), hold.clone());
+    let t = two_with(
+        |c| c.peer_dial_backoff = Duration::from_secs(2),
+        move |c| {
+            c.test_hook = Some(TestHook(Arc::new(move |t, point| {
+                if point == TestPoint::PeerAdmit && t == marked {
+                    a2.fetch_add(1, Ordering::SeqCst);
+                }
+                if point == TestPoint::PeerWorker && t == held {
+                    while h2.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                false
+            })))
+        },
+    );
+    unsupported(call(&t.a, &t.kb));
+    let kb = t.kb.to_b64();
+    let op = |who: Uuid, op: AgentOp| ClientMsg::PeerOp {
+        caller: Some(caller(who)),
+        write: None,
+        op,
+    };
+    // Given up before it is sent: nothing reaches B.
+    let cancel = AtomicBool::new(true);
+    let e = t
+        .a
+        .peer_send(&kb, op(marked, AgentOp::Whoami), T, &cancel)
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Failed, "{e:?}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(admitted.load(Ordering::SeqCst), 0, "a cancelled call was sent");
+    // Sent, not answered: a change is uncertain, a read is offline.
+    let remove = AgentOp::LinkRemove {
+        holder: None,
+        target: xshell_protocol::agent_control::TerminalArg::new(Uuid::new_v4().to_string()),
+    };
+    let no = AtomicBool::new(false);
+    let ms = Duration::from_millis(400);
+    let e = t.a.peer_send(&kb, op(held, remove), ms, &no).unwrap_err();
+    assert_eq!(e.code, ErrorCode::Indeterminate, "{e:?}");
+    let e = t
+        .a
+        .peer_send(&kb, op(held, AgentOp::Whoami), ms, &no)
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::HostOffline, "{e:?}");
+    assert_eq!(t.a.peer_links(), 1);
+    // The third in a row: the link is retired and B backed off, without a dial.
+    let e = t
+        .a
+        .peer_send(&kb, op(held, AgentOp::Whoami), ms, &no)
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::HostOffline, "{e:?}");
+    wait_until("the silent link was retired", T, || t.a.peer_links() == 0);
+    let dials = t.a.peer_dials();
+    let e = call(&t.a, &t.kb).unwrap_err();
+    assert!(e.message.contains("does not answer"), "{e:?}");
+    assert_eq!(t.a.peer_dials(), dials);
+    // After the backoff, B is dialed again.
+    hold.store(false, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(2100));
+    unsupported(call(&t.a, &t.kb));
+    assert_eq!(t.a.peer_dials(), dials + 1);
+}

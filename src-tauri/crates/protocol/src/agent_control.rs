@@ -925,6 +925,9 @@ error_codes! {
     HostOffline => "host_offline",
     HostNeedsUpdate => "host_needs_update",
     Conflict => "conflict",
+    // A change sent to another Host that did not answer: it may or may not have been done;
+    // read the target's state again before retrying (review of B1, finding 3).
+    Indeterminate => "indeterminate",
 }
 
 impl fmt::Display for ErrorCode {
