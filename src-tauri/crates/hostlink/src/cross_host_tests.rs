@@ -16,6 +16,9 @@ enum Fault {
     Refuse(&'static str),
     /// Applied, then the answer was lost.
     LoseAnswer,
+    /// Something else happens on the Ring first (another Desktop's change), then the call
+    /// goes through as usual.
+    Before(fn(&Ring)),
 }
 
 #[derive(Default)]
@@ -339,6 +342,9 @@ impl HostPort for Arc<Ring> {
         let fault = self.take_fault(id, op);
         if let Some(Fault::Refuse(code)) = fault {
             return Err(e(code));
+        }
+        if let Some(Fault::Before(f)) = fault {
+            f(self);
         }
         let others: Vec<String> = self
             .hosts()
@@ -1162,7 +1168,12 @@ fn request_with_a_target_on_another_host_is_marked_given_after_the_link() {
     let x = cross(&s.ring);
     x.link(&s.ends, ADD).unwrap();
     request(&s);
-    x.link(&s.ends, give.clone()).unwrap();
+    let seen = LinkChange::Add {
+        answer_prompts: false,
+        request: Some(req),
+        rev: Some(1),
+    };
+    x.link(&s.ends, seen).unwrap();
     assert_eq!(
         s.ring.ops(),
         [
@@ -1178,6 +1189,76 @@ fn request_with_a_target_on_another_host_is_marked_given_after_the_link() {
     s.ring.with("g", |d| d.unreadable = true);
     assert!(x.link(&s.ends, give).is_err());
     assert_eq!(s.ring.rights("h", s.t1).requests.len(), 1);
+}
+
+/// Last review, G: a request granted onto a Link G has completes only onto the Link its
+/// confirmation showed. Another Desktop replaces the Link (same Answer prompts) after the
+/// read: the request is not recorded as given; a grant without the revision it showed is
+/// refused before anything is written.
+#[test]
+fn a_grant_onto_an_existing_link_checks_the_revision_it_showed() {
+    let s = two();
+    let x = cross(&s.ring);
+    x.link(&s.ends, ADD).unwrap();
+    let req = Uuid::from_u128(77);
+    s.ring.with("h", |d| {
+        d.terminals
+            .get_mut(&s.t1)
+            .unwrap()
+            .requests
+            .push(RightRequest {
+                id: req,
+                right: RequestedRight::Link {
+                    target: Some(target(s.t2)),
+                    target_hint: None,
+                    answer_prompts: false,
+                },
+                reason: None,
+                at_ms: 1,
+            })
+    });
+    let give = |rev: Option<u64>| LinkChange::Add {
+        answer_prompts: false,
+        request: Some(req),
+        rev,
+    };
+    assert_eq!(x.link(&s.ends, give(None)).unwrap_err().code, "conflict");
+    // Between the read and the grant: removed and given again (revision 3).
+    fn replace(ring: &Ring) {
+        ring.with("g", |d| {
+            let r = d.terminals.get_mut(&Uuid::from_u128(2)).unwrap();
+            let h = holder(Uuid::from_u128(1));
+            for (n, ch) in [
+                RightsChange::InboundRemove {
+                    holder: h.clone(),
+                    write: PeerWrite {
+                        id: Uuid::new_v4(),
+                        expect: 1,
+                    },
+                },
+                RightsChange::InboundAdd {
+                    holder: h.clone(),
+                    answer_prompts: false,
+                    write: PeerWrite {
+                        id: Uuid::new_v4(),
+                        expect: 2,
+                    },
+                },
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                apply(r, &ch).unwrap_or_else(|e| panic!("{n}: {e:?}"));
+            }
+        });
+    }
+    s.ring.fault("h", "link-add", Fault::Before(replace));
+    assert_eq!(x.link(&s.ends, give(Some(1))).unwrap_err().code, "conflict");
+    assert!(!s.ring.ops().contains(&"h:grant-given".to_string()));
+    assert_eq!(s.ring.rights("h", s.t1).requests.len(), 1);
+    // At the revision it showed now: given.
+    x.link(&s.ends, give(Some(3))).unwrap();
+    assert!(s.ring.rights("h", s.t1).requests.is_empty());
 }
 
 // ── Control ──

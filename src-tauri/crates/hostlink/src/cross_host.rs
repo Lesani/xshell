@@ -822,6 +822,13 @@ impl<P: HostPort> CrossHost<P> {
                 let Some(_) = request else {
                     return Err(rerr("already_held", "this agent already has this Link"));
                 };
+                // The grant completes onto exactly the Link its confirmation showed (last
+                // review, G): its revision is required, and checked again before the request
+                // is recorded as given.
+                if seen != Some(slot.rev.rev) {
+                    return Err(changed(&g.name));
+                }
+                let mut made = slot.rev;
                 if answer_prompts && !l.answer_prompts {
                     let write = PeerWrite {
                         id: Uuid::new_v4(),
@@ -838,11 +845,19 @@ impl<P: HostPort> CrossHost<P> {
                         },
                         write,
                     )?;
+                    made = Revision {
+                        rev: write.expect + 1,
+                        write: Some(write.id),
+                    };
                 }
                 if let Err(e) =
                     self.copy_on_holder(&h.id, holder, target, answer_prompts || l.answer_prompts)
                 {
                     done.holder_error = Some(e);
+                }
+                let now = self.read_slot(&g.id, target.terminal, holder)?;
+                if now.link.is_none() || now.rev != made {
+                    return Err(changed(&g.name));
                 }
                 None
             }
