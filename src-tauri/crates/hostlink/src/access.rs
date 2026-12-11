@@ -165,6 +165,23 @@ impl HostAccess {
             Box::new(move |r| w(r.map_err(RightsError::from_host)));
         delegate!(self, ring_control, change, w)
     }
+    /// `term.rights.read` on the direct link or through the broker owner (slice 5): the
+    /// authoritative read of one Terminal's rights; refusals read like [`Self::term_rights`]'s.
+    pub fn term_rights_read(
+        &self,
+        terminal: Uuid,
+        w: Box<dyn FnOnce(Result<xshell_protocol::peer::RightsRead, RightsError>) + Send>,
+    ) {
+        let w: Box<dyn FnOnce(Result<Value, HostError>) + Send> = Box::new(move |r| {
+            w(r.map_err(RightsError::from_host).and_then(|v| {
+                serde_json::from_value(v).map_err(|e| RightsError {
+                    code: "failed".into(),
+                    message: format!("unreadable term.rights.read answer: {e}"),
+                })
+            }))
+        });
+        delegate!(self, term_rights_read, terminal, w)
+    }
     pub fn upgrade(&self, w: Waiter) {
         delegate!(self, upgrade, w)
     }

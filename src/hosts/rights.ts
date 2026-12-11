@@ -11,6 +11,8 @@ import type { HostId, RightsChange, TerminalRef, TerminalRights } from "./types"
 export const AGENT_CONTROL_CAPABILITY = "agent.control";
 // Rights across Hosts (slice 5): a Daemon that takes `inbound-*` changes and `ring.control`.
 export const AGENT_PEER_CAPABILITY = "agent.peer";
+// The authoritative read every decision across Hosts is taken on (`term.rights.read`).
+export const TERM_RIGHTS_READ_CAPABILITY = "term.rights.read";
 
 export type SendRights = (command: string, args: Record<string, unknown>) => Promise<unknown>;
 

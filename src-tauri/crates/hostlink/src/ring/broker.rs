@@ -30,6 +30,9 @@ const FEATURE_RIGHTS: &str = "rights";
 /// A welcome feature (slice 5): the owner takes [`BrokerOperation::RingControl`], refused at
 /// admission like [`FEATURE_RIGHTS`] when the current owner lacks it.
 const FEATURE_RING_CONTROL: &str = "ring-control";
+/// A welcome feature (slice 5): the owner takes [`BrokerOperation::RightsRead`], refused at
+/// admission like [`FEATURE_RIGHTS`] when the current owner lacks it.
+const FEATURE_RIGHTS_READ: &str = "rights-read";
 const MAX_PENDING: usize = 256;
 const MAX_ATTACHMENTS: usize = 64;
 const REPLAY: usize = 2 * 1024 * 1024;
@@ -133,6 +136,11 @@ pub(crate) enum BrokerOperation {
     RingControl {
         change: xshell_protocol::peer::ControlChange,
     },
+    /// `term.rights.read`: the authoritative read of one Terminal's rights (slice 5). Sent
+    /// only to an owner whose welcome lists [`FEATURE_RIGHTS_READ`].
+    RightsRead {
+        terminal: Uuid,
+    },
     /// `term.attended` of the follower process `attendant`. Sent only to an owner whose
     /// welcome lists [`FEATURE_ATTENDED`]: an older owner does not know the operation.
     Attended {
@@ -146,7 +154,11 @@ impl BrokerOperation {
         // A lost attendance report changes nothing a later one does not repair.
         !matches!(
             self,
-            Self::Attach { .. } | Self::Detach { .. } | Self::Kick | Self::Attended { .. }
+            Self::Attach { .. }
+                | Self::Detach { .. }
+                | Self::Kick
+                | Self::Attended { .. }
+                | Self::RightsRead { .. }
         )
     }
     fn timeout(&self) -> Duration {
@@ -843,6 +855,7 @@ impl Session {
                             FEATURE_REPLY.into(),
                             FEATURE_RIGHTS.into(),
                             FEATURE_RING_CONTROL.into(),
+                            FEATURE_RIGHTS_READ.into(),
                         ],
                     },
                     false,
@@ -1251,6 +1264,10 @@ impl Session {
                 let session = self.clone();
                 h.ring_control(change, Box::new(move |r| session.finish(id, r)));
             }
+            BrokerOperation::RightsRead { terminal } => {
+                let session = self.clone();
+                h.term_rights_read(terminal, Box::new(move |r| session.finish(id, r)));
+            }
             BrokerOperation::Kick => match raw.kick_admitted() {
                 Ok(()) => {
                     raw.kick();
@@ -1438,6 +1455,8 @@ struct ClientState {
     rights: bool,
     /// The current owner takes [`BrokerOperation::RingControl`].
     ring_control: bool,
+    /// The current owner takes [`BrokerOperation::RightsRead`].
+    rights_read: bool,
     client: Option<Uuid>,
     hosts: Vec<AvailableHost>,
     snapshots: Vec<HostSnapshot>,
@@ -1474,6 +1493,7 @@ impl BrokerClient {
                 reply: false,
                 rights: false,
                 ring_control: false,
+                rights_read: false,
                 client: None,
                 hosts: Vec::new(),
                 snapshots: Vec::new(),
@@ -1589,6 +1609,13 @@ impl BrokerClient {
                 )));
             }
             if matches!(operation, BrokerOperation::RingControl { .. }) && !st.ring_control {
+                return Err(HostError::invalid(format!(
+                    "{}: the xshell window that holds this Host's connection is older; \
+                     update xshell",
+                    crate::errors::RIGHTS_UNSUPPORTED
+                )));
+            }
+            if matches!(operation, BrokerOperation::RightsRead { .. }) && !st.rights_read {
                 return Err(HostError::invalid(format!(
                     "{}: the xshell window that holds this Host's connection is older; \
                      update xshell",
@@ -1800,6 +1827,7 @@ impl BrokerClient {
             st.reply = false;
             st.rights = false;
             st.ring_control = false;
+            st.rights_read = false;
             for desired in st.desired.values_mut() {
                 desired.epoch = 0;
                 desired.needs_reset = true;
@@ -1847,6 +1875,7 @@ impl BrokerClient {
                 st.reply = features.iter().any(|f| f == FEATURE_REPLY);
                 st.rights = features.iter().any(|f| f == FEATURE_RIGHTS);
                 st.ring_control = features.iter().any(|f| f == FEATURE_RING_CONTROL);
+                st.rights_read = features.iter().any(|f| f == FEATURE_RIGHTS_READ);
                 st.client = Some(client_id);
                 st.sequence = 0;
             }
@@ -2384,6 +2413,14 @@ impl BrokerHostProxy {
     ) {
         self.client
             .request(self, BrokerOperation::RingControl { change }, None, w);
+    }
+    pub fn term_rights_read(
+        &self,
+        terminal: Uuid,
+        w: Box<dyn FnOnce(Result<Value, HostError>) + Send>,
+    ) {
+        self.client
+            .request(self, BrokerOperation::RightsRead { terminal }, None, w);
     }
     pub fn upgrade(&self, w: Waiter) {
         w(Err(HostError::invalid(
@@ -3946,6 +3983,65 @@ mod rights_tests {
             })
             .unwrap();
         assert_eq!(rx.recv().unwrap().unwrap(), json!({"holders": []}));
+        client.stop();
+    }
+
+    /// `term.rights.read` through the broker: refused at admission by an owner without
+    /// `rights-read`; with it, the owner's answer and refusals reach the caller, and a read
+    /// lost with the owner is a plain `offline`, never `indeterminate` (it changes nothing).
+    #[test]
+    fn broker_rights_read_needs_its_feature_and_relays_the_answer() {
+        let t = Uuid::new_v4();
+        let (client, host) =
+            client_with_host(vec![FEATURE_RIGHTS.into(), FEATURE_RING_CONTROL.into()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        client
+            .proxy(&host)
+            .unwrap()
+            .term_rights_read(t, Box::new(move |r| tx.send(r).unwrap()));
+        let e = crate::RightsError::from_host(
+            rx.recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap_err(),
+        );
+        assert_eq!(e.code, "update-needed");
+        assert!(client.state.lock().unwrap().pending.is_empty());
+        client.stop();
+
+        let (client, host) = client_with_host(vec![FEATURE_RIGHTS_READ.into()]);
+        let proxy = client.proxy(&host).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let read = |tx: std::sync::mpsc::Sender<_>| {
+            proxy.term_rights_read(t, Box::new(move |r| tx.send(r).unwrap()));
+            *client.state.lock().unwrap().pending.keys().next().unwrap()
+        };
+        let answer =
+            json!({"terminal": t, "rights": {}, "slots": [], "control": [], "bound": true});
+        let id = read(tx.clone());
+        client
+            .receive(Event::Reply {
+                request_id: id,
+                result: Ok(answer.clone()),
+            })
+            .unwrap();
+        assert_eq!(rx.recv().unwrap().unwrap(), answer);
+        let id = read(tx.clone());
+        client
+            .receive(Event::Reply {
+                request_id: id,
+                result: Err(HostError::remote("unknown_terminal: unknown terminal")),
+            })
+            .unwrap();
+        assert_eq!(
+            crate::RightsError::from_host(rx.recv().unwrap().unwrap_err()).code,
+            "unknown_terminal"
+        );
+        let _ = read(tx);
+        client.disconnected();
+        assert_eq!(
+            crate::RightsError::from_host(rx.recv().unwrap().unwrap_err()).code,
+            "offline"
+        );
         client.stop();
     }
 

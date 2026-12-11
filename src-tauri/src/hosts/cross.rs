@@ -83,7 +83,10 @@ impl HostPort for ManagerPort {
             });
         }
         let has = |c: &str| status.daemon_capabilities.iter().any(|x| x == c);
-        if !has(xshell_protocol::cap::AGENT_CONTROL) || !has(xshell_protocol::cap::AGENT_PEER) {
+        if !has(xshell_protocol::cap::AGENT_CONTROL)
+            || !has(xshell_protocol::cap::AGENT_PEER)
+            || !has(xshell_protocol::cap::TERM_RIGHTS_READ)
+        {
             return Err(RightsError {
                 code: RightsError::UPDATE_NEEDED.into(),
                 message: format!("{id} needs an update for rights across Hosts"),
@@ -91,15 +94,20 @@ impl HostPort for ManagerPort {
         }
         Ok(())
     }
-    /// WAITING ON (A): the Daemon's authoritative read of one Terminal's rights is not
-    /// committed yet. Until it is, nothing is decided on a cached list: every decision that
-    /// needs a read reports that the Host needs an update.
-    fn read_rights(&self, id: &str, _terminal: Uuid) -> Result<Option<RightsRead>, RightsError> {
+    /// `term.rights.read` on the direct link or through the broker owner: the Daemon's own
+    /// record at the moment of the read (never the cached `terminals` list). A Terminal the
+    /// Host answers it does not have is `None`.
+    fn read_rights(&self, id: &str, terminal: Uuid) -> Result<Option<RightsRead>, RightsError> {
         self.ready(id)?;
-        Err(RightsError {
-            code: RightsError::UPDATE_NEEDED.into(),
-            message: format!("{id} cannot report a Terminal's rights authoritatively yet"),
-        })
+        let access = self.0.access(id).ok_or_else(|| RightsError {
+            code: "unknown-host".into(),
+            message: format!("unknown host {id}"),
+        })?;
+        match wait(|w| access.term_rights_read(terminal, w)) {
+            Ok(read) => RightsRead::from_daemon(read).map(Some),
+            Err(e) if e.code == "unknown_terminal" => Ok(None),
+            Err(e) => Err(e),
+        }
     }
     fn term_rights(
         &self,

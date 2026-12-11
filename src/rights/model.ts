@@ -8,7 +8,7 @@ import { daemonHost, LOCAL_HOST } from "../hosts/localHost";
 import { isUsableStatus, resolveHostAlias, type RegistrySnapshot } from "../hosts/registry";
 import { keyOfTab, lookupKey } from "../hosts/projectKey";
 import { fmt as hostsFmt } from "../hosts/strings";
-import { AGENT_CONTROL_CAPABILITY, AGENT_PEER_CAPABILITY, type CrossView, type HostControl, type RemoteControl } from "../hosts/rights";
+import { AGENT_CONTROL_CAPABILITY, AGENT_PEER_CAPABILITY, TERM_RIGHTS_READ_CAPABILITY, type CrossView, type HostControl, type RemoteControl } from "../hosts/rights";
 import type { Grantor, HostId, InboundLink, RightRequest, TerminalInfo, TerminalRef, TerminalRights } from "../hosts/types";
 import { fmt } from "./strings";
 
@@ -43,7 +43,7 @@ export const hasAgentControl = (snap: RegistrySnapshot, wire: HostId): boolean =
 
 // Whether a Host's Daemon takes rights across Hosts (slice 5).
 export const hasAgentPeer = (snap: RegistrySnapshot, wire: HostId): boolean =>
-  !!snap.status[wire]?.daemonCapabilities?.includes(AGENT_PEER_CAPABILITY);
+  !!snap.status[wire]?.daemonCapabilities?.includes(AGENT_PEER_CAPABILITY) && !!snap.status[wire]?.daemonCapabilities?.includes(TERM_RIGHTS_READ_CAPABILITY);
 
 export type AccessUnavailable = "inProcess" | "shell" | "offline" | "unsupported" | "gone";
 

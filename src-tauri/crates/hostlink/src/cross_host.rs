@@ -71,6 +71,52 @@ pub struct RightsRead {
     pub control: HolderControl,
 }
 
+impl RightsRead {
+    /// The Daemon's `term.rights.read` answer as the sequences use it: the record, with every
+    /// slot of a holder on another Host taken from `slots` (live: the Link's revision and
+    /// write id; tombstoned: the removal's), and the Terminal's own Control on its Host. A
+    /// Daemon not yet bound to the running Ring serves nothing of another Host: no proof,
+    /// asked again later (`busy`).
+    pub fn from_daemon(read: xshell_protocol::peer::RightsRead) -> Result<RightsRead, RightsError> {
+        if !read.bound {
+            return Err(rerr(
+                "busy",
+                "the Host has not bound its rights across Hosts to the Ring yet",
+            ));
+        }
+        let mut rights = read.rights;
+        for slot in read.slots {
+            if slot.removed {
+                rights.inbound.retain(|l| l.holder != slot.holder);
+                rights.removed.retain(|t| t.holder != slot.holder);
+                rights
+                    .removed
+                    .push(xshell_protocol::agent_control::RemovedLink {
+                        holder: slot.holder,
+                        rev: slot.rev,
+                        write: slot.write,
+                    });
+            } else {
+                rights.removed.retain(|t| t.holder != slot.holder);
+                if let Some(l) = rights.inbound.iter_mut().find(|l| l.holder == slot.holder) {
+                    l.rev = slot.rev;
+                    l.write = slot.write;
+                    l.answer_prompts = slot.answer_prompts;
+                }
+            }
+        }
+        let on = rights.control;
+        Ok(RightsRead {
+            rights,
+            // Its own Control on its own Host has no generation across Hosts.
+            control: HolderControl {
+                on,
+                generation: None,
+            },
+        })
+    }
+}
+
 /// What the sequences need from this Desktop's Host links.
 pub trait HostPort: Send + Sync {
     /// Every Host of the Ring with a Daemon this Desktop knows (with a sign key), this
@@ -1095,15 +1141,18 @@ impl<P: HostPort> CrossHost<P> {
     // ── Control ──
 
     /// The highest Control generation of `holder` anyone reachable reports: the other
-    /// Hosts' `ring.control list` and the holder's own read.
+    /// Hosts' `ring.control list` (generations in force and removed ones, the barriers a new
+    /// `set` must exceed) and the holder's own read.
     fn observed(&self, h: &PortHost, holder: &TerminalRef, others: &[PortHost]) -> u64 {
         let listed = others
             .iter()
             .filter(|g| self.port.ready(&g.id).is_ok())
             .filter_map(|g| self.port.ring_control(&g.id, ControlChange::List).ok())
             .filter_map(|v| serde_json::from_value::<ControlHolders>(v).ok())
-            .flat_map(|l| l.holders)
-            .filter(|c| &c.holder == holder)
+            .flat_map(|l| l.holders.into_iter().chain(l.removed))
+            // A holder closed on its Host has Control ended there for good (u64::MAX): no
+            // generation goes above it, and it is no reason to pick one elsewhere.
+            .filter(|c| &c.holder == holder && !c.closed)
             .map(|c| c.generation)
             .max()
             .unwrap_or(0);
@@ -1159,7 +1208,7 @@ impl<P: HostPort> CrossHost<P> {
         // On: above everything seen. Off: at or above every Set issued or observed, so a
         // delayed Set of ours is fenced (a Set at or below a removed generation is stale).
         let generation = if on {
-            issued.max(observed) + 1
+            issued.max(observed).saturating_add(1)
         } else {
             issued.max(observed)
         };

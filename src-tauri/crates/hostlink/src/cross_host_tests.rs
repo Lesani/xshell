@@ -358,25 +358,36 @@ impl HostPort for Arc<Ring> {
             return Err(e(code));
         }
         let v = self.with(id, |d| match &change {
-            ControlChange::List => Ok(serde_json::to_value(ControlHolders {
-                holders: d
-                    .control
-                    .iter()
-                    .filter_map(|(k, r)| {
-                        let (host, t) = k.split_once('/').unwrap();
-                        r.active.map(|g| ControlHolder {
-                            holder: TerminalRef {
-                                host: Some(host.to_string()),
-                                terminal: t.parse().unwrap(),
-                            },
-                            generation: g,
-                            by: Grantor::Desktop,
-                            at_ms: 1,
-                        })
-                    })
-                    .collect(),
-            })
-            .unwrap()),
+            ControlChange::List => {
+                let entry = |k: &String, g: u64, on: bool| {
+                    let (host, t) = k.split_once('/').unwrap();
+                    ControlHolder {
+                        holder: TerminalRef {
+                            host: Some(host.to_string()),
+                            terminal: t.parse().unwrap(),
+                        },
+                        generation: g,
+                        by: Grantor::Desktop,
+                        at_ms: 1,
+                        on,
+                        closed: g == u64::MAX,
+                    }
+                };
+                Ok(serde_json::to_value(ControlHolders {
+                    holders: d
+                        .control
+                        .iter()
+                        .filter_map(|(k, r)| r.active.map(|g| entry(k, g, true)))
+                        .collect(),
+                    removed: d
+                        .control
+                        .iter()
+                        .filter(|(_, r)| r.active.is_none() && r.removed > 0)
+                        .map(|(k, r)| entry(k, r.removed, false))
+                        .collect(),
+                })
+                .unwrap())
+            }
             ControlChange::Set { holder, .. } | ControlChange::Remove { holder, .. } => {
                 let host = holder.host.clone().unwrap_or_default();
                 if matches!(change, ControlChange::Set { .. })
@@ -391,6 +402,8 @@ impl HostPort for Arc<Ring> {
                     generation,
                     by: Grantor::Desktop,
                     at_ms: 1,
+                    on: true,
+                    closed: false,
                 });
                 // The cleanup: Links the holder gave under a removed generation go.
                 if let Some(upto) = step.cleanup {
@@ -1186,7 +1199,7 @@ fn a_delayed_set_is_fenced_by_a_later_off() {
 }
 
 #[test]
-fn control_on_refused_as_stale_after_a_newer_removal() {
+fn control_on_goes_above_another_desktops_newer_removal() {
     let (ring, t1, h) = three();
     ring.give_control(
         "g",
@@ -1198,7 +1211,32 @@ fn control_on_refused_as_stale_after_a_newer_removal() {
     );
     let x = cross(&ring);
     let report = x.control("h", t1, true, None).unwrap();
+    assert_eq!(report.generation, 5_001);
+    assert_eq!(state(&report, "key-g"), HostState::Done);
+    assert_eq!(ring.record("g", &h).active, Some(5_001));
+    assert_eq!(ring.record("f", &h).active, Some(5_001));
+}
+
+#[test]
+fn control_on_where_the_holder_was_closed_is_stale_and_waits_for_the_person() {
+    let (ring, t1, h) = three();
+    // The holder was closed on its Host once: g ended its Control there for good.
+    ring.give_control(
+        "g",
+        &h,
+        ControlRecord {
+            active: None,
+            removed: u64::MAX,
+        },
+    );
+    let x = cross(&ring);
+    let report = x.control("h", t1, true, None).unwrap();
+    assert_eq!(
+        report.generation, 1,
+        "a closed barrier is no generation to go above"
+    );
     assert_eq!(state(&report, "key-g"), HostState::Stale);
+    assert_eq!(state(&report, "key-f"), HostState::Done);
     // Shown, but not sent again by itself.
     assert_eq!(x.view().control[0].hosts[0].state, HostState::Stale);
     assert!(!x.store.state().has_pending());
@@ -1417,4 +1455,58 @@ fn control_fan_out_does_not_wait_for_one_host_after_another() {
         "{:?}",
         start.elapsed()
     );
+}
+
+// ── The Daemon's read ──
+
+#[test]
+fn the_daemons_read_maps_slots_and_refuses_an_unbound_host() {
+    let (h1, h2) = (holder(Uuid::from_u128(1)), holder(Uuid::from_u128(3)));
+    let (w1, w2) = (Uuid::from_u128(11), Uuid::from_u128(12));
+    let v = serde_json::json!({
+        "terminal": Uuid::from_u128(2),
+        "rights": {"control": true, "inbound": [
+            {"holder": h1, "answerPrompts": false, "by": {"kind": "desktop"}, "atMs": 1, "rev": 1},
+            {"holder": h2, "answerPrompts": false, "by": {"kind": "desktop"}, "atMs": 1, "rev": 1}]},
+        "slots": [
+            {"holder": h1, "rev": 3, "write": w1, "removed": false, "answerPrompts": true},
+            {"holder": h2, "rev": 2, "write": w2, "removed": true}],
+        "control": [{"holder": h1, "on": false, "generation": 12, "removed": 12, "by": {"kind": "desktop"}, "atMs": 1}],
+        "bound": true});
+    let read: xshell_protocol::peer::RightsRead = serde_json::from_value(v.clone()).unwrap();
+    let r = RightsRead::from_daemon(read).unwrap();
+    assert_eq!(
+        slot_of(&r.rights, &h1),
+        Slot {
+            link: r.rights.inbound.first().cloned(),
+            rev: Revision {
+                rev: 3,
+                write: Some(w1)
+            }
+        }
+    );
+    assert!(r.rights.inbound[0].answer_prompts);
+    let gone = slot_of(&r.rights, &h2);
+    assert_eq!(
+        (gone.link, gone.rev),
+        (
+            None,
+            Revision {
+                rev: 2,
+                write: Some(w2)
+            }
+        )
+    );
+    assert_eq!(
+        r.control,
+        HolderControl {
+            on: true,
+            generation: None
+        }
+    );
+
+    let mut unbound = v;
+    unbound["bound"] = serde_json::json!(false);
+    let read: xshell_protocol::peer::RightsRead = serde_json::from_value(unbound).unwrap();
+    assert_eq!(RightsRead::from_daemon(read).unwrap_err().code, "busy");
 }
