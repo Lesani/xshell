@@ -382,10 +382,26 @@ struct Inner {
     /// Test only: runs in [`Inner::promote`] between the swap and the Acceptor.
     #[cfg(test)]
     before_accept: Mutex<Option<TestHook>>,
+    /// Test only: runs at the [`OpenStep`]s of each [`Sessions::open`] attempt.
+    #[cfg(test)]
+    open_step: Mutex<Option<OpenHook>>,
 }
 
 #[cfg(test)]
 type TestHook = Box<dyn Fn(&Inner) + Send + Sync>;
+
+#[cfg(test)]
+type OpenHook = Arc<dyn Fn(OpenStep) + Send + Sync>;
+
+/// Test only: where an open attempt calls [`Inner::open_step`] (no lock held).
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenStep {
+    /// The attempt began: nothing of it is pending or sent yet.
+    Begun,
+    /// Its handshake is pending and its HS1 sent (or waiting out a full queue).
+    Queued,
+}
 
 /// How long the expiry worker waits at most, so it notices its [`Sessions`] dropped.
 const WORKER_IDLE: Duration = Duration::from_secs(1);
@@ -404,6 +420,14 @@ fn now_ms() -> u64 {
 }
 
 impl Inner {
+    #[cfg(test)]
+    fn open_step(&self, step: OpenStep) {
+        let hook = lk(&self.open_step).clone();
+        if let Some(hook) = hook {
+            hook(step);
+        }
+    }
+
     fn connector(&self) -> Option<Arc<Connector>> {
         lk(&self.transport).upgrade()
     }
@@ -898,6 +922,8 @@ impl Sessions {
                 workers_started: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(test)]
                 before_accept: Mutex::new(None),
+                #[cfg(test)]
+                open_step: Mutex::new(None),
             }),
         }
     }
@@ -1069,39 +1095,66 @@ impl Sessions {
                 .authorized_member(peer)
                 .cloned()
                 .ok_or(SessionError::NotMember)?;
-            let ts = lk(&inner.st).fresh_out.next(*peer, now_ms());
-            // A new session id, timestamp and (v2) KEM key per attempt, always this version.
-            let (init, hs1) = Initiator::start_version(
-                &inner.cfg.keys,
-                chain.ring_id(),
-                &member,
-                ts,
-                inner.cfg.open_version,
-            )
-            .map_err(SessionError::Noise)?;
-            let sid = init.sid();
-            let attempt_end = (Instant::now() + inner.cfg.hs_timeout).min(deadline);
-            let previous = lk(&inner.st).pending.insert(
-                *peer,
-                Pending {
-                    init,
-                    member,
-                    until: attempt_end,
-                    done: None,
-                },
-            );
+            #[cfg(test)]
+            inner.open_step(OpenStep::Begun);
+            // xshell #180: the timestamp, the pending entry and the HS1's send happen under
+            // one hold of the state lock, and an HS1 goes out only while its attempt is the
+            // pending one. Concurrent opens of one peer thus send their HS1s in timestamp
+            // order, and an attempt another Open replaced sends nothing. Otherwise its newer
+            // HS1 could reach the responder after the pending attempt's, replace that
+            // candidate there, and this side would return a session the responder no longer
+            // has: every read on it waits forever.
+            let (sid, hs1, attempt_end, previous, first) = {
+                let mut st = lk(&inner.st);
+                if st.detached {
+                    return Err(SessionError::Detached);
+                }
+                let ts = st.fresh_out.next(*peer, now_ms());
+                // A new session id, timestamp and (v2) KEM key per attempt, always this
+                // version.
+                let (init, hs1) = Initiator::start_version(
+                    &inner.cfg.keys,
+                    chain.ring_id(),
+                    &member,
+                    ts,
+                    inner.cfg.open_version,
+                )
+                .map_err(SessionError::Noise)?;
+                let sid = init.sid();
+                let attempt_end = (Instant::now() + inner.cfg.hs_timeout).min(deadline);
+                let previous = st.pending.insert(
+                    *peer,
+                    Pending {
+                        init,
+                        member,
+                        until: attempt_end,
+                        done: None,
+                    },
+                );
+                // Never blocks: a full queue is retried below.
+                let first = c.send(peer, &hs1);
+                (sid, hs1, attempt_end, previous, first)
+            };
             if let Some(Pending {
                 done: Some(Ok(s)), ..
             }) = previous
             {
                 inner.kill(&s, "replaced before Open returned");
             }
+            #[cfg(test)]
+            inner.open_step(OpenStep::Queued);
             let attempt = OpenAttempt {
                 inner,
                 peer: *peer,
                 sid,
             };
+            let mut result = first;
             let sent = loop {
+                match result {
+                    Err(super::super::RingError::Backpressure) if Instant::now() < attempt_end => {}
+                    result => break result.is_ok(),
+                }
+                std::thread::sleep(Duration::from_millis(10));
                 if cancelled() {
                     return Err(SessionError::Cancelled);
                 }
@@ -1110,15 +1163,15 @@ impl Sessions {
                 if Instant::now() >= attempt_end {
                     break false;
                 }
-                if lk(&inner.st).detached {
+                let st = lk(&inner.st);
+                if st.detached {
                     return Err(SessionError::Detached);
                 }
-                match c.send(peer, &hs1) {
-                    Err(super::super::RingError::Backpressure) if Instant::now() < attempt_end => {
-                        std::thread::sleep(Duration::from_millis(10))
-                    }
-                    result => break result.is_ok(),
+                // Replaced by another Open meanwhile: this HS1 never goes out (see above).
+                if !st.pending.get(peer).is_some_and(|p| p.init.sid() == sid) {
+                    return Err(SessionError::Detached);
                 }
+                result = c.send(peer, &hs1);
             };
             if !sent {
                 drop(attempt);
@@ -2190,5 +2243,132 @@ mod tests {
             "the reused id got no answer"
         );
         assert_eq!(rig.sent(&b_init.sid(), Kind::Hs2).len(), 1);
+    }
+
+    /// A device on the Relay with its Sessions fed by its own Connector; `echo`: a responder
+    /// that echoes what each accepted stream reads.
+    fn device(
+        relay: &TestRelay,
+        ring: &TestRing,
+        keys: &Arc<DeviceKeys>,
+        echo: bool,
+    ) -> (Sessions, Arc<Connector>) {
+        let accept: Option<Acceptor> = echo.then(|| {
+            Arc::new(|inc: Incoming| {
+                let mut s = inc.stream;
+                std::thread::spawn(move || {
+                    use std::io::Write;
+                    let mut buf = [0u8; 1024];
+                    while let Ok(n @ 1..) = s.read(&mut buf) {
+                        if s.write_all(&buf[..n]).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }) as Acceptor
+        });
+        let sessions = Sessions::new(SessionsConfig::new(keys.clone()), accept);
+        let connector = Arc::new(
+            Connector::start(
+                ConnectorConfig::new(contract::config(&relay.target(), &ring.chain, keys.clone())),
+                Arc::new(SessionEvents {
+                    sessions: sessions.clone(),
+                    next: None,
+                }),
+            )
+            .unwrap(),
+        );
+        sessions.attach(&connector);
+        wait_until("routing", || connector.routing());
+        (sessions, connector)
+    }
+
+    /// Whether `s` echoes `data` within `within` (false, not a hang, if it never does).
+    fn echoes(s: &SessionStream, data: &'static [u8], within: Duration) -> bool {
+        let mut s = s.try_clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let mut got = vec![0u8; data.len()];
+            let ok = s.write_all(data).is_ok() && s.read_exact(&mut got).is_ok() && got == data;
+            let _ = tx.send(ok);
+        });
+        rx.recv_timeout(within).unwrap_or(false)
+    }
+
+    /// xshell #180: two opens of the same peer at once, `y` begun first, then `x`, and `x`
+    /// let on first. Before the fix `y` had its (older) timestamp at `Begun`, `x` was
+    /// pending at `Queued` without having sent; then `y` replaced it and sent, and `x` sent
+    /// its newer HS1 after all. The responder replaced `y`'s candidate with `x`'s, which
+    /// the initiator dropped, while `y` returned its session: reads on it waited forever
+    /// (nothing kills it on either side). Whatever each open returns, every stream the
+    /// initiator holds open must work.
+    #[test]
+    fn concurrent_opens_never_leave_the_kept_session_unanswered() {
+        use std::sync::mpsc;
+        let relay = TestRelay::start();
+        let ring = TestRing::new(&relay.url());
+        let (_daemon, _dc) = device(&relay, &ring, &ring.daemon, true);
+        let (mobile, _mc) = device(&relay, &ring, &ring.mobile, false);
+        let dkey = ring.daemon.sign_key();
+
+        // Each opener thread reports every step it reaches and waits for the test's go.
+        let (arrived_tx, arrived) = mpsc::channel::<(String, OpenStep)>();
+        let mut gates = HashMap::new();
+        let mut go = HashMap::new();
+        for name in ["open-x", "open-y"] {
+            let (tx, rx) = mpsc::channel::<()>();
+            gates.insert(name.to_string(), Mutex::new(rx));
+            go.insert(name, tx);
+        }
+        let arrived_tx = Mutex::new(arrived_tx);
+        *lk(&mobile.inner.open_step) = Some(Arc::new(move |step| {
+            let name = std::thread::current().name().unwrap_or("").to_string();
+            let Some(gate) = gates.get(&name) else {
+                return;
+            };
+            lk(&arrived_tx).send((name, step)).unwrap();
+            lk(gate)
+                .recv_timeout(WAIT)
+                .expect("the test lets the open go on");
+        }));
+        let spawn = |name: &str| {
+            let sessions = mobile.clone();
+            std::thread::Builder::new()
+                .name(name.into())
+                .spawn(move || sessions.open(&dkey))
+                .unwrap()
+        };
+        let expect = |name: &str, step: OpenStep| {
+            assert_eq!(
+                arrived.recv_timeout(WAIT).expect("an open reached a step"),
+                (name.to_string(), step)
+            );
+        };
+
+        let y = spawn("open-y");
+        expect("open-y", OpenStep::Begun);
+        let x = spawn("open-x");
+        expect("open-x", OpenStep::Begun);
+        go["open-x"].send(()).unwrap();
+        expect("open-x", OpenStep::Queued);
+        go["open-y"].send(()).unwrap();
+        expect("open-y", OpenStep::Queued);
+        go["open-y"].send(()).unwrap();
+        let y = y.join().unwrap();
+        go["open-x"].send(()).unwrap();
+        let x = x.join().unwrap();
+        *lk(&mobile.inner.open_step) = None;
+
+        let open: Vec<SessionStream> = [x, y]
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(SessionStream::is_open)
+            .collect();
+        assert_eq!(open.len(), 1, "the initiator keeps one session");
+        assert!(
+            echoes(&open[0], b"kept", Duration::from_secs(3)),
+            "the session the initiator kept is dead on the responder"
+        );
     }
 }
