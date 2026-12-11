@@ -1360,6 +1360,44 @@ pub fn bound_refusal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R4: an agent never approves a phone, and `expect` refuses the other kind.
+    #[test]
+    fn agent_refusal_by_intent_kind() {
+        use xshell_protocol::ring::pairing::adoption::{
+            AdoptionIntent, JoinTarget, PublicIdentity,
+        };
+        use xshell_protocol::ring_admin::PairExpect;
+        let id = |seed: u8| {
+            let k = xshell_protocol::ring::DeviceKeys::from_seeds(&[seed; 32], &[seed + 1; 32]);
+            PublicIdentity {
+                sign_key: k.sign_key(),
+                noise_key: k.noise_key(),
+                name: "n".into(),
+            }
+        };
+        let intent = |target| AdoptionIntent {
+            operation: String::new(),
+            expires_at: 0,
+            target,
+        };
+        let daemon = intent(JoinTarget::StandaloneDaemon { daemon: id(1) });
+        let computer = intent(JoinTarget::Computer {
+            desktop: id(3),
+            daemon: id(5),
+        });
+        let phone = intent(JoinTarget::Mobile { phone: id(7) });
+        let wrong = |r: Option<String>| r.is_some_and(|e| e.starts_with(APPROVE_WRONG_KIND));
+        for k in [None, Some(PairExpect::Daemon), Some(PairExpect::Computer)] {
+            assert!(wrong(agent_refusal(&phone, k)), "{k:?}");
+        }
+        assert_eq!(agent_refusal(&daemon, None), None);
+        assert_eq!(agent_refusal(&daemon, Some(PairExpect::Daemon)), None);
+        assert!(wrong(agent_refusal(&daemon, Some(PairExpect::Computer))));
+        assert_eq!(agent_refusal(&computer, Some(PairExpect::Computer)), None);
+        assert!(wrong(agent_refusal(&computer, Some(PairExpect::Daemon))));
+    }
+
     struct Observer;
     impl crate::ring::RingObserver for Observer {
         fn changed(&self, _: &crate::ring::RingView) {}
