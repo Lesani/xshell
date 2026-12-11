@@ -51,7 +51,7 @@ pub(crate) const OWED_MAX: usize = 4096;
 /// Closed Terminals of other Hosts this Host keeps a barrier for ([`PeerState::closed`]);
 /// past it a `peer.forget` still ends their rights but is answered `limit_reached` (the
 /// holder's Host keeps owing it), never evicting an older barrier.
-const CLOSED_MAX: usize = 16384;
+pub(crate) const CLOSED_MAX: usize = 16384;
 
 fn err(code: ErrorCode, message: impl Into<String>) -> AgentError {
     AgentError::new(code, message)
@@ -103,6 +103,9 @@ pub(crate) struct PeerState {
     /// another Host is served (review of B2, finding 6).
     #[serde(skip)]
     pub bound: bool,
+    /// The Roster names of the other Daemon members (sign key → name), for messages.
+    #[serde(skip)]
+    pub names: BTreeMap<String, String>,
 }
 
 /// Control across Hosts a Terminal of this Host holds, as this Host issued it.
@@ -137,6 +140,14 @@ impl PeerState {
             .as_ref()
             .and_then(|h| self.closed.get(h))
             .is_some_and(|s| s.contains(&holder.terminal))
+    }
+
+    /// Host `host` as a message names it: its Roster name and key prefix.
+    pub fn host_label(&self, host: &str) -> String {
+        match self.names.get(host) {
+            Some(n) => format!("{n} ({})", key8(host)),
+            None => key8(host).to_string(),
+        }
     }
 
     fn closed_count(&self) -> usize {
@@ -612,7 +623,7 @@ pub(crate) fn forget(
     terminals: &[Uuid],
     control: bool,
     links: bool,
-) -> Result<usize, AgentError> {
+) -> Result<(usize, Vec<Uuid>), AgentError> {
     let mut reg = d.reg.lock().unwrap();
     if reg.frozen {
         return Err(err(
@@ -631,15 +642,15 @@ pub(crate) fn forget(
     let fence = d.agent_ops.fence.change();
     let mut n = 0;
     // The barrier first, for every closed Terminal, seen here or not (final review, finding
-    // 3): never evicted; past the bound the rest is still cleaned up, and the answer says
-    // `limit_reached` so the holder's Host keeps owing it.
-    let mut unbarred = 0;
+    // 3): never evicted; past the bound the rest is still cleaned up, and the answer names
+    // them (`unbarred`) so the holder's Host keeps owing exactly those (last review, D).
+    let mut unbarred = Vec::new();
     for t in terminals {
         if reg.peer.closed.get(host).is_some_and(|s| s.contains(t)) {
             continue;
         }
-        if reg.peer.closed_count() >= CLOSED_MAX {
-            unbarred += 1;
+        if reg.peer.closed_count() >= d.cfg.peer_closed_max {
+            unbarred.push(*t);
             continue;
         }
         reg.peer
@@ -695,18 +706,16 @@ pub(crate) fn forget(
     if n > 0 {
         d.broadcast_terminals(&reg);
     }
-    if unbarred > 0 {
+    if !unbarred.is_empty() {
         crate::log!(
             "ERROR",
-            "rights across Hosts: {CLOSED_MAX} closed Terminals of other Hosts already barred; {unbarred} of {} cleaned up but not barred",
-            key8(host)
+            "rights across Hosts: {} closed Terminals of other Hosts already barred; {} of {} cleaned up but not barred (it keeps owing them; resolved when this Ring's barriers end: a Ring reset or that Host's removal)",
+            d.cfg.peer_closed_max,
+            unbarred.len(),
+            reg.peer.host_label(host)
         );
-        return Err(err(
-            ErrorCode::LimitReached,
-            format!("this Host keeps {CLOSED_MAX} closed Terminals of other Hosts at most"),
-        ));
     }
-    Ok(n)
+    Ok((n, unbarred))
 }
 
 /// `peer.links` from Host `host`: the Links this Host authorizes whose holder is on `host`
@@ -997,10 +1006,19 @@ pub(crate) fn on_membership(d: &Daemon, chain: &RosterChain, me: Option<String>)
         .map(|m| m.sign_key.to_b64())
         .filter(|k| Some(k) != me.as_ref())
         .collect();
+    let names: BTreeMap<String, String> = chain
+        .head()
+        .roster()
+        .members
+        .iter()
+        .filter(|m| hosts.contains(&m.sign_key.to_b64()))
+        .map(|m| (m.sign_key.to_b64(), m.name.clone()))
+        .collect();
     let mut reg = d.reg.lock().unwrap();
     if reg.frozen {
         return;
     }
+    reg.peer.names = names;
     let other_ring = reg.peer.ring.as_deref().is_some_and(|r| r != ring);
     let other_me = reg.peer.me.is_some() && reg.peer.me != me;
     if other_ring || other_me {
@@ -1079,17 +1097,19 @@ pub(crate) fn owe_before_close(
         let set = reg.peer.owed.entry(h.clone()).or_default();
         let max = d.cfg.peer_owed_max;
         if set.len() >= max && !set.contains(&closing) {
+            let label = before.host_label(&h);
             crate::log!(
                 "ERROR",
-                "rights across Hosts: {max} closed Terminals already owed to {}; {closing} is not closed",
-                key8(&h)
+                "rights across Hosts: {max} closed Terminals already owed to {label}; {closing} is not closed. \
+                 Resolved when {label} reconnects and takes its cleanup, or when it is removed from the Ring \
+                 (which drops what is owed to it)"
             );
             reg.peer = before;
             return Err(err(
                 ErrorCode::LimitReached,
                 format!(
-                    "this Host still owes another Host the cleanup of {max} closed Terminals; \
-                     the Terminal is not closed until that Host is reached"
+                    "this Host still owes {label} the cleanup of {max} closed Terminals; the \
+                     Terminal is not closed until {label} is reached or removed from the Ring"
                 ),
             )
             .wire());
@@ -1182,10 +1202,20 @@ fn deliver(w: &Weak<Daemon>) {
             };
             let no = std::sync::atomic::AtomicBool::new(false);
             match d.peers.call(&key, msg, Duration::from_secs(20), &no) {
-                Ok(_) => {
+                Ok(v) => {
+                    // Each Terminal is acknowledged on its own: one whose barrier that Host
+                    // could not keep stays owed, the others go (last review, D).
+                    let unbarred = serde_json::from_value::<xshell_protocol::peer::Forgot>(v)
+                        .map(|f| f.unbarred)
+                        .unwrap_or_default();
+                    let taken: Vec<Uuid> = chunk
+                        .iter()
+                        .copied()
+                        .filter(|t| !unbarred.contains(t))
+                        .collect();
                     let mut reg = d.reg.lock().unwrap();
                     if let Some(s) = reg.peer.owed.get_mut(&host) {
-                        for t in chunk {
+                        for t in &taken {
                             s.remove(t);
                         }
                         if s.is_empty() {
@@ -1193,7 +1223,7 @@ fn deliver(w: &Weak<Daemon>) {
                         }
                     }
                     // Control that Host had from them ended with the forget too.
-                    for t in chunk {
+                    for t in &taken {
                         if let Some(h) = reg.peer.held.get_mut(t) {
                             h.owed.remove(&host);
                         }
@@ -1211,8 +1241,16 @@ fn deliver(w: &Weak<Daemon>) {
                         "INFO",
                         "rights across Hosts: {} told {} Terminals were closed",
                         key8(&host),
-                        chunk.len()
+                        taken.len()
                     );
+                    if !unbarred.is_empty() {
+                        crate::log!(
+                            "ERROR",
+                            "rights across Hosts: {} could not bar {} closed Terminals; still owed",
+                            key8(&host),
+                            unbarred.len()
+                        );
+                    }
                 }
                 Err(e) => {
                     crate::log!(

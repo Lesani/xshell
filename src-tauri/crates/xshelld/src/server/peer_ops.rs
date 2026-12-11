@@ -131,7 +131,7 @@ pub(crate) fn serve_forget(
     let Some(_open) = gate.enter() else {
         return Err(ended());
     };
-    let forgot =
+    let (forgot, unbarred) =
         super::peer_rights::forget(d, &host.sign_key.to_b64(), &terminals, control, links)?;
     crate::log!(
         "INFO",
@@ -139,7 +139,7 @@ pub(crate) fn serve_forget(
         super::peer_serve::key8(&host.sign_key),
         terminals.len()
     );
-    to_value(Forgot { forgot })
+    to_value(Forgot { forgot, unbarred })
 }
 
 /// `peer.links`: the Links this Host authorizes whose holder is on `host`.

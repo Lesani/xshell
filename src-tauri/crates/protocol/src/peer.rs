@@ -381,10 +381,15 @@ pub struct ControlState {
 }
 
 /// The answer to a `peer.forget`.
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
 pub struct Forgot {
     /// Records dropped (Links and Control together).
     pub forgot: usize,
+    /// The Terminals whose barrier the target's Host could not keep (at its bound): their
+    /// rights there ended, but the holder's Host keeps owing them. Every other Terminal of
+    /// the request is acknowledged, each on its own (last review, D).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unbarred: Vec<Uuid>,
 }
 
 /// One Link G authorizes whose holder is on the calling Host: the authoritative answer H

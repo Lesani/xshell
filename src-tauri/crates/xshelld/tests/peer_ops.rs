@@ -557,6 +557,56 @@ fn cleanup_owed_to_an_offline_host_survives_a_restart_and_is_delivered() {
     assert_eq!(code(&e), "conflict", "{e}");
 }
 
+/// Last review, D, the holder's side over two real Daemons: two Terminals closed while the
+/// target's Host is away go out in one `peer.forget`; that Host can bar only one of them.
+/// The barred one is acknowledged on its own; only the other stays owed.
+#[test]
+fn a_partial_forget_acknowledges_each_barred_terminal() {
+    shared_fake_agents();
+    let relay = workerd::Relay::start();
+    let a = fixture::Computer::with_config(&relay, tune);
+    a.create();
+    let mut b = fixture::Computer::with_config(&relay, |c| {
+        tune(c);
+        c.peer_closed_max = 1;
+    });
+    b.join(&a);
+    let ka = identity(daemon(&a)).0.to_b64();
+    let kb = identity(daemon(&b)).0.to_b64();
+    wait_until("both Daemons see each other online", ms(30_000), || {
+        daemon(&a).peer_online(&kb) && daemon(&b).peer_online(&ka)
+    });
+    let mut desk_a = Client::in_process(daemon(&a), Role::Desktop);
+    let t1 = agent(&a.home, daemon(&a), &mut desk_a, "h1");
+    let t2 = agent(&a.home, daemon(&a), &mut desk_a, "h2");
+    b.stop_daemon();
+    wait_until("A sees B offline", ms(30_000), || {
+        !daemon(&a).peer_online(&kb)
+    });
+    for t in [&t1, &t2] {
+        desk_a
+            .request(&ClientMsg::TermClose { terminal: t.id })
+            .unwrap();
+    }
+    let file = a.home.paths().ring_dir.join("peer-rights.json");
+    let owes = |t: Uuid| fs::read_to_string(&file).is_ok_and(|s| s.contains(&t.to_string()));
+    wait_until("both owed", T, || owes(t1.id) && owes(t2.id));
+    b.restart_daemon(|c| {
+        tune(c);
+        c.peer_closed_max = 1;
+    });
+    wait_until("one of them acknowledged", ms(30_000), || {
+        owes(t1.id) != owes(t2.id)
+    });
+    // It stays that way: the unbarred one is still owed after more rounds.
+    std::thread::sleep(ms(1500));
+    assert!(
+        owes(t1.id) != owes(t2.id),
+        "{:?}",
+        fs::read_to_string(&file)
+    );
+}
+
 // ---------------------------------------------------------------------------------------
 // One Daemon and a fake Daemon member that writes its frames by hand.
 
@@ -1847,6 +1897,64 @@ fn a_close_whose_cleanup_cannot_be_recorded_is_refused() {
     assert!(desk
         .request(&ClientMsg::TermRightsRead { terminal: t2.id })
         .is_ok());
+}
+
+/// Last review, D: the refusal names the Host the cleanup is owed to, and removing that Host
+/// from the Ring (which drops what is owed to it) lets closes go on.
+#[test]
+fn removing_the_owed_host_from_the_ring_unblocks_closes() {
+    let mut f = fake(|c| c.peer_owed_max = 1);
+    let mut desk = Client::in_process(&f.s.srv, Role::Desktop);
+    let t1 = agent(&f.s.h, &f.s.srv, &mut desk, "t1");
+    let t2 = agent(&f.s.h, &f.s.srv, &mut desk, "t2");
+    wait_bound(&mut desk, t1.id);
+    desk.request(&ClientMsg::TermClose { terminal: t1.id })
+        .unwrap();
+    let e = desk
+        .request(&ClientMsg::TermClose { terminal: t2.id })
+        .unwrap_err();
+    let key8 = &f.host()[..8];
+    assert!(e.contains("owes dev (") && e.contains(key8), "{e}");
+    assert!(e.contains("removed from the Ring"), "{e}");
+    let gone = f.other.sign_key();
+    let next = f.s.ring.next(|d| {
+        d.remove(&gone);
+    });
+    let (c, _) = contract::connect(&f.s.r.target(), &f.s.ring.chain, f.s.ring.desk.clone());
+    c.publish_roster(&next).unwrap();
+    let deadline = Instant::now() + T;
+    while let Err(e) = desk.request(&ClientMsg::TermClose { terminal: t2.id }) {
+        assert!(Instant::now() < deadline, "still refused: {e}");
+        std::thread::sleep(ms(50));
+    }
+}
+
+/// Last review, D: a `peer.forget` whose barriers do not all fit is acknowledged per
+/// Terminal: the answer names only those it could not bar; the others are barred.
+#[test]
+fn a_forget_past_the_barrier_bound_names_only_the_unbarred() {
+    let mut f = fake(|c| c.peer_closed_max = 2);
+    let mut desk = Client::in_process(&f.s.srv, Role::Desktop);
+    let g = agent(&f.s.h, &f.s.srv, &mut desk, "g");
+    wait_bound(&mut desk, g.id);
+    let mut p = f.client();
+    let ids: Vec<Uuid> = (0..3).map(|_| Uuid::new_v4()).collect();
+    let v = p
+        .request(&ClientMsg::PeerForget {
+            terminals: ids.clone(),
+            control: true,
+            links: true,
+        })
+        .unwrap();
+    assert_eq!(v, json!({"forgot": 0, "unbarred": [ids[2]]}), "{v}");
+    // The two barred ones are barriers now.
+    for (x, outcome) in [(ids[0], "stale"), (ids[1], "stale")] {
+        let r = f.control(ControlChange::Set {
+            holder: f.holder(x),
+            generation: 5,
+        });
+        assert_eq!(r["outcome"], json!(outcome), "{r}");
+    }
 }
 
 /// Final review, finding 2 (the holder's Host): Control on issues a generation H keeps; any

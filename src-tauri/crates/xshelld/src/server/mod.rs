@@ -315,6 +315,9 @@ pub struct Config {
     /// Closed Terminals whose cleanup may be owed to one other Host before a close is refused
     /// (`peer_rights::OWED_MAX`; lower in tests).
     pub peer_owed_max: usize,
+    /// Closed Terminals of other Hosts kept as a barrier here (`peer_rights::CLOSED_MAX`;
+    /// tests lower it).
+    pub peer_closed_max: usize,
     /// Bytes per minute one Peer connection may send (likewise).
     pub peer_bytes_per_minute: usize,
     /// A stage (`daemon.stage-*`) that gets nothing for this long is removed.
@@ -886,6 +889,7 @@ impl Config {
             peer_frames_per_minute: 2 * xshell_protocol::peer::PEER_OPS_PER_MINUTE,
             peer_owed_retry: Duration::from_secs(30),
             peer_owed_max: peer_rights::OWED_MAX,
+            peer_closed_max: peer_rights::CLOSED_MAX,
             peer_bytes_per_minute: 32 * 1024 * 1024,
             stage_idle: Duration::from_secs(120),
             get_base: std::env::var(crate::GET_URL_ENV)
