@@ -1,8 +1,9 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { Search } from "lucide-react";
-import { AGENTS, AgentIcon } from "../agents";
-import { filterCandidates, type CandidateGroup, type LinkCandidate } from "../rights/model";
+import { AgentIcon } from "../agents";
+import { candidateKind, filterCandidates, type CandidateGroup, type LinkCandidate } from "../rights/model";
 import { fmt } from "../rights/strings";
+import { ShellIcon } from "./ShellIcon";
 import { useModal } from "./useModal";
 
 // Choose the Terminal for a Link ("add") or for a request that names none or one that can't be
@@ -34,10 +35,10 @@ export function LinkTargetPicker({ mode, groups, onPick, onCancel }: {
           {g.candidates.map(c => <button key={c.terminal} type="button" className="access-picker-row" disabled={!!c.disabled}
             data-testid="access-picker-row" data-terminal={c.terminal} data-host={g.wire}
             aria-describedby={c.disabled ? `${id}-${c.terminal}-why` : undefined} onClick={() => onPick(c)}>
-            <AgentIcon agent={c.agent} size={14} />
+            {c.agent ? <AgentIcon agent={c.agent} size={14} /> : <ShellIcon id={c.shellId ?? undefined} size={14} />}
             <span className="access-row-text">
               <span className="access-row-title">{c.name}</span>
-              <span className="access-row-detail">{[AGENTS[c.agent].label, c.project].filter(Boolean).join(" · ")}</span>
+              <span className="access-row-detail">{[candidateKind(c), c.project].filter(Boolean).join(" · ")}</span>
               {c.disabled && <span className="access-row-reason" id={`${id}-${c.terminal}-why`}>{fmt(`access.picker.disabled.${c.disabled}`)}</span>}
               {!c.disabled && c.existing && <span className="access-row-detail" data-testid="access-picker-existing">{fmt("access.picker.existing")}</span>}
             </span>

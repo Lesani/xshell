@@ -180,6 +180,11 @@ describe("AgentAccessDialog", () => {
     const sh = rows[2] as HTMLButtonElement;
     expect(sh.disabled).toBe(true);
     expect(sh.textContent).toContain("Only Terminals running an agent can receive a Link.");
+    // A shell reads as the Tab bar shows it: "Shell" and its shell's icon, never an agent's.
+    expect(sh.querySelector(".access-row-detail")?.textContent).toBe("Shell · p");
+    expect(sh.textContent).not.toContain("Claude Code");
+    expect(sh.querySelector("svg rect")).not.toBeNull();
+    expect(rows[0].querySelector(".access-row-detail")?.textContent).toBe("Claude Code · p");
     click(sh); expect(send).not.toHaveBeenCalled();
     click(rows[0]);
     expect(q("[data-testid=access-picker]")).toBeNull();
@@ -196,6 +201,22 @@ describe("AgentAccessDialog", () => {
     click(q("[data-testid=access-confirm-add-confirm]"));
     expect(send).toHaveBeenCalledTimes(1);
     expect(send).toHaveBeenCalledWith("host_link_across", { ends: { holderHost: "local", holder: A, targetHost: REMOTE, target: uuid(6) }, change: { op: "add", answerPrompts: false, rev: 0 } });
+  });
+
+  it("the cross-Host confirmation names this computer by its Ring name, as Settings → Ring lists it", () => {
+    const member = (name: string, me: boolean, daemonKey: string | null) => ({
+      name, role: "desktop", signKey: `${name}-sign`, thisApp: me, thisComputer: me, hostId: null, removable: true,
+      presence: { kind: "online" }, enrollmentId: null, kind: "computer", daemonKey, daemonPresence: null,
+    }) as const;
+    const members = [member("studio-box", false, KEY_REMOTE), member("phone", false, null), member("devbox", true, KEY_LOCAL)];
+    act(() => root.unmount());
+    root = createRoot(container);
+    ctl = new AgentAccessController(() => tabs, () => snap, send, undefined, () => members);
+    ctl.open(tabs[0]);
+    render();
+    click(q("[data-testid=access-link-add]"));
+    click(qa("[data-testid=access-picker-row]").find(r => r.dataset.terminal === uuid(6))!);
+    expect(q("[data-testid=access-confirm-add]")?.textContent).toContain("Alpha on devbox can send messages to Far on Studio, read its conversation, and wait for a reply.");
   });
 
   it("the picker says why another Host's rows are disabled: offline, needs update", () => {

@@ -1320,7 +1320,7 @@ export default function App() {
   // when its Terminal closes or leaves the list.
   const accessTabsRef = useRef<Tab[]>(tabs);
   accessTabsRef.current = tabs.filter(t => !closingTabIds.has(t.id));
-  const [agentAccess] = useState(() => new AgentAccessController(() => accessTabsRef.current, registry.getSnapshot, undefined, () => registry.refreshStatus()));
+  const [agentAccess] = useState(() => new AgentAccessController(() => accessTabsRef.current, registry.getSnapshot, undefined, () => registry.refreshStatus(), () => ringRef.current?.members ?? null));
   const agentAccessState = useSyncExternalStore(agentAccess.subscribe, agentAccess.getSnapshot);
   useEffect(() => { agentAccess.invalidate(); }, [agentAccess, tabs, hostsSnap, closingTabIds]);
   const agentAccessTab = agentAccessState.dialog ? agentAccess.currentTab() : undefined;

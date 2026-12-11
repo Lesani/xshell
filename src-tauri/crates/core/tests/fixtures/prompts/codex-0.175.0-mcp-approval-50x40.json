@@ -1,0 +1,25 @@
+{
+  "agent": "codex",
+  "version": "0.175.0",
+  "cols": 50,
+  "rows": 40,
+  "synthetic": false,
+  "source": "recorded 2026-12-11 on Linux with record.py: codex-cli 0.175.0 started as the Daemon starts it (TERM=xterm-256color, the Daemon's tui.notification* flags, notify=[\"true\"], check_for_update_on_startup=false, -m gpt-6-luna, -s read-only -a on-request) with a stand-in MCP stdio server named xshell that offers xshell_send (the Daemon passes its own as -c mcp_servers.xshell.*), TZ=UTC, in a throwaway project under /tmp; the turn asks Codex to call xshell_send; cut `mcp-approval` (31812 bytes) of the 50x40 recording: Codex's approval of the MCP tool call",
+  "expect": {
+    "textContains": [
+      "Field 1/1",
+      "Allow the xshell MCP server to run tool",
+      "\"xshell_send\"?",
+      "target: 9d044a85"
+    ],
+    "options": [
+      "Allow",
+      "Allow for this session",
+      "Always allow",
+      "Cancel"
+    ]
+  },
+  "composer": false,
+  "images": null,
+  "input": ""
+}

@@ -77,6 +77,18 @@ export function hostLabel(snap: RegistrySnapshot, wire: HostId): string {
   return snap.available.find(h => h.id === wire || h.aliases.includes(wire))?.name || snap.configs.find(c => c.id === wire)?.name || wire;
 }
 
+// A Host's name in a sentence that names two Hosts (the confirmation of a Link across Hosts):
+// another Host as `hostLabel` names it; this computer by its own name, as Settings → Ring lists
+// it (the member that is this machine: the one with the local Daemon's key, else the first),
+// "This computer" only while that is not known.
+export function hostNameIn(snap: RegistrySnapshot, wire: HostId, members: readonly MemberView[] | null | undefined): string {
+  if (!isLocalWire(wire)) return hostLabel(snap, wire);
+  const key = hostKeyOf(snap, wire);
+  const mine = (members ?? []).filter(m => m.thisApp || m.thisComputer);
+  const me = mine.find(m => !!key && (m.daemonKey === key || m.signKey === key)) ?? mine[0];
+  return me?.name || hostLabel(snap, wire);
+}
+
 // The Ring sign key a Daemon uses for a Host in a TerminalRef.
 export const hostKeyOf = (snap: RegistrySnapshot, wire: HostId): string | null =>
   snap.available.find(h => h.id === wire || h.aliases.includes(wire))?.daemonKey ?? null;
@@ -152,7 +164,9 @@ export interface LinkCandidate {
   hostName: string;
   terminal: string;
   name: string;
-  agent: AgentId;
+  // The agent it runs; null for a shell (shown as the Tab bar shows it: `shellId`'s icon).
+  agent: AgentId | null;
+  shellId?: string | null;
   project: string;
   disabled?: CandidateDisabled;
   // The holder already has a Link to it (with or without Answer prompts). Add Link disables
@@ -201,7 +215,8 @@ export function linkCandidates(holder: AccessTerminal, tabs: readonly Tab[], sna
       const ref: TerminalRef = sameHost || !hostKey ? { terminal: info.terminal } : { host: hostKey, terminal: info.terminal };
       const tab = tabFor(tabs, snap, wire, info.terminal);
       const linkTo = existingLink(holder, snap, wire, info.terminal);
-      const disabled: CandidateDisabled | undefined = info.spec.shellMode === "raw" ? "shell"
+      const shell = info.spec.shellMode === "raw";
+      const disabled: CandidateDisabled | undefined = shell ? "shell"
         : !usable ? "offline"
         : !hasAgentControl(snap, wire) ? "unsupported"
         : !sameHost && (!hostKey || !holderKey) ? "noRing"
@@ -211,7 +226,7 @@ export function linkCandidates(holder: AccessTerminal, tabs: readonly Tab[], sna
       candidates.push({
         ref, wire, hostName, terminal: info.terminal,
         name: terminalName(tabs, snap, wire, info.terminal) ?? info.terminal.slice(0, 8),
-        agent: agentOf(info, tab),
+        ...(shell ? { agent: null, shellId: tab?.shellId ?? info.spec.shellId ?? null } : { agent: agentOf(info, tab) }),
         project: tab?.projectName || metaString(info, "projectName") || basename(info.spec.cwd),
         ...(disabled ? { disabled } : {}),
         ...(linkTo ? { existing: { answerPrompts: linkTo.answerPrompts } } : {}),
@@ -222,10 +237,13 @@ export function linkCandidates(holder: AccessTerminal, tabs: readonly Tab[], sna
   return groups.sort((a, b) => (isLocalWire(a.wire) ? -1 : isLocalWire(b.wire) ? 1 : a.hostName.localeCompare(b.hostName)));
 }
 
+// What runs in a candidate, as its row says: the agent's name, or "Shell".
+export const candidateKind = (c: Pick<LinkCandidate, "agent">): string => c.agent ? AGENTS[c.agent].label : fmt("access.picker.shell");
+
 export function filterCandidates(groups: CandidateGroup[], query: string): CandidateGroup[] {
   const q = query.trim().toLowerCase();
   if (!q) return groups;
-  return groups.map(g => ({ ...g, candidates: g.candidates.filter(c => [c.name, c.project, AGENTS[c.agent].label, g.hostName].some(v => v.toLowerCase().includes(q))) }))
+  return groups.map(g => ({ ...g, candidates: g.candidates.filter(c => [c.name, c.project, candidateKind(c), g.hostName].some(v => v.toLowerCase().includes(q))) }))
     .filter(g => g.candidates.length);
 }
 

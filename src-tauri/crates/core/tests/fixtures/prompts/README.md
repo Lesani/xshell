@@ -337,3 +337,20 @@ JSON object holding only `title`. No file is read; anything else is a turn end.
 Still to record (slice 9): the same screens on Windows (ConPTY) for Claude Code, Codex, Pi,
 Cursor, opencode and Antigravity, and the mid-turn screens of Cursor, opencode and
 Antigravity on Linux.
+
+## Codex 0.175's MCP tool approval (`codex-0.175.0-mcp-approval-*`)
+
+Recorded 2026-12-11 on Linux with `record.py` (codex-cli 0.175.0, `-m gpt-6-luna -s read-only
+-a on-request`, `TZ=UTC`, 100x30, 60x40, 50x40) with `fake_mcp.py`, a stand-in MCP stdio
+server named `xshell` that offers `xshell_send` and answers every call with a fixed text
+(`-c mcp_servers.xshell.command="python3" -c mcp_servers.xshell.args=["-I","…/fake_mcp.py"]`).
+Codex asks before it calls an MCP tool: a one-field form, `Field 1/1`, the question `Allow
+the xshell MCP server to run tool "xshell_send"?`, the call's arguments, four options with a
+name and a description in a second column (`1. Allow  Run the tool and continue`, `2. Allow
+for this session`, `3. Always allow`, `4. Cancel`; the descriptions wrap on rows of their own
+at 60 and 50 columns) and the footer `enter to submit | esc to cancel`. After ↓ the field row
+reads `Field 1/1 (1 required unanswered)` (`-down-100x30`). A digit selects its option and
+submits the form at once, wherever the focus is (recorded: `1` ran the tool, `2` ran it
+without asking again, `4` cancelled the call). The recogniser reads this layout only
+(`codex_mcp_approval`): the labels are the option names, the keys their digits; a form of
+more fields, another question, other options or another footer gives no buttons.

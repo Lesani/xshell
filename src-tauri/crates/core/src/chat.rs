@@ -1511,6 +1511,63 @@ mod tests {
         assert_eq!(all, fwd.items);
     }
 
+    /// A Claude Code 2.1.345 turn (a real session, ids, paths and names replaced, bookkeeping
+    /// lines cut) with a message sent while it worked: 2.1.345 records it as a
+    /// `queued_command` attachment with `humanTurn` and no `origin`, beside its
+    /// `queue-operation` lines and the request blob that also carries the text.
+    const CLAUDE_21345: &str =
+        include_str!("../tests/fixtures/claude/session-2.1.345-queued-humanturn.jsonl");
+
+    #[test]
+    fn claude_21345_mid_turn_message_shows_once_as_the_users() {
+        let fx = Fixture::new();
+        let p = fx.write("s/claude.jsonl", CLAUDE_21345);
+        let mut f = File::open(&p).unwrap();
+        let n = len(&f);
+        let fwd = read_forward(&mut f, ChatAgent::Claude, 1, 0, n, 500, None);
+        assert!(!fwd.fork && !fwd.more);
+        let mid = "From the user (xshelld ctl, devbox):\nAlso reply with exactly: MID0001";
+        assert_eq!(
+            brief(&fwd.items),
+            [
+                ("user", "Run the bash command /work/demo/bin/slow in the foreground (not in the background) and wait for it. Then reply with exactly: LONG0001"),
+                ("call", "Bash"),
+                ("result", "slow done"),
+                ("user", mid),
+                ("agent", "LONG0001\nMID0001"),
+            ]
+            .map(|(k, t)| (k, t.to_string(), false))
+        );
+        let mut upper = n;
+        let mut back = Back::Free;
+        let mut pages = Vec::new();
+        loop {
+            let pg = page(&mut f, ChatAgent::Claude, 1, upper, 2, back);
+            pages.push(pg.items);
+            match pg.before {
+                Some(b) => (upper, back) = (b, pg.back),
+                None => break,
+            }
+        }
+        let all: Vec<ChatEntry> = pages.into_iter().rev().flatten().collect();
+        assert_eq!(all, fwd.items);
+        // The last line of the session file is the agent's answer; the message alone (the
+        // file cut after its attachment) reads as the user's.
+        let cut: String = CLAUDE_21345
+            .lines()
+            .take_while(|l| {
+                !l.contains("\"total_tokens_reminder\",\"text\":\"<total_tokens>14999826")
+            })
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let p2 = fx.write("s/cut.jsonl", &cut);
+        let ll = crate::claude::last_line_in(&p2).unwrap();
+        assert_eq!(
+            (ll.from, ll.text.as_str()),
+            (Speaker::User, mid.replace('\n', " ").as_str())
+        );
+    }
+
     #[test]
     fn pasted_wrapper_only_in_its_exact_form() {
         let wrapped =
@@ -1576,6 +1633,39 @@ mod tests {
             let v = queued(mode, origin, side, meta);
             assert_eq!(claude(&v), vec![], "{v}");
         }
+        // 2.1.345: `humanTurn` and no `origin` is the user's too; without `humanTurn`, or
+        // with an origin that is not human, it is not.
+        let newer = |turn: Option<Value>, side: bool, meta: Option<bool>, att_meta: bool| {
+            let mut v = json!({"type": "attachment", "isSidechain": side, "attachment": {
+                "type": "queued_command", "prompt": "hi", "commandMode": "prompt"}});
+            if let Some(t) = turn {
+                v["attachment"]["humanTurn"] = t;
+            }
+            if let Some(m) = meta {
+                v["isMeta"] = json!(m);
+            }
+            if att_meta {
+                v["attachment"]["isMeta"] = json!(true);
+            }
+            v
+        };
+        assert_eq!(
+            claude(&newer(Some(json!(true)), false, None, false)),
+            vec![u("hi")]
+        );
+        for v in [
+            newer(None, false, None, false),
+            newer(Some(json!(false)), false, None, false),
+            newer(Some(json!("true")), false, None, false),
+            newer(Some(json!(true)), true, None, false),
+            newer(Some(json!(true)), false, Some(true), false),
+            newer(Some(json!(true)), false, None, true),
+        ] {
+            assert_eq!(claude(&v), vec![], "{v}");
+        }
+        let mut task = newer(Some(json!(true)), false, None, false);
+        task["attachment"]["commandMode"] = json!("task-notification");
+        assert_eq!(claude(&task), vec![], "{task}");
     }
 
     #[test]

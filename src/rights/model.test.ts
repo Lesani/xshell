@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { RightRequest } from "../hosts/types";
-import { accessMarks, accessTerminalOf, accessUnavailable, accessUnavailableReason, asksByProject, controlPending, grantorLabel, inboundLinks, linkCandidates, nameOfRef, outboundLinks, removalsPending, requestView, filterCandidates, ringRemoveExpired, slotRev, survivingControl, timeLeft } from "./model";
+import type { MemberView } from "../ring/types";
+import { accessMarks, accessTerminalOf, accessUnavailable, accessUnavailableReason, asksByProject, controlPending, grantorLabel, hostNameIn, inboundLinks, linkCandidates, nameOfRef, outboundLinks, removalsPending, requestView, filterCandidates, ringRemoveExpired, slotRev, survivingControl, timeLeft } from "./model";
 import { hostStatus, KEY_LOCAL, KEY_REMOTE, REMOTE, snapshot, tabOf, term, uuid } from "./testKit";
 
 const holderInfo = term(1, { name: "Holder" });
@@ -41,6 +42,26 @@ describe("linkCandidates", () => {
     expect(groups[0].candidates[0]).toMatchObject({ name: "Reviewer", agent: "claude", project: "p", ref: { terminal: uuid(2) } });
     expect(groups[0].candidates[0].ref).not.toHaveProperty("host");
     expect(groups[0].candidates[0].disabled).toBeUndefined();
+  });
+  it("hostNameIn: this computer by its Ring member's name (the one with the local Daemon's key), others by their Host name", () => {
+    const snap = snapshot([holderInfo], [term(6)]);
+    const m = (name: string, me: boolean, daemonKey: string | null) =>
+      ({ name, thisApp: me, thisComputer: me, daemonKey, signKey: `${name}-sign` }) as unknown as MemberView;
+    expect(hostNameIn(snap, "local", null)).toBe("This computer");
+    expect(hostNameIn(snap, "local", [m("far", false, KEY_REMOTE)])).toBe("This computer");
+    expect(hostNameIn(snap, "local", [m("old-desktop", true, null), m("devbox", true, KEY_LOCAL)])).toBe("devbox");
+    expect(hostNameIn(snap, "local", [m("devbox", true, null)])).toBe("devbox");
+    expect(hostNameIn(snap, REMOTE, [m("devbox", true, KEY_LOCAL)])).toBe("Studio");
+  });
+  it("a shell is a shell, not an agent: no agent, its shell id (the Tab's, else its record's), found as Shell", () => {
+    const snap = snapshot([holderInfo, term(3, { shell: true, name: "S" })]);
+    const sh = linkCandidates(holder, [holderTab, tabOf(term(3, { shell: true, name: "S" }))], snap)[0].candidates[0];
+    expect(sh).toMatchObject({ terminal: uuid(3), agent: null, shellId: "bash", disabled: "shell" });
+    const zsh = { ...term(3, { shell: true }), spec: { cwd: "/work/p", shellMode: "raw", shellId: "zsh" } } as typeof holderInfo;
+    expect(linkCandidates(holder, [], snapshot([holderInfo, zsh]))[0].candidates[0]).toMatchObject({ agent: null, shellId: "zsh" });
+    const groups = linkCandidates(holder, [], snap);
+    expect(filterCandidates(groups, "shell")[0].candidates.map(c => c.terminal)).toEqual([uuid(3)]);
+    expect(filterCandidates(groups, "claude")).toEqual([]);
   });
   it("enables a Terminal on another Host of the Ring, ref.host = its sign key", () => {
     const groups = linkCandidates(holder, [], snapshot([holderInfo], [term(6, { agent: "codex" })]));

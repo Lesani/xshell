@@ -18,7 +18,8 @@
 //! 3. The agent's own dialog must be recognised too: Claude Code's question (`Do you want …?`)
 //!    directly above the block, inside the dialog (its frame above, or `Esc to cancel`
 //!    below); Codex's approval question (`Would you like to …?`) above the block and its
-//!    key-hint footer (`… to confirm …`) below.
+//!    key-hint footer (`… to confirm …`) below; or Codex 0.175's approval of an MCP tool
+//!    call in its recorded layout only (`codex_mcp_approval`).
 //!
 //! The answer key of option `n` is its index digit, as shown.
 //!
@@ -531,7 +532,7 @@ pub fn extract(agent: HookAgent, rows: &[String]) -> Option<Found> {
             continue;
         }
         let line = clean(&row.text);
-        if !is_footer(agent, &line) {
+        if !is_footer(agent, &line) && !(agent == HookAgent::Codex && line == CODEX_MCP_FOOTER) {
             return None;
         }
         footer.push(line);
@@ -622,14 +623,21 @@ pub fn extract(agent: HookAgent, rows: &[String]) -> Option<Found> {
         }
     }
     text.reverse();
-    if !evidence(agent, &text, top, framed, &footer) {
+    let mcp = agent == HookAgent::Codex && codex_mcp_approval(&text, top, &footer, &opts);
+    if !mcp && !evidence(agent, &text, top, framed, &footer) {
         return None;
     }
     let lines: Vec<String> = text.into_iter().map(|(_, l)| l).collect();
-    let labels: Vec<String> = opts
-        .iter()
-        .map(|(_, _, l)| clean(strip_key_hint(&clean(l))))
-        .collect();
+    let labels: Vec<String> = if mcp {
+        CODEX_MCP_OPTIONS
+            .iter()
+            .map(|(n, _)| n.to_string())
+            .collect()
+    } else {
+        opts.iter()
+            .map(|(_, _, l)| clean(strip_key_hint(&clean(l))))
+            .collect()
+    };
     let fp = fingerprint(
         lines
             .iter()
@@ -696,6 +704,93 @@ fn codex_approval_options(opts: &[(Option<char>, u32, String)]) -> bool {
     opts.len() >= 2
         && label(opts.first()).starts_with("Yes")
         && label(opts.last()).starts_with("No")
+}
+
+/// The key-hint row under Codex 0.175's MCP tool approval (`codex-0.175.0-mcp-approval-*`),
+/// whole.
+const CODEX_MCP_FOOTER: &str = "enter to submit | esc to cancel";
+
+/// The options of Codex 0.175's MCP tool approval as recorded: name, then the description
+/// Codex draws in a second column (wrapped onto rows of their own on a narrow screen). A
+/// digit selects its option and submits the form at once (recorded: `1`, `2`, `4`).
+const CODEX_MCP_OPTIONS: &[(&str, &str)] = &[
+    ("Allow", "Run the tool and continue"),
+    (
+        "Allow for this session",
+        "Run the tool and remember this choice for this session",
+    ),
+    (
+        "Always allow",
+        "Run the tool and remember this choice for future tool calls",
+    ),
+    ("Cancel", "Cancel this tool call"),
+];
+
+/// Whether the block and the rows around it are Codex 0.175's approval of an MCP tool call,
+/// exactly as recorded (`codex-0.175.0-mcp-approval-*`):
+///
+/// ```text
+///   Field 1/1                                   (or `Field 1/1 (1 required unanswered)`)
+///   Allow the xshell MCP server to run tool "xshell_send"?      (may wrap)
+///
+///   target: 9d044a85                            (the call's arguments)
+///
+///   › 1. Allow                   Run the tool and continue
+///     2. Allow for this session  Run the tool and remember this choice for this session
+///     3. Always allow            Run the tool and remember this choice for future tool calls
+///     4. Cancel                  Cancel this tool call
+///   enter to submit | esc to cancel
+/// ```
+///
+/// The form's only field (a form of several fields is not answered by one key), the
+/// question right below it, a blank row right above the options, the four options with
+/// their names and descriptions as recorded, in order, and the footer row alone. Anything
+/// else stays unanswerable.
+fn codex_mcp_approval(
+    text: &[(usize, String)],
+    top: usize,
+    footer: &[String],
+    opts: &[(Option<char>, u32, String)],
+) -> bool {
+    if footer != [CODEX_MCP_FOOTER] || opts.len() != CODEX_MCP_OPTIONS.len() {
+        return false;
+    }
+    let options = opts
+        .iter()
+        .zip(CODEX_MCP_OPTIONS)
+        .all(|((_, _, l), (n, d))| {
+            // The name, at least two spaces, then the description (its wrapped rows joined).
+            l.split_once("  ")
+                .is_some_and(|(name, desc)| name == *n && clean(desc) == *d)
+        });
+    if !options || text.last().is_none_or(|(row, _)| row + 1 >= top) {
+        return false;
+    }
+    let Some(k) = text
+        .iter()
+        .position(|(_, l)| l == "Field 1/1" || l == "Field 1/1 (1 required unanswered)")
+    else {
+        return false;
+    };
+    // The question: the rows right below the field's row, up to a blank row.
+    let mut question = String::new();
+    let mut row = text[k].0;
+    for (r, l) in &text[k + 1..] {
+        if *r != row + 1 {
+            break;
+        }
+        if !question.is_empty() {
+            question.push(' ');
+        }
+        question.push_str(l);
+        row = *r;
+    }
+    let tail = question
+        .strip_prefix("Allow the ")
+        .and_then(|q| q.split_once(" MCP server to run tool \""))
+        .map(|(server, tool)| (server, tool.strip_suffix("\"?")));
+    matches!(tail, Some((server, Some(tool)))
+        if !server.is_empty() && !tool.is_empty() && !tool.contains('"'))
 }
 
 /// The agent's own dialog around the block (module documentation, step 3). `text` holds the

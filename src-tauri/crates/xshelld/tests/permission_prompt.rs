@@ -478,6 +478,27 @@ fn codex_prompt_from_osc9_screen() {
     assert_eq!(e.info(&t).agent_status, Some(AgentStatus::NeedsYou));
 }
 
+/// Codex 0.175's approval of an MCP tool call (`Allow the xshell MCP server to run tool …?`)
+/// gets its four options, and an answer types the option's digit once.
+#[test]
+fn codex_mcp_tool_approval_is_answerable() {
+    let mut e = env();
+    let mut m = e.mobile();
+    let t = e.open("codex");
+    let p = e.published(&t, "codex", "codex-0.175.0-mcp-approval-100x30");
+    assert!(
+        p.text
+            .contains("Allow the xshell MCP server to run tool \"xshell_send\"?"),
+        "{}",
+        p.text
+    );
+    wait_prompt(&mut m, &t, |q| q == Some(&p));
+    // "Allow for this session".
+    assert_eq!(answer(&mut m, &t, p.id, 1), Ok(serde_json::Value::Null));
+    t.expect_keys(&["32"]);
+    wait_prompt(&mut e.desk, &t, |q| q.is_none());
+}
+
 #[test]
 fn mobile_answer_types_key_once() {
     let mut e = env();

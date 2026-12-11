@@ -57,6 +57,7 @@ export const S = {
   "access.picker.search": "Search agent Terminals…",
   "access.picker.empty": "No matching agent Terminals.",
   "access.picker.cancel": "Cancel", // not in the copy table
+  "access.picker.shell": "Shell", // not in the copy table: the Tab bar's word for a shell Terminal
   "access.picker.disabled.shell": "Only Terminals running an agent can receive a Link.",
   "access.picker.disabled.noRing": "Both Hosts must be in your Ring to add this Link.",
   "access.picker.disabled.holderUnsupported": "Update xshell on this agent’s Host to add Links to other Hosts.",

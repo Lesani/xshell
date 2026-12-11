@@ -208,6 +208,82 @@ fn unknown_screens_are_not_prompts() {
     }
 }
 
+/// Codex 0.175's MCP tool approval is read only in its recorded layout: any change to the
+/// form's field row, the question, an option's name or description, the option count, the
+/// footer, or the rows between leaves it unanswerable (a text-only prompt).
+#[test]
+fn codex_mcp_approval_only_as_recorded() {
+    let fx = Fixture::load("codex-0.175.0-mcp-approval-100x30");
+    let screen = fx.screen();
+    assert!(extract(HookAgent::Codex, &screen).is_some());
+    let edit = |from: &str, to: &str| -> Vec<String> {
+        let n = screen.iter().filter(|r| r.contains(from)).count();
+        assert_eq!(n, 1, "{from:?}");
+        screen.iter().map(|r| r.replace(from, to)).collect()
+    };
+    let without = |pred: &dyn Fn(&str) -> bool| -> Vec<String> {
+        let mut rows: Vec<String> = screen.iter().filter(|r| !pred(r)).cloned().collect();
+        rows.insert(0, String::new());
+        rows
+    };
+    let changed: Vec<(&str, Vec<String>)> = vec![
+        ("two fields", edit("Field 1/1", "Field 1/2")),
+        ("no field row", edit("Field 1/1", "")),
+        (
+            "another question",
+            edit("to run tool \"xshell_send\"?", "to read resource \"x\"?"),
+        ),
+        (
+            "an unclosed tool name",
+            edit("tool \"xshell_send\"?", "tool \"xshell_send?"),
+        ),
+        (
+            "another option name",
+            edit("2. Allow for this session ", "2. Allow for this project "),
+        ),
+        (
+            "another description",
+            edit("Cancel this tool call", "Cancel this tool call and stop"),
+        ),
+        (
+            "name and description run together",
+            edit("1. Allow                   Run", "1. Allow Run"),
+        ),
+        (
+            "another footer",
+            edit(
+                "enter to submit | esc to cancel",
+                "enter to submit | esc to go back",
+            ),
+        ),
+        ("three options", without(&|r: &str| r.contains("4. Cancel"))),
+        ("no blank row above the options", {
+            let first = screen.iter().position(|r| r.contains("1. Allow")).unwrap();
+            assert!(screen[first - 1].is_empty());
+            let mut rows = screen.clone();
+            rows.remove(first - 1);
+            rows.insert(0, String::new());
+            rows
+        }),
+    ];
+    for (what, rows) in changed {
+        assert_ne!(rows, screen, "{what}");
+        assert_eq!(
+            extract(HookAgent::Codex, &rows),
+            None,
+            "{what}:\n{}",
+            rows.join("\n")
+        );
+    }
+    // A row of other output under the footer.
+    let mut below = screen.clone();
+    let last = below.iter().rposition(|r| !r.is_empty()).unwrap();
+    below[last + 1] = "  tool output".into();
+    assert_eq!(extract(HookAgent::Codex, &below), None);
+    // Claude Code never reads it.
+    assert_eq!(extract(HookAgent::Claude, &screen), None);
+}
+
 #[test]
 fn elicitation_gives_a_text_only_tail() {
     let fx = Fixture::load("unknown-elicitation");

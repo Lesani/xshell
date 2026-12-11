@@ -443,14 +443,24 @@ pub(crate) fn unwrap_pasted(s: &str) -> &str {
     }
 }
 
-/// The prompt of a message the user sent while Claude Code was working: Claude Code
-/// (2.1.33x) takes it into the running turn and records it only as an `attachment` of type
-/// `queued_command` with `commandMode` `prompt`, `origin.kind` `human` and the text in
-/// `prompt`, not as a `user` line (its `queue-operation` lines are bookkeeping). Queued
-/// commands of other origins are not the user's words: task notifications, coordinator
-/// messages and a subagent's hand-back (`origin.kind` `peer`, also `commandMode` `prompt`);
-/// nor are meta or sidechain lines. Not de-duplicated against `user` lines: no sampled
-/// session holds both forms for one message (Lesani/xshell#161 review).
+/// The prompt of a message the user sent while Claude Code was working: Claude Code takes it
+/// into the running turn and records it only as an `attachment` of type `queued_command` with
+/// `commandMode` `prompt` and the text in `prompt`, not as a `user` line (its
+/// `queue-operation` lines are bookkeeping). Two shapes mark it as the user's:
+///
+/// - 2.1.322 to 2.1.341: `origin.kind` `human` (and `humanTurn` `true`);
+/// - 2.1.345: `humanTurn` `true` and no `origin` at all.
+///
+/// Queued commands of any other origin are not the user's words, `humanTurn` or not: task
+/// notifications, coordinator messages and a subagent's hand-back (`origin.kind` `peer`, also
+/// `commandMode` `prompt`); nor is one with neither mark, nor meta or sidechain lines (the
+/// attachment's own `isMeta` included).
+///
+/// Not de-duplicated against `user` lines: Claude Code writes the attachment only for a
+/// message it absorbed into the running turn (`queue-operation` `remove`, reason
+/// `absorbed_mid_turn`), and a `user` line only for one it dequeued as a new turn; no sampled
+/// session (2.1.322 to 2.1.345, about 1600 absorbed messages) holds both forms for one
+/// message (Lesani/xshell#161 review; sprint 14 end-to-end run).
 pub(crate) fn queued_prompt(json: &serde_json::Value) -> Option<&str> {
     let flag = |k: &str| json.get(k).and_then(|v| v.as_bool()) == Some(true);
     if json.get("type").and_then(|v| v.as_str()) != Some("attachment")
@@ -463,9 +473,14 @@ pub(crate) fn queued_prompt(json: &serde_json::Value) -> Option<&str> {
     fn s(v: Option<&serde_json::Value>) -> Option<&str> {
         v.and_then(|v| v.as_str())
     }
+    let human = match a.get("origin") {
+        Some(o) => s(o.get("kind")) == Some("human"),
+        None => a.get("humanTurn").and_then(|v| v.as_bool()) == Some(true),
+    };
     if s(a.get("type")) != Some("queued_command")
         || s(a.get("commandMode")) != Some("prompt")
-        || s(a.get("origin").and_then(|o| o.get("kind"))) != Some("human")
+        || a.get("isMeta").and_then(|v| v.as_bool()) == Some(true)
+        || !human
     {
         return None;
     }

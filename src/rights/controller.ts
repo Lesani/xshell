@@ -24,7 +24,8 @@ import { resolveHostAlias, type RegistrySnapshot } from "../hosts/registry";
 import { changeControlAcross, changeLinkAcross, changeRights, type LinkChange, type LinkDone, type LinkEnds, type SendRights } from "../hosts/rights";
 import { invoke } from "@tauri-apps/api/core";
 import type { HostId, RightsChange, TerminalInfo, TerminalRef } from "../hosts/types";
-import { accessUnavailable, accessTerminalOf, existingLink, hostKeyOf, hostLabel, infoOf, linkCandidates, refIs, slotRev, terminalName, wireOfRef } from "./model";
+import type { MemberView } from "../ring/types";
+import { accessUnavailable, accessTerminalOf, existingLink, hostKeyOf, hostLabel, hostNameIn, infoOf, linkCandidates, refIs, slotRev, terminalName, wireOfRef } from "./model";
 import { fmt, type AccessStringKey } from "./strings";
 
 export interface AccessDialogTarget {
@@ -228,6 +229,8 @@ export class AgentAccessController {
     private send: SendRights = invoke,
     // Fetches the `terminals` lists again (the registry's `hosts_status` snapshot).
     private refresh: () => Promise<void> = async () => {},
+    // The Ring's members (`ring:status`), for this computer's name in a sentence.
+    private members: () => readonly MemberView[] | null = () => null,
   ) {}
   private ask(confirm: AccessConfirmRequest) {
     this.patch({ confirm: { ...confirm, token: ++this.tokens } as AccessConfirm, error: null, note: null });
@@ -349,7 +352,7 @@ export class AgentAccessController {
       this.ask({
         kind: "link-add", target: change.target,
         holderName: this.terminalName(across.ends.holderHost, across.ends.holder), targetName: this.terminalName(across.ends.targetHost, across.ends.target),
-        holderHost: hostLabel(snap, across.ends.holderHost), targetHost: hostLabel(snap, across.ends.targetHost),
+        holderHost: hostNameIn(snap, across.ends.holderHost, this.members()), targetHost: hostNameIn(snap, across.ends.targetHost, this.members()),
         ...(across.change.rev !== undefined ? { rev: across.change.rev } : {}),
       });
       return;

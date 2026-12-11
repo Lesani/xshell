@@ -542,6 +542,15 @@ mod tests {
             writeln!(f, "{line}").unwrap();
         }
 
+        /// A line as written to the session file.
+        fn line(&self, line: serde_json::Value) {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&self.sf.path)
+                .unwrap();
+            writeln!(f, "{line}").unwrap();
+        }
+
         fn id(&self) -> (u64, u64) {
             chat::identity(&chat::open(&self.sf).unwrap()).unwrap()
         }
@@ -608,6 +617,40 @@ mod tests {
         assert_eq!(
             froms(&a, t, &s, s.read(7)),
             vec![None, Some(sender(1)), None]
+        );
+    }
+
+    /// A message typed while Claude Code works is recorded only as a `queued_command`
+    /// attachment: in the older shape with `origin.kind` `human`, in 2.1.345's with
+    /// `humanTurn` and no `origin`. Each binds its sender like a `user` line; a queued
+    /// command that is not the user's (a subagent's hand-back) is no entry and binds nothing.
+    #[test]
+    fn a_message_queued_mid_turn_is_attributed_in_both_shapes() {
+        let a = Attribution::load(None);
+        let t = Uuid::new_v4();
+        let s = Session::new();
+        let text = "From xshell Terminal \"t1\" (claude, h, 01010101):\nalso check the logs";
+        let queued = |extra: serde_json::Value| {
+            let mut v = serde_json::json!({"type": "attachment", "isSidechain": false,
+                "attachment": {"type": "queued_command", "prompt": text,
+                    "commandMode": "prompt"}});
+            for (k, x) in extra.as_object().unwrap() {
+                v["attachment"][k] = x.clone();
+            }
+            v
+        };
+        s.typed(&a, t, text, sender(1));
+        s.line(queued(
+            serde_json::json!({"origin": {"kind": "peer"}, "humanTurn": true}),
+        ));
+        s.line(queued(serde_json::json!({"humanTurn": true})));
+        s.typed(&a, t, text, sender(2));
+        s.line(queued(
+            serde_json::json!({"origin": {"kind": "human"}, "humanTurn": true}),
+        ));
+        assert_eq!(
+            froms(&a, t, &s, s.read(0)),
+            vec![Some(sender(1)), Some(sender(2))]
         );
     }
 
