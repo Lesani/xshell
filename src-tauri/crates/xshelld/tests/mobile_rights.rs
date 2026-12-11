@@ -718,3 +718,59 @@ fn a_change_by_a_mobile_survives_relaunch_and_restart() {
     assert_eq!(e.rights(Role::Mobile, a), before.0);
     assert_eq!(e.rights(Role::Mobile, b), before.1);
 }
+
+// ── What hidden records must not reveal (review 4) ──────────────────────────
+
+/// A limit reached because of Links to Terminals the Mobile is not shown is enforced, but
+/// said without counts; the Desktop still gets the precise refusal.
+#[test]
+fn a_limit_reached_through_hidden_links_says_no_count() {
+    let mut e = env();
+    let (a, b) = (e.claude(), e.claude());
+    for _ in 0..xshell_protocol::agent_control::LINKS_MAX {
+        let w = e.wrapped();
+        e.desk_rights(a, link_add(w, false));
+    }
+    // The Mobile sees no Link of a.
+    assert!(e.rights(Role::Mobile, a).is_empty());
+    let err = e.mob(a, link_add(b, false)).unwrap_err();
+    assert_eq!(
+        err,
+        "limit_reached: a limit of these Terminals' rights is reached"
+    );
+    let desk = e
+        .desk
+        .request(&ClientMsg::TermRights {
+            terminal: a,
+            change: link_add(b, false),
+        })
+        .unwrap_err();
+    assert!(desk.contains("at most"), "{desk}");
+}
+
+/// An edit only between Terminals a Mobile is not shown sends it no new list; a visible
+/// edit does.
+#[test]
+fn a_hidden_only_edit_sends_a_mobile_nothing() {
+    let mut e = env();
+    let (w1, w2, a, b) = (e.wrapped(), e.wrapped(), e.claude(), e.claude());
+    let mut m = e.mobile();
+    // Whatever was on its way settles first.
+    while m
+        .try_msg(Duration::from_millis(400), |x| {
+            matches!(x, ServerMsg::Terminals { .. })
+        })
+        .is_some()
+    {}
+    e.desk_rights(w1, link_add(w2, false));
+    assert!(m
+        .try_msg(Duration::from_millis(500), |x| {
+            matches!(x, ServerMsg::Terminals { .. })
+        })
+        .is_none());
+    e.desk_rights(a, link_add(b, false));
+    assert!(m
+        .try_msg(T, |x| matches!(x, ServerMsg::Terminals { list }
+            if list.iter().any(|i| i.terminal == a && i.rights.is_some())))
+        .is_some());
+}

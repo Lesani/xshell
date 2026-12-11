@@ -1095,6 +1095,7 @@ pub(crate) mod tests {
         Arc::new(Daemon {
             agent_ops: Default::default(),
             attribution: crate::server::attribution::Attribution::load(None),
+            mobile_list: Default::default(),
             cfg: Config::new(dir.into(), paths),
             ctx: Arc::new(HostCtx::with_home(dir, dir)),
             drops: crate::server::drops::Drops::new(std::time::Duration::from_secs(600)),

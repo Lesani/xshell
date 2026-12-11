@@ -27,6 +27,10 @@ pub(crate) struct Daemon {
     pub agent_ops: super::rights_ops::AgentOps,
     /// Which user messages the Daemon typed for an agent (ADR-0023, M5).
     pub attribution: super::attribution::Attribution,
+    /// The `terminals` list every connected Mobile was sent last (under the registry
+    /// lock); `None` while none is connected. An edit a Mobile cannot see (a hidden
+    /// Terminal's rights) sends it nothing.
+    pub mobile_list: Mutex<Option<Arc<[u8]>>>,
     pub ctx: Arc<HostCtx>,
     pub reg: Mutex<Registry>,
     /// Set once by the first `exit`.
@@ -276,6 +280,9 @@ impl Daemon {
         if role == Role::Mobile {
             let shown = super::rights_mobile::Shown::of(reg);
             list.iter_mut().for_each(|i| shown.info(i));
+            let f = frame(&ServerMsg::Terminals { list });
+            *self.mobile_list.lock().unwrap() = f.clone();
+            return f;
         }
         frame(&ServerMsg::Terminals { list })
     }
@@ -288,6 +295,9 @@ impl Daemon {
         let (desk, mob) = reg.conns.values().fold((false, false), |(d, m), p| {
             (d || p.role == Role::Desktop, m || p.role == Role::Mobile)
         });
+        if !mob {
+            *self.mobile_list.lock().unwrap() = None;
+        }
         if !desk && !mob {
             return;
         }
@@ -307,7 +317,16 @@ impl Daemon {
                     .collect();
                 frame(&ServerMsg::Terminals { list })
             })
-            .flatten();
+            .flatten()
+            // The same list as the one every Mobile has: nothing to send.
+            .filter(|f| {
+                let mut last = self.mobile_list.lock().unwrap();
+                if last.as_deref() == Some(&f[..]) {
+                    return false;
+                }
+                *last = Some(f.clone());
+                true
+            });
         let full = desk
             .then(|| frame(&ServerMsg::Terminals { list }))
             .flatten();

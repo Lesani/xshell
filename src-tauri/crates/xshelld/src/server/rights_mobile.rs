@@ -249,7 +249,19 @@ pub(crate) fn term_rights(d: &Daemon, holder: Uuid, change: RightsChange) -> Res
         }
         RightsChange::Control { .. } | RightsChange::Decline { .. } => {}
     }
-    let r = rights::change(d, &reg, &Grantor::Mobile, &t, change).map_err(|e| e.wire())?;
+    // A limit counts records the Mobile may not see (hidden Links, their bytes): it is
+    // enforced, but said without counts.
+    let r = rights::change(d, &reg, &Grantor::Mobile, &t, change).map_err(|e| {
+        if e.code == ErrorCode::LimitReached {
+            AgentError::new(
+                ErrorCode::LimitReached,
+                "a limit of these Terminals' rights is reached",
+            )
+            .wire()
+        } else {
+            e.wire()
+        }
+    })?;
     let r = Shown::of(&reg).rights(&r);
     drop(reg);
     serde_json::to_value(r).map_err(|e| e.to_string())

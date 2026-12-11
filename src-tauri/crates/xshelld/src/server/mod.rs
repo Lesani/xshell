@@ -1025,6 +1025,7 @@ impl Server {
         let d = Arc::new(Daemon {
             agent_ops: Default::default(),
             attribution,
+            mobile_list: Default::default(),
             cfg,
             drops,
             reply_gate,
