@@ -368,7 +368,9 @@ impl Store {
                 .open(&lock)
             {
                 Ok(_) => return Ok(FileLock(lock)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Windows refuses to create a lock file another window just removed while
+                // its delete is still pending: busy, like one that exists.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists || busy(&e) => {
                     let stale = std::fs::metadata(&lock)
                         .and_then(|m| m.modified())
                         .ok()
@@ -450,6 +452,25 @@ impl Store {
     }
 }
 
+/// Windows' transient sharing refusal (a file being deleted, or still open in a virus scan or
+/// another window's read): worth a short retry. Never on Unix.
+fn busy(e: &std::io::Error) -> bool {
+    cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied
+}
+
+/// `std::fs::rename`, retried for up to a second while Windows reports the target busy.
+fn replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    let start = std::time::Instant::now();
+    loop {
+        match std::fs::rename(from, to) {
+            Err(e) if busy(&e) && start.elapsed() < Duration::from_secs(1) => {
+                std::thread::sleep(Duration::from_millis(10))
+            }
+            r => return r,
+        }
+    }
+}
+
 fn save(path: &Path, st: &CrossState) -> std::io::Result<()> {
     if st == &CrossState::default() {
         return match std::fs::remove_file(path) {
@@ -463,7 +484,8 @@ fn save(path: &Path, st: &CrossState) -> std::io::Result<()> {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(&serde_json::to_vec_pretty(st).map_err(std::io::Error::other)?)?;
         f.sync_all()?;
-        std::fs::rename(&tmp, path)
+        drop(f);
+        replace(&tmp, path)
     })();
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);

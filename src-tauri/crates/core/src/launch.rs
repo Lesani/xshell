@@ -1,7 +1,7 @@
 use crate::agent_status::{
     hook_agent, HookAgent, EVENT_EXE_ENV, EVENT_SOCKET_ENV, TERMINAL_ID_ENV, TERMINAL_KEY_ENV,
 };
-pub use crate::agent_surface::AgentSurface;
+pub use crate::agent_surface::{AgentSurface, McpConfigFile};
 use crate::claude::encode_project_name;
 use crate::ctx::HostCtx;
 use crate::direct_exec::{self, DirectExec};
@@ -21,6 +21,9 @@ pub struct CommandPlan {
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
     pub cwd: String,
+    /// The xshell MCP configuration this launch names by path (Claude Code through
+    /// `cmd.exe` or PowerShell): the Daemon writes it, user-only, before the agent starts.
+    pub mcp_config: Option<McpConfigFile>,
 }
 
 impl CommandPlan {
@@ -483,8 +486,9 @@ pub enum SurfaceSkipped {
     /// The agent runs behind a launch prefix: it may run in another environment (a container,
     /// another machine) where this Daemon's executable and socket mean nothing.
     Prefix,
-    /// The agent starts through `cmd.exe` or PowerShell, which would re-parse the inline
-    /// configuration (D9): until the native Windows run proves a form, nothing is added.
+    /// The agent starts through `cmd.exe` or PowerShell, which re-parse their command line
+    /// (D9), and a path the server needs is not [`crate::agent_surface::shell_safe`] (or, on
+    /// Windows, through another shell such as Git Bash): nothing is added.
     WindowsShell,
 }
 
@@ -493,7 +497,7 @@ impl SurfaceSkipped {
         match self {
             SurfaceSkipped::Prefix => "the agent runs behind a launch prefix",
             SurfaceSkipped::WindowsShell => {
-                "the agent starts through cmd.exe or PowerShell, which would re-parse the server definition"
+                "the agent starts through a Windows shell that would re-parse a path of the server (a character such as % & ^ ( ) or a quote in it, or a shell other than cmd.exe and PowerShell)"
             }
         }
     }
@@ -613,6 +617,8 @@ fn plan_command_inner(
             },
             None => cfg!(windows),
         };
+    let powershell = effective_shell.is_some_and(|sh| !sh.is_empty())
+        && matches!(shell_kind, "powershell" | "pwsh");
     let hooked = hook_agent(spec).zip(hooks).filter(|(agent, h)| {
         *agent != HookAgent::Pi
             || h.hooks.pi_extension.as_ref().is_some_and(|path| {
@@ -625,7 +631,13 @@ fn plan_command_inner(
             agent_args.push(h.hooks.claude_settings.to_string_lossy().into_owned());
         }
         // Last: `codex resume [flag] <id>` takes `-c` after its positionals too.
-        Some((HookAgent::Codex, h)) => agent_args.extend(h.hooks.codex_overrides()),
+        // Through `cmd.exe` or PowerShell without a double quote (TOML literal strings).
+        Some((HookAgent::Codex, h)) => agent_args.extend(
+            (cmd_boundary || powershell)
+                .then(|| h.hooks.codex_overrides_shell())
+                .flatten()
+                .unwrap_or_else(|| h.hooks.codex_overrides()),
+        ),
         Some((HookAgent::Pi, h)) => {
             if let Some(path) = &h.hooks.pi_extension {
                 agent_args.push("--extension".into());
@@ -638,15 +650,26 @@ fn plan_command_inner(
     // agent gets its argv word for word: run directly, or through a POSIX shell wrapper that
     // quotes every word. A launch prefix may run the agent elsewhere; `cmd.exe` and
     // PowerShell re-parse the words (on Windows also the npm `.cmd` shim behind a wrapper),
-    // so there the server is left out until the native Windows run proves a form (D9).
+    // so there the server goes only in a form they pass on unchanged (below, D9).
+    // Through `cmd.exe` or PowerShell (the usual Windows launch) the server goes in a form
+    // those shells pass on unchanged: Claude Code a per-Terminal file by path, Codex TOML
+    // literal strings, every path checked (`AgentSurface::shell_args_for`). Other shells on
+    // Windows (Git Bash) keep the skip.
     let windows = direct.is_some() || cfg!(windows);
     let mut skipped = None;
+    let mut mcp_config = None;
     if let Some(s) = surface.filter(|_| mode != "raw" && AgentSurface::takes(agent_bin)) {
-        let powershell = effective_shell.is_some_and(|sh| !sh.is_empty())
-            && matches!(shell_kind, "powershell" | "pwsh");
         if !prefix.is_empty() {
             skipped = Some(SurfaceSkipped::Prefix);
-        } else if cmd_boundary || powershell || (windows && direct_exec.is_none()) {
+        } else if cmd_boundary || powershell {
+            match s.shell_args_for(agent_bin) {
+                Some((words, file)) => {
+                    agent_args.extend(words);
+                    mcp_config = file;
+                }
+                None => skipped = Some(SurfaceSkipped::WindowsShell),
+            }
+        } else if windows && direct_exec.is_none() {
             skipped = Some(SurfaceSkipped::WindowsShell);
         } else {
             agent_args.extend(s.args_for(agent_bin));
@@ -831,6 +854,7 @@ fn plan_command_inner(
             args,
             env,
             cwd,
+            mcp_config,
         },
         skipped,
     ))
@@ -914,6 +938,7 @@ mod tests {
             args: vec![],
             env,
             cwd: "/".into(),
+            mcp_config: None,
         };
         let hooked = plan(vec![
             (TERMINAL_ID_ENV.into(), "inner.2".into()),
@@ -940,6 +965,7 @@ mod tests {
             args: vec![],
             env: vec![],
             cwd: "/".into(),
+            mcp_config: None,
         }
         .to_command_builder();
         assert_eq!(cmd.get_env(TERMINAL_ID_ENV), None);
@@ -2003,7 +2029,8 @@ mod tests {
         );
         assert_eq!(plan.program, "cmd.exe");
         let mut want = strings(&["/K", "call", "codex"]);
-        want.extend(h.codex_overrides());
+        // Through cmd.exe the hook words carry no double quote.
+        want.extend(h.codex_overrides_shell().unwrap());
         want.extend(strings(&[
             "&",
             "/opt/x shell/xshelld",
@@ -3264,11 +3291,13 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
         AgentSurface {
             exe: "/opt/x shell/xshelld".into(),
             socket: "/run/x/daemon.sock".into(),
+            mcp_config: None,
         }
     }
 
     const CLAUDE_MCP: &str = r#"--mcp-config={"mcpServers":{"xshell":{"args":["mcp","--terminal-only","--socket","/run/x/daemon.sock"],"command":"/opt/x shell/xshelld","type":"stdio"}}}"#;
 
+    #[cfg(unix)]
     fn codex_mcp() -> Vec<String> {
         strings(&[
             "-c",
@@ -3475,7 +3504,13 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
             terminal: TID.parse().unwrap(),
             run: 3,
         };
-        for agent in ["claude", "codex", "pi"] {
+        // Windows starts Pi only as an installed `.exe` or npm package, which the fixture has not.
+        let agents: &[&str] = if cfg!(windows) {
+            &["claude", "codex"]
+        } else {
+            &["claude", "codex", "pi"]
+        };
+        for &agent in agents {
             let s = LaunchSpec {
                 agent: Some(agent.into()),
                 ..spec("/w")
@@ -3536,6 +3571,253 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
         }
     }
 
+    /// The usual Windows launch, through `cmd.exe` or PowerShell: Claude Code names its
+    /// per-Terminal file (the plan carries it for the Daemon to write), Codex gets TOML
+    /// literal strings; a resume is the same; an unsafe path skips as before.
+    #[test]
+    fn mcp_through_cmd_and_powershell() {
+        let fx = Fixture::new();
+        let ctx = fx.ctx();
+        let file = r"C:\Users\Ann Lee\.xshell\daemon\mcp\6f1c1a8e-0000-4000-8000-000000000001.json";
+        let sf = AgentSurface {
+            exe: r"C:\Users\Ann Lee\.xshell\server\1.6.0+abc\xshelld.exe".into(),
+            socket: r"\\.\pipe\xshelld-S-1-5-21-1".into(),
+            mcp_config: Some(file.into()),
+        };
+        let h = hooks();
+        let plan =
+            |sf: &AgentSurface, shell_id: &str, shell: &str, agent: &str, sid: Option<&str>| {
+                plan_command_inner(
+                    &ctx,
+                    &LaunchSpec {
+                        agent: Some(agent.into()),
+                        session_id: sid.map(str::to_string),
+                        shell_id: Some(shell_id.into()),
+                        shell_command: Some(shell.into()),
+                        ..spec("C:\\w")
+                    },
+                    Some(TerminalHooks {
+                        hooks: &h,
+                        terminal: TID.parse().unwrap(),
+                        run: 3,
+                    }),
+                    Some(sf),
+                    None,
+                    &|_, _| true,
+                    None,
+                )
+                .unwrap()
+            };
+        let mcp_word = format!("--mcp-config={file}");
+        let want_file = Some(McpConfigFile {
+            path: file.into(),
+            contents: sf.claude_config(),
+        });
+        // cmd.exe: the file's path as one word, the agent's end reported after it.
+        let (p, skipped) = plan(&sf, "cmd", "cmd.exe", "claude", None);
+        assert_eq!(skipped, None);
+        assert_eq!(p.program, "cmd.exe");
+        let mut want = strings(&[
+            "/K",
+            "call",
+            "claude",
+            "--settings",
+            "/h/.xshell/daemon/claude-hooks.json",
+        ]);
+        want.push(mcp_word.clone());
+        want.extend(strings(&[
+            "&",
+            "/opt/x shell/xshelld",
+            "event",
+            "-",
+            "ended",
+        ]));
+        assert_eq!(p.args, want);
+        assert_eq!(p.mcp_config, want_file);
+        // PowerShell: the same word, single-quoted.
+        let (p, skipped) = plan(&sf, "powershell", "powershell.exe", "claude", None);
+        assert_eq!(skipped, None);
+        assert_eq!(
+            p.args,
+            strings(&[
+                "-NoLogo",
+                "-NoExit",
+                "-Command",
+                &format!(
+                    "& 'claude' '--settings' '/h/.xshell/daemon/claude-hooks.json' '{mcp_word}'; \
+                     & '/opt/x shell/xshelld' 'event' '-' 'ended'"
+                ),
+            ])
+        );
+        assert_eq!(p.mcp_config, want_file);
+        // A resume: the same server, after the resume words.
+        let (p, _) = plan(&sf, "cmd", "cmd.exe", "claude", Some("sid-1"));
+        assert_eq!(p.args[3..5], strings(&["--resume", "sid-1"]));
+        assert!(p.args.contains(&mcp_word), "{p:?}");
+        assert_eq!(p.mcp_config, want_file);
+        // Codex through PowerShell: literal strings, each `'` doubled by PowerShell quoting.
+        let (p, skipped) = plan(&sf, "powershell", "powershell.exe", "codex", None);
+        assert_eq!(skipped, None);
+        assert_eq!(p.mcp_config, None);
+        let want = [
+            "'-c'",
+            r"'mcp_servers.xshell.command=''C:\Users\Ann Lee\.xshell\server\1.6.0+abc\xshelld.exe'''",
+            "'-c'",
+            r"'mcp_servers.xshell.args=[''mcp'',''--terminal-only'',''--socket'',''\\.\pipe\xshelld-S-1-5-21-1'']'",
+            "'-c'",
+            r"'mcp_servers.xshell.env_vars=[''XSHELL_TERMINAL_ID'',''XSHELL_TERMINAL_KEY'']'",
+        ]
+        .join(" ");
+        assert!(p.args[3].contains(&want), "{}", p.args[3]);
+        // Codex through cmd.exe: the six words as they are.
+        let (p, _) = plan(&sf, "cmd", "cmd.exe", "codex", None);
+        let codex_words = sf.shell_args_for("codex").unwrap().0;
+        assert!(
+            p.args.windows(6).any(|w| w == codex_words.as_slice()),
+            "{p:?}"
+        );
+        // An unsafe path: no server, no file, the skip given.
+        let bad = AgentSurface {
+            mcp_config: Some(r"C:\Users\100%\x.json".into()),
+            exe: r"C:\Users\a&b\xshelld.exe".into(),
+            ..sf.clone()
+        };
+        for (id, sh) in [("cmd", "cmd.exe"), ("powershell", "powershell.exe")] {
+            for agent in ["claude", "codex"] {
+                let (p, skipped) = plan(&bad, id, sh, agent, None);
+                assert_eq!(skipped, Some(SurfaceSkipped::WindowsShell), "{id} {agent}");
+                assert_eq!(p.mcp_config, None);
+                assert!(
+                    !p.args.iter().any(|a| a.contains("mcp")),
+                    "{id} {agent}: {p:?}"
+                );
+            }
+        }
+    }
+
+    /// Windows with no shell chosen: `cmd.exe /C claude …` names the file too.
+    #[cfg(windows)]
+    #[test]
+    fn mcp_through_cmd_c() {
+        let fx = Fixture::new();
+        let ctx = fx.ctx();
+        let sf = AgentSurface {
+            exe: r"C:\x\xshelld.exe".into(),
+            socket: r"\\.\pipe\xshelld-u".into(),
+            mcp_config: Some(r"C:\x\mcp\t.json".into()),
+        };
+        let (p, skipped) = plan_command_inner(
+            &ctx,
+            &spec("C:\\w"),
+            None,
+            Some(&sf),
+            None,
+            &|_, _| false,
+            windows_resolver(),
+        )
+        .unwrap();
+        assert_eq!(skipped, None);
+        assert_eq!(p.program, "cmd.exe");
+        assert_eq!(
+            p.args,
+            strings(&["/C", "claude", r"--mcp-config=C:\x\mcp\t.json"])
+        );
+        assert!(p.mcp_config.is_some());
+    }
+
+    /// Codex's hook words through `cmd.exe` and PowerShell: TOML literal strings, no double
+    /// quote (PowerShell passed a native argument's `"` unescaped, and Codex refused
+    /// `tui.notifications=[approval-requested,plan-mode-prompt]`). A POSIX wrapper and a
+    /// direct launch keep the JSON form.
+    #[test]
+    fn codex_hook_words_through_cmd_and_powershell() {
+        let fx = Fixture::new();
+        let ctx = fx.ctx();
+        let h = hooks();
+        let plan = |shell_id: Option<&str>, shell: Option<&str>| {
+            plan_command_inner(
+                &ctx,
+                &LaunchSpec {
+                    agent: Some("codex".into()),
+                    shell_id: shell_id.map(str::to_string),
+                    shell_command: shell.map(str::to_string),
+                    ..spec("C:\\w")
+                },
+                Some(TerminalHooks {
+                    hooks: &h,
+                    terminal: TID.parse().unwrap(),
+                    run: 3,
+                }),
+                None,
+                None,
+                &|_, _| false,
+                None,
+            )
+            .unwrap()
+            .0
+        };
+        let p = plan(Some("powershell"), Some("powershell.exe"));
+        assert_eq!(
+            p.args,
+            strings(&[
+                "-NoLogo",
+                "-NoExit",
+                "-Command",
+                "& 'codex' \
+                 '-c' 'notify=[''/opt/x shell/xshelld'',''event'',''-'',''finished'']' \
+                 '-c' 'tui.notifications=[''approval-requested'',''plan-mode-prompt'']' \
+                 '-c' 'tui.notification_method=''osc9''' \
+                 '-c' 'tui.notification_condition=''always'''; \
+                 & '/opt/x shell/xshelld' 'event' '-' 'ended'",
+            ])
+        );
+        let p = plan(Some("cmd"), Some("cmd.exe"));
+        assert_eq!(p.program, "cmd.exe");
+        assert_eq!(
+            p.args,
+            strings(&[
+                "/K",
+                "call",
+                "codex",
+                "-c",
+                "notify=['/opt/x shell/xshelld','event','-','finished']",
+                "-c",
+                "tui.notifications=['approval-requested','plan-mode-prompt']",
+                "-c",
+                "tui.notification_method='osc9'",
+                "-c",
+                "tui.notification_condition='always'",
+                "&",
+                "/opt/x shell/xshelld",
+                "event",
+                "-",
+                "ended",
+            ])
+        );
+        assert!(p.args.iter().all(|a| !a.contains('"')), "{p:?}");
+        // A POSIX wrapper (and a direct launch, Unix) keep the JSON words.
+        let p = plan(Some("bash"), Some("bash"));
+        let json: Vec<String> = h
+            .codex_overrides()
+            .iter()
+            .map(|w| format!("'{}'", w.replace('\'', "'\\''")))
+            .collect();
+        assert_eq!(
+            p.args[2],
+            format!(
+                "codex {}; '/opt/x shell/xshelld' event - ended; exec bash -i",
+                json.join(" ")
+            )
+        );
+        if cfg!(unix) {
+            assert_eq!(plan(None, None).args, h.codex_overrides());
+        }
+        // An executable path a literal string cannot hold: the JSON words, as before.
+        let mut odd = hooks();
+        odd.exe = "C:\\it's\\xshelld.exe".into();
+        assert_eq!(odd.codex_overrides_shell(), None);
+    }
+
     /// A launch prefix may run the agent elsewhere: no server, the reason given.
     #[cfg(unix)]
     #[test]
@@ -3583,6 +3865,7 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
                 "\\\\.\\pipe\\{}",
                 "p".repeat(direct_exec::COMMAND_LINE_BUDGET)
             ),
+            mcp_config: None,
         };
         let th = TerminalHooks {
             hooks: &h,

@@ -664,7 +664,7 @@ impl Broker {
             }
         }
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn session(self: &Arc<Self>, out: Arc<Outbox>) -> Arc<Session> {
         self.session_from(out, Origin::Own)
     }

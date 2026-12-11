@@ -962,7 +962,14 @@ mod tests {
         use crate::ctl::{parse, Parsed};
         for t in tools::TOOLS {
             let args: Value = serde_json::from_str(t.example).unwrap();
-            let from_tool = (t.to_op)(&args).unwrap_or_else(|e| panic!("{}: {e}", t.name));
+            let mut from_tool = (t.to_op)(&args).unwrap_or_else(|e| panic!("{}: {e}", t.name));
+            // The ctl makes `--project` absolute; on Windows `/work/app` gains a drive.
+            if let AgentOp::Open { project, .. } = &mut from_tool {
+                *project = std::path::absolute(&*project)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+            }
             let words: Vec<OsString> = t.ctl.split(' ').map(OsString::from).collect();
             // Quoted words of the example lines are single-quoted in the table.
             let words = requote(&words);

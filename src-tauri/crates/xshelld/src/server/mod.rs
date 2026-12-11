@@ -1077,6 +1077,7 @@ impl Server {
         let hooks = agent::hooks(&cfg);
         let browser = agent::browser(&cfg);
         let surface = agent::surface(&cfg);
+        agent::sweep_mcp_configs(&cfg);
         let ring = ring::Ring::new(
             paths.ring_dir.clone(),
             cfg.ring_backoff_unit,

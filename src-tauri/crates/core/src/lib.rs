@@ -53,5 +53,5 @@ pub use dispatch::{dispatch, METHODS};
 pub use launch::{
     check_startup_parameters, first_message_args, plan_command, plan_command_agent,
     plan_command_first, plan_command_with, relaunch_spec, AgentSurface, CommandPlan, LaunchSpec,
-    RelaunchChange, SurfaceSkipped, FIRST_MESSAGE_MAX_BYTES,
+    McpConfigFile, RelaunchChange, SurfaceSkipped, FIRST_MESSAGE_MAX_BYTES,
 };

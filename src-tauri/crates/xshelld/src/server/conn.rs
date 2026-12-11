@@ -1984,6 +1984,7 @@ pub(super) fn close_listed(
                 d.broadcast_terminals(reg);
                 d.replies.closed(terminal);
                 d.attribution.forget(terminal);
+                super::agent::forget_mcp_config(&d.cfg, terminal);
                 close_saved(terminal, r)
             }
         }

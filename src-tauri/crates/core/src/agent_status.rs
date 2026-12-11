@@ -459,6 +459,33 @@ impl AgentHooks {
         ]
     }
 
+    /// [`AgentHooks::codex_overrides`] for a launch through `cmd.exe` or PowerShell: the same
+    /// values as TOML literal strings, so no word holds a double quote. PowerShell (5.1, and
+    /// 7 in its legacy mode) passes a native argument's `"` unescaped, so Codex got
+    /// `tui.notifications=[approval-requested,plan-mode-prompt]` and refused its config.
+    /// `None` when the executable's path is not [`crate::agent_surface::shell_safe`] (a
+    /// literal string cannot hold `'`): then the JSON form goes as before.
+    pub fn codex_overrides_shell(&self) -> Option<Vec<String>> {
+        let exe = self.exe.to_str()?;
+        if !crate::agent_surface::shell_safe(exe) {
+            return None;
+        }
+        let lit = |v: &[&str]| {
+            let words: Vec<String> = v.iter().map(|w| format!("'{w}'")).collect();
+            format!("[{}]", words.join(","))
+        };
+        Some(vec![
+            "-c".into(),
+            format!("notify={}", lit(&[exe, "event", "-", "finished"])),
+            "-c".into(),
+            format!("tui.notifications={}", lit(CODEX_NOTIFICATIONS)),
+            "-c".into(),
+            "tui.notification_method='osc9'".into(),
+            "-c".into(),
+            "tui.notification_condition='always'".into(),
+        ])
+    }
+
     /// What a POSIX shell wrapper runs once the agent exits (the shell itself stays).
     pub fn ended_command_posix(&self) -> String {
         format!(

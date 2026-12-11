@@ -24,9 +24,16 @@
 //! the process tree (Linux) and by the Terminal's own `XSHELL_TERMINAL_*` variables, which
 //! every process of the Terminal already has (`caller_env`, every Terminal, shells included),
 //! and a wrapper's startup files are the user's own. Skipped: behind a launch prefix (a
-//! program of the user's we have not checked runs the agent) and on every Windows shell path
-//! (cmd, PowerShell) until the native Windows run proves the quoting; see
-//! [`crate::launch::SurfaceSkipped`].
+//! program of the user's we have not checked runs the agent), through `cmd.exe` or
+//! PowerShell when a path is not [`shell_safe`], and through other shells on Windows (Git
+//! Bash); see [`crate::launch::SurfaceSkipped`].
+//!
+//! Through `cmd.exe` or PowerShell (Windows, the usual launch) nothing goes inline that the
+//! shell could re-parse: Claude Code gets `--mcp-config=<file>`, a per-Terminal file the
+//! Daemon writes before the launch, and Codex gets its `-c` overrides as TOML literal strings
+//! (single quotes, no escapes, no double quote anywhere). Every path in those words must be
+//! made of characters neither shell treats specially ([`shell_safe`]); otherwise the launch
+//! is skipped as before.
 //!
 //! Other agents get nothing: Pi has no MCP; opencode, Cursor and Antigravity have no CLI on the
 //! build machine to verify a per-launch mechanism against (slice 4 report, issue #176).
@@ -47,6 +54,27 @@ pub const TERMINAL_ONLY_FLAG: &str = "--terminal-only";
 pub struct AgentSurface {
     pub exe: PathBuf,
     pub socket: String,
+    /// The per-Terminal file a launch through `cmd.exe` or PowerShell names for Claude Code
+    /// (`None`: such a launch gets no server). Written by the Daemon only when the plan says
+    /// so ([`crate::launch::CommandPlan::mcp_config`]).
+    pub mcp_config: Option<PathBuf>,
+}
+
+/// A file the launch reads: written (user-only) before the agent starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpConfigFile {
+    pub path: PathBuf,
+    pub contents: String,
+}
+
+/// Whether `s` can stand in a word that `cmd.exe` and PowerShell both pass on unchanged:
+/// letters, digits, space and `_.-\:+~/`. Nothing that expands (`%`, `!`, `$`), chains
+/// (`&`, `|`, `;`), redirects (`<`, `>`), escapes (`^`, `` ` ``), groups (`(`, `)`, `{`, `}`)
+/// or quotes (`"`, `'`, PowerShell's typographic quotes, which are not alphanumeric).
+pub fn shell_safe(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_alphanumeric() || " _.-\\:+~/".contains(c))
 }
 
 impl AgentSurface {
@@ -70,18 +98,7 @@ impl AgentSurface {
     pub fn args_for(&self, agent_bin: &str) -> Vec<String> {
         let exe = self.exe.to_string_lossy().into_owned();
         match agent_bin {
-            "claude" => {
-                let config = serde_json::json!({
-                    "mcpServers": {
-                        SERVER_NAME: {
-                            "type": "stdio",
-                            "command": exe,
-                            "args": self.server_args(),
-                        }
-                    }
-                });
-                vec![format!("--mcp-config={config}")]
-            }
+            "claude" => vec![format!("--mcp-config={}", self.claude_config())],
             "codex" => {
                 // JSON strings and arrays of strings are TOML values too.
                 let s = |v: &str| serde_json::to_string(v).expect("strings serialize");
@@ -107,6 +124,71 @@ impl AgentSurface {
             _ => Vec::new(),
         }
     }
+
+    /// Claude Code's `--mcp-config` document: the one server.
+    pub fn claude_config(&self) -> String {
+        serde_json::json!({
+            "mcpServers": {
+                SERVER_NAME: {
+                    "type": "stdio",
+                    "command": self.exe.to_string_lossy(),
+                    "args": self.server_args(),
+                }
+            }
+        })
+        .to_string()
+    }
+
+    /// The words that add the server to a launch through `cmd.exe` or PowerShell, and the
+    /// file the launch reads. `None`: not safely possible (a path with a character either
+    /// shell treats specially, no file for Claude Code, or an agent that takes no server).
+    pub fn shell_args_for(&self, agent_bin: &str) -> Option<(Vec<String>, Option<McpConfigFile>)> {
+        let exe = self.exe.to_str()?;
+        match agent_bin {
+            "claude" => {
+                let path = self.mcp_config.as_ref()?;
+                let p = path.to_str()?;
+                // The file is read by the agent, but its contents never cross a shell.
+                shell_safe(p).then(|| {
+                    (
+                        vec![format!("--mcp-config={p}")],
+                        Some(McpConfigFile {
+                            path: path.clone(),
+                            contents: self.claude_config(),
+                        }),
+                    )
+                })
+            }
+            "codex" => {
+                if !shell_safe(exe) || !shell_safe(&self.socket) {
+                    return None;
+                }
+                // TOML literal strings: no escapes, so the backslashes go as they are, and no
+                // double quote that cmd.exe or PowerShell would pair up.
+                let lit = |v: &[&str]| {
+                    let words: Vec<String> = v.iter().map(|w| format!("'{w}'")).collect();
+                    format!("[{}]", words.join(","))
+                };
+                let args = self.server_args();
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                Some((
+                    vec![
+                        "-c".into(),
+                        format!("mcp_servers.{SERVER_NAME}.command='{exe}'"),
+                        "-c".into(),
+                        format!("mcp_servers.{SERVER_NAME}.args={}", lit(&args)),
+                        "-c".into(),
+                        format!(
+                            "mcp_servers.{SERVER_NAME}.env_vars={}",
+                            lit(&[TERMINAL_ID_ENV, TERMINAL_KEY_ENV])
+                        ),
+                    ],
+                    None,
+                ))
+            }
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -117,6 +199,7 @@ mod tests {
         AgentSurface {
             exe: PathBuf::from("/opt/x shell/xshelld"),
             socket: "/run/user/1000/xshell/d.sock".into(),
+            mcp_config: None,
         }
     }
 
@@ -151,6 +234,7 @@ mod tests {
         let s = AgentSurface {
             exe: PathBuf::from(r"C:\Program Files\xshell\xshelld.exe"),
             socket: r"\\.\pipe\xshelld-u".into(),
+            mcp_config: None,
         };
         let c = &s.args_for("codex")[1];
         assert_eq!(
@@ -167,6 +251,95 @@ mod tests {
             r"C:\Program Files\xshell\xshelld.exe"
         );
         assert_eq!(v["mcpServers"]["xshell"]["args"][3], r"\\.\pipe\xshelld-u");
+    }
+
+    fn windows() -> AgentSurface {
+        AgentSurface {
+            exe: PathBuf::from(r"C:\Users\Ann Lee\.xshell\server\1.6.0+abc\xshelld.exe"),
+            socket: r"\\.\pipe\xshelld-S-1-5-21-1".into(),
+            mcp_config: Some(PathBuf::from(
+                r"C:\Users\Ann Lee\.xshell\daemon\mcp\0cdaf782-6046-49ea-95a3-36200bdf1f82.json",
+            )),
+        }
+    }
+
+    /// Through a Windows shell Claude Code gets the file, whose JSON is the inline one.
+    #[test]
+    fn claude_through_a_shell_gets_a_file() {
+        let s = windows();
+        let (words, file) = s.shell_args_for("claude").unwrap();
+        assert_eq!(
+            words,
+            vec![
+                r"--mcp-config=C:\Users\Ann Lee\.xshell\daemon\mcp\0cdaf782-6046-49ea-95a3-36200bdf1f82.json"
+            ]
+        );
+        let file = file.unwrap();
+        assert_eq!(file.path, s.mcp_config.clone().unwrap());
+        assert_eq!(
+            format!("--mcp-config={}", file.contents),
+            s.args_for("claude")[0]
+        );
+        // No file to name: nothing.
+        let none = AgentSurface {
+            mcp_config: None,
+            ..s
+        };
+        assert_eq!(none.shell_args_for("claude"), None);
+    }
+
+    /// Codex through a Windows shell: TOML literal strings, no double quote.
+    #[test]
+    fn codex_through_a_shell_gets_literal_strings() {
+        let (words, file) = windows().shell_args_for("codex").unwrap();
+        assert_eq!(file, None);
+        assert_eq!(
+            words,
+            vec![
+                "-c",
+                r"mcp_servers.xshell.command='C:\Users\Ann Lee\.xshell\server\1.6.0+abc\xshelld.exe'",
+                "-c",
+                r"mcp_servers.xshell.args=['mcp','--terminal-only','--socket','\\.\pipe\xshelld-S-1-5-21-1']",
+                "-c",
+                r"mcp_servers.xshell.env_vars=['XSHELL_TERMINAL_ID','XSHELL_TERMINAL_KEY']",
+            ]
+        );
+        assert!(words.iter().all(|w| !w.contains('"')));
+    }
+
+    /// A path with a character either shell treats specially: no server.
+    #[test]
+    fn unsafe_paths_skip() {
+        for bad in [
+            "100%",
+            "a&b",
+            "a^b",
+            "it's",
+            "a\"b",
+            "a!b",
+            "a(b)",
+            "a$b",
+            "a;b",
+            "a`b",
+            "a\u{201c}b",
+            "",
+        ] {
+            assert!(!shell_safe(bad), "{bad}");
+            let mut s = windows();
+            s.mcp_config = Some(PathBuf::from(format!(r"C:\Users\{bad}\x.json")));
+            if !bad.is_empty() {
+                assert_eq!(s.shell_args_for("claude"), None, "{bad}");
+            }
+            let mut s = windows();
+            s.exe = PathBuf::from(format!(r"C:\Users\{bad}\xshelld.exe"));
+            if !bad.is_empty() {
+                assert_eq!(s.shell_args_for("codex"), None, "{bad}");
+            }
+        }
+        assert!(shell_safe(
+            r"C:\Users\Jürgen Ö\.xshell\1.6.0+a~1/x-y_z.json"
+        ));
+        assert_eq!(windows().shell_args_for("pi"), None);
     }
 
     #[test]

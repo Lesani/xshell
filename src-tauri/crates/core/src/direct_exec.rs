@@ -473,17 +473,24 @@ mod tests {
     /// working directory, where a Project may plant `claude`) never does.
     #[test]
     fn the_path_resolver_skips_relative_and_empty_entries() {
-        let entries: Vec<String> = ["", ".", "bin", "/usr/local/bin", "/usr/bin"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        // A fully qualified root: `/` is not one on Windows (no drive).
+        let root = if cfg!(windows) { "C:\\" } else { "/" };
+        let usr_bin = Path::new(root).join("usr").join("bin");
+        let local_bin = Path::new(root).join("usr").join("local").join("bin");
+        let entries: Vec<String> = vec![
+            "".into(),
+            ".".into(),
+            "bin".into(),
+            local_bin.to_string_lossy().into_owned(),
+            usr_bin.to_string_lossy().into_owned(),
+        ];
         let seen = std::cell::RefCell::new(Vec::new());
         let is_exec = |p: &Path| {
             seen.borrow_mut().push(p.to_path_buf());
-            p == Path::new("/usr/bin/claude") || !p.is_absolute()
+            p == usr_bin.join("claude") || !p.is_absolute()
         };
         let d = resolve_on_path("claude", &entries, &is_exec).unwrap();
-        assert_eq!(d.program, Path::new("/usr/bin/claude"));
+        assert_eq!(d.program, usr_bin.join("claude"));
         assert!(seen.borrow().iter().all(|p| p.is_absolute()), "{seen:?}");
         assert!(resolve_on_path("claude", &["".into(), ".".into()], &|_| true).is_err());
         assert!(resolve_on_path("../claude", &entries, &|_| true).is_err());

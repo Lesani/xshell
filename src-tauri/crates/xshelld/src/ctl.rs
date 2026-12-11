@@ -274,7 +274,10 @@ mod tests {
             parsed("open --agent claude --project /w/app --param --model --param opus --first-message hi --shell --skip-permissions"),
             AgentOp::Open {
                 agent: "claude".into(),
-                project: "/w/app".into(),
+                project: std::path::absolute("/w/app")
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
                 params: vec!["--model".into(), "opus".into()],
                 first_message: Some("hi".into()),
                 shell: true,
@@ -415,7 +418,7 @@ mod tests {
         match parsed("open --agent claude --project rel/dir") {
             AgentOp::Open { project, .. } => {
                 assert!(Path::new(&project).is_absolute(), "{project}");
-                assert!(project.ends_with("rel/dir"));
+                assert!(Path::new(&project).ends_with("rel/dir"), "{project}");
             }
             _ => panic!(),
         }

@@ -7,6 +7,7 @@ use super::registry::Daemon;
 use super::terminal::{Report, Terminal};
 use super::Config;
 use serde_json::Value;
+use std::path::PathBuf;
 use std::sync::Arc;
 use uuid::Uuid;
 use xshell_core::agent_status::{AgentHooks, AgentStatus};
@@ -39,13 +40,99 @@ pub(crate) fn hooks(cfg: &Config) -> Option<AgentHooks> {
 }
 
 /// The xshell MCP server every Claude Code and Codex launch gets (slice 4): this executable
-/// as `xshelld mcp --terminal-only` on this Daemon's socket. Nothing is written: the
-/// definition goes on the agent's command line. `None` without an event executable.
+/// as `xshelld mcp --terminal-only` on this Daemon's socket. The definition goes on the
+/// agent's command line, except for Claude Code through `cmd.exe` or PowerShell, which gets
+/// a per-Terminal file ([`mcp_config_path`], written by [`write_mcp_config`] before the
+/// launch). `None` without an event executable.
 pub(crate) fn surface(cfg: &Config) -> Option<xshell_core::AgentSurface> {
     Some(xshell_core::AgentSurface {
         exe: cfg.event_exe.clone()?,
         socket: cfg.paths.socket.to_string_lossy().into_owned(),
+        mcp_config: None,
     })
+}
+
+/// `home/.xshell/daemon/mcp`: the per-Terminal MCP configurations (user-only, like the rest
+/// of the Daemon's state).
+pub(crate) fn mcp_config_dir(cfg: &Config) -> Option<PathBuf> {
+    cfg.paths.claude_hooks.parent().map(|d| d.join("mcp"))
+}
+
+/// The MCP configuration file of Terminal `id`: named by its id only, so its path holds no
+/// character a user chose beyond the home's.
+pub(crate) fn mcp_config_path(cfg: &Config, id: Uuid) -> Option<PathBuf> {
+    mcp_config_dir(cfg).map(|d| d.join(format!("{id}.json")))
+}
+
+/// Write `file` user-only (Windows: a protected DACL for the user; Unix: 0600 in a 0700
+/// directory), replacing an older one (a Relaunch).
+pub(crate) fn write_mcp_config(file: &xshell_core::McpConfigFile) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = file
+        .path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("no directory"))?;
+    let tmp = file.path.with_extension("json.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    #[cfg(windows)]
+    let mut f = {
+        xshell_core::private_fs::ensure_dir(dir)?;
+        xshell_core::private_fs::create_new(&tmp)?
+    };
+    #[cfg(unix)]
+    let mut f = {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?
+    };
+    let r = f
+        .write_all(file.contents.as_bytes())
+        .and_then(|_| f.sync_all());
+    drop(f);
+    let r = r.and_then(|_| std::fs::rename(&tmp, &file.path));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
+/// Remove Terminal `id`'s MCP configuration: it was closed.
+pub(crate) fn forget_mcp_config(cfg: &Config, id: Uuid) {
+    if let Some(p) = mcp_config_path(cfg, id) {
+        match std::fs::remove_file(&p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => crate::log!("WARN", "cannot remove {}: {e}", p.display()),
+        }
+    }
+}
+
+/// At start: no Terminal runs yet, so every MCP configuration left is stale (a Terminal
+/// closed by a Daemon that ended before removing it). A restored Terminal writes its own
+/// again when it starts.
+pub(crate) fn sweep_mcp_configs(cfg: &Config) {
+    let Some(dir) = mcp_config_dir(cfg) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        if e.file_type().is_ok_and(|t| t.is_file()) {
+            if let Err(err) = std::fs::remove_file(&p) {
+                crate::log!("WARN", "cannot remove {}: {err}", p.display());
+            }
+        }
+    }
 }
 
 /// Log once per reason that a launch did not get the xshell MCP server.

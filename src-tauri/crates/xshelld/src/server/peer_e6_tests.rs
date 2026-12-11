@@ -37,7 +37,15 @@ fn start(home: &tempfile::TempDir) -> ServerHandle {
 }
 
 fn start_with(home: &tempfile::TempDir, hook: Option<TestHook>) -> ServerHandle {
-    let paths = crate::paths::resolve(home.path(), None, None);
+    // Windows names the pipe per user, not per home: each test Daemon gets its own.
+    #[cfg(windows)]
+    let pipe = Some(std::path::PathBuf::from(format!(
+        r"\\.\pipe\xshelld-test-{}",
+        uuid::Uuid::new_v4().simple()
+    )));
+    #[cfg(not(windows))]
+    let pipe: Option<std::path::PathBuf> = None;
+    let paths = crate::paths::resolve(home.path(), None, pipe.as_deref());
     let mut c = Config::new(home.path().into(), paths);
     c.ring_backoff_unit = Duration::from_millis(10);
     c.ring_timeouts = RingTimeouts {

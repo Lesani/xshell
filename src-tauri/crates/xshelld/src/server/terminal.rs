@@ -1651,9 +1651,26 @@ pub(crate) fn spawn_with(
         terminal: id,
         run,
     });
-    // Claude Code and Codex also get the xshell MCP server (slice 4), hooks or not.
-    let (mut plan, skipped) =
-        xshell_core::plan_command_agent(&d.ctx, &spec, hooks, d.surface.as_ref(), first)?;
+    // Claude Code and Codex also get the xshell MCP server (slice 4), hooks or not; through
+    // `cmd.exe` or PowerShell Claude Code reads it from this Terminal's own file.
+    let surface = d.surface.as_ref().map(|s| xshell_core::AgentSurface {
+        mcp_config: super::agent::mcp_config_path(&d.cfg, id),
+        ..s.clone()
+    });
+    let (mut plan, mut skipped) =
+        xshell_core::plan_command_agent(&d.ctx, &spec, hooks, surface.as_ref(), first)?;
+    if let Some(file) = plan.mcp_config.take() {
+        // Written before the agent starts; when it cannot be, the launch goes without the
+        // server rather than naming a file that is not there.
+        if let Err(e) = super::agent::write_mcp_config(&file) {
+            crate::log!(
+                "WARN",
+                "terminal {id} launches without the xshell MCP server: cannot write {}: {e}",
+                file.path.display()
+            );
+            (plan, skipped) = xshell_core::plan_command_agent(&d.ctx, &spec, hooks, None, first)?;
+        }
+    }
     if let Some(why) = skipped {
         super::agent::surface_skipped(why);
     }
@@ -3420,6 +3437,7 @@ impl Terminal {
             reg.terminals.remove(&self.id);
             d.touch_idle(reg);
             d.replies.closed(self.id);
+            super::agent::forget_mcp_config(&d.cfg, self.id);
             // Who typed its messages goes with it (`super::attribution`).
             d.attribution.forget(self.id);
         } else {
@@ -4251,6 +4269,7 @@ impl Terminal {
     }
 
     /// The session leader's pid, while its process runs.
+    #[cfg(target_os = "linux")]
     pub fn leader_pid(&self) -> Option<u32> {
         self.pid.filter(|_| !self.is_exited())
     }
@@ -4258,6 +4277,7 @@ impl Terminal {
     /// The id of the session its leader started (Unix: the leader's pid), also after the
     /// leader ended: the session lives on while any of its processes runs, and the kernel
     /// does not hand out its id meanwhile (review F5).
+    #[cfg(target_os = "linux")]
     pub fn session_leader(&self) -> Option<u32> {
         self.pid
     }
