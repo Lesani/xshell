@@ -10,6 +10,7 @@ import { NO_MIGRATION } from "../hosts/localMigration";
 import { TabBar } from "./TabBar";
 import { AGENT_IDS, type AgentId } from "../agents";
 import { invoke } from "@tauri-apps/api/core";
+import { readFileSync } from "node:fs";
 
 const settingsStore = vi.hoisted(() => ({ set: vi.fn(), save: vi.fn() }));
 vi.mock("@tauri-apps/plugin-store", () => ({ load: vi.fn(async () => settingsStore) }));
@@ -382,6 +383,44 @@ describe("TabBar: Agent access is not in the Tab menu", () => {
     expect(container.querySelector("[data-testid=access-menu-item]")).toBeNull();
     expect(container.querySelector("[role=menu]")?.textContent).not.toContain("Agent access");
     expect(props.onOpenAccess).not.toHaveBeenCalled();
+  });
+});
+
+describe("TabBar: the marks and the close button never overlap", () => {
+  // happy-dom has no layout; with the app's stylesheet it computes the cascade. A close button
+  // positioned on top of the Tab (absolute) covered the marks: a real click closed the Tab.
+  it("the close button has its own slot after the marks, in the Tab's row, in every Tab state", () => {
+    const style = document.createElement("style");
+    style.textContent = readFileSync(`${process.cwd()}/src/App.css`, "utf8");
+    document.head.append(style);
+    try {
+      props.onOpenAccess = vi.fn();
+      store.snap.live.local![0].rights = { control: true, links: [{ target: { terminal: "shell-uuid" }, answerPrompts: false, by: { kind: "desktop" }, atMs: 1 }], requests: [{ id: "00000000-0000-4000-8000-0000000000aa", right: { kind: "control" as const }, atMs: 1 }] };
+      for (const active of ["tab", "shell"]) {
+        props.activeTabId = active;
+        render();
+        for (const id of ["tab", "shell"]) {
+          const el = tabEl(id);
+          const close = el.querySelector<HTMLElement>(".tab-item-close")!;
+          const kids = Array.from(el.children).filter(c => !c.classList.contains("tab-drop-line"));
+          expect(kids[kids.length - 1]).toBe(close);
+          for (const c of kids) {
+            const pos = getComputedStyle(c).position;
+            expect(pos === "absolute" || pos === "fixed", `${c.className} is ${pos}`).toBe(false);
+          }
+          expect(getComputedStyle(close).flexShrink).toBe("0");
+          const marks = el.querySelector("[data-testid=access-marks-button]");
+          if (id === "tab") {
+            expect(marks?.parentElement).toBe(el);
+            expect(kids.indexOf(marks!)).toBe(kids.length - 2);
+            expect(getComputedStyle(marks!).flexShrink).toBe("0");
+            expect(el.querySelector("[data-access-ring]")?.parentElement).toBe(el);
+            // The title is what gives up width.
+            expect(getComputedStyle(el.querySelector(".tab-item-main")!).minWidth).toMatch(/^0(px)?$/);
+          }
+        }
+      }
+    } finally { style.remove(); }
   });
 });
 

@@ -309,9 +309,11 @@ input, textarea, [contenteditable="true"], .xterm, .xterm *, .selectable { user-
 .tab-drop-line-after { right: -2px; }
 .tab-item.tab-dragging { opacity: 0.55; }
 
-/* Close button reserves no layout space — it's anchored to the tab's right edge and fades in on hover.
-   No backdrop by default (avoids a mismatched fade); it only gets a chip background on direct hover. */
-.tab-item-close { position: absolute; right: 5px; top: 50%; transform: translateY(-50%); width: 17px; height: 17px; border-radius: 4px; display: flex; align-items: center; justify-content: center; color: var(--text-secondary); background: transparent; opacity: 0; transition: opacity 0.1s, background 0.1s, color 0.1s; }
+/* The close button has its own slot at the tab's right edge (in the flex row, never on top of
+   anything): the Agent access marks sit before it, and the title gives up width first. It fades
+   in on hover; no backdrop by default (avoids a mismatched fade), a chip background on direct hover. */
+.tab-item { padding-right: 5px; }
+.tab-item-close { position: static; flex: 0 0 17px; margin-left: auto; width: 17px; height: 17px; border-radius: 4px; display: flex; align-items: center; justify-content: center; color: var(--text-secondary); background: transparent; opacity: 0; transition: opacity 0.1s, background 0.1s, color 0.1s; }
 .tab-item:hover .tab-item-close { opacity: 0.85; }
 
 /* Minimal agent tint — a faint smoke plume in the tab's top-right corner: terracotta for
@@ -2030,7 +2032,8 @@ input, textarea, [contenteditable="true"], .xterm, .xterm *, .selectable { user-
 .access-marks-open { color: var(--text-tertiary); padding: 2px; }
 .access-marks-open:hover { background: var(--bg-active); }
 .access-marks-open:focus-visible, .tab-attention-icon[data-access-ring]:focus-visible, .tab-item-main:focus-visible { outline: 2px solid var(--accent-terracotta); outline-offset: 1px; }
-.tab-item-main { display: flex; align-items: center; min-width: 0; border-radius: 4px; outline: none; }
+.tab-item-main { display: flex; align-items: center; flex: 0 1 auto; min-width: 0; border-radius: 4px; outline: none; }
+.tab-item > .access-marks, .tab-item > .tab-attention-icon { flex-shrink: 0; }
 .tab-item-main:focus-visible { outline-offset: 0; }
 .project-terminal-item .access-marks { gap: 6px; padding: 4px 6px; flex-shrink: 0; }
 .access-marks-asks { color: #5b8def; font-size: 11px; }
