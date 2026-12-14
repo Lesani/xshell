@@ -1344,3 +1344,57 @@ fn update_targets_every_other_member_and_never_this_computer() {
     assert_eq!(v["skipped"][0]["reason"], "this-computer", "{v}");
     assert!(v["started"].as_array().unwrap().is_empty());
 }
+
+/// `xshell_ring_removal` stays listed for a Terminal that still has a removal of its own,
+/// after its Control is gone, and works for it: `held` says `removal`, the Daemon serves it.
+#[test]
+fn ring_removal_stays_listed_for_its_requester_without_control() {
+    let relay = Relay::start();
+    let a = desktop(&relay);
+    let x = ask_removal(&a, &relay);
+    let s = srv(&a);
+    rights(s, x.ctl.id, RightsChange::Control { on: false }).unwrap();
+    let h: xshell_protocol::agent_control::Held = serde_json::from_value(
+        op(
+            s,
+            Some(&x.ctl),
+            AgentOp::Held {
+                after: None,
+                timeout_s: None,
+            },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(h.removal && !h.control, "{h:?}");
+    let listed = xshelld::mcp::listed_tool_names(&h);
+    assert!(listed.contains(&"xshell_ring_removal"), "{listed:?}");
+    assert!(!listed.contains(&"xshell_ring_remove"), "{listed:?}");
+    let v = removal(s, &x.ctl, x.removal, 1);
+    assert_eq!(v["state"], "timeout", "{v}");
+    // Another Terminal without one: not listed, and the Daemon finds nothing of its own.
+    let other = agent(&a, false);
+    let h: xshell_protocol::agent_control::Held = serde_json::from_value(
+        op(
+            s,
+            Some(&other),
+            AgentOp::Held {
+                after: None,
+                timeout_s: None,
+            },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(!xshelld::mcp::listed_tool_names(&h).contains(&"xshell_ring_removal"));
+    let e = op(
+        s,
+        Some(&other),
+        AgentOp::RingRemoval {
+            removal: x.removal,
+            timeout_s: Some(0),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(code(&e), "not_found", "{e}");
+}

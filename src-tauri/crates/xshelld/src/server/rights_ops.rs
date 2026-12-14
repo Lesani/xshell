@@ -25,8 +25,8 @@ use uuid::Uuid;
 use xshell_core::launch::LaunchSpec;
 use xshell_protocol::agent_control::{
     AgentError, AgentOp, Answered, CallerClaim, CallerKind, ChatSender, Closed, ErrorCode, Grantor,
-    LinkView, Named, Opened, ProjectEntry, ReadPage, Relaunched, RequestedRight, RightRequest,
-    RightsChange, SendState, Sent, TerminalArg, TerminalEntry, TerminalRef, Whoami,
+    Held, LinkView, Named, Opened, ProjectEntry, ReadPage, Relaunched, RequestedRight,
+    RightRequest, RightsChange, SendState, Sent, TerminalArg, TerminalEntry, TerminalRef, Whoami,
     OPENS_PER_MINUTE, OPS_PER_MINUTE, REASON_MAX_CHARS, REQUESTS_MAX, REQUESTS_PER_HOUR,
     SENDER_NAME_MAX_CHARS, SENDS_PER_MINUTE, SEND_HEADER_RESERVE, TARGET_HINT_MAX_CHARS,
 };
@@ -157,6 +157,76 @@ pub(crate) struct AgentOps {
     surfaces: Mutex<HashMap<ConnId, Arc<Outbox>>>,
     /// Agents' Ring operations (slice 6).
     pub ring_admin: super::ring_admin::RingAdmin,
+    /// The `held` calls that wait for a change: one per caller, `Config::held_waits_max` in all.
+    held_waits: Mutex<HeldWaits>,
+}
+
+/// At most this many `held` calls wait at once in the Daemon (one per caller: an `xshelld
+/// mcp` per agent Terminal); past it a new one is refused `busy`.
+pub(crate) const HELD_WAITS_MAX: usize = 64;
+
+/// Who a waiting `held` belongs to: a Terminal, or the user by its process.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum HeldKey {
+    Terminal(Uuid),
+    User(Option<u32>),
+}
+
+#[derive(Default)]
+struct HeldWaits {
+    /// The ticket of each caller's waiting `held`; a newer one ends the older.
+    by: HashMap<HeldKey, u64>,
+    next: u64,
+}
+
+/// A waiting `held`'s place; given back when it ends.
+struct HeldSlot<'a> {
+    ops: &'a AgentOps,
+    key: HeldKey,
+    ticket: u64,
+}
+
+impl HeldSlot<'_> {
+    /// A newer `held` of the same caller took the place.
+    fn replaced(&self) -> bool {
+        self.ops.held_waits.lock().unwrap().by.get(&self.key) != Some(&self.ticket)
+    }
+}
+
+impl Drop for HeldSlot<'_> {
+    fn drop(&mut self) {
+        let mut w = self.ops.held_waits.lock().unwrap();
+        if w.by.get(&self.key) == Some(&self.ticket) {
+            w.by.remove(&self.key);
+        }
+    }
+}
+
+impl AgentOps {
+    /// A place for a waiting `held` of `key`: its own earlier one ends (the newest wins),
+    /// and past `max` callers it is refused `busy`.
+    fn enter_held(&self, key: HeldKey, max: usize) -> Result<HeldSlot<'_>, AgentError> {
+        let ticket = {
+            let mut w = self.held_waits.lock().unwrap();
+            if !w.by.contains_key(&key) && w.by.len() >= max {
+                return Err(err(
+                    ErrorCode::Busy,
+                    format!("at most {max} callers wait for their rights at once"),
+                ));
+            }
+            w.next += 1;
+            let t = w.next;
+            w.by.insert(key, t);
+            t
+        };
+        // The one it replaces looks again now.
+        self.waits.notify();
+        Ok(HeldSlot {
+            ops: self,
+            key,
+            ticket,
+        })
+    }
 }
 
 impl Default for AgentOps {
@@ -175,6 +245,7 @@ impl Default for AgentOps {
             fence: Default::default(),
             surfaces: Mutex::new(HashMap::new()),
             ring_admin: Default::default(),
+            held_waits: Default::default(),
         }
     }
 }
@@ -542,17 +613,88 @@ enum Basis {
 
 /// The right an operation needs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Need {
+pub(crate) enum Need {
     /// Every caller.
     Any,
+    /// An agent Terminal, whatever it holds (`request`; the operation refuses the user and a
+    /// shell itself). Used for the tools an agent is shown.
+    Agent,
     /// The user (a person's own decision: grant, decline, Control).
     User,
     /// Control or the user.
     Powerful,
+    /// Control held by a Terminal; the user does it in the xshell app (`ring-remove`, which
+    /// refuses the user itself). Used for the tools an agent is shown.
+    Control,
     /// A Link to the target, Control or the user.
     Use,
     /// A Link with Answer prompts, or the user (Control is not enough).
     Answer,
+    /// A Link of this Host's (the only kind `link-remove` takes from an agent), Control or
+    /// the user. Used for the tools an agent is shown.
+    RemoveLink,
+    /// Control, the user, or a Ring removal of the caller's own still known (`ring-removal`
+    /// reads only the caller's own). Used for the tools an agent is shown.
+    Removal,
+}
+
+/// Whether a caller that holds `h` can meet `need` for at least one target: the one
+/// predicate of who may do what. [`authorize`] decides by it where no target is involved;
+/// for a target, that target's record decides, and allows only what this allows. `xshelld
+/// mcp` lists a tool by it (`crate::mcp::tools`).
+pub(crate) fn may(need: Need, h: &Held) -> bool {
+    match need {
+        Need::Any => true,
+        Need::Agent => !h.user && h.agent,
+        Need::User => h.user,
+        Need::Powerful => h.user || h.control,
+        Need::Control => !h.user && h.control,
+        Need::Use => h.user || h.control || h.link,
+        Need::Answer => h.user || h.answer_prompts,
+        Need::RemoveLink => h.user || h.control || h.local_link,
+        Need::Removal => h.user || h.control || h.removal,
+    }
+}
+
+/// Whether provenance lets a caller that holds `h` carry out `op` at all (R2/R5): never a
+/// person-only operation for an unverified user. [`person_provenance`] decides by it.
+pub(crate) fn provenance_allows(h: &Held, op: &AgentOp) -> bool {
+    !(h.user && h.unverified && person_only_op(op))
+}
+
+/// What `caller` holds, in short, from its records now (`removal` is left out: see
+/// `Ops::held`).
+pub(crate) fn held(caller: &Caller) -> Held {
+    held_with(caller, rights_caller::OBSERVES)
+}
+
+fn held_with(caller: &Caller, observes: bool) -> Held {
+    match caller {
+        Caller::User { .. } => Held {
+            user: true,
+            unverified: !observes,
+            ..Held::default()
+        },
+        // A Peer's Links are in this Host's targets' records, not its own: only Control.
+        Caller::Peer { .. } => Held {
+            agent: true,
+            control: control(caller),
+            ..Held::default()
+        },
+        Caller::Terminal { t, .. } => {
+            let r = t.rights();
+            Held {
+                user: false,
+                agent: is_agent(&t.spec()),
+                control: r.control,
+                link: !r.links.is_empty(),
+                answer_prompts: r.links.iter().any(|l| l.answer_prompts),
+                local_link: r.links.iter().any(|l| l.target.is_local()),
+                removal: false,
+                unverified: false,
+            }
+        }
+    }
 }
 
 /// Operations only a person may carry out from the command line (R2): granting a request,
@@ -575,7 +717,7 @@ fn person_only_op(op: &AgentOp) -> bool {
 /// Where no process is inspected (macOS) such a caller could be a Terminal's process that
 /// left its claim out: `caller_unverified`, never taken for the user.
 fn person_provenance(caller: &Caller, op: &AgentOp, observes: bool) -> Result<(), AgentError> {
-    if caller.is_user() && !observes && person_only_op(op) {
+    if !provenance_allows(&held_with(caller, observes), op) {
         return Err(err(
             ErrorCode::CallerUnverified,
             "on this computer the Daemon cannot check that the caller runs outside every \
@@ -585,9 +727,10 @@ fn person_provenance(caller: &Caller, op: &AgentOp, observes: bool) -> Result<()
     Ok(())
 }
 
-fn need(op: &AgentOp) -> Need {
+pub(crate) fn need(op: &AgentOp) -> Need {
     match op {
         AgentOp::Whoami | AgentOp::Rights { .. } | AgentOp::Request { .. } => Need::Any,
+        AgentOp::Held { .. } => Need::Any,
         AgentOp::Terminals | AgentOp::LinkRemove { .. } => Need::Any,
         AgentOp::Grant { .. } | AgentOp::Decline { .. } | AgentOp::Control { .. } => Need::User,
         AgentOp::Projects
@@ -660,9 +803,8 @@ fn basis(caller: &Caller, target: &Terminal) -> Option<Basis> {
 /// Check `need` for `caller` (and `target`, for the uses of a Terminal).
 fn authorize(caller: &Caller, need: Need, target: Option<&Terminal>) -> Result<(), AgentError> {
     let ok = match need {
-        Need::Any => true,
         Need::User => {
-            if !caller.is_user() {
+            if !may(need, &held(caller)) {
                 return Err(err(
                     ErrorCode::PersonOnly,
                     "only a person gives this right (the Desktop, or xshelld ctl outside xshell)",
@@ -670,7 +812,18 @@ fn authorize(caller: &Caller, need: Need, target: Option<&Terminal>) -> Result<(
             }
             true
         }
-        Need::Powerful => caller.is_user() || control(caller),
+        Need::Control if caller.is_user() => {
+            return Err(err(
+                ErrorCode::PersonOnly,
+                "a person does this in the xshell app",
+            ))
+        }
+        Need::Any
+        | Need::Agent
+        | Need::Powerful
+        | Need::Control
+        | Need::RemoveLink
+        | Need::Removal => may(need, &held(caller)),
         Need::Use => target.is_some_and(|t| basis(caller, t).is_some()),
         Need::Answer => target.is_some_and(|t| {
             matches!(
@@ -736,6 +889,7 @@ impl Ops<'_> {
         person_provenance(self.caller, &op, rights_caller::OBSERVES)?;
         match op {
             AgentOp::Whoami => to_value(self.whoami()),
+            AgentOp::Held { after, timeout_s } => self.held(after, timeout_s).and_then(to_value),
             AgentOp::Rights { of } => self.rights(of),
             AgentOp::Request { right, reason } => self.request(right, reason),
             AgentOp::Grant {
@@ -905,6 +1059,7 @@ impl Ops<'_> {
                 agent: None,
                 project: None,
                 agent_terminal: false,
+                rights: None,
             },
             Caller::Peer {
                 host,
@@ -924,6 +1079,7 @@ impl Ops<'_> {
                 agent: agent.clone(),
                 project: None,
                 agent_terminal: true,
+                rights: None,
             },
             Caller::Terminal { t, run } => {
                 let info = t.info();
@@ -937,8 +1093,61 @@ impl Ops<'_> {
                     agent: info.spec.agent.clone(),
                     project: Some(info.spec.cwd.clone()),
                     agent_terminal: is_agent(&info.spec),
+                    rights: Some(t.rights()).filter(|r| !r.is_empty()),
                 }
             }
+        }
+    }
+
+    /// `held`: the caller's [`Held`] now, or with `after` the first that differs from it
+    /// within the timeout (then the same as `after`). Woken by every published change of the
+    /// list (rights changes publish it) and at least once a second; ends with the connection.
+    fn held(&self, after: Option<Held>, timeout_s: Option<u64>) -> Result<Held, AgentError> {
+        use xshell_protocol::agent_control::{HELD_WAIT_DEFAULT_S, HELD_WAIT_MAX_S};
+        let until = Instant::now()
+            + Duration::from_secs(
+                timeout_s
+                    .unwrap_or(HELD_WAIT_DEFAULT_S)
+                    .min(HELD_WAIT_MAX_S),
+            );
+        let now = || -> Result<Held, AgentError> {
+            let reg = self.d.reg.lock().unwrap();
+            if reg.closed {
+                return Err(err(ErrorCode::ShuttingDown, "xshelld is exiting"));
+            }
+            let caller = current_caller(&reg, self.caller)?;
+            let mut h = held(&caller);
+            drop(reg);
+            if let Some(t) = caller.terminal() {
+                h.removal = super::ring_admin::has_removal(self.d, t.id);
+            }
+            Ok(h)
+        };
+        let first = now()?;
+        if after != Some(first) {
+            return Ok(first);
+        }
+        let key = match self.caller {
+            Caller::Terminal { t, .. } => HeldKey::Terminal(t.id),
+            Caller::User { pid } => HeldKey::User(*pid),
+            Caller::Peer { .. } => return Err(err(ErrorCode::Unsupported, "held is local")),
+        };
+        let slot = self
+            .d
+            .agent_ops
+            .enter_held(key, self.d.cfg.held_waits_max)?;
+        let waits = &self.d.agent_ops.waits;
+        loop {
+            let gen = waits.gen();
+            let h = now()?;
+            if after != Some(h)
+                || Instant::now() >= until
+                || self.cancel.load(Ordering::SeqCst)
+                || slot.replaced()
+            {
+                return Ok(h);
+            }
+            waits.sleep(gen, until.min(Instant::now() + Duration::from_secs(1)));
         }
     }
 
@@ -1894,6 +2103,7 @@ pub(crate) fn serve_peer_op(
     };
     match op {
         AgentOp::Whoami => unsupported("whoami"),
+        AgentOp::Held { .. } => unsupported("held"),
         AgentOp::Request { .. } => unsupported("request"),
         // Ring administration is the caller's own Host's, through its xshell app.
         AgentOp::RingStatus
@@ -2320,7 +2530,7 @@ fn default_shell() -> String {
 /// The Startup Parameters a Terminal caller may set (B3): the model and the reasoning effort,
 /// as each agent spells them. Anything else, and any value that is not a plain word, is
 /// refused (`forbidden_param`).
-fn check_allowed_params(agent: &str, params: &[String]) -> Result<(), AgentError> {
+pub(crate) fn check_allowed_params(agent: &str, params: &[String]) -> Result<(), AgentError> {
     let value_ok = |v: &str| {
         !v.is_empty()
             && v.len() <= 100
@@ -2643,6 +2853,24 @@ mod tests {
 
     /// Sol F1 (R2): where no process is inspected (macOS), a caller without a Terminal claim
     /// is `caller_unverified` for every person-only operation, never taken for the user.
+    #[test]
+    fn an_unverified_user_is_shown_no_tool_provenance_refuses() {
+        let user = Caller::User { pid: Some(42) };
+        for observes in [false, true] {
+            let h = held_with(&user, observes);
+            assert_eq!(h.unverified, !observes);
+            for t in crate::mcp::tools::TOOLS {
+                let op = (t.to_op)(&serde_json::from_str(t.example).unwrap()).unwrap();
+                let allowed = person_provenance(&user, &op, observes).is_ok();
+                if crate::mcp::tools::listed(t, &h) {
+                    assert!(allowed, "{} listed for {h:?}", t.name);
+                } else if may(need(&op), &h) && t.also.is_none_or(|n| may(n, &h)) {
+                    assert!(!allowed, "{} hidden for {h:?}", t.name);
+                }
+            }
+        }
+    }
+
     #[test]
     fn unverified_user_makes_no_person_only_change() {
         let user = Caller::User { pid: Some(42) };

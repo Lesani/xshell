@@ -20,7 +20,7 @@ use uuid::Uuid;
 use xshell_core::agent_status::AgentStatus;
 use xshell_core::launch::LaunchSpec;
 use xshell_protocol::agent_control::{
-    AgentOp, CallerClaim, RequestedRight, RightsChange, TerminalArg, TerminalRef,
+    AgentOp, CallerClaim, Held as Rights, RequestedRight, RightsChange, TerminalArg, TerminalRef,
 };
 use xshell_protocol::msg::{ClientMsg, Hello, OpenSpec, ServerMsg, TerminalInfo};
 use xshelld::server::{Role, ServerHandle, TestHook, TestPoint};
@@ -182,11 +182,18 @@ struct Env {
 }
 
 fn env() -> Env {
+    env_with(|_| {})
+}
+
+fn env_with(tweak: impl FnOnce(&mut xshelld::server::Config)) -> Env {
     shared_fake_agents();
     let h = TestHome::new();
     let hold = Hold::default();
     let hook = hold.hook();
-    let srv = start(&h, |c| c.test_hook = Some(hook));
+    let srv = start(&h, |c| {
+        c.test_hook = Some(hook);
+        tweak(c)
+    });
     let desk = Client::in_process(&srv, Role::Desktop);
     Env {
         h,
@@ -2008,4 +2015,461 @@ fn a_grant_gives_answer_prompts_only_when_the_person_chooses_them() {
     grant(&mut e, r4, false);
     assert_eq!(answers(&e, &a, &c), (true, true));
     assert!(e.info(&a).rights.unwrap().requests.is_empty());
+}
+
+// ── The tools an agent is shown (`xshelld mcp`) ──────────────────────────
+
+/// What `held` answers `who` now.
+fn held_of(e: &Env, who: Option<&Term>) -> Rights {
+    serde_json::from_value(
+        e.op(
+            who,
+            AgentOp::Held {
+                after: None,
+                timeout_s: None,
+            },
+        )
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+/// For every tool and every kind of caller, a valid call against the Daemon's own
+/// enforcement, with the exact answer expected: a tool `xshelld mcp` lists succeeds or fails
+/// for a reason other than a right (no xshell app here: `no_desktop`; no prompt waits:
+/// `already_answered`; a Device Code that is no code: `bad_code`; not a folder:
+/// `not_a_directory`); a tool it does not list is refused for want of a right, or finds
+/// nothing of the caller's (`not_found`), or (`xshell_terminals`) lists only the caller.
+#[test]
+fn listed_tools_are_the_ones_enforcement_allows() {
+    let mut e = env();
+    let target = e.open("claude");
+    let spare = e.open("claude");
+    let spare2 = e.open("claude");
+    let spare3 = e.open("claude");
+    let none = e.open("claude");
+    let link = e.open("claude");
+    let link_a = e.open("claude");
+    let ctl = e.open("claude");
+    e.link(&link, &target, false);
+    e.link(&link_a, &target, true);
+    e.rights(&ctl, RightsChange::Control { on: true });
+    let not_a_dir = e.h.root().join("nowhere").to_string_lossy().into_owned();
+    let callers: [(&str, Option<&Term>); 5] = [
+        ("none", Some(&none)),
+        ("link", Some(&link)),
+        ("link+answer", Some(&link_a)),
+        ("control", Some(&ctl)),
+        ("user", None),
+    ];
+    // tool → the answer per caller, in the order above; `*` marks a listed tool.
+    let want: [(&str, [&str; 5]); 20] = [
+        ("xshell_whoami", ["*ok", "*ok", "*ok", "*ok", "*ok"]),
+        (
+            "xshell_rights",
+            ["unknown_terminal", "no_right", "no_right", "*ok", "*ok"],
+        ),
+        (
+            "xshell_request",
+            ["*ok", "*ok", "*ok", "*ok", "not_a_terminal"],
+        ),
+        ("xshell_terminals", ["self", "*ok", "*ok", "*ok", "*ok"]),
+        (
+            "xshell_projects",
+            ["no_right", "no_right", "no_right", "*ok", "*ok"],
+        ),
+        (
+            "xshell_open",
+            [
+                "no_right",
+                "no_right",
+                "no_right",
+                "*not_a_directory",
+                "*not_a_directory",
+            ],
+        ),
+        (
+            "xshell_close",
+            ["no_right", "no_right", "no_right", "*ok", "*ok"],
+        ),
+        (
+            "xshell_name",
+            ["no_right", "no_right", "no_right", "*ok", "*ok"],
+        ),
+        (
+            "xshell_relaunch",
+            ["no_right", "no_right", "no_right", "*ok", "*ok"],
+        ),
+        (
+            "xshell_send",
+            ["unknown_terminal", "*ok", "*ok", "*ok", "*ok"],
+        ),
+        (
+            "xshell_read",
+            ["unknown_terminal", "*ok", "*ok", "*ok", "*ok"],
+        ),
+        (
+            "xshell_wait",
+            ["unknown_terminal", "*ok", "*ok", "*ok", "*ok"],
+        ),
+        (
+            "xshell_answer",
+            [
+                "unknown_terminal",
+                "no_right",
+                "*already_answered",
+                "no_right",
+                "*already_answered",
+            ],
+        ),
+        (
+            "xshell_link_add",
+            ["no_right", "no_right", "no_right", "*ok", "*ok"],
+        ),
+        (
+            "xshell_link_remove",
+            ["not_found", "*ok", "*ok", "*ok", "*ok"],
+        ),
+        (
+            "xshell_ring_status",
+            [
+                "no_right",
+                "no_right",
+                "no_right",
+                "*no_desktop",
+                "*no_desktop",
+            ],
+        ),
+        (
+            "xshell_ring_approve",
+            ["no_right", "no_right", "no_right", "*bad_code", "*bad_code"],
+        ),
+        (
+            "xshell_ring_remove",
+            [
+                "no_right",
+                "no_right",
+                "no_right",
+                "*no_desktop",
+                "person_only",
+            ],
+        ),
+        (
+            "xshell_ring_removal",
+            [
+                "not_found",
+                "not_found",
+                "not_found",
+                "*not_found",
+                "*not_found",
+            ],
+        ),
+        (
+            "xshell_ring_update",
+            [
+                "no_right",
+                "no_right",
+                "no_right",
+                "*no_desktop",
+                "*no_desktop",
+            ],
+        ),
+    ];
+    assert_eq!(
+        want.iter().map(|w| w.0).collect::<Vec<_>>(),
+        xshelld::mcp::tool_names()
+    );
+    let id = |t: &Term| t.id.to_string();
+    let t = id(&target);
+    let mut bad = vec![];
+    for (i, (who, caller)) in callers.into_iter().enumerate() {
+        let h = held_of(&e, caller);
+        let listed = xshelld::mcp::listed_tool_names(&h);
+        let victim = id(&e.open("claude"));
+        for (name, codes) in &want {
+            let args = match (*name, who) {
+                ("xshell_rights", _) => json!({"of": t}),
+                ("xshell_request", _) => json!({"right": "link", "targetHint": "the target"}),
+                ("xshell_open", _) => json!({"agent": "claude", "project": not_a_dir}),
+                ("xshell_close", _) => json!({"terminal": victim}),
+                ("xshell_name", _) => json!({"terminal": t, "name": "tests"}),
+                ("xshell_relaunch", _) => {
+                    json!({"terminal": id(&spare3), "params": ["--model sonnet"]})
+                }
+                ("xshell_send", _) => json!({"target": t, "text": "hi"}),
+                ("xshell_read", _) => json!({"target": t, "limit": 1}),
+                ("xshell_wait", _) => json!({"target": t, "timeoutS": 0}),
+                ("xshell_answer", _) => json!({"target": t, "prompt": 999, "option": 0}),
+                ("xshell_link_add", "user") => json!({"holder": id(&spare), "target": id(&spare2)}),
+                ("xshell_link_add", _) => json!({"holder": id(&spare2), "target": id(&spare)}),
+                ("xshell_link_remove", "control") => {
+                    json!({"holder": id(&spare2), "target": id(&spare)})
+                }
+                ("xshell_link_remove", "user") => {
+                    json!({"holder": id(&spare), "target": id(&spare2)})
+                }
+                ("xshell_link_remove", _) => json!({"target": t}),
+                ("xshell_ring_approve", _) => json!({"code": "abacus"}),
+                ("xshell_ring_remove", _) => json!({"member": "Zk3q9x2LmN"}),
+                ("xshell_ring_removal", _) => {
+                    json!({"removal": Uuid::new_v4().to_string(), "timeoutS": 0})
+                }
+                ("xshell_ring_update", _) => json!({"all": true}),
+                _ => json!({}),
+            };
+            let op = xshelld::mcp::tool_op(name, &args).unwrap().unwrap();
+            let r = e.op(caller, op);
+            let mut got = match &r {
+                Ok(_) => "ok",
+                Err(err) => code(err),
+            };
+            if *name == "xshell_terminals"
+                && r.as_ref().is_ok_and(|v| {
+                    v["terminals"].as_array().is_some_and(|l| {
+                        l.len() == 1 && caller.is_some_and(|c| l[0]["terminal"] == json!(id(c)))
+                    })
+                })
+            {
+                got = "self";
+            }
+            let shown = listed.contains(name);
+            let got = if shown {
+                format!("*{got}")
+            } else {
+                got.to_string()
+            };
+            if got != codes[i] {
+                bad.push(format!(
+                    "{name} by {who}: got {got}, want {} ({r:?})",
+                    codes[i]
+                ));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// `held` waits for a change of the caller's own rights: a Link given, Answer prompts on,
+/// Control on, all taken back.
+#[test]
+fn held_answers_when_the_callers_rights_change() {
+    let mut e = env();
+    let a = e.open("claude");
+    let b = e.open("claude");
+    let h0 = held_of(&e, Some(&a));
+    assert_eq!(
+        h0,
+        Rights {
+            agent: true,
+            ..Rights::default()
+        }
+    );
+    // Unchanged: the wait runs out and answers the same.
+    let t0 = Instant::now();
+    let same = e
+        .op(
+            Some(&a),
+            AgentOp::Held {
+                after: Some(h0),
+                timeout_s: Some(1),
+            },
+        )
+        .unwrap();
+    assert!(t0.elapsed() >= ms(900));
+    assert_eq!(serde_json::from_value::<Rights>(same).unwrap(), h0);
+    let changes: Vec<(RightsChange, &Term, Rights)> = vec![
+        (
+            RightsChange::LinkAdd {
+                target: TerminalRef::local(b.id),
+                answer_prompts: false,
+            },
+            &a,
+            Rights {
+                link: true,
+                local_link: true,
+                ..h0
+            },
+        ),
+        (
+            RightsChange::LinkSetAnswer {
+                target: TerminalRef::local(b.id),
+                answer_prompts: true,
+            },
+            &a,
+            Rights {
+                link: true,
+                local_link: true,
+                answer_prompts: true,
+                ..h0
+            },
+        ),
+        (
+            RightsChange::Control { on: true },
+            &a,
+            Rights {
+                link: true,
+                local_link: true,
+                answer_prompts: true,
+                control: true,
+                ..h0
+            },
+        ),
+        (
+            RightsChange::LinkRemove {
+                target: TerminalRef::local(b.id),
+            },
+            &a,
+            Rights {
+                control: true,
+                ..h0
+            },
+        ),
+        (RightsChange::Control { on: false }, &a, h0),
+    ];
+    let mut before = h0;
+    for (change, who, want) in changes {
+        let mut c = surface(&e.srv);
+        let claim = a.claim();
+        let waiter = Bg::run(move || {
+            let t0 = Instant::now();
+            let v = c
+                .request(&ClientMsg::AgentOp {
+                    caller: Some(claim),
+                    op: AgentOp::Held {
+                        after: Some(before),
+                        timeout_s: Some(30),
+                    },
+                })
+                .unwrap();
+            (serde_json::from_value::<Rights>(v).unwrap(), t0.elapsed())
+        });
+        std::thread::sleep(ms(300));
+        e.rights(who, change);
+        let (got, took) = waiter.join();
+        assert_eq!(got, want);
+        assert!(took < Duration::from_secs(10), "{took:?}");
+        before = got;
+    }
+    // A Link's target closed: the Link goes, and so does `link`.
+    e.link(&a, &b, false);
+    let h = held_of(&e, Some(&a));
+    assert!(h.link);
+    e.desk
+        .request(&ClientMsg::TermClose { terminal: b.id })
+        .unwrap();
+    let v = e
+        .op(
+            Some(&a),
+            AgentOp::Held {
+                after: Some(h),
+                timeout_s: Some(10),
+            },
+        )
+        .unwrap();
+    assert_eq!(serde_json::from_value::<Rights>(v).unwrap(), h0);
+    // The user holds nothing to change; whoami carries a Terminal's own rights.
+    assert!(held_of(&e, None).user);
+    let who = e.op(Some(&a), AgentOp::Whoami).unwrap();
+    assert!(who.get("rights").is_none(), "{who}");
+}
+
+/// Waiting `held` calls are bounded: a caller's second one ends its first at once, and past
+/// the Daemon's cap a new caller is refused `busy` (the user as well); a place comes free
+/// when a wait ends.
+#[test]
+fn held_waits_are_bounded() {
+    let mut e = env_with(|c| c.held_waits_max = 2);
+    let (a, b, c) = (e.open("claude"), e.open("claude"), e.open("claude"));
+    let wait_bg = |e: &Env, who: Option<&Term>, timeout_s: u64| {
+        let h = held_of(e, who);
+        let mut conn = surface(&e.srv);
+        let caller = who.map(Term::claim);
+        Bg::run(move || {
+            let t0 = Instant::now();
+            let r = conn.request(&ClientMsg::AgentOp {
+                caller,
+                op: AgentOp::Held {
+                    after: Some(h),
+                    timeout_s: Some(timeout_s),
+                },
+            });
+            (r, t0.elapsed())
+        })
+    };
+    let a1 = wait_bg(&e, Some(&a), 30);
+    std::thread::sleep(ms(300));
+    assert!(a1.after(ms(10)).is_none(), "a waits");
+    // A's second ends its first at once.
+    let a2 = wait_bg(&e, Some(&a), 30);
+    let (r, took) = a1.join();
+    assert!(r.is_ok() && took < Duration::from_secs(5), "{r:?} {took:?}");
+    let b1 = wait_bg(&e, Some(&b), 30);
+    std::thread::sleep(ms(300));
+    // Two wait (A, B): C and the user are refused.
+    let h = held_of(&e, Some(&c));
+    let busy = |r: Result<Value, String>| code(&r.unwrap_err()).to_string();
+    assert_eq!(
+        busy(e.op(
+            Some(&c),
+            AgentOp::Held {
+                after: Some(h),
+                timeout_s: Some(5)
+            }
+        )),
+        "busy"
+    );
+    let u = held_of(&e, None);
+    assert_eq!(
+        busy(e.op(
+            None,
+            AgentOp::Held {
+                after: Some(u),
+                timeout_s: Some(5)
+            }
+        )),
+        "busy"
+    );
+    // Without `after` it answers at once and takes no place.
+    held_of(&e, Some(&c));
+    // A change ends B's wait; then C has a place.
+    e.link(&b, &c, false);
+    assert!(b1.join().0.unwrap()["link"] == json!(true));
+    std::thread::sleep(ms(100));
+    let h = held_of(&e, Some(&c));
+    let r = e.op(
+        Some(&c),
+        AgentOp::Held {
+            after: Some(h),
+            timeout_s: Some(1),
+        },
+    );
+    assert!(r.is_ok(), "{r:?}");
+    drop(a2);
+}
+
+/// `link_remove` takes only Links of this Host's: one to another Host is refused, so a
+/// Terminal holding only such Links is not shown the tool (`local_link`).
+#[test]
+fn link_remove_takes_only_local_links() {
+    let mut e = env();
+    let (a, b) = (e.open("claude"), e.open("claude"));
+    e.link(&a, &b, false);
+    let r = e
+        .op(
+            Some(&a),
+            AgentOp::LinkRemove {
+                holder: None,
+                target: TerminalArg::qualified("otherhost:abcdef12"),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(code(&r), "remote_unsupported", "{r}");
+    let h = held_of(&e, Some(&a));
+    assert!(h.link && h.local_link);
+    let remote_only = Rights {
+        local_link: false,
+        ..h
+    };
+    assert!(!xshelld::mcp::listed_tool_names(&remote_only).contains(&"xshell_link_remove"));
+    assert!(xshelld::mcp::listed_tool_names(&h).contains(&"xshell_link_remove"));
 }

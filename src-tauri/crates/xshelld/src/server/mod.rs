@@ -61,7 +61,7 @@ mod rights;
 mod rights_caller;
 mod rights_fence;
 mod rights_mobile;
-mod rights_ops;
+pub(crate) mod rights_ops;
 mod rights_person;
 mod rights_read;
 mod rights_wait;
@@ -122,6 +122,8 @@ pub struct Config {
     /// An agent-surface connection with no operation running and nothing received for this
     /// long is closed (ADR-0023, review F10).
     pub surface_idle: Duration,
+    /// At most this many callers wait in `held` at once (one each); past it `busy`.
+    pub held_waits_max: usize,
     /// Slice 6: how long the Daemon waits for its local Desktop per Ring operation.
     pub ring_admin_wait: RingAdminWaits,
     pub replay_capacity: usize,
@@ -815,6 +817,7 @@ impl Config {
             write_stall_timeout: Duration::from_secs(60),
             hello_timeout: Duration::from_secs(30),
             surface_idle: Duration::from_secs(300),
+            held_waits_max: rights_ops::HELD_WAITS_MAX,
             ring_admin_wait: RingAdminWaits::default(),
             replay_capacity: xshell_core::terminal::replay::DEFAULT_REPLAY_CAPACITY,
             conn_output_cap: 8 * 1024 * 1024,

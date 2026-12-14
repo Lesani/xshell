@@ -1094,6 +1094,18 @@ pub(crate) fn reason(r: Option<String>) -> Result<Option<String>, AgentError> {
 }
 
 /// Whether Terminal `who` has a removal waiting for a person.
+/// Whether Terminal `who` has a removal of its own that `ring-removal` still reads, in any
+/// phase.
+pub(crate) fn has_removal(d: &Daemon, who: Uuid) -> bool {
+    d.agent_ops
+        .ring_admin
+        .removals
+        .lock()
+        .unwrap()
+        .values()
+        .any(|r| r.requester == who)
+}
+
 pub(crate) fn pending_of(d: &Daemon, who: Uuid) -> bool {
     d.agent_ops
         .ring_admin

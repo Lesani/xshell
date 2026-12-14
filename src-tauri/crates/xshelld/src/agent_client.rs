@@ -52,6 +52,15 @@ pub fn call_timeout(op: &AgentOp) -> Duration {
             Duration::from_secs(60)
         }
         AgentOp::RingRemove { .. } => Duration::from_secs(30),
+        AgentOp::Held {
+            after: Some(_),
+            timeout_s,
+        } => Duration::from_secs(
+            timeout_s
+                .unwrap_or(xshell_protocol::agent_control::HELD_WAIT_DEFAULT_S)
+                .min(xshell_protocol::agent_control::HELD_WAIT_MAX_S)
+                + 10,
+        ),
         AgentOp::RingRemoval { timeout_s, .. } => Duration::from_secs(
             timeout_s
                 .unwrap_or(xshell_protocol::ring_admin::REMOVAL_WAIT_DEFAULT_S)

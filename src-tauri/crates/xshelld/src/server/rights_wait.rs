@@ -90,7 +90,7 @@ impl Waits {
     }
 
     /// Sleep until a notification after `gen`, or `until`.
-    fn sleep(&self, gen: u64, until: Instant) -> u64 {
+    pub(crate) fn sleep(&self, gen: u64, until: Instant) -> u64 {
         let mut n = self.n.lock().unwrap();
         while n.gen == gen {
             let now = Instant::now();
@@ -102,7 +102,7 @@ impl Waits {
         n.gen
     }
 
-    fn gen(&self) -> u64 {
+    pub(crate) fn gen(&self) -> u64 {
         self.n.lock().unwrap().gen
     }
 }

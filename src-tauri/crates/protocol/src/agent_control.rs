@@ -848,6 +848,53 @@ pub enum AgentOp {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         all: bool,
     },
+    /// What the caller holds, in short: [`Held`]. With `after`, the answer waits until it
+    /// differs from `after` or `timeout_s` (default [`HELD_WAIT_DEFAULT_S`], at most
+    /// [`HELD_WAIT_MAX_S`]) has passed, so `xshelld mcp` learns of a change of its own
+    /// Terminal's rights. Only the caller's own rights; served on this Host only.
+    #[serde(rename_all = "camelCase")]
+    Held {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<Held>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_s: Option<u64>,
+    },
+}
+
+/// `held`'s default wait for a change.
+pub const HELD_WAIT_DEFAULT_S: u64 = 50;
+/// `held`'s longest wait for a change.
+pub const HELD_WAIT_MAX_S: u64 = 300;
+
+/// The rights of a caller in short: what decides which operations can work for it at all
+/// (a particular target may still be refused). The answer to `held`.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Held {
+    /// The caller is the user (no Terminal).
+    #[serde(default)]
+    pub user: bool,
+    /// The caller is an agent Terminal (it may request rights).
+    #[serde(default)]
+    pub agent: bool,
+    #[serde(default)]
+    pub control: bool,
+    /// It holds at least one Link.
+    #[serde(default)]
+    pub link: bool,
+    /// At least one of its Links has Answer prompts.
+    #[serde(default)]
+    pub answer_prompts: bool,
+    /// At least one of its Links targets a Terminal of this Host (one `link-remove` takes).
+    #[serde(default)]
+    pub local_link: bool,
+    /// It has a Ring removal of its own the Daemon still knows (`ring-removal` reads it).
+    #[serde(default)]
+    pub removal: bool,
+    /// The user, on a Host where the Daemon cannot check that the caller runs outside every
+    /// Terminal (macOS): person-only operations are refused it (`caller_unverified`).
+    #[serde(default)]
+    pub unverified: bool,
 }
 
 impl AgentOp {
@@ -878,6 +925,7 @@ impl AgentOp {
             AgentOp::RingRemove { .. } => "ring-remove",
             AgentOp::RingRemoval { .. } => "ring-removal",
             AgentOp::RingUpdate { .. } => "ring-update",
+            AgentOp::Held { .. } => "held",
         }
     }
 }
@@ -999,6 +1047,10 @@ pub struct Whoami {
     pub project: Option<String>,
     /// Whether the caller's Terminal runs an agent (false for a shell and for the user).
     pub agent_terminal: bool,
+    /// The calling Terminal's own rights (what `rights` answers it), absent for the user
+    /// and when it holds nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rights: Option<TerminalRights>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]

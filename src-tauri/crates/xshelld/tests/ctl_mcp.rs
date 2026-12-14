@@ -14,10 +14,11 @@ use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 use xshell_core::agent_status::AgentStatus;
+use xshell_protocol::agent_control::{RightsChange, TerminalRef};
 use xshell_protocol::msg::{ClientMsg, OpenSpec};
 
 const AGENT: &str = r#"exec 3<&0
@@ -464,7 +465,10 @@ fn a_reply_from_before_a_daemon_crash_is_lost_not_unknown() {
 struct Mcp {
     child: Child,
     stdin: Option<ChildStdin>,
-    out: BufReader<ChildStdout>,
+    /// Every line the server writes, read on a thread of its own.
+    out: std::sync::mpsc::Receiver<Value>,
+    /// Notifications read while looking for an answer.
+    notes: Vec<Value>,
     next: u64,
 }
 
@@ -480,11 +484,22 @@ impl Mcp {
         }
         let mut child = c.spawn().unwrap();
         let stdin = child.stdin.take();
-        let out = BufReader::new(child.stdout.take().unwrap());
+        let mut lines = BufReader::new(child.stdout.take().unwrap());
+        let (tx, out) = std::sync::mpsc::channel();
+        std::thread::spawn(move || loop {
+            let mut s = String::new();
+            if lines.read_line(&mut s).unwrap_or(0) == 0 {
+                return;
+            }
+            if tx.send(serde_json::from_str(&s).unwrap()).is_err() {
+                return;
+            }
+        });
         Mcp {
             child,
             stdin,
             out,
+            notes: vec![],
             next: 1,
         }
     }
@@ -504,21 +519,56 @@ impl Mcp {
     }
 
     fn line(&mut self) -> Value {
-        let mut s = String::new();
-        let n = self.out.read_line(&mut s).unwrap();
-        assert!(n > 0, "xshelld mcp closed its output");
-        serde_json::from_str(&s).unwrap()
+        self.out
+            .recv_timeout(T)
+            .expect("xshelld mcp wrote nothing, or closed its output")
     }
 
+    /// The answer to `id`; notifications on the way are kept in `notes`.
     fn answer(&mut self, id: u64) -> Value {
-        let v = self.line();
-        assert_eq!(v["id"], id, "{v}");
-        v
+        loop {
+            let v = self.line();
+            if v.get("id").is_none() {
+                self.notes.push(v);
+                continue;
+            }
+            assert_eq!(v["id"], id, "{v}");
+            return v;
+        }
     }
 
     fn call(&mut self, name: &str, args: Value) -> Value {
         let id = self.req("tools/call", json!({"name": name, "arguments": args}));
         self.answer(id)["result"].clone()
+    }
+
+    /// The names `tools/list` gives now.
+    fn tools(&mut self) -> Vec<String> {
+        let id = self.req("tools/list", json!({}));
+        self.answer(id)["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// Wait for `notifications/tools/list_changed` (one already read counts).
+    fn list_changed(&mut self) {
+        let v = if self.notes.is_empty() {
+            self.line()
+        } else {
+            self.notes.remove(0)
+        };
+        assert_eq!(v["method"], "notifications/tools/list_changed", "{v}");
+    }
+
+    /// Nothing more within `d`.
+    fn quiet(&mut self, d: Duration) {
+        assert!(self.notes.is_empty(), "{:?}", self.notes);
+        if let Ok(v) = self.out.recv_timeout(d) {
+            panic!("unexpected: {v}");
+        }
     }
 }
 
@@ -545,9 +595,8 @@ fn mcp_child_process_full_session() {
     let i = m.req("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}));
     assert_eq!(m.answer(i)["result"]["serverInfo"]["name"], "xshell");
     m.write(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
-    let i = m.req("tools/list", json!({}));
-    let tools = m.answer(i)["result"]["tools"].as_array().unwrap().len();
-    assert_eq!(tools, 20);
+    // No rights yet: only what works for everyone.
+    assert_eq!(m.tools(), ["xshell_whoami", "xshell_request"]);
 
     // Bound by the claim: the process is no child of A's shell.
     let who = m.call("xshell_whoami", json!({}));
@@ -564,6 +613,7 @@ fn mcp_child_process_full_session() {
 
     let (code, v) = w.ctl(&["link", "add", "--holder", &a.id8(), "--target", &b.id8()]);
     assert_eq!(code, 0, "{v}");
+    m.list_changed();
     let r = m.call(
         "xshell_send",
         json!({"target": b.id8(), "text": "say PONG"}),
@@ -585,7 +635,7 @@ fn mcp_child_process_full_session() {
     let p = m.req("ping", json!({}));
     assert_eq!(m.answer(p)["result"], json!({}));
     let l = m.req("tools/list", json!({}));
-    assert_eq!(m.answer(l)["result"]["tools"].as_array().unwrap().len(), 20);
+    assert_eq!(m.answer(l)["result"]["tools"].as_array().unwrap().len(), 7);
     w.status(&b, AgentStatus::Working);
     std::thread::sleep(ms(100));
     w.status(&b, AgentStatus::Finished);
@@ -623,4 +673,125 @@ fn mcp_child_process_full_session() {
         assert!(Instant::now() < deadline, "xshelld mcp did not exit");
         std::thread::sleep(ms(20));
     }
+}
+
+/// The tools `xshelld mcp --terminal-only` lists follow the Terminal's rights while it runs:
+/// each change is told with `notifications/tools/list_changed`; a tool not listed is still
+/// refused by the Daemon as before.
+#[test]
+fn mcp_tools_follow_the_terminals_rights() {
+    let mut w = World::new();
+    let a = w.agent(&[]);
+    let b = w.agent(&[]);
+    let (id, key) = a.claim();
+    let mut m = Mcp::start(
+        &w,
+        &[("XSHELL_TERMINAL_ID", &id), ("XSHELL_TERMINAL_KEY", &key)],
+    );
+    let i = m.req(
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}),
+    );
+    let init = m.answer(i);
+    assert_eq!(init["result"]["capabilities"]["tools"]["listChanged"], true);
+    m.write(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let two = ["xshell_whoami", "xshell_request"];
+    assert_eq!(m.tools(), two);
+    m.quiet(ms(500));
+
+    // Not listed: refused by the Daemon exactly as before.
+    let r = m.call(
+        "xshell_open",
+        json!({"agent": "claude", "project": a.cwd.to_string_lossy()}),
+    );
+    assert_eq!(r["structuredContent"]["code"], "no_right", "{r}");
+    let r = m.call("xshell_send", json!({"target": b.id8(), "text": "hi"}));
+    assert_eq!(r["structuredContent"]["code"], "unknown_terminal", "{r}");
+
+    // A Link given.
+    let (code, v) = w.ctl(&["link", "add", "--holder", &a.id8(), "--target", &b.id8()]);
+    assert_eq!(code, 0, "{v}");
+    m.list_changed();
+    let with_link = [
+        "xshell_whoami",
+        "xshell_request",
+        "xshell_terminals",
+        "xshell_send",
+        "xshell_read",
+        "xshell_wait",
+        "xshell_link_remove",
+    ];
+    assert_eq!(m.tools(), with_link);
+    let who = m.call("xshell_whoami", json!({}));
+    assert_eq!(
+        who["structuredContent"]["rights"]["links"][0]["target"]["terminal"],
+        b.id.to_string(),
+        "{who}"
+    );
+
+    // Answer prompts on for that Link (the Desktop's change).
+    let set = |w: &mut World, change: RightsChange| {
+        w.desk
+            .request(&ClientMsg::TermRights {
+                terminal: a.id,
+                change,
+            })
+            .unwrap();
+    };
+    set(
+        &mut w,
+        RightsChange::LinkSetAnswer {
+            target: TerminalRef::local(b.id),
+            answer_prompts: true,
+        },
+    );
+    m.list_changed();
+    assert!(m.tools().contains(&"xshell_answer".to_string()));
+
+    // Control on: everything.
+    set(&mut w, RightsChange::Control { on: true });
+    m.list_changed();
+    assert_eq!(m.tools().len(), 20);
+
+    // All taken back: the tools go.
+    set(&mut w, RightsChange::Control { on: false });
+    m.list_changed();
+    let (code, v) = w.ctl(&["link", "remove", "--holder", &a.id8(), "--target", &b.id8()]);
+    assert_eq!(code, 0, "{v}");
+    // One or two notifications, as the changes are seen; the list ends with two tools.
+    let deadline = Instant::now() + T;
+    loop {
+        if m.tools() == two {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the tools never went");
+        std::thread::sleep(ms(100));
+    }
+    let r = m.call("xshell_read", json!({"target": b.id8()}));
+    assert_eq!(r["structuredContent"]["code"], "unknown_terminal", "{r}");
+}
+
+/// The Daemon killed while `xshelld mcp` runs: its list falls to what needs no rights (told
+/// with `list_changed`), and comes back once the restarted Daemon confirms the caller. Without
+/// a claim the fallback is never the user's set.
+#[test]
+fn mcp_list_falls_back_while_the_daemon_is_gone_and_recovers() {
+    let mut w = World::new();
+    let mut m = Mcp::start(&w, &[]);
+    let i = m.req("initialize", json!({"protocolVersion": "2025-06-18"}));
+    m.answer(i);
+    m.write(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let user = m.tools();
+    assert_eq!(user.len(), 18, "{user:?}");
+    assert!(!user.contains(&"xshell_request".to_string()));
+
+    let mut s = w.serve.take().unwrap();
+    unsafe { libc::kill(s.pid(), libc::SIGKILL) };
+    assert!(s.wait_exit(T).is_some());
+    m.list_changed();
+    assert_eq!(m.tools(), ["xshell_whoami"]);
+
+    w.serve = Some(World::serve(&w.h));
+    m.list_changed();
+    assert_eq!(m.tools(), user);
 }
