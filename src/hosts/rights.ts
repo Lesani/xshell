@@ -56,6 +56,8 @@ export interface CrossView {
   // reports of it.
   held?: HeldView;
   remote?: RemoteControl[];
+  // Frontend only: which read of the shared record this is (counts up).
+  seq?: number;
 }
 // What the holder's Host keeps of its Terminal's Control across Hosts: `owed` = the Hosts it still
 // owes a removal (whoever turned Control off), until a Desktop delivered it there.

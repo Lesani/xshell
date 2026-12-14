@@ -612,6 +612,24 @@ mod tests {
         assert_eq!(by_id(&lines, 3)["result"], json!({}));
     }
 
+    // When rights go mid-session the agent's client says tools are "no longer available": the
+    // two tools that never go say so, so the agent still asks for access.
+    #[test]
+    fn mcp_always_present_tools_say_so() {
+        let desc = |n: &str| {
+            crate::mcp::tools::TOOLS
+                .iter()
+                .find(|t| t.name == n)
+                .unwrap()
+                .description
+        };
+        assert!(desc("xshell_whoami").ends_with("Always available."));
+        assert!(desc("xshell_request").starts_with(
+            "Ask the person for a Link or Control. Always available, also when other xshell \
+tools were removed: those return when the person gives access."
+        ));
+    }
+
     #[test]
     fn mcp_tools_list_schemas_valid() {
         let (lines, _) = serve(

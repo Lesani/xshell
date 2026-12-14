@@ -17,34 +17,47 @@ import type { HostId } from "../hosts/types";
 
 const messageOf = (e: unknown) => typeof e === "object" && e && typeof (e as { message?: unknown }).message === "string" ? (e as { message: string }).message : String(e);
 
-// The removals record, shared: read when the first reader subscribes and on each
-// `cross-host:changed`, while anyone reads it; one read and one listener for all of them.
+// The removals record, shared: read on each `cross-host:changed` while anyone reads it, and
+// whenever a reader subscribes (a panel that comes on screen reads at once); one listener for
+// all of them, and one read at a time (an event during a read reads once more after it; a
+// reader that comes during a read gets that read).
+// `seq` counts the reads: what was shown before a read is checked against the reads after it.
 export class SharedPending {
   private view: CrossView = NO_CROSS;
   private listeners = new Set<() => void>();
   private stop: (() => void) | null = null;
   private generation = 0;
+  private seq = 0;
+  private reading = false;
+  private again = false;
   constructor(private send?: SendRights) {}
   getSnapshot = () => this.view;
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
-    if (this.listeners.size === 1) this.start();
+    if (this.listeners.size === 1) this.start(); else if (!this.reading) this.load();
     return () => {
       this.listeners.delete(listener);
       if (this.listeners.size === 0) { this.stop?.(); this.stop = null; }
     };
   };
-  private set(view: CrossView) { this.view = view; for (const l of this.listeners) l(); }
-  private start() {
-    const gen = ++this.generation;
+  private set(view: CrossView) { this.view = { ...view, seq: ++this.seq }; for (const l of this.listeners) l(); }
+  private load = () => {
+    if (this.reading) { this.again = true; return; }
+    this.reading = true;
+    const gen = this.generation;
     const live = () => gen === this.generation && this.listeners.size > 0;
-    const load = () => {
-      crossHostPending(this.send).then(v => { if (live() && v) this.set(v); }).catch(e => { if (live()) this.set({ ...NO_CROSS, error: messageOf(e) }); });
-    };
-    load();
+    const done = () => { this.reading = false; if (this.again && live()) { this.again = false; this.load(); } else this.again = false; };
+    crossHostPending(this.send)
+      .then(v => { if (live() && v) this.set(v); }, e => { if (live()) this.set({ ...NO_CROSS, error: messageOf(e) }); })
+      .finally(done);
+  };
+  private start() {
+    ++this.generation;
+    this.reading = false; this.again = false;
+    this.load();
     let unlisten: (() => void) | undefined;
     let ended = false;
-    listen(CROSS_HOST_EVENT, load).then(u => { if (ended) u(); else unlisten = u; }).catch(() => {});
+    listen(CROSS_HOST_EVENT, this.load).then(u => { if (ended) u(); else unlisten = u; }).catch(() => {});
     this.stop = () => { ended = true; this.generation++; unlisten?.(); };
   }
 }

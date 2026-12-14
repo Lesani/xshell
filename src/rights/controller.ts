@@ -75,8 +75,13 @@ export interface AccessDialogState extends AccessDialogTarget {
   error: string | null;
   unconfirmed?: AccessUnconfirmed | null;
   // What the person should know after a change went through (a Host that catches up later).
-  note?: string | null;
+  note?: AccessNote | null;
 }
+
+// A note after a change. `removal`: the Link removal the Desktop still owes another Host; the
+// note holds only while the Desktop's record of what it owes (`cross_host_pending`) has it, and
+// goes with the first read after it that does not (the panel drops it, see `dropNote`).
+export interface AccessNote { text: string; removal?: { holder: string; target: string } }
 
 export interface AccessState { dialog: AccessDialogState | null }
 
@@ -291,6 +296,19 @@ export class AgentAccessController {
 
   dismiss = () => { this.emit(null); };
 
+  // A removal note whose removal the Desktop no longer owes (a read after the note showed it gone).
+  dropNote = (note: AccessNote) => { if (this.state.dialog?.note === note) this.patch({ note: null }); };
+
+  // The panel showed what is here and closes (or leaves the screen): the outcome of a finished
+  // change (its error, an unknown outcome, a note) has been seen and goes, as it did when the
+  // dialog closed. A note of a removal still owed stays (it is still true); a pending change
+  // and an open confirmation are not outcomes and stay.
+  acknowledge = () => {
+    const d = this.state.dialog;
+    if (!d || (!d.error && !d.unconfirmed && !(d.note && !d.note.removal))) return;
+    this.patch({ error: null, unconfirmed: null, ...(d.note && !d.note.removal ? { note: null } : {}) });
+  };
+
   // The Terminal binding ended (its Tab closed or now shows another Terminal): the fallback
   // timers stop, a reply still on its way is dropped, and nothing can be opened again.
   dispose = () => {
@@ -501,8 +519,9 @@ export class AgentAccessController {
   private async submitAcross(across: Across, change: RightsChange, request = false) {
     const snap = this.snapshot();
     const holderName = hostLabel(snap, across.ends.holderHost), targetName = hostLabel(snap, across.ends.targetHost);
-    const note = (done: LinkDone) => done.pending ? fmt("access.note.removalPending", { host: targetName })
-      : done.holderError ? (request ? fmt("access.note.requestOpen") : fmt("access.note.holderLater", { host: holderName })) : null;
+    const note = (done: LinkDone): AccessNote | null => done.pending
+      ? { text: fmt("access.note.removalPending", { host: targetName }), removal: { holder: across.ends.holder, target: across.ends.target } }
+      : done.holderError ? { text: request ? fmt("access.note.requestOpen") : fmt("access.note.holderLater", { host: holderName }) } : null;
     return this.run(across.ends.holder, change, async () => note(await changeLinkAcross(across.ends, across.change, this.send)),
       { watch: across.ends.targetHost, check: across.check, across: true });
   }
@@ -517,7 +536,7 @@ export class AgentAccessController {
 
   // Send a change and keep it pending until the list that decides shows it (see the top).
   // `send` answers a note for the person, or null.
-  private async run(terminal: string, change: RightsChange, send: () => Promise<string | null>,
+  private async run(terminal: string, change: RightsChange, send: () => Promise<AccessNote | null>,
     opts: { watch?: HostId; check?: (snap: RegistrySnapshot) => boolean; across?: boolean; ringRemove?: boolean } = {}) {
     const d = this.state.dialog;
     if (!d || d.pending) return;
@@ -528,7 +547,7 @@ export class AgentAccessController {
     const watched = { ...(opts.watch ? { watch: opts.watch } : {}), ...(opts.check ? { check: opts.check } : {}) };
     const pending: AccessPending = { terminal, change, replied: false, listAtReply: undefined, ...watched };
     this.patch({ confirm: null, error: null, unconfirmed: null, note: null, pending });
-    let error: string | null = null, ok = false, unknown = false, note: string | null = null;
+    let error: string | null = null, ok = false, unknown = false, note: AccessNote | null = null;
     try { note = await send(); ok = true; } catch (e) { error = accessError(e, change, opts.ringRemove, opts.across); unknown = UNCONFIRMED.has(errorCode(e)); }
     const now = this.state.dialog;
     if (!now || now.pending !== pending) return; // dismissed or replaced meanwhile

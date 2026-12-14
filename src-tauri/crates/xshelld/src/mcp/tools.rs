@@ -180,7 +180,7 @@ pub static TOOLS: &[ToolDef] = &[
 project) or the user, this computer's name, and your rights (`rights`, absent when you hold \
 none): your Links (each lets you send to, read and wait for one other Terminal), Control (every \
 Terminal on this computer), `requests` still waiting and `answered` (given, declined or \
-expired). Only a person grants rights; ask with xshell_request.",
+expired). Only a person grants rights; ask with xshell_request. Always available.",
         schema: || schema(json!({}), &[]),
         to_op: |_| Ok(AgentOp::Whoami),
         example: "{}",
@@ -203,7 +203,8 @@ own rights are in xshell_whoami.",
     ToolDef {
         name: "xshell_request",
         also: Some(Need::Agent),
-        description: "Ask the user for a right you lack: a Link to one Terminal, or Control. \
+        description: "Ask the person for a Link or Control. Always available, also when other \
+xshell tools were removed: those return when the person gives access. \
 Without Control you cannot list other Terminals, so name the one you want: its full id if you \
 know it (`target`), and always describe it in words for the person (`targetHint`, at most 200 \
 characters, for example \"the Claude Terminal in the api project\"); give at least one. The \

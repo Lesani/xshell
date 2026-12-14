@@ -6,7 +6,7 @@ import type { RegistrySnapshot } from "../hosts/registry";
 import type { AnsweredRequest, RightRequest, TerminalRef } from "../hosts/types";
 import { NO_CROSS, type CrossView } from "../hosts/rights";
 import { AccessBindings, accessBindingKey, type AccessBindingDeps } from "../rights/bindings";
-import { AgentAccessController, ringRemoveOutcome, type AccessDialogState } from "../rights/controller";
+import { AgentAccessController, ringRemoveOutcome, type AccessDialogState, type AccessNote } from "../rights/controller";
 import { useCrossView } from "../rights/crossView";
 import { accessUnavailable, controlPending, grantorLabel, hostKeyOf, hostLabel, hostNameOfKey, inboundLinks, infoOf, linkCandidates, nameOfRef, outboundLinks, removalsPending, requestView, ringRemoveView, survivingControl, timeLeft, type AccessTerminal, type LinkCandidate, type RequestView } from "../rights/model";
 import { fmt } from "../rights/strings";
@@ -122,6 +122,16 @@ export function AgentAccessView({ dialog, tab, tabs, snap, controller, cross = N
   const thisHost = hostLabel(snap, dialog.wire);
   const control = controlPending(holder, snap, cross);
   const removals = removalsPending(holder, snap, cross);
+  // A note of a Link removal still owed holds while the Desktop's record has that removal: a read
+  // after the note was first shown that no longer has it (the Host came back) takes it away.
+  const noteRead = useRef<{ note: AccessNote; seq: number } | null>(null);
+  useEffect(() => {
+    const n = dialog.note;
+    const owed = n?.removal;
+    if (!n || !owed || !onScreen || cross.seq === undefined || cross.error) return;
+    if (noteRead.current?.note !== n) { noteRead.current = { note: n, seq: cross.seq }; return; }
+    if (cross.seq > noteRead.current.seq && !cross.removals.some(r => r.holder.terminal === owed.holder && r.target.terminal === owed.target)) controller.dropNote(n);
+  }, [dialog.note, cross, onScreen, controller]);
   const removalOf = (t: TerminalRef) => removals.find(r => r.target.terminal === t.terminal && r.target.host === (t.host ?? hostKeyOf(snap, dialog.wire)));
   const surviving = survivingControl(!!rights.control, cross);
   // Control removals its Host still owes (whoever turned Control off), also while it is on again.
@@ -338,7 +348,7 @@ export function AgentAccessView({ dialog, tab, tabs, snap, controller, cross = N
 
     {cross.error && <p className="access-error" role="alert" data-testid="access-store-error">{fmt("access.store.error", { error: cross.error })}</p>}
     {dialog.error && <p className="access-error" role="alert" data-testid="access-error">{dialog.error}</p>}
-    {dialog.note && !dialog.error && <p className="access-note" role="status" data-testid="access-note">{dialog.note}</p>}
+    {dialog.note && !dialog.error && <p className="access-note" role="status" data-testid="access-note">{dialog.note.text}</p>}
     {dialog.pending && <p className="access-note" role="status" data-testid="access-pending">{fmt("access.pending")}</p>}
 
     {/* Modal on top of the app (useModal needs them in document.body). */}
@@ -387,6 +397,8 @@ export function AgentAccessSidePanel({ tab, snap, deps, reveal = 0, width, onScr
     if (ctl.getSnapshot().dialog?.confirm) ctl.cancelConfirm();
     setLeft(n => n + 1);
   }, [ctl, active, onScreen]);
+  // Closed or off screen, the panel has shown the outcome of a finished change: it goes.
+  useEffect(() => { if (onScreen) return () => ctl.acknowledge(); }, [ctl, onScreen]);
   const dialog = state.dialog;
   const current = dialog ? ctl.currentTab() : undefined;
   const cross = useCrossView(dialog && onScreen ? { host: dialog.wire, terminal: dialog.terminal } : null);

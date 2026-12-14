@@ -328,7 +328,7 @@ describe("a remote Host (D5)", () => {
     expect(send).toHaveBeenCalledTimes(1);
     expect(lastCall()).toEqual(["host_link_across", { ends: { holderHost: "local", holder: A, targetHost: REMOTE, target: B }, change: { op: "add", answerPrompts: true, request: R, rev: 0 } }]);
     await reply({ holderError: { code: "failed", message: "x" } });
-    expect(ctl.getSnapshot().dialog?.note).toBe("The Link was given, but xshell couldn’t mark the request as answered.");
+    expect(ctl.getSnapshot().dialog?.note?.text).toBe("The Link was given, but xshell couldn’t mark the request as answered.");
   });
   it("a target on another Host already linked: the same sequence; the Desktop reads the target's Host before marking it given", async () => {
     const inb = { holder: { host: KEY_LOCAL, terminal: A }, answerPrompts: false, by: { kind: "desktop" as const }, atMs: 1, rev: 1 };
@@ -455,7 +455,14 @@ describe("Links and Control across Hosts", () => {
     expect(ctl.getSnapshot().dialog?.error).toBe("xshell couldn’t save the change. Check Agent access before trying again.");
     ctl.change({ op: "link-remove", target: { host: KEY_REMOTE, terminal: B } });
     await reply({ pending: true });
-    expect(ctl.getSnapshot().dialog?.note).toBe("The agent still has this Link on Studio until xshell can reach that Host and remove it.");
+    expect(ctl.getSnapshot().dialog?.note?.text).toBe("The agent still has this Link on Studio until xshell can reach that Host and remove it.");
+    // The note names the owed removal, so the panel can drop it once the record no longer has it.
+    expect(ctl.getSnapshot().dialog?.note?.removal).toEqual({ holder: A, target: B });
+    // Seen and closed: a note of a removal still owed stays (it is still true), an error goes.
+    ctl.acknowledge();
+    expect(ctl.getSnapshot().dialog?.note?.text).toContain("still has this Link");
+    ctl.dropNote(ctl.getSnapshot().dialog!.note!);
+    expect(ctl.getSnapshot().dialog?.note ?? null).toBeNull();
   });
   it("Control on every Host: confirmed once, one host_control_across; off at once", async () => {
     ctl.change({ op: "control", on: true });

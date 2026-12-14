@@ -8,7 +8,7 @@ import type { Tab } from "../types";
 import { AgentAccessController } from "../rights/controller";
 import { fmt } from "../rights/strings";
 import { KEY_LOCAL, KEY_REMOTE, REMOTE, snapshot, tabOf, term, uuid } from "../rights/testKit";
-import type { CrossView } from "../hosts/rights";
+import type { CrossView, RemovalView } from "../hosts/rights";
 import { AgentAccessSidePanel, AgentAccessView, accessPanelDeps, terminalMayTakeFocus, type AccessPanelDeps } from "./AgentAccessPanel";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -759,6 +759,34 @@ describe("AgentAccessSidePanel (the side panel slot)", () => {
       expect(qa("[data-testid=access-error]")).toHaveLength(1);
       expect(q("[data-testid=access-pending]")).toBeNull();
       expect(q<HTMLButtonElement>("[data-testid=access-link-remove]")!.disabled).toBe(false);
+      // Seen: closed and opened again, it is gone (as when the dialog closed).
+      close(); mount(tabs[0]);
+      expect(qa("[data-testid=access-error]")).toHaveLength(0);
+    });
+
+    it("a note of a finished change (the holder's copy updated later) goes once the panel was shown and closed", async () => {
+      send.mockImplementationOnce(async () => ({ holderError: { code: "offline", message: "x" } }));
+      const far = { target: { host: KEY_REMOTE, terminal: uuid(6) }, answerPrompts: false, by: { kind: "desktop" as const }, atMs: 1 };
+      withRights({ links: [far] });
+      mount(tabs[0]);
+      click(q("[data-testid=access-link-remove]"));
+      await act(async () => {});
+      withRights({}); mount(tabs[0]);
+      expect(q("[data-testid=access-note]")?.textContent).toBe("The change took effect, but xshell couldn’t update its copy on This computer.");
+      close(); mount(tabs[0]);
+      expect(q("[data-testid=access-note]")).toBeNull();
+    });
+
+    it("an unknown outcome (timeout) is seen once too: closed and opened again, its error is gone", async () => {
+      send.mockImplementationOnce(async () => { throw { code: "timeout", message: "x" }; });
+      withRights({ links: [link(B)] });
+      mount(tabs[0]);
+      click(q("[data-testid=access-link-remove]"));
+      await act(async () => {});
+      expect(qa("[data-testid=access-error]")).toHaveLength(1);
+      close(); mount(tabs[0]);
+      expect(qa("[data-testid=access-error]")).toHaveLength(0);
+      expect(deps.bindings.get(tabs[0]).getSnapshot().dialog?.unconfirmed ?? null).toBeNull();
     });
 
     it("the fallback timers end with the binding: a closed Tab refreshes nothing later", async () => {
@@ -785,6 +813,79 @@ describe("AgentAccessSidePanel (the side panel slot)", () => {
       expect(deps.bindings.size).toBe(1);
       deps.bindings.prune([{ ...tabs[0], terminal: uuid(42) }, ...tabs.slice(1)]);
       expect(deps.bindings.size).toBe(0);
+    });
+  });
+
+  describe("C8d: the note of a Link removal still owed follows the Desktop's record", () => {
+    const owedLink = { target: { host: KEY_REMOTE, terminal: uuid(6) }, answerPrompts: false, by: { kind: "desktop" as const }, atMs: 1 };
+    const owed: RemovalView = { holder: { host: KEY_LOCAL, terminal: A }, target: owedLink.target, targetName: "Studio", atMs: 1, state: "pending" };
+    const NOTE = "The agent still has this Link on Studio until xshell can reach that Host and remove it.";
+    let record: CrossView;
+    let handlers: Array<(e: unknown) => void>;
+    const fire = () => act(async () => { for (const h of [...handlers]) h({}); });
+    beforeEach(() => {
+      record = { removals: [] };
+      handlers = [];
+      vi.mocked(invoke).mockImplementation(async (cmd: string) => cmd === "cross_host_pending" ? record : null);
+      vi.mocked(listen).mockImplementation((async (e: string, h: (e: unknown) => void) => {
+        if (e === CROSS_HOST_EVENT) handlers.push(h);
+        return () => { const i = handlers.indexOf(h); if (i >= 0) handlers.splice(i, 1); };
+      }) as unknown as typeof listen);
+    });
+    afterEach(() => { vi.mocked(invoke).mockImplementation(async () => null); vi.mocked(listen).mockImplementation(async () => () => {}); });
+
+    // Remove the Link while its target's Host is down: the reply says the removal is owed, the
+    // backend records it and announces the change; the holder's copy is gone.
+    const removeWhileDown = async () => {
+      send.mockImplementationOnce(async () => ({ pending: true }));
+      withRights({ links: [owedLink] });
+      mount(tabs[0]); await act(async () => {});
+      click(q("[data-testid=access-link-remove]"));
+      await act(async () => {});
+      record = { removals: [owed] }; await fire();
+      withRights({}); mount(tabs[0]); await act(async () => {});
+      expect(q("[data-testid=access-note]")?.textContent).toBe(NOTE);
+      expect(qa("[data-testid=access-debt-link]")).toHaveLength(1);
+    };
+
+    it("panel open: the Host comes back, the removal is delivered, the event's read drops the note and the debt", async () => {
+      await removeWhileDown();
+      // Another read that still has it keeps the note.
+      await fire();
+      expect(q("[data-testid=access-note]")?.textContent).toBe(NOTE);
+      record = { removals: [] }; await fire();
+      expect(q("[data-testid=access-debt]")).toBeNull();
+      expect(q("[data-testid=access-note]")).toBeNull();
+    });
+
+    it("panel hidden while it is delivered, then shown: it reads at once and the note is gone", async () => {
+      await removeWhileDown();
+      mount(tabs[0], 0, { onScreen: false });
+      record = { removals: [] }; await fire();
+      const before = calls("cross_host_pending");
+      mount(tabs[0], 0, { onScreen: true }); await act(async () => {});
+      expect(calls("cross_host_pending")).toBe(before + 1);
+      expect(q("[data-testid=access-debt]")).toBeNull();
+      expect(q("[data-testid=access-note]")).toBeNull();
+    });
+
+    it("panel closed while it is delivered, then opened (scenario C8d): no stale note; while still owed it stays", async () => {
+      await removeWhileDown();
+      close(); mount(tabs[0]); await act(async () => {});
+      expect(q("[data-testid=access-note]")?.textContent).toBe(NOTE); // still owed: still true
+      close();
+      record = { removals: [] };
+      mount(tabs[0]); await act(async () => {});
+      expect(q("[data-testid=access-debt]")).toBeNull();
+      expect(q("[data-testid=access-note]")).toBeNull();
+    });
+
+    it("a read that fails keeps the note (a failed read is never taken for nothing owed)", async () => {
+      await removeWhileDown();
+      vi.mocked(invoke).mockImplementation(async (cmd: string) => { if (cmd === "cross_host_pending") throw new Error("disk"); return null; });
+      await fire();
+      expect(q("[data-testid=access-note]")?.textContent).toBe(NOTE);
+      expect(q("[data-testid=access-store-error]")).not.toBeNull();
     });
   });
 
