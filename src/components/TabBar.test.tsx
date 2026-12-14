@@ -40,6 +40,7 @@ beforeEach(() => {
 afterEach(() => { act(() => root.unmount()); container.remove(); store.listeners.clear(); vi.unstubAllGlobals(); });
 const render = () => act(() => root.render(<TabBar {...props} />));
 const tabEl = (id = "tab") => container.querySelector<HTMLElement>(`[data-drag-id="${id}"]`)!;
+const tabMain = (id = "tab") => tabEl(id).querySelector<HTMLElement>(".tab-item-main")!;
 const button = (label: string) => Array.from(container.querySelectorAll("button")).find(b => b.textContent === label)!;
 const context = () => act(() => { tabEl().dispatchEvent(new MouseEvent("contextmenu", { button: 2, clientX: 20, clientY: 30, bubbles: true, cancelable: true })); });
 function replaceStatus(change: Partial<HostStatus>) {
@@ -80,7 +81,7 @@ describe("TabBar shared names", () => {
     expect(settingsStore.save).toHaveBeenCalledTimes(1);
     expect(invoke).toHaveBeenCalledExactlyOnceWith("local_migration_sync_settings");
     expect(container.querySelector("[role=dialog]")).toBeNull();
-    expect(document.activeElement).toBe(tabEl());
+    expect(document.activeElement).toBe(tabMain());
   });
   it.each(["set", "save", "sync"] as const)("in_process_%s_failure_retains_draft_and_explicit_equal_value_retry", async stage => {
     tabs = [{ id: "tab", type: "terminal", title: "Auto", projectPath: "/p", createdAt: 123 }];
@@ -116,7 +117,7 @@ describe("TabBar shared names", () => {
     expect(settingsStore.set).toHaveBeenCalledTimes(sets); expect(settingsStore.save).not.toHaveBeenCalled();
     editDraft("Local custom"); await act(async () => submitName());
     await act(async () => updateLocalTabs(tabs => tabs.map(t => ({ ...t, title: "Latest automatic", sessionId: "discovered", lastActiveAt: 999 }))));
-    expect(tabEl().textContent).toContain("Local custom"); expect(tabEl().getAttribute("aria-label")).toContain("Local custom");
+    expect(tabEl().textContent).toContain("Local custom"); expect(tabMain().getAttribute("aria-label")).toContain("Local custom");
     context(); await act(async () => button("Use automatic name").click());
     expect(tabEl().textContent).toContain("Latest automatic");
     expect(settingsStore.set).toHaveBeenLastCalledWith("open_tabs", [expect.objectContaining({ title: "Latest automatic", sessionId: "discovered", lastActiveAt: 999 })]);
@@ -149,7 +150,7 @@ describe("TabBar shared names", () => {
     render();
     expect(tabEl().querySelector(".tab-item-title")?.textContent).toBe("Shared agent");
     expect(tabEl("shell").querySelector(".tab-item-title")?.textContent).toBe("Shared shell");
-    expect(tabEl("shell").getAttribute("aria-label")).toContain("Shared shell — Project · Bash");
+    expect(tabMain("shell").getAttribute("aria-label")).toContain("Shared shell — Project · Bash");
     act(() => tabEl("shell").dispatchEvent(new MouseEvent("mouseover", { bubbles: true })));
     expect(container.querySelector(".tab-tooltip")?.textContent).toBe("Shared shell — Project · Bash");
   });
@@ -164,20 +165,20 @@ describe("TabBar shared names", () => {
     context(); expect(container.querySelector("[role=menu]")?.getAttribute("aria-label")).toBe("Tab name actions");
     expect(document.activeElement).toBe(button("Rename Tab…")); expect(props.onRenameGroup).not.toHaveBeenCalled();
     act(() => document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })));
-    expect(container.querySelector("[role=menu]")).toBeNull(); expect(document.activeElement).toBe(tabEl());
+    expect(container.querySelector("[role=menu]")).toBeNull(); expect(document.activeElement).toBe(tabMain());
   });
   it("keyboard_menu_arrows_escape_and_native_button_activation_open_dialog", () => {
-    render(); tabEl().focus();
-    act(() => tabEl().dispatchEvent(new KeyboardEvent("keydown", { key: "F10", shiftKey: true, bubbles: true, cancelable: true })));
+    render(); tabMain().focus();
+    act(() => tabMain().dispatchEvent(new KeyboardEvent("keydown", { key: "F10", shiftKey: true, bubbles: true, cancelable: true })));
     act(() => button("Rename Tab…").dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true })));
     expect(document.activeElement).toBe(button("Use automatic name"));
     act(() => button("Use automatic name").dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true })));
     expect(document.activeElement).toBe(button("Rename Tab…"));
     act(() => button("Rename Tab…").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
-    expect(container.querySelector("[role=menu]")).toBeNull(); expect(document.activeElement).toBe(tabEl());
+    expect(container.querySelector("[role=menu]")).toBeNull(); expect(document.activeElement).toBe(tabMain());
     context(); expect(button("Rename Tab…").tagName).toBe("BUTTON"); act(() => button("Rename Tab…").click());
     expect(container.querySelector("input")!.value).toBe("Shared agent");
-    act(() => button("Cancel").click()); expect(document.activeElement).toBe(tabEl()); expect(invoke).not.toHaveBeenCalled();
+    act(() => button("Cancel").click()); expect(document.activeElement).toBe(tabMain()); expect(invoke).not.toHaveBeenCalled();
   });
   it.each([
     { userAgent: "Linux", modifier: "ctrlKey" },
@@ -301,7 +302,7 @@ describe("TabBar stationary leading-icon attention", () => {
     const icon = tabEl().querySelector(kind === "dot" ? ".tab-dot" : ".tab-project-icon")!;
     expect(icon.parentElement?.classList.contains("tab-attention-working")).toBe(true);
     expect(icon.className).not.toMatch(/working|linked/);
-    expect(tabEl().getAttribute("aria-label")).toContain("Working");
+    expect(tabMain().getAttribute("aria-label")).toContain("Working");
     if (kind === "initials") expect(icon.textContent).toBe("PR");
     if (kind === "emoji") expect(icon.textContent).toBe("🦀");
     if (kind === "image") expect(icon.querySelector("img")?.getAttribute("src")).toBe("data:image/png;base64,aGVsbG8=");
@@ -323,18 +324,18 @@ describe("TabBar stationary leading-icon attention", () => {
     props.completionSeen = {}; props.viewingIds = new Set(["tab"]); render();
     expect(tabEl().querySelector(".tab-attention-unread")).toBeNull();
     info.agentStatus = "needs-you"; render(); expect(tabEl().querySelector(".tab-attention-needs-you")).not.toBeNull();
-    expect(tabEl().getAttribute("aria-label")).toContain("Needs you");
+    expect(tabMain().getAttribute("aria-label")).toContain("Needs you");
     info.agentStatus = "ended"; render(); expect(tabEl().querySelector(".tab-attention-needs-you")).toBeNull();
   });
   it("never animates stale, closing, exited or raw; preserves truthful labels and permission tooltip without decorations", () => {
     working(); tabs[0].skipPermissions = true; render();
-    expect(tabEl().getAttribute("aria-label")).toContain("permission");
+    expect(tabMain().getAttribute("aria-label")).toContain("permission");
     replaceStatus({ status: "reconnecting" }); expect(tabEl().querySelector(".tab-attention-working")).toBeNull();
-    expect(tabEl().getAttribute("aria-label")).toContain("Working (last known)");
+    expect(tabMain().getAttribute("aria-label")).toContain("Working (last known)");
     replaceStatus({ status: "connected" }); props.closingTabIds.add("tab"); render();
     expect(tabEl().querySelector(".tab-attention-working")).toBeNull(); props.closingTabIds.clear();
     store.snap.live.local![0].exitCode = 0; store.snap.live.local![0].agentStatus = "ended"; render();
-    expect(tabEl().getAttribute("aria-label")).toContain("Ended"); expect(tabEl().querySelector(".tab-attention-working")).toBeNull();
+    expect(tabMain().getAttribute("aria-label")).toContain("Ended"); expect(tabEl().querySelector(".tab-attention-working")).toBeNull();
     tabs[0].shellMode = "raw"; render(); expect(tabEl().querySelector(".tab-attention-working")).toBeNull();
     props.entries = [{ kind: "group", id: "g", group: { id: "g", name: "Group", layout: { kind: "leaf", tabId: "tab" } } }];
     render(); expect(container.querySelector(".tab-group-icon")).not.toBeNull();
@@ -351,15 +352,15 @@ describe("TabBar Agent access marks", () => {
     render();
     expect(tabEl().querySelector("[data-testid=access-mark-control]")?.getAttribute("aria-label")).toBe("Holds Control");
     expect(tabEl().querySelector("[data-testid=access-mark-links]")?.getAttribute("aria-label")).toBe("Links: 1");
-    expect(tabEl().getAttribute("aria-label")).toContain("Holds Control\nLinks: 1");
+    expect(tabMain().getAttribute("aria-label")).toContain("Holds Control\nLinks: 1");
     expect(tabEl().querySelector(".tab-item-title")?.textContent).toBe("Shared agent");
   });
   it("a pending request rings the Tab asks-access with its tooltip, also without Agent Status; needs you wins", () => {
     store.snap.live.local![0].rights = { requests: [request] };
     render();
     expect(tabEl().querySelector(".tab-attention-asks-access")).not.toBeNull();
-    expect(tabEl().getAttribute("aria-label")).toContain("Access requests: 1");
-    expect(tabEl().getAttribute("aria-label")).not.toContain("Needs you");
+    expect(tabMain().getAttribute("aria-label")).toContain("Pending requests: 1");
+    expect(tabMain().getAttribute("aria-label")).not.toContain("Needs you");
     store.snap.status.local.daemonCapabilities = ["agent.status"];
     store.snap.live.local![0].agentStatus = "needs-you";
     render();
@@ -371,30 +372,59 @@ describe("TabBar Agent access marks", () => {
   });
 });
 
-describe("TabBar Agent access menu item", () => {
-  it("is offered under the naming items, with its own reason when unavailable", () => {
-    const open = vi.fn();
-    props.onAgentAccess = open;
+describe("TabBar: Agent access is not in the Tab menu", () => {
+  it("the Tab menu has only the naming items, also for an agent Terminal whose Host supports Agent access", () => {
+    props.onOpenAccess = vi.fn();
+    replaceStatus({ daemonCapabilities: ["term.custom-title", "agent.control"] });
     render(); context();
-    const item = container.querySelector<HTMLButtonElement>("[data-testid=access-menu-item]")!;
-    expect(item.textContent).toBe("Agent access…");
-    expect(item.disabled).toBe(true);
-    expect(container.querySelector("[data-testid=access-menu-unavailable]")?.textContent).toBe("Update xshell on this Host to use Agent access.");
-    expect(button("Rename Tab…").disabled).toBe(false);
-    act(() => document.querySelector<HTMLElement>("[role=menu]")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
-    replaceStatus({ daemonCapabilities: ["term.custom-title", "agent.control"] });
-    context();
-    expect(container.querySelector<HTMLButtonElement>("[data-testid=access-menu-item]")!.disabled).toBe(false);
-    act(() => container.querySelector<HTMLButtonElement>("[data-testid=access-menu-item]")!.click());
-    expect(open).toHaveBeenCalledWith(expect.objectContaining({ id: "tab" }));
-    expect(container.querySelector("[role=menu]")).toBeNull();
+    const items = Array.from(container.querySelectorAll("[role=menu] [role=menuitem]")).map(b => b.textContent);
+    expect(items).toEqual(["Rename Tab…", "Use automatic name"]);
+    expect(container.querySelector("[data-testid=access-menu-item]")).toBeNull();
+    expect(container.querySelector("[role=menu]")?.textContent).not.toContain("Agent access");
+    expect(props.onOpenAccess).not.toHaveBeenCalled();
   });
-  it("a shell Tab names why", () => {
-    props.onAgentAccess = vi.fn();
+});
+
+describe("TabBar: marks open the Agent access panel", () => {
+  const request = { id: "00000000-0000-4000-8000-0000000000aa", right: { kind: "control" as const }, atMs: 1 };
+  it("a click on the Control or Links mark opens it for that Tab, without the Tab's own click", () => {
+    const openAccess = vi.fn();
+    props.onOpenAccess = openAccess;
+    store.snap.live.local![0].rights = { control: true, links: [{ target: { terminal: "shell-uuid" }, answerPrompts: false, by: { kind: "desktop" }, atMs: 1 }] };
     render();
-    replaceStatus({ daemonCapabilities: ["term.custom-title", "agent.control"] });
-    act(() => { tabEl("shell").dispatchEvent(new MouseEvent("contextmenu", { button: 2, clientX: 20, clientY: 30, bubbles: true, cancelable: true })); });
-    expect(container.querySelector("[data-testid=access-menu-unavailable]")?.textContent).toBe("Agent access is only available for Terminals running an agent.");
+    act(() => tabEl().querySelector<HTMLElement>("[data-testid=access-mark-links]")!.click());
+    expect(openAccess).toHaveBeenCalledWith("tab");
+    expect(props.onSelectTab).not.toHaveBeenCalled();
+  });
+  it("a click on the request ring opens it; without a request the ring is the Tab's own", () => {
+    const openAccess = vi.fn();
+    props.onOpenAccess = openAccess;
+    render();
+    expect(tabEl().querySelector("[data-access-ring]")).toBeNull();
+    store.snap.live.local![0].rights = { requests: [request] };
+    render();
+    act(() => tabEl().querySelector<HTMLElement>("[data-access-ring]")!.click());
+    expect(openAccess).toHaveBeenCalledWith("tab");
+    expect(props.onSelectTab).not.toHaveBeenCalled();
+  });  it("the marks and the ring are real buttons beside the Tab's own button, named by the summary", () => {
+    props.onOpenAccess = vi.fn();
+    store.snap.live.local![0].rights = { control: true, links: [{ target: { terminal: "shell-uuid" }, answerPrompts: false, by: { kind: "desktop" }, atMs: 1 }], requests: [request] };
+    render();
+    const marks = tabEl().querySelector<HTMLElement>("[data-testid=access-marks-button]")!;
+    const ring = tabEl().querySelector<HTMLElement>("[data-access-ring]")!;
+    for (const b of [marks, ring]) {
+      expect(b.tagName).toBe("BUTTON");
+      expect(b.getAttribute("aria-label")).toBe("Agent access · Holds Control · Links: 1 · Pending requests: 1");
+      expect(b.closest("[role=button]")).toBeNull();
+      expect(b.querySelector("button, [role=button], [tabindex]")).toBeNull();
+      expect(b.getAttribute("aria-hidden")).toBeNull();
+    }
+    expect(tabMain().querySelector("button, [role=button]")).toBeNull();
+    // Keyboard: Tab reaches them (focusable buttons); Enter and Space are the native activation.
+    marks.focus(); expect(document.activeElement).toBe(marks);
+    act(() => { marks.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); marks.click(); });
+    expect(props.onOpenAccess).toHaveBeenCalledWith("tab");
+    expect(props.onSelectTab).not.toHaveBeenCalled();
   });
 });
 
@@ -580,7 +610,7 @@ describe("TabBar attention motion", () => {
     const tab = tabEl(), icon = tab.querySelector(".tab-attention-icon")!, glyph = icon.firstChild;
     const markup = tab.outerHTML, snapshot = JSON.stringify(store.snap);
     expect(icon.classList.contains("tab-attention-working")).toBe(true);
-    expect(tab.getAttribute("aria-label")).toContain("Working");
+    expect(tab.querySelector(".tab-item-main")!.getAttribute("aria-label")).toContain("Working");
     expect(motionPaused()).toBe("false");
     for (const [state, paused] of [["hidden", "true"], ["visible", "false"]]) {
       changeVisibility(state);

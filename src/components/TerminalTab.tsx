@@ -1,7 +1,7 @@
 import type { RightPanel } from "../tabs/rightPanel";
 import { C, fmtc } from "../ring/copy";
 import { effectiveTabName } from "../tabs/tabName";
-import { useEffect, useRef, useState, useCallback, useLayoutEffect, useMemo } from "react";
+import { useEffect, useRef, useState, useCallback, useLayoutEffect, useMemo, useId } from "react";
 import hljs from "highlight.js/lib/common";
 import { invoke } from "@tauri-apps/api/core";
 import { hostInvoke } from "../hosts/hostInvoke";
@@ -15,6 +15,10 @@ import { applyFailure, chipList, heldByAgent, paramsButtonState, paramsOf, remov
 import { knownTerminalLists, offeredParameters, useOfferedParameters } from "../tabs/offeredParameters";
 import { agentStatusOf } from "../tabs/agentStatus";
 import { StartupParametersPopover } from "./StartupParametersPopover";
+import { AgentAccessSidePanel, accessPanelDeps, terminalMayTakeFocus, type AccessPanelDeps } from "./AgentAccessPanel";
+import { accessSummary } from "./AccessMarks";
+import { accessMarks, rightsOf } from "../rights/model";
+import { fmt as accessFmt } from "../rights/strings";
 import { BindingRevision, RelaunchGuard } from "../tabs/relaunchGuard";
 import type { AgentId } from "../agents";
 import { registry, HostUnknownError, isRelayAway } from "../hosts/registry";
@@ -32,7 +36,7 @@ import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { trackUserInput } from "../tabs/emulatorReplies";
 import { MIN_FOLLOW_FONT, SizeFollower, fitGrid, followFontSize, letterbox, sameSize, type Box, type Size } from "../tabs/terminalSize";
 import { TabNotice } from "./TabNotices";
-import { GitBranch, ArrowUp, ArrowDown, RefreshCw, ChevronRight, ChevronDown, Plus, Minus, History, GitFork, Pencil, X as XIcon, Check, Search, AlertTriangle, Cloud, FolderTree, FileDiff, RotateCcw, ShieldOff, SlidersHorizontal } from "lucide-react";
+import { GitBranch, ArrowUp, ArrowDown, RefreshCw, ChevronRight, ChevronDown, Plus, Minus, History, GitFork, Pencil, X as XIcon, Check, Search, AlertTriangle, Cloud, FolderTree, FileDiff, RotateCcw, ShieldOff, SlidersHorizontal, KeyRound } from "lucide-react";
 import { FileExplorerPanel, DRAG_PATH_MIME } from "./FileExplorerPanel";
 import { fileIconUrl, plainFolderIconUrl } from "../lib/fileIcons";
 import "@xterm/xterm/css/xterm.css";
@@ -176,6 +180,10 @@ interface TerminalTabProps {
   gitChangesTree: boolean;
   rightPanel: RightPanel;
   onRightPanelChange: (panel: RightPanel) => void;
+  // Agent access (ADR-0023): what its side panel needs from App, and a counter a mark raises to
+  // show the panel (it scrolls to the top and takes focus).
+  access?: AccessPanelDeps;
+  accessReveal?: number;
   terminalBgColor: string;
   defaultFontSize: number;
   defaultShellId: string;
@@ -251,7 +259,7 @@ const PANEL_EDGE_RESERVE = 140; // = the CSS max-width reserve on .terminal-side
 // In-process Tabs never show Startup Parameters; their Agent Status map is not needed here.
 const NO_LOCAL_STATUS: ReadonlyMap<string, AgentStatus> = new Map();
 
-export function TerminalTab({ tab, observedCompletionId, isActive, onScreen = isActive, windowForeground, gitLazyPolling, gitChangesTree, rightPanel, onRightPanelChange, terminalBgColor, defaultFontSize, defaultShellId, fullscreenRendering, forceSyncOutput, webglRendering, terminalFontWeight, eagerInit, theme, projectEncodedName, showTerminalHeaderStats, onBranchSwitch, onSkipPermissionsChange, onCloseDeparted }: TerminalTabProps) {
+export function TerminalTab({ tab, observedCompletionId, isActive, onScreen = isActive, windowForeground, gitLazyPolling, gitChangesTree, rightPanel, onRightPanelChange, access, accessReveal = 0, terminalBgColor, defaultFontSize, defaultShellId, fullscreenRendering, forceSyncOutput, webglRendering, terminalFontWeight, eagerInit, theme, projectEncodedName, showTerminalHeaderStats, onBranchSwitch, onSkipPermissionsChange, onCloseDeparted }: TerminalTabProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const terminalRef = useRef<Terminal | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
@@ -299,6 +307,7 @@ export function TerminalTab({ tab, observedCompletionId, isActive, onScreen = is
   // One personal choice owns the shared right slot; diff/history state remains local.
   const showGitPanel = rightPanel === "git";
   const showFilePanel = rightPanel === "files";
+  const showAccessPanel = rightPanel === "access";
   // Keep the explorer alive after first use, preserving its browsed path/expansion state.
   const [fileExplorerMounted, setFileExplorerMounted] = useState(showFilePanel);
   useEffect(() => { if (showFilePanel) setFileExplorerMounted(true); }, [showFilePanel]);
@@ -813,7 +822,8 @@ export function TerminalTab({ tab, observedCompletionId, isActive, onScreen = is
     resizeObserver.observe(containerRef.current);
 
     const intersectionObserver = new IntersectionObserver((entries) => {
-      if (entries[0]?.isIntersecting) requestAnimationFrame(() => { layout(); term.focus(); });
+      // Not from this Tab's Agent access panel when a mark revealed it (it has the focus then).
+      if (entries[0]?.isIntersecting) requestAnimationFrame(() => { layout(); if (terminalMayTakeFocus()) term.focus(); });
     });
     intersectionObserver.observe(containerRef.current);
 
@@ -1502,6 +1512,18 @@ export function TerminalTab({ tab, observedCompletionId, isActive, onScreen = is
   }, [bindingRev]);
 
   const skipOn = skipState.kind !== "hidden" && skipPermsOn(tab, hostLive);
+  // Agent access: the rail button's summary, and the side panel's link to App (names of every
+  // Tab, the registry, the Ring's members). Without App (tests): this Tab and the hook's snapshot.
+  const accessNow = accessMarks(rightsOf(tab, hostsSnap));
+  const accessTip = accessSummary(accessNow);
+  const accessSnapRef = useRef(hostsSnap);
+  accessSnapRef.current = hostsSnap;
+  const accessTabRef = useRef(tab);
+  accessTabRef.current = tab;
+  const [accessFallback] = useState<AccessPanelDeps>(() => accessPanelDeps({ tabs: () => [accessTabRef.current], snapshot: () => accessSnapRef.current }));
+  useEffect(() => () => accessFallback.bindings.dispose(), [accessFallback]);
+  const accessDeps = access ?? accessFallback;
+  const accessDescId = useId();
   const skipTooltip = skipState.kind === "disabled" ? skipState.reason : fmt(skipOn ? "tab.skipPerms.button.disable" : "tab.skipPerms.button.enable");
 
   const showStatsStrip = isClaudeSession && showTerminalHeaderStats && sessionStats?.is_authoritative_stats && sessionStats.context_limit > 0;
@@ -1677,6 +1699,12 @@ export function TerminalTab({ tab, observedCompletionId, isActive, onScreen = is
             </div>
           </>
         )}
+        {isClaudeSession && showAccessPanel && (
+          <>
+            <div className="terminal-splitter" onPointerDown={onSplitterDown} onMouseEnter={(e) => showTt("Drag to resize", e.currentTarget)} onMouseLeave={hideTt} />
+            <AgentAccessSidePanel key={`${tab.host ?? ""}:${tab.terminal ?? tab.id}`} tab={tab} snap={hostsSnap} deps={accessDeps} reveal={accessReveal} width={gitPanelWidth} onScreen={onScreen} active={isActive} />
+          </>
+        )}
         {/* Activity bar — claude-only, persistent. Hosts the git + file-explorer toggles; the
             two panels share one slot (opening one closes the other). The git button is
             disabled-but-visible when the cwd isn't a repo, so the bar's column doesn't jump
@@ -1744,6 +1772,24 @@ export function TerminalTab({ tab, observedCompletionId, isActive, onScreen = is
                 {params.length > 0 && <span className="terminal-activity-dot" />}
               </button>
             )}
+            {/* Agent access (ADR-0023): directly below Startup Parameters. Closed, the button
+                says what the Terminal holds (dot: Control or Links) and asks for (count). */}
+            <button
+              className={`terminal-activity-btn ${showAccessPanel ? "active" : ""}`}
+              data-access-button
+              aria-expanded={showAccessPanel}
+              onClick={() => { onRightPanelChange(showAccessPanel ? "closed" : "access"); hideTt(); }}
+              onMouseEnter={(e) => showTt(accessTip, e.currentTarget)}
+              onMouseLeave={hideTt}
+              aria-label={accessFmt("access.panel.button")}
+              aria-describedby={accessDescId}
+            >
+              <KeyRound size={15} />
+              <span id={accessDescId} hidden>{accessTip}</span>
+              {accessNow.asks > 0
+                ? <span className="terminal-activity-badge terminal-activity-badge-asks" data-access-asks>{accessNow.asks > 99 ? "99+" : accessNow.asks}</span>
+                : (accessNow.control || accessNow.links > 0) && <span className="terminal-activity-dot" data-access-dot />}
+            </button>
           </div>
         )}
       </div>

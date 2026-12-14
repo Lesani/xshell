@@ -9,11 +9,15 @@ import { AgentAccessController } from "../rights/controller";
 import { fmt } from "../rights/strings";
 import { KEY_LOCAL, KEY_REMOTE, REMOTE, snapshot, tabOf, term, uuid } from "../rights/testKit";
 import type { CrossView } from "../hosts/rights";
-import { AgentAccessDialog } from "./AgentAccessDialog";
+import { AgentAccessSidePanel, AgentAccessView, accessPanelDeps, terminalMayTakeFocus, type AccessPanelDeps } from "./AgentAccessPanel";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { CROSS_HOST_EVENT } from "../hosts/rights";
 import { focusables } from "./useModal";
 import { readFileSync } from "node:fs";
 
-vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => null) }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
 
 const A = uuid(1), B = uuid(2), C = uuid(3), R = uuid(9);
 let snap: RegistrySnapshot, tabs: Tab[], ctl: AgentAccessController, send: ReturnType<typeof vi.fn>;
@@ -23,7 +27,7 @@ let cross: CrossView = { removals: [] };
 function Harness({ n: _n }: { n: number }) {
   const state = useSyncExternalStore(ctl.subscribe, ctl.getSnapshot);
   const tab = state.dialog ? ctl.currentTab() : undefined;
-  return state.dialog && tab ? <AgentAccessDialog dialog={state.dialog} tab={tab} tabs={tabs} snap={snap} controller={ctl} cross={cross} /> : null;
+  return state.dialog && tab ? <AgentAccessView dialog={state.dialog} tab={tab} tabs={tabs} snap={snap} controller={ctl} cross={cross} /> : null;
 }
 let renders = 0;
 const render = () => act(() => root.render(<Harness n={++renders} />));
@@ -50,9 +54,10 @@ beforeEach(() => {
 });
 afterEach(() => { act(() => root.unmount()); container.remove(); document.body.innerHTML = ""; vi.unstubAllGlobals(); });
 
-describe("AgentAccessDialog", () => {
-  it("shows the Terminal's name and the empty sections", () => {
-    expect(q("[data-testid=access-dialog]")?.textContent).toContain("Agent access for Alpha");
+describe("AgentAccessView (the side panel's content)", () => {
+  it("shows the empty sections inline, no dialog", () => {
+    expect(q("[data-testid=access-panel]")).not.toBeNull();
+    expect(q("[role=dialog]")).toBeNull();
     expect(q("[data-testid=access-links]")?.textContent).toContain("This agent has no Links to other Terminals.");
     expect(q("[data-testid=access-requests]")?.textContent).toContain("No access requests.");
   });
@@ -93,7 +98,7 @@ describe("AgentAccessDialog", () => {
     for (const sw of switches) {
       expect(sw.tabIndex).toBe(0);
       expect(sw.nextElementSibling?.classList.contains("settings-toggle-slider")).toBe(true);
-      expect(focusables(q("[data-testid=access-dialog]")!)).toContain(sw);
+      expect(focusables(q("[data-testid=access-panel]")!)).toContain(sw);
     }
     // happy-dom draws nothing: the stylesheet must give a focused switch the app's focus ring.
     expect(readFileSync(`${process.cwd()}/src/App.css`, "utf8")).toMatch(/\.settings-toggle input:focus-visible \+ \.settings-toggle-slider \{[^}]*outline: 2px solid var\(--focus-ring\)/);
@@ -550,25 +555,36 @@ describe("AgentAccessDialog", () => {
     expect(q("[data-testid=access-link-row]")).toBeNull();
   });
 
-  it("gives focus back to the terminal it was opened over, also after a nested confirmation", () => {
-    act(() => root.unmount());
-    root = createRoot(container);
-    const terminal = document.createElement("textarea");
-    terminal.className = "xterm-helper-textarea";
-    document.body.append(terminal);
-    function WithReturn() {
-      const state = useSyncExternalStore(ctl.subscribe, ctl.getSnapshot);
-      const tab = state.dialog ? ctl.currentTab() : undefined;
-      return state.dialog && tab ? <AgentAccessDialog dialog={state.dialog} tab={tab} tabs={tabs} snap={snap} controller={ctl} returnFocus={terminal} /> : null;
-    }
-    act(() => root.render(<WithReturn />));
-    expect(q("[data-testid=access-dialog]")!.contains(document.activeElement)).toBe(true);
-    click(q("[data-testid=access-control-switch]"));
+  it("after a confirmation, focus goes back to the switch; while the change is pending it is disabled, and it gets focus again when the change settles", async () => {
+    let done!: (v: unknown) => void;
+    send.mockImplementationOnce(() => new Promise(r => { done = r; }));
+    const sw = q<HTMLInputElement>("[data-testid=access-control-switch]")!;
+    act(() => sw.focus());
+    click(sw);
+    expect(document.activeElement).toBe(q("[data-testid=access-confirm-control-cancel]"));
+    // The app behind the confirmation is inert while it is open.
+    expect(q("[data-testid=access-panel]")!.closest("[inert]")).not.toBeNull();
+    click(q("[data-testid=access-confirm-control-confirm]"));
+    expect(q("[data-testid=access-confirm-control]")).toBeNull();
+    expect(q("[data-testid=access-panel]")!.closest("[inert]")).toBeNull();
+    expect(sw.disabled).toBe(true);
+    // A disabled control loses focus in a browser (happy-dom keeps it): as a browser does.
+    act(() => sw.blur());
+    await act(async () => { done({}); });
+    setRights(A, { control: true });
+    expect(q("[data-testid=access-pending]")).toBeNull();
+    expect(sw.disabled).toBe(false);
+    expect(document.activeElement).toBe(sw);
+  });
+
+  it("a cancelled confirmation gives focus back to the switch", () => {
+    const sw = q("[data-testid=access-control-switch]")!;
+    act(() => sw.focus());
+    click(sw);
     act(() => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); });
     expect(q("[data-testid=access-confirm-control]")).toBeNull();
-    act(() => { q("[data-testid=access-dialog]")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
-    expect(q("[data-testid=access-dialog]")).toBeNull();
-    expect(document.activeElement).toBe(terminal);
+    expect(q("[data-testid=access-panel]")).not.toBeNull();
+    expect(document.activeElement).toBe(sw);
   });
 
   describe("keyboard: only the topmost modal handles Tab and Escape", () => {
@@ -601,7 +617,7 @@ describe("AgentAccessDialog", () => {
       expect(active()).toBe(q("[data-testid=access-confirm-control-cancel]"));
       press("Escape");
       expect(q("[data-testid=access-confirm-control]")).toBeNull();
-      expect(q("[data-testid=access-dialog]")).not.toBeNull();
+      expect(q("[data-testid=access-panel]")).not.toBeNull();
       expect(send).not.toHaveBeenCalled();
       expect(active()).toBe(sw);
     });
@@ -622,19 +638,17 @@ describe("AgentAccessDialog", () => {
       expect(active()).toBe(list[0]);
       press("Escape");
       expect(q("[data-testid=access-picker]")).toBeNull();
-      expect(q("[data-testid=access-dialog]")).not.toBeNull();
+      expect(q("[data-testid=access-panel]")).not.toBeNull();
       expect(active()).toBe(add);
     });
   });
 
-  it("closes with Escape, and when its Terminal leaves the list", () => {
-    act(() => { q("[data-testid=access-dialog]")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
-    expect(q("[data-testid=access-dialog]")).toBeNull();
-    ctl.open(tabs[0]); render();
-    expect(q("[data-testid=access-dialog]")).not.toBeNull();
+  it("Escape does not close the panel (it is no dialog); the panel leaves when its Terminal leaves the list", () => {
+    act(() => { q("[data-testid=access-panel]")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+    expect(q("[data-testid=access-panel]")).not.toBeNull();
     snap = { ...snap, live: { ...snap.live, local: snap.live.local!.filter(t => t.terminal !== A) } };
     act(() => ctl.invalidate()); render();
-    expect(q("[data-testid=access-dialog]")).toBeNull();
+    expect(q("[data-testid=access-panel]")).toBeNull();
   });
 
   it("a grant between two Terminals on a remote Host omits host", () => {
@@ -650,5 +664,276 @@ describe("AgentAccessDialog", () => {
     click(row);
     click(q("[data-testid=access-confirm-grant-confirm]"));
     expect(send).toHaveBeenCalledWith("host_term_rights", { host: REMOTE, terminal: A, change: { op: "grant", request: R, target: { terminal: B }, answerPrompts: false } });
+  });
+});
+
+describe("AgentAccessSidePanel (the side panel slot)", () => {
+  let deps: AccessPanelDeps;
+  let refresh: ReturnType<typeof vi.fn>;
+  type Opts = { reveal?: number; onScreen?: boolean; active?: boolean };
+  const panel = (tab: Tab, o: Opts = {}) => <AgentAccessSidePanel key={tab.id} tab={tab} snap={snap} deps={deps} reveal={o.reveal ?? 0} onScreen={o.onScreen} active={o.active} />;
+  const mount = (tab: Tab, reveal = 0, o: Opts = {}) => act(() => root.render(panel(tab, { ...o, reveal })));
+  const close = () => act(() => root.render(<></>));
+  const withRights = (rights: TerminalRights) => { snap = { ...snap, live: { ...snap.live, local: snap.live.local!.map(t => t.terminal === A ? { ...t, rights } : t) } }; };
+  const calls = (cmd: string) => vi.mocked(invoke).mock.calls.filter(([c]) => c === cmd).length;
+  beforeEach(() => {
+    act(() => root.unmount()); root = createRoot(container);
+    refresh = vi.fn(async () => {});
+    deps = accessPanelDeps({ tabs: () => tabs, snapshot: () => snap, send, refresh });
+    vi.mocked(invoke).mockClear(); vi.mocked(listen).mockClear();
+  });
+  afterEach(() => { deps.bindings.dispose(); });
+
+  it("its title names the Terminal (ellipsis, the full text as tooltip) and the content is inline", () => {
+    mount(tabs[0]);
+    const title = q("[data-testid=access-panel-title]")!;
+    expect(title.textContent).toBe("Agent access for Alpha");
+    expect(title.getAttribute("title")).toBe("Agent access for Alpha");
+    expect(q("[data-testid=access-side-panel] [data-testid=access-panel]")?.getAttribute("aria-labelledby")).toBe(title.id);
+    expect(q("[data-testid=access-control-switch]")).not.toBeNull();
+    expect(q("[role=dialog]")).toBeNull();
+  });
+
+  it("a Terminal it can't manage shows the one-line reason instead of controls", () => {
+    mount({ ...tabs[0], host: undefined, terminal: undefined, id: "in-process" });
+    expect(q("[data-testid=access-unavailable]")?.textContent).toBe(fmt("access.menu.unavailable.inProcess"));
+    expect(q("[data-testid=access-panel]")).toBeNull();
+    expect(q("input[role=switch]")).toBeNull();
+  });
+
+  it("a Host that is offline: the reason; when it is back, the controls", () => {
+    snap = { ...snap, status: { ...snap.status, local: { ...snap.status.local!, status: "offline" } } };
+    mount(tabs[0]);
+    expect(q("[data-testid=access-unavailable]")?.textContent).toBe(fmt("access.menu.unavailable.offline"));
+    snap = { ...snap, status: { ...snap.status, local: { ...snap.status.local!, status: "connected" } } };
+    mount(tabs[0]);
+    expect(q("[data-testid=access-unavailable]")).toBeNull();
+    expect(q("[data-testid=access-control-switch]")).not.toBeNull();
+  });
+
+  describe("a change in flight belongs to the Terminal binding, not to the mounted panel", () => {
+    const ringRight = { kind: "ring-remove" as const, member: { key: "abcdef0123456789", name: "Old laptop", role: "desktop", kind: "computer" }, enrollment: "e1", ring: "r1", expiresAtMs: Date.now() + 600_000, removal: uuid(11) };
+    const cases = [
+      { name: "a Ring removal", rights: { control: true, requests: [{ id: R, right: ringRight, atMs: 1 }] } as TerminalRights, again: "[data-testid=access-request-grant]",
+        start: () => { click(q("[data-testid=access-request-grant]")); click(q("[data-testid=access-confirm-ring-remove-confirm]")); },
+        after: { control: true, answered: [{ id: R, right: ringRight, state: "given" as const, atMs: 1, answeredAtMs: 2 }] } as TerminalRights },
+      { name: "a Link write", rights: { links: [link(B)] } as TerminalRights, again: "[data-testid=access-link-remove]",
+        start: () => click(q("[data-testid=access-link-remove]")), after: {} as TerminalRights },
+      { name: "a Control change", rights: {} as TerminalRights, again: "[data-testid=access-control-switch]",
+        start: () => { click(q("[data-testid=access-control-switch]")); click(q("[data-testid=access-confirm-control-confirm]")); }, after: { control: true } as TerminalRights },
+    ];
+    it.each(cases)("$name: closed and opened again it still shows pending, is not offered again, and its outcome arrives once", async c => {
+      let done!: (v: unknown) => void;
+      send.mockImplementationOnce(() => new Promise(r => { done = r; }));
+      withRights(c.rights);
+      mount(tabs[0]);
+      c.start();
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(q("[data-testid=access-pending]")).not.toBeNull();
+      close();
+      expect(q("[data-testid=access-panel]")).toBeNull();
+      mount(tabs[0]);
+      expect(q("[data-testid=access-pending]")).not.toBeNull();
+      const again = q<HTMLButtonElement | HTMLInputElement>(c.again)!;
+      expect(again.disabled).toBe(true);
+      click(again);
+      expect(send).toHaveBeenCalledTimes(1);
+      close();
+      await act(async () => { done({}); });
+      withRights(c.after);
+      mount(tabs[0]);
+      expect(q("[data-testid=access-pending]")).toBeNull();
+      expect(qa("[data-testid=access-error]")).toHaveLength(0);
+      expect(send).toHaveBeenCalledTimes(1);
+    });
+
+    it("a failure that arrives while the panel is closed shows once when it opens again", async () => {
+      let fail!: (e: unknown) => void;
+      send.mockImplementationOnce(() => new Promise((_, r) => { fail = r; }));
+      withRights({ links: [link(B)] });
+      mount(tabs[0]);
+      click(q("[data-testid=access-link-remove]"));
+      close();
+      await act(async () => { fail({ code: "store_failed", message: "disk full" }); });
+      mount(tabs[0]);
+      expect(qa("[data-testid=access-error]")).toHaveLength(1);
+      expect(q("[data-testid=access-pending]")).toBeNull();
+      expect(q<HTMLButtonElement>("[data-testid=access-link-remove]")!.disabled).toBe(false);
+    });
+
+    it("the fallback timers end with the binding: a closed Tab refreshes nothing later", async () => {
+      vi.useFakeTimers();
+      try {
+        send.mockImplementationOnce(async () => ({}));
+        withRights({ links: [link(B)] });
+        mount(tabs[0]);
+        click(q("[data-testid=access-link-remove]"));
+        await act(async () => {}); // replied; the list does not show it yet: the 1.5 s wait runs
+        expect(q("[data-testid=access-pending]")).not.toBeNull();
+        close();
+        expect(deps.bindings.size).toBe(1);
+        deps.bindings.prune(tabs.slice(1)); // Alpha's Tab closed
+        expect(deps.bindings.size).toBe(0);
+        await act(async () => { vi.advanceTimersByTime(10_000); });
+        expect(refresh).not.toHaveBeenCalled();
+      } finally { vi.useRealTimers(); }
+    });
+
+    it("a Tab that stays keeps its binding; one whose Terminal is replaced gets a new one", () => {
+      mount(tabs[0]);
+      deps.bindings.prune(tabs);
+      expect(deps.bindings.size).toBe(1);
+      deps.bindings.prune([{ ...tabs[0], terminal: uuid(42) }, ...tabs.slice(1)]);
+      expect(deps.bindings.size).toBe(0);
+    });
+  });
+
+  describe("off screen and inactive", () => {
+    it("a hidden panel reads nothing and its countdown does not tick; on screen again it reads", () => {
+      const interval = vi.spyOn(globalThis, "setInterval");
+      try {
+        withRights({ requests: [{ id: R, right: { kind: "ring-remove", member: { key: "abcdef0123456789", name: "Old laptop", role: "desktop", kind: "computer" }, enrollment: "e1", ring: "r1", expiresAtMs: Date.now() + 600_000, removal: uuid(11) }, atMs: 1 }] });
+        mount(tabs[0], 0, { onScreen: false });
+        expect(calls("cross_host_pending")).toBe(0);
+        expect(calls("host_control_report")).toBe(0);
+        expect(vi.mocked(listen)).not.toHaveBeenCalledWith(CROSS_HOST_EVENT, expect.anything());
+        expect(interval).not.toHaveBeenCalled();
+        mount(tabs[0], 0, { onScreen: true });
+        expect(calls("cross_host_pending")).toBe(1);
+        expect(calls("host_control_report")).toBe(1);
+        expect(interval).toHaveBeenCalledTimes(1);
+      } finally { interval.mockRestore(); }
+    });
+
+    it("the pending-removals read is shared: two panels on screen read it once per change", () => {
+      vi.mocked(listen).mockClear();
+      act(() => root.render(<>{panel(tabs[0])}{panel(tabs[1])}</>));
+      expect(calls("cross_host_pending")).toBe(1);
+      expect(calls("host_control_report")).toBe(2);
+      // One listener for the shared read, one per panel for its own Control report.
+      expect(vi.mocked(listen).mock.calls.filter(([e]) => e === CROSS_HOST_EVENT)).toHaveLength(3);
+    });
+
+    it("an unsubmitted confirmation is cancelled when its Terminal stops being the active one; nothing is sent", () => {
+      mount(tabs[0], 0, { active: true });
+      click(q("[data-testid=access-control-switch]"));
+      expect(q("[data-testid=access-confirm-control]")).not.toBeNull();
+      mount(tabs[0], 0, { active: false });
+      expect(q("[data-testid=access-confirm-control]")).toBeNull();
+      expect(document.querySelector("[inert]")).toBeNull();
+      mount(tabs[0], 0, { active: true });
+      expect(q("[data-testid=access-confirm-control]")).toBeNull();
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it("a split pane that is not the active one still asks; its confirmation goes when it leaves the screen", () => {
+      mount(tabs[0], 0, { active: false });
+      click(q("[data-testid=access-control-switch]"));
+      expect(q("[data-testid=access-confirm-control]")).not.toBeNull();
+      mount(tabs[0], 0, { active: false, onScreen: false });
+      expect(q("[data-testid=access-confirm-control]")).toBeNull();
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it("an open picker is closed when its Terminal stops being the active one", () => {
+      mount(tabs[0], 0, { active: true });
+      click(q("[data-testid=access-link-add]"));
+      expect(q("[data-testid=access-picker]")).not.toBeNull();
+      mount(tabs[0], 0, { active: false });
+      expect(q("[data-testid=access-picker]")).toBeNull();
+      mount(tabs[0], 0, { active: true });
+      expect(q("[data-testid=access-picker]")).toBeNull();
+      expect(send).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("focus", () => {
+    it("a mark that reveals it focuses its title", () => {
+      mount(tabs[0], 0);
+      expect(document.activeElement).not.toBe(q("[data-testid=access-panel-title]"));
+      mount(tabs[0], 1);
+      expect(document.activeElement).toBe(q("[data-testid=access-panel-title]"));
+      // Another Tab's reveal sets this one back to 0: nothing moves.
+      const sw = q("[data-testid=access-control-switch]")!;
+      act(() => sw.focus());
+      mount(tabs[0], 0);
+      expect(document.activeElement).toBe(sw);
+      mount(tabs[0], 2);
+      expect(document.activeElement).toBe(q("[data-testid=access-panel-title]"));
+    });
+
+    it("a mark that opens a closed panel: it mounts with the reveal set and has the focus at once", () => {
+      mount(tabs[0], 3);
+      expect(document.activeElement).toBe(q("[data-testid=access-panel-title]"));
+      // Closed and opened again (the rail button) for the same reveal: it does not take focus again.
+      const other = document.createElement("button"); document.body.append(other);
+      close(); act(() => other.focus());
+      mount(tabs[0], 3);
+      expect(document.activeElement).toBe(other);
+    });
+
+    it("the terminal that becomes visible leaves the focus to a revealed panel; another split pane keeps its focus later", () => {
+      vi.useFakeTimers();
+      try {
+        mount(tabs[0], 1);
+        const title = q("[data-testid=access-panel-title]")!;
+        expect(terminalMayTakeFocus()).toBe(false);
+        // The person moves on to another pane's terminal: nothing takes it back.
+        const xterm = document.createElement("textarea");
+        xterm.className = "xterm-helper-textarea";
+        document.body.append(xterm);
+        act(() => xterm.focus());
+        expect(terminalMayTakeFocus()).toBe(true);
+        act(() => { vi.advanceTimersByTime(5000); });
+        expect(document.activeElement).toBe(xterm);
+        expect(document.activeElement).not.toBe(title);
+      } finally { vi.useRealTimers(); }
+    });
+
+    it("after a grant its request row is gone: focus goes to the panel's title, not to nothing", async () => {
+      send.mockImplementation(async () => null);
+      withRights({ requests: [{ id: R, right: { kind: "control" }, atMs: 1 }] });
+      mount(tabs[0]);
+      const give = q("[data-testid=access-request-grant]")!;
+      act(() => give.focus());
+      click(give);
+      await act(async () => { click(q("[data-testid=access-confirm-grant-confirm]")); });
+      act(() => (document.activeElement as HTMLElement | null)?.blur());
+      withRights({ control: true });
+      mount(tabs[0]);
+      expect(q("[data-testid=access-pending]")).toBeNull();
+      expect(q("[data-testid=access-request-row]")).toBeNull();
+      expect(document.activeElement).toBe(q("[data-testid=access-panel-title]"));
+    });
+
+    it("focus inside the confirmation never replaces the control that opened it: after OK it returns there", async () => {
+      let done!: (v: unknown) => void;
+      send.mockImplementationOnce(() => new Promise(r => { done = r; }));
+      withRights({ links: [link(B)] });
+      mount(tabs[0]);
+      const answer = q<HTMLInputElement>("[data-testid=access-link-answer]")!;
+      act(() => answer.focus());
+      click(answer);
+      const ok = q<HTMLButtonElement>("[data-testid=access-confirm-answer-confirm]")!;
+      act(() => ok.focus()); // focus events of the portaled modal reach the panel in React
+      click(ok);
+      expect(answer.disabled).toBe(true);
+      act(() => answer.blur());
+      await act(async () => { done({}); });
+      withRights({ links: [link(B, true)] });
+      mount(tabs[0]);
+      expect(q("[data-testid=access-pending]")).toBeNull();
+      expect(document.activeElement).toBe(answer);
+    });
+
+    it("a cancelled picker gives focus back to the button that opened it, also when it was clicked without focus", () => {
+      mount(tabs[0]);
+      const add = q("[data-testid=access-link-add]")!;
+      click(add);
+      expect(document.activeElement).toBe(q("[data-testid=access-picker-search]"));
+      act(() => { document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); });
+      expect(q("[data-testid=access-picker]")).toBeNull();
+      expect(document.activeElement).toBe(add);
+    });
   });
 });

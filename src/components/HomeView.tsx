@@ -5,7 +5,7 @@ import { projectIconContrast, isProjectIconText } from "../projectIconContrast";
 import { dailyCostSeries, dailyTokensSeries, hasRecordedCost, projectUsage, type SeriesPoint } from "../hosts/projectUsage";
 import { useState, useEffect, useMemo, useCallback, useRef, useLayoutEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { FolderPlus, Plus, Trash2, GitBranch, Search, ArrowRight, ArrowUp, Pencil, Folder as FolderIcon, ChevronRight, X, FolderOpen, MessageSquare, Sparkles, AlertTriangle, MoreHorizontal } from "lucide-react";
+import { FolderPlus, Plus, Trash2, GitBranch, Search, ArrowRight, ArrowUp, Pencil, Folder as FolderIcon, ChevronRight, X, FolderOpen, MessageSquare, Sparkles, AlertTriangle } from "lucide-react";
 import { SkillsPanel } from "./SkillsPanel";
 import { ClaudeChatIcon } from "./ClaudeChatIcon";
 import { AGENTS, AgentIcon } from "../agents";
@@ -20,7 +20,6 @@ import { registry } from "../hosts/registry";
 import { fmt } from "../hosts/strings";
 import { fmt as accessFmt } from "../rights/strings";
 import { AccessIcons } from "./AccessMarks";
-import { TabNameMenu } from "./TabNameMenu";
 
 interface HomeViewProps {
   projects: ProjectInfo[];
@@ -32,9 +31,8 @@ interface HomeViewProps {
   projectSessions: SessionInfo[];
   projectTerminals?: ProjectTerminal[];
   onFocusTerminal?: (tabId: string) => void;
-  // Agent access from a Terminal row's menu: why it is unavailable (null: available), and open it.
-  accessUnavailableOf?: (tabId: string) => string | null;
-  onAgentAccess?: (tabId: string) => void;
+  // Shows a Terminal's Agent access panel: a click on a row's Agent access marks or its request state.
+  onOpenAccess?: (tabId: string) => void;
   // True when the project's session list came from the offline cache (amendment 24).
   projectSessionsStale?: boolean;
   openSessionIds: Set<string>;               // session keys (sessionKeyOf)
@@ -64,8 +62,7 @@ function terminalStateLabel(row: ProjectTerminal, host: string): string {
   if (row.state === "unconfirmed") return fmt("home.terminals.unconfirmed");
   if (row.state === "closing") return fmt("home.terminals.closing");
   if (row.state === "ended") return fmt("home.terminals.ended");
-  // Agent access requests take the needs-you slot; needs you itself wins.
-  if (row.agentStatus !== "needs-you" && row.access?.asks) return accessFmt("access.state.asks");
+  // Agent access requests show beside the row (their own button), also while a Permission Prompt shows.
   return row.agentStatus ? agentStatusLabel(row.agentStatus) : "";
 }
 
@@ -565,14 +562,8 @@ function filterSessions(sessions: SessionInfo[], query: string): SessionInfo[] {
   return sessions.filter(s => s.title.toLowerCase().includes(q) || s.project_name.toLowerCase().includes(q) || s.git_branch.toLowerCase().includes(q));
 }
 
-export function HomeView({ projectTerminals = [], onFocusTerminal, accessUnavailableOf, onAgentAccess, projects, activeCountByProject, selectedProject, projectIcons, recentSessions, projectSessions, projectSessionsStale, openSessionIds, sessionGroupName, loading, sessionsLoading, contextTreeEnabled, showSessionRowMetrics, showSessionRowMetricsCodex, showSessionRowMetricsOpencode, showProjectStatsChart, projectStatsView, onChangeProjectStatsView, onOpenSession, onOpenSessionBackground, onSelectProject, onNewChat, onAddProject, onRemoveProject, onEditProject, onSaveFolders }: HomeViewProps) {
+export function HomeView({ projectTerminals = [], onFocusTerminal, onOpenAccess, projects, activeCountByProject, selectedProject, projectIcons, recentSessions, projectSessions, projectSessionsStale, openSessionIds, sessionGroupName, loading, sessionsLoading, contextTreeEnabled, showSessionRowMetrics, showSessionRowMetricsCodex, showSessionRowMetricsOpencode, showProjectStatsChart, projectStatsView, onChangeProjectStatsView, onOpenSession, onOpenSessionBackground, onSelectProject, onNewChat, onAddProject, onRemoveProject, onEditProject, onSaveFolders }: HomeViewProps) {
   const [search, setSearch] = useState("");
-  // The Terminal row menu (Agent access); closes when its row leaves the list.
-  const [rowMenu, setRowMenu] = useState<{ tabId: string; anchor: HTMLElement; x: number; y: number } | null>(null);
-  const closeRowMenu = useCallback(() => setRowMenu(null), []);
-  const moreWasOpen = useRef(false);
-  const rowMenuTab = rowMenu && projectTerminals.some(r => r.tabId === rowMenu.tabId) ? rowMenu : null;
-  useEffect(() => { if (rowMenu && !rowMenuTab) setRowMenu(null); }, [rowMenu, rowMenuTab]);
   // Scroll-driven collapse of the stats strip in the project detail view. Same UX the old
   // preview cards had: scroll down → strip slides up out of view; pull back up at the very
   // top with enough delta (or click the chip) → strip restores. Pulling-up uses a deliberate
@@ -740,7 +731,7 @@ export function HomeView({ projectTerminals = [], onFocusTerminal, accessUnavail
     const pastSessions = projectSessions.filter(session => !represented.has(sessionKeyOf(session)));
     const sortedAll = sortWithOpen(pastSessions, openSessionIds);
     const query = search.trim().toLowerCase();
-    const terminalRows = projectTerminals.filter(row => [row.title, row.detail, row.host ? registry.hostName(row.host) : fmt("picker.group.local"), row.kind === "shell" ? "Shell" : AGENTS[row.agent].label, row.groupName ?? "", terminalStateLabel(row, row.host ? registry.hostName(row.host) : fmt("picker.group.local"))].some(value => value.toLowerCase().includes(query)));
+    const terminalRows = projectTerminals.filter(row => [row.title, row.detail, row.host ? registry.hostName(row.host) : fmt("picker.group.local"), row.kind === "shell" ? "Shell" : AGENTS[row.agent].label, row.groupName ?? "", terminalStateLabel(row, row.host ? registry.hostName(row.host) : fmt("picker.group.local")), row.access?.asks ? accessFmt("access.state.asks") : ""].some(value => value.toLowerCase().includes(query)));
     const filteredAll = filterSessions(sortedAll, search);
     const sessionById = new Map(pastSessions.map(s => [sessionFolderId(s), s]));
 
@@ -810,49 +801,20 @@ export function HomeView({ projectTerminals = [], onFocusTerminal, accessUnavail
               {terminalRows.map(row => {
                 const host = row.host ? registry.hostName(row.host) : fmt("picker.group.local");
                 const state = terminalStateLabel(row, host);
-                const menu = onAgentAccess ? {
-                  "aria-haspopup": "menu" as const,
-                  onContextMenu: (e: React.MouseEvent<HTMLButtonElement>) => { e.preventDefault(); setTooltip(null); setRowMenu({ tabId: row.tabId, anchor: e.currentTarget, x: e.clientX, y: e.clientY }); },
-                  onKeyDown: (e: React.KeyboardEvent<HTMLButtonElement>) => {
-                    if (e.key !== "ContextMenu" && !(e.shiftKey && e.key === "F10")) return;
-                    e.preventDefault(); const rect = e.currentTarget.getBoundingClientRect();
-                    setRowMenu({ tabId: row.tabId, anchor: e.currentTarget, x: rect.left, y: rect.bottom });
-                  },
-                } : {};
-                // Agent rows also show the menu as a visible button: reachable without right click,
-                // hover or a ContextMenu key (keyboard, touch). A sibling, never inside the row button.
-                const more = !!onAgentAccess && row.kind !== "shell";
-                const rowButton = <button key={row.tabId} className={`project-terminal-row${more ? " project-terminal-row-with-more" : ""}`} data-terminal-tab={row.tabId} {...menu}
-                  aria-label={fmt("home.terminals.focusA11y", { title: row.title, host })} onClick={() => onFocusTerminal?.(row.tabId)}>
-                  {row.kind === "shell" ? <TerminalIcon size={16} /> : <AgentIcon agent={row.agent} size={16} />}
-                  <span className="project-terminal-text"><span className="project-terminal-title">{row.title}</span>
-                    <span className="project-terminal-detail">{[row.kind === "shell" ? "Shell" : AGENTS[row.agent].label, host, row.detail, row.groupName].filter(Boolean).join(" · ")}</span></span>
-                  {row.access && <AccessIcons marks={row.access} size={13} />}
-                  {state && (state === accessFmt("access.state.asks")
-                    ? <span className="project-terminal-state project-terminal-state-asks" data-testid="project-terminal-asks">{state}</span>
-                    : <span className="project-terminal-state">{state}</span>)}
-                </button>;
-                if (!more) return rowButton;
-                const open = rowMenuTab?.tabId === row.tabId;
-                return <div key={row.tabId} className="project-terminal-item">
-                  {rowButton}
-                  <button className="project-terminal-more" data-testid="project-terminal-more" aria-haspopup="menu" aria-expanded={open}
-                    aria-label={fmt("home.terminals.moreA11y", { title: row.title })}
-                    onMouseEnter={e => showTt(fmt("home.terminals.more"), e.currentTarget)} onMouseLeave={hideTt}
-                    // The open menu closes itself on any pointer down outside it; this press must not reopen it.
-                    onPointerDown={() => { moreWasOpen.current = open; }}
-                    onClick={e => {
-                      setTooltip(null);
-                      if (moreWasOpen.current) { moreWasOpen.current = false; return; }
-                      const rect = e.currentTarget.getBoundingClientRect();
-                      setRowMenu({ tabId: row.tabId, anchor: e.currentTarget, x: rect.right - 280, y: rect.bottom + 4 });
-                    }}>
-                    <MoreHorizontal size={16} />
+                // The marks and pending requests are a button of their own beside the row (the row
+                // focuses the Terminal): it opens the Terminal's Agent access panel.
+                const openAccess = onOpenAccess && row.kind !== "shell" ? () => onOpenAccess(row.tabId) : undefined;
+                return <div key={row.tabId} className="project-terminal-item" data-terminal-tab={row.tabId}>
+                  <button className="project-terminal-row"
+                    aria-label={fmt("home.terminals.focusA11y", { title: row.title, host })} onClick={() => onFocusTerminal?.(row.tabId)}>
+                    {row.kind === "shell" ? <TerminalIcon size={16} /> : <AgentIcon agent={row.agent} size={16} />}
+                    <span className="project-terminal-text"><span className="project-terminal-title">{row.title}</span>
+                      <span className="project-terminal-detail">{[row.kind === "shell" ? "Shell" : AGENTS[row.agent].label, host, row.detail, row.groupName].filter(Boolean).join(" · ")}</span></span>
+                    {state && <span className="project-terminal-state">{state}</span>}
                   </button>
+                  {row.access && <AccessIcons marks={row.access} size={13} onOpen={openAccess} asks={accessFmt("access.state.asks")} />}
                 </div>;
               })}
-              {rowMenuTab && onAgentAccess && <TabNameMenu anchor={rowMenuTab.anchor} x={rowMenuTab.x} y={rowMenuTab.y} naming={false} onClose={closeRowMenu}
-                access={{ unavailable: accessUnavailableOf?.(rowMenuTab.tabId) ?? null, onOpen: () => { closeRowMenu(); onAgentAccess(rowMenuTab.tabId); } }} />}
               {terminalRows.length === 0 && <div className="project-terminals-empty">{fmt(query ? "home.terminals.noMatches" : "home.terminals.empty", { search })}</div>}
             </section>
             <div className="section-header"><span className="section-header-label">{fmt("home.history.heading")}</span><span className="section-header-line" /></div>

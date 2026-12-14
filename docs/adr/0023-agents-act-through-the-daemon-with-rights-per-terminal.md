@@ -37,7 +37,7 @@ To reach a Terminal on another Host, the caller's Daemon opens a session to that
 
 Control across Hosts is kept by the holder's own Host. That Daemon issues a generation each time Control is turned on, and when Control is turned off or the Terminal closes it records, per other Host, the removal it owes. A Desktop carries both: it registers a Host with the holder's Daemon before it gives Control there, and any connected Desktop spreads the generation in force and delivers the owed removals, whoever made the change (another Desktop, a Mobile). Two limits are accepted:
 
-- Removal is durable, not immediate. A Host that is offline, or reachable by no Desktop, keeps the old Control until a Desktop reaches it; until then the dialog shows the removal as not yet confirmed. Daemons do not deliver it to each other, because a Daemon never learns Control from a Peer.
+- Removal is durable, not immediate. A Host that is offline, or reachable by no Desktop, keeps the old Control until a Desktop reaches it; until then the Terminal's Agent access panel shows the removal as not yet confirmed. Daemons do not deliver it to each other, because a Daemon never learns Control from a Peer.
 - The holder's Daemon clears an owed removal when a Desktop reports it delivered. It asks for no proof from the other Host: a Desktop is the person's own client and can already do everything the person can. A connection from inside a Terminal, a Mobile and a Peer cannot report it.
 
 A Peer can never see a shell Terminal, read files, run git or send raw input on the other Host. Opening a Terminal there (Control) takes an agent, a Project and Startup Parameters, as a Mobile's request does: no shell, no command, no launch prefix.

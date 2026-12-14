@@ -1,13 +1,11 @@
 import { useEffect, useRef } from "react";
 import { fmt } from "../hosts/strings";
-import { fmt as accessFmt } from "../rights/strings";
 
-// The Terminal Tab menu: naming, and Agent access (ADR-0023). Not a general menu framework. The
-// Project page's Terminal rows open it without the naming items.
-export function TabNameMenu({ anchor, x, y, unavailable = null, hasCustomTitle = false, busy = false, naming = true, onRename, onAutomatic, access, onClose }: {
+// The Terminal Tab menu: naming. Not a general menu framework. Agent access is not here: it is
+// the Terminal's side panel (ADR-0023).
+export function TabNameMenu({ anchor, x, y, unavailable = null, hasCustomTitle = false, busy = false, onRename, onAutomatic, onClose }: {
   anchor: HTMLElement; x: number; y: number; unavailable?: string | null; hasCustomTitle?: boolean; busy?: boolean;
-  naming?: boolean; onRename?: () => void; onAutomatic?: () => void;
-  access?: { unavailable: string | null; onOpen: () => void };
+  onRename?: () => void; onAutomatic?: () => void;
   onClose: () => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -32,14 +30,8 @@ export function TabNameMenu({ anchor, x, y, unavailable = null, hasCustomTitle =
         items[next]?.focus();
       }
     }}>
-    {naming && <>
-      <button role="menuitem" disabled={busy || !!unavailable} onClick={onRename}>{fmt("tab.rename.action")}</button>
-      <button role="menuitem" disabled={busy || !!unavailable || !hasCustomTitle} onClick={onAutomatic}>{fmt("tab.rename.automatic")}</button>
-      {unavailable && <p role="status">{unavailable}</p>}
-    </>}
-    {access && <>
-      <button role="menuitem" data-testid="access-menu-item" disabled={!!access.unavailable} onClick={access.onOpen}>{accessFmt("access.menu.item")}</button>
-      {access.unavailable && <p role="status" data-testid="access-menu-unavailable">{access.unavailable}</p>}
-    </>}
+    <button role="menuitem" disabled={busy || !!unavailable} onClick={onRename}>{fmt("tab.rename.action")}</button>
+    <button role="menuitem" disabled={busy || !!unavailable || !hasCustomTitle} onClick={onAutomatic}>{fmt("tab.rename.automatic")}</button>
+    {unavailable && <p role="status">{unavailable}</p>}
   </div>;
 }

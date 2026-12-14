@@ -223,6 +223,10 @@ export class AgentAccessController {
   private state: AccessState = { dialog: null };
   private listeners = new Set<() => void>();
   private tokens = 0;
+  // Ended with its Terminal binding: no more sends, outcomes or timers.
+  private disposed = false;
+  private timers = new Set<ReturnType<typeof setTimeout>>();
+  private wakers = new Set<() => void>();
   constructor(
     private tabs: () => Tab[],
     private snapshot: () => RegistrySnapshot,
@@ -244,6 +248,7 @@ export class AgentAccessController {
   private patch(change: Partial<AccessDialogState>) { if (this.state.dialog) this.emit({ ...this.state.dialog, ...change }); }
 
   open(tab: Tab): boolean {
+    if (this.disposed) return false;
     const snap = this.snapshot();
     if (accessUnavailable(tab, snap)) return false;
     const target = captureAccessTarget(tab, snap);
@@ -285,6 +290,26 @@ export class AgentAccessController {
   };
 
   dismiss = () => { this.emit(null); };
+
+  // The Terminal binding ended (its Tab closed or now shows another Terminal): the fallback
+  // timers stop, a reply still on its way is dropped, and nothing can be opened again.
+  dispose = () => {
+    if (this.disposed) return;
+    this.disposed = true;
+    for (const t of this.timers) clearTimeout(t);
+    this.timers.clear();
+    for (const wake of this.wakers) wake();
+    this.wakers.clear();
+    this.emit(null);
+    this.listeners.clear();
+  };
+  get isDisposed() { return this.disposed; }
+
+  private later(fn: () => void, ms: number) {
+    const t = setTimeout(() => { this.timers.delete(t); fn(); }, ms);
+    this.timers.add(t);
+    return t;
+  }
 
   // A Link change whose two ends are on two Hosts, or null (same Host). `holderWire`: the holder
   // of an inbound Link (`terminal`) on that Host; else the holder is the dialog's Terminal.
@@ -517,15 +542,17 @@ export class AgentAccessController {
     if (settled) { this.patch({ pending: null, note }); return; }
     const waiting: AccessPending = { ...pending, replied: true, listAtReply: snap.live[watch] };
     this.patch({ pending: waiting, note });
-    setTimeout(() => { void this.settleWithFreshList(waiting); }, LIST_WAIT_MS);
+    this.later(() => { void this.settleWithFreshList(waiting); }, LIST_WAIT_MS);
   }
 
   // No newer list came for a replied change: fetch the lists once (bounded) and settle.
   private async settleWithFreshList(waiting: AccessPending) {
     if (this.state.dialog?.pending !== waiting) return; // settled, failed or dismissed meanwhile
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const bound = new Promise<void>(resolve => { timer = setTimeout(resolve, LIST_REFRESH_MS); });
-    try { await Promise.race([this.refresh().catch(() => {}), bound]); } finally { clearTimeout(timer); }
-    if (this.state.dialog?.pending === waiting) this.patch({ pending: null });
+    let wake: (() => void) | undefined;
+    const bound = new Promise<void>(resolve => { wake = resolve; timer = this.later(resolve, LIST_REFRESH_MS); });
+    this.wakers.add(wake!);
+    try { await Promise.race([this.refresh().catch(() => {}), bound]); } finally { if (timer) { clearTimeout(timer); this.timers.delete(timer); } this.wakers.delete(wake!); }
+    if (!this.disposed && this.state.dialog?.pending === waiting) this.patch({ pending: null });
   }
 }

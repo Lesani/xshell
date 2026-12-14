@@ -1,7 +1,8 @@
 import type { Tab } from "../types";
 import { daemonHost } from "../hosts/localHost";
 
-export type RightPanel = "files" | "git" | "closed";
+// "access": the Agent access panel (ADR-0023), below Startup Parameters on the rail.
+export type RightPanel = "files" | "git" | "access" | "closed";
 export type RightPanels = Record<string, RightPanel>;
 export const RIGHT_PANELS_SETTING = "terminal_right_panels";
 
@@ -24,7 +25,7 @@ export function decodeRightPanels(value: unknown): RightPanels {
   if (!value || typeof value !== "object" || !("version" in value) || value.version !== 1 || !("entries" in value)) return {};
   const entries = value.entries;
   if (!entries || typeof entries !== "object" || Array.isArray(entries)) return {};
-  return Object.fromEntries(Object.entries(entries).filter(([key, panel]) => parseKey(key) && (panel === "files" || panel === "git" || panel === "closed")));
+  return Object.fromEntries(Object.entries(entries).filter(([key, panel]) => parseKey(key) && (panel === "files" || panel === "git" || panel === "access" || panel === "closed")));
 }
 
 // Preserve TerminalTab's existing default, including its shellMode fallback (not agent id).

@@ -35,6 +35,8 @@ describe("rightPanel", () => {
     expect(decodeRightPanels({ version: 1, entries })).toEqual({ [rightPanelKey(a)]: "closed", [rightPanelKey(local)]: "git" });
     for (const value of [null, [], {}, { version: 2, entries }, { version: 1, entries: [] }]) expect(decodeRightPanels(value)).toEqual({});
     expect(decodeRightPanels(JSON.parse(JSON.stringify({ version: 1, entries: { [rightPanelKey(a)]: "files" } })))[rightPanelKey(a)]).toBe("files");
+    // The Agent access panel stays open for its Terminal across restarts.
+    expect(decodeRightPanels({ version: 1, entries: { [rightPanelKey(a)]: "access" } })[rightPanelKey(a)]).toBe("access");
   });
   it("adopts before pruning, preserves an existing target and transfers only into missing", () => {
     const a = tab("a"), b = tab("b");

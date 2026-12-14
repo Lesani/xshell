@@ -3,14 +3,13 @@
 // table" were added by the implementer and are listed for copy review. The app has one locale.
 
 export const S = {
-  "access.menu.item": "Agent access…",
   "access.menu.unavailable.inProcess": "This Terminal runs in Desktop and doesn’t support Agent access.",
   "access.menu.unavailable.shell": "Agent access is only available for Terminals running an agent.",
   "access.menu.unavailable.offline": "Reconnect this Terminal’s Host to manage Agent access.",
   "access.menu.unavailable.unsupported": "Update xshell on this Host to use Agent access.",
   "access.menu.unavailable.gone": "This Terminal is no longer available.",
-  "access.dialog.title": "Agent access for {tab}",
-  "access.dialog.close": "Close", // not in the copy table
+  "access.panel.title": "Agent access for {tab}", // was access.dialog.title: the side panel's heading
+  "access.panel.button": "Agent access", // not in the copy table: the side panel's rail button
   "access.control.label": "Control",
   "access.control.desc": "Let this agent act as you in xshell on every Host. Control does not let it answer Permission Prompts.",
   "access.control.confirm.title": "Turn on Control?",
@@ -79,7 +78,7 @@ export const S = {
   "access.note.requestOpen": "The Link was given, but xshell couldn’t mark the request as answered.",
   "access.mark.control": "Holds Control",
   "access.mark.links": "Links: {n}",
-  "access.mark.asks": "Access requests: {n}",
+  "access.mark.asks": "Pending requests: {n}",
   "access.state.asks": "Asks for access",
   "access.sidebar.asks": "Agent access requests: {n}",
   "access.err.alreadyHeld": "This agent already has the requested access.",

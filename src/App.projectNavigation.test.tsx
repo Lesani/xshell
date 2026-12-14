@@ -183,7 +183,7 @@ it("actual HomeView live row focuses exact existing Group leaf, never opens/resu
   expect(container.querySelectorAll("[data-terminal-tab]")).toHaveLength(4);
   expect(container.querySelector('[data-terminal-tab="remote-c"]')?.textContent).toContain("Saved split");
   const before = vi.mocked(invoke).mock.calls.length;
-  await click(container.querySelector('[data-terminal-tab="remote-c"]'));
+  await click(container.querySelector('[data-terminal-tab="remote-c"] .project-terminal-row'));
   expect(container.querySelector('.tab-group-item.active')?.textContent).toContain("Saved split");
   expect(container.querySelector('.group-pane-active')?.getAttribute("data-group-leaf")).toBe("remote-c");
   expect(["a", "c", "unlinked", "shell"].map(terminalHost)).toEqual(hosts); expect(xterms).toEqual(terms);
@@ -194,7 +194,7 @@ it("actual HomeView live row focuses exact existing Group leaf, never opens/resu
   expect(container.querySelector('[data-terminal-tab="remote-c"]')?.textContent).toContain("Last known");
   await act(async () => { registry.applyStatus(status(host.id)); registry.applyTerminals(host.id, fixtureTerminals); });
   expect(container.querySelector('[data-terminal-tab="remote-c"]')?.textContent).not.toContain("Last known");
-  await click(container.querySelector('[data-terminal-tab="remote-unlinked"]'));
+  await click(container.querySelector('[data-terminal-tab="remote-unlinked"] .project-terminal-row'));
   expect(dragEl("unlinked").classList.contains("active")).toBe(true);
   expect(xterms).toEqual(terms); expect(unexpected).toEqual([]);
 });

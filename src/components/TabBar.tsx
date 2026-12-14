@@ -9,8 +9,9 @@ import { useState, useEffect, useRef, useLayoutEffect, useCallback, useSyncExter
 import { loadProjectSessions } from "../hosts/projectSessions";
 import { lookupProjectValue, keyOf, keyOfTab, lookupKey, sessionKeyOf, type ProjectKey } from "../hosts/projectKey";
 import { X, Minus, Square, X as XIcon, Plus, ChevronDown, ChevronLeft, ChevronRight, Terminal as TerminalIcon, Command, Settings, Bot } from "lucide-react";
-import { accessMarks, accessUnavailable } from "../rights/model";
-import { AccessIcons, accessLines } from "./AccessMarks";
+import { accessMarks } from "../rights/model";
+import { isTopModal } from "./useModal";
+import { AccessIcons, accessLines, accessSummary } from "./AccessMarks";
 import { fmt as accessFmt } from "../rights/strings";
 import { ShellIcon } from "./ShellIcon";
 import { AGENT_IDS, AGENTS, AgentIcon, type AgentId } from "../agents";
@@ -52,10 +53,8 @@ export type { TabBarEntry } from "../tabs/projectOrder";
 
 interface TabBarProps {
   onDialogOpenChange?: (open: boolean) => void;
-  // Opens "Agent access" for a Terminal Tab (the dialog lives in App).
-  onAgentAccess?: (tab: Tab) => void;
-  // A modal of App (Agent access) is open: the Quick Actions shortcut does nothing meanwhile.
-  modalOpen?: boolean;
+  // Shows a Terminal's Agent access panel: a click on the Tab's Agent access marks or its request ring.
+  onOpenAccess?: (tabId: string) => void;
   completionSeen?: CompletionSeen;
   viewingIds?: ReadonlySet<string>;
   onSaveInProcessTitle?: SaveInProcessTitle;
@@ -233,7 +232,7 @@ function TabTooltip({ text, rect }: { text: string; rect: DOMRect }) {
   return <div className="tab-tooltip" ref={ref} style={style}>{text}</div>;
 }
 
-export function TabBar({ onAgentAccess, modalOpen = false, onSaveInProcessTitle, onDialogOpenChange, completionSeen = {}, viewingIds = new Set(), tabs, entries, groupTabsByProject = true, closingTabIds, activeTabId, selectedProject, hoveredProjectKey, linkedProjectKey, activeTabProject, openSessionIds, projectIcons, pinnedProjects, sidebarCollapsed, defaultShell, installedAgents, updateAvailable, onExpandSidebar, onSelectTab, onCloseTab, onReorderTabs, onNewChat, onNewChatInActive, onNewShellInContext, onOpenSession, onNewShell, onRenameGroup, onGoHome, onOpenSettings, onToggleSidebar }: TabBarProps) {
+export function TabBar({ onOpenAccess, onSaveInProcessTitle, onDialogOpenChange, completionSeen = {}, viewingIds = new Set(), tabs, entries, groupTabsByProject = true, closingTabIds, activeTabId, selectedProject, hoveredProjectKey, linkedProjectKey, activeTabProject, openSessionIds, projectIcons, pinnedProjects, sidebarCollapsed, defaultShell, installedAgents, updateAvailable, onExpandSidebar, onSelectTab, onCloseTab, onReorderTabs, onNewChat, onNewChatInActive, onNewShellInContext, onOpenSession, onNewShell, onRenameGroup, onGoHome, onOpenSettings, onToggleSidebar }: TabBarProps) {
   const appWindow = getCurrentWindow();
   const attentionRoot = useWorkingRingClock();
   const tabsRef = useRef(tabs);
@@ -283,12 +282,13 @@ export function TabBar({ onAgentAccess, modalOpen = false, onSaveInProcessTitle,
       if (e.key.toLowerCase() !== "k") return;
       e.preventDefault();
       e.stopPropagation();
-      if (nameState.dialog || nameMenu || modalOpen) return;
+      // Not while a modal (an Agent access confirmation or picker, …) is open.
+      if (nameState.dialog || nameMenu || !isTopModal(null)) return;
       setSearchOpen(v => !v);
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [isMac, nameState.dialog, nameMenu, modalOpen]);
+  }, [isMac, nameState.dialog, nameMenu]);
   const [renamingGroupId, setRenamingGroupId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const commitRename = () => {
@@ -421,32 +421,43 @@ export function TabBar({ onAgentAccess, modalOpen = false, onSaveInProcessTitle,
             const statusHost = tab.host ? hostNameOf(tab.host) : liveHost ? fmt("picker.group.local") : "";
             const tooltipText = [agentStatus ? `${permsTooltip}\n${agentStatusTooltip(agentStatus, statusHost)}` : permsTooltip, ...accessLines(marks), ...(ringRemoveAsks(info?.rights) ? [accessFmt("tabs.attention.ringRemove")] : [])].join("\n");
             return (
-              <div key={tab.id} role="button" tabIndex={0} aria-label={tooltipText} aria-haspopup={tab.type === "terminal" ? "menu" : undefined}
+              <div key={tab.id}
                 onContextMenu={e => {
                   if (tab.type !== "terminal" || isClosing) return;
                   e.preventDefault(); setTooltip(null);
-                  setNameMenu({ tabId: tab.id, target: captureCustomTitleTarget(tab, registry.getSnapshot()), anchor: e.currentTarget, x: e.clientX, y: e.clientY });
-                }}
-                onKeyDown={e => {
-                  if (isClosing) return;
-                  if (tab.type === "terminal" && (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10"))) {
-                    e.preventDefault(); setTooltip(null);
-                    const rect = e.currentTarget.getBoundingClientRect();
-                    setNameMenu({ tabId: tab.id, target: captureCustomTitleTarget(tab, registry.getSnapshot()), anchor: e.currentTarget, x: rect.left, y: rect.bottom });
-                  } else if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onSelectTab(tab.id); }
+                  const main = e.currentTarget.querySelector<HTMLElement>(".tab-item-main") ?? e.currentTarget;
+                  setNameMenu({ tabId: tab.id, target: captureCustomTitleTarget(tab, registry.getSnapshot()), anchor: main, x: e.clientX, y: e.clientY });
                 }} data-idx={i} data-drag-id={tab.id} className={`tab-item ${tab.id === activeTabId ? "active" : ""} ${isClosing ? "tab-closing" : ""} ${isRawShell ? "tab-raw-shell" : `tab-agent-${tab.agent || "claude"}`} ${tab.skipPermissions ? "tab-skip-perms" : ""} ${isDragging ? "tab-dragging" : ""}`} onPointerDown={(e) => { if (e.button === 0) onEntryPointerDown(e, i); }} onClick={() => { if (!isClosing) onSelectTab(tab.id); }} onMouseEnter={(e) => setTooltip({ text: tooltipText, rect: e.currentTarget.getBoundingClientRect() })} onMouseLeave={() => setTooltip(null)}>
                 {showDropBefore && <div className="tab-drop-line tab-drop-line-before" />}
-                <span className={`tab-attention-icon${ring ? ` tab-attention-${ring}` : ""}`} aria-hidden="true">
-                  {isRawShell
+                {/* The ring of a Tab with pending requests and its marks are buttons of their own,
+                    beside the Tab's own button (never inside it): they show its Agent access panel. */}
+                {(() => {
+                  const icon = isRawShell
                     ? <ShellIcon id={tab.shellId} size={14} className="tab-shell-icon" />
                     : projectDisplayName
                       ? <TabProjectIcon iconValue={projectSettings?.icon} color={projectSettings?.color} name={projectDisplayName} />
-                      : <div className="tab-dot" />}
-                </span>
-                <div className="tab-item-text">
-                  <span className="tab-item-title-row"><span className="tab-item-title truncate">{displayTitle}</span><AccessIcons marks={marks} /></span>
-                  {displaySubtitle && <span className="tab-item-project">{displaySubtitle}</span>}
+                      : <div className="tab-dot" />;
+                  const cls = `tab-attention-icon${ring ? ` tab-attention-${ring}` : ""}`;
+                  return marks.asks > 0 && onOpenAccess && !isClosing
+                    ? <button type="button" className={cls} data-access-ring aria-label={accessSummary(marks)}
+                      onPointerDown={e => e.stopPropagation()} onClick={e => { e.stopPropagation(); onOpenAccess(tab.id); }}>{icon}</button>
+                    : <span className={cls} aria-hidden="true">{icon}</span>;
+                })()}
+                <div className="tab-item-main" role="button" tabIndex={0} aria-label={tooltipText} aria-haspopup={tab.type === "terminal" ? "menu" : undefined}
+                  onKeyDown={e => {
+                    if (isClosing) return;
+                    if (tab.type === "terminal" && (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10"))) {
+                      e.preventDefault(); setTooltip(null);
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      setNameMenu({ tabId: tab.id, target: captureCustomTitleTarget(tab, registry.getSnapshot()), anchor: e.currentTarget, x: rect.left, y: rect.bottom });
+                    } else if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onSelectTab(tab.id); }
+                  }}>
+                  <div className="tab-item-text">
+                    <span className="tab-item-title-row"><span className="tab-item-title truncate">{displayTitle}</span></span>
+                    {displaySubtitle && <span className="tab-item-project">{displaySubtitle}</span>}
+                  </div>
                 </div>
+                <AccessIcons marks={marks} onOpen={onOpenAccess && !isClosing ? () => onOpenAccess(tab.id) : undefined} />
                 <div className="tab-item-close" onClick={(e) => { e.stopPropagation(); onCloseTab(tab.id); }}>
                   <X size={11} />
                 </div>
@@ -507,7 +518,7 @@ export function TabBar({ onAgentAccess, modalOpen = false, onSaveInProcessTitle,
       {nameMenu && menuTab && <TabNameMenu anchor={nameMenu.anchor} x={nameMenu.x} y={nameMenu.y}
         unavailable={customTitleUnavailable(menuTab, hostsSnap)} hasCustomTitle={!!menuTab.customTitle} busy={nameState.pending}
         onRename={() => openNameDialog(menuTab, false)} onAutomatic={() => openNameDialog(menuTab, true)} onClose={closeNameMenu}
-        access={onAgentAccess && { unavailable: accessUnavailable(menuTab, hostsSnap), onOpen: () => { closeNameMenu(); onAgentAccess(menuTab); } }} />}
+        />}
       {nameState.dialog && dialogTab && nameTrigger.current && <RenameTabDialog inProcess={nameState.dialog.target.kind === "in-process"} returnFocus={nameTrigger.current}
         seed={nameState.dialog.seed} operation={nameState.dialog.operation} error={nameState.dialog.error}
         unavailable={customTitleUnavailable(dialogTab, hostsSnap)} hasCustomTitle={!!dialogTab.customTitle || nameState.dialog.retryClear}

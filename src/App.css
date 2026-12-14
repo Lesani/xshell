@@ -2025,8 +2025,15 @@ input, textarea, [contenteditable="true"], .xterm, .xterm *, .selectable { user-
 .access-marks { display: inline-flex; align-items: center; gap: 3px; flex-shrink: 0; color: var(--text-tertiary); }
 .access-mark { display: inline-flex; align-items: center; }
 .access-mark-control { color: var(--accent-coral); }
-.project-terminal-row .access-marks { gap: 6px; }
-.project-terminal-state-asks { color: #5b8def; }
+/* Marks (and a Tab's request ring) as buttons that open the Terminal's Agent access panel. */
+.access-marks-open, .tab-attention-icon[data-access-ring] { cursor: pointer; background: none; border: 0; padding: 0; margin: 0; font: inherit; color: inherit; border-radius: 4px; }
+.access-marks-open { color: var(--text-tertiary); padding: 2px; }
+.access-marks-open:hover { background: var(--bg-active); }
+.access-marks-open:focus-visible, .tab-attention-icon[data-access-ring]:focus-visible, .tab-item-main:focus-visible { outline: 2px solid var(--accent-terracotta); outline-offset: 1px; }
+.tab-item-main { display: flex; align-items: center; min-width: 0; border-radius: 4px; outline: none; }
+.tab-item-main:focus-visible { outline-offset: 0; }
+.project-terminal-item .access-marks { gap: 6px; padding: 4px 6px; flex-shrink: 0; }
+.access-marks-asks { color: #5b8def; font-size: 11px; }
 .ds-access-badge { position: absolute; bottom: 1px; left: calc(50% - 21px); width: 8px; height: 8px; border-radius: 50%; border: 2px solid var(--bg-surface); background: #5b8def; z-index: 2; pointer-events: none; }
 @media (prefers-reduced-motion: reduce) {
   .tab-attention-working::after { transform: none; }
@@ -2034,15 +2041,11 @@ input, textarea, [contenteditable="true"], .xterm, .xterm *, .selectable { user-
 
 /* Live Terminal inventory is independent of history/folder loading and collapse. */
 .project-open-terminals { display: flex; flex-direction: column; gap: 5px; margin-bottom: 22px; }
-.project-terminal-row { display: flex; align-items: center; gap: 12px; width: 100%; text-align: left; padding: 12px 14px; border: 1px solid var(--border-default); border-radius: 8px; background: var(--bg-surface); color: var(--text-primary); cursor: pointer; font: inherit; }
-.project-terminal-row:hover { background: var(--bg-hover); }
-.project-terminal-row:focus-visible { outline: 2px solid var(--accent-terracotta); outline-offset: 2px; }
-/* An agent row's visible menu button sits over the row's right edge (a sibling of the row button). */
-.project-terminal-item { position: relative; display: flex; }
-.project-terminal-row-with-more { padding-right: 48px; }
-.project-terminal-more { position: absolute; top: 50%; right: 10px; transform: translateY(-50%); width: 28px; height: 28px; padding: 0; border: none; border-radius: var(--radius-sm); background: transparent; color: var(--text-tertiary); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; transition: background 0.12s, color 0.12s; }
-.project-terminal-more:hover, .project-terminal-more[aria-expanded=true] { background: var(--bg-active); color: var(--text-primary); }
-.project-terminal-more:focus-visible { outline: 2px solid var(--accent-terracotta); outline-offset: 2px; }
+/* A row: the Terminal's button, and beside it (inside the same box) its Agent access button. */
+.project-terminal-item { display: flex; align-items: center; gap: 4px; padding-right: 8px; border: 1px solid var(--border-default); border-radius: 8px; background: var(--bg-surface); }
+.project-terminal-item:hover { background: var(--bg-hover); }
+.project-terminal-row { display: flex; align-items: center; gap: 12px; flex: 1; min-width: 0; text-align: left; padding: 12px 14px; border: none; border-radius: 8px; background: transparent; color: var(--text-primary); cursor: pointer; font: inherit; }
+.project-terminal-row:focus-visible { outline: 2px solid var(--accent-terracotta); outline-offset: -2px; }
 .project-terminal-text { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1; }
 .project-terminal-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
 .project-terminal-detail, .project-terminal-state, .project-terminals-empty { color: var(--text-secondary); font-size: 11px; }
@@ -2079,9 +2082,13 @@ input, textarea, [contenteditable="true"], .xterm, .xterm *, .selectable { user-
 .quit-prompt-overlay { z-index: 3500; }
 .quit-prompt-remember { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 12px; color: var(--text-secondary); cursor: pointer; }
 
-/* Agent access (ADR-0023): the dialog, its Link target picker and nested confirmations. */
-.access-overlay { z-index: 3200; }
-.access-dialog { width: min(560px, calc(100vw - 32px)); }
+/* Agent access (ADR-0023): the Terminal's side panel, its Link target picker and confirmations. */
+.access-panel-header { font-family: inherit; font-size: 12px; }
+.access-panel-header svg { flex-shrink: 0; color: var(--text-tertiary); }
+.access-panel-title { margin: 0; min-width: 0; font-size: 12px; font-weight: 600; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.access-panel-title:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; border-radius: 2px; }
+.access-panel-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 12px 12px; }
+.access-panel-scroll > .access-note { margin-top: 10px; }
 .access-section { padding: 10px 0; border-bottom: 1px solid var(--border-subtle); }
 .access-section:last-of-type { border-bottom: none; }
 .access-section h3 { margin: 0 0 4px; font-size: 12px; font-weight: 600; color: var(--text-primary); }
@@ -2092,15 +2099,17 @@ input, textarea, [contenteditable="true"], .xterm, .xterm *, .selectable { user-
    lines with an ellipsis; the full name is the title. */
 .access-row-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 180px; }
 .access-row-title { font-size: 12px; font-weight: 500; color: var(--text-primary); overflow-wrap: break-word; }
-.access-row .access-row-title, .access-dialog-title, .access-section h3.access-heading { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
-.access-dialog-title { min-width: 0; }
+.access-row .access-row-title, .access-section h3.access-heading { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
 .access-row-detail { font-size: 11px; color: var(--text-tertiary); overflow-wrap: break-word; }
 .access-row-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; margin-left: auto; }
-/* Narrow windows (as Settings rows, max-width 640px): the name always gets its own line. */
-@media (max-width: 640px) {
-  .access-row-text { flex-basis: 100%; }
-  .access-row-controls { margin-left: 0; }
-}
+/* The side panel is narrow: the name always gets its own line, the controls go below it (the
+   layout narrow windows gave the dialog). The Control row keeps its switch beside the text. */
+.access-panel .access-row-text { flex-basis: 100%; }
+.access-panel .access-row-controls { margin-left: 0; }
+.access-panel .settings-row { gap: 12px; }
+.access-panel .access-actions { flex-wrap: wrap; justify-content: flex-start; }
+/* A Terminal name without spaces still breaks (and stops after two lines with an ellipsis). */
+.access-panel h3.access-heading, .access-panel .access-row-title { overflow-wrap: anywhere; }
 .access-row-reason { font-size: 11px; color: var(--accent-coral); }
 .access-control-hosts { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
 .access-reason { white-space: pre-wrap; }
@@ -2109,7 +2118,7 @@ input, textarea, [contenteditable="true"], .xterm, .xterm *, .selectable { user-
 .access-add { margin-top: 8px; }
 .access-empty, .access-note { margin: 6px 0 0; font-size: 11px; color: var(--text-muted); }
 .access-error { margin: 8px 0 0; font-size: 12px; color: var(--error); }
-.access-picker-overlay, .access-overlay > .settings-overlay { z-index: 3300; }
+.access-picker-overlay { z-index: 3300; }
 .access-picker { width: min(480px, calc(100vw - 32px)); }
 .access-picker-search { margin-bottom: 8px; }
 .access-picker-group h3 { margin: 10px 0 4px; font-size: 10px; font-weight: 600; letter-spacing: 0.6px; text-transform: uppercase; color: var(--text-tertiary); }

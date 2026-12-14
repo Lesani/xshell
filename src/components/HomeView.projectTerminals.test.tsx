@@ -36,7 +36,7 @@ it("mounted inventory precedes folders/loading with no-history agent and Shell; 
   expect(container.querySelectorAll("[data-terminal-tab]")).toHaveLength(2);
   expect(container.textContent!.indexOf("Open unlinked")).toBeLessThan(container.textContent!.indexOf("Past sessions"));
   expect(container.textContent).toContain("Last known");
-  act(() => container.querySelector<HTMLButtonElement>('[data-terminal-tab="unlinked"]')!.click());
+  act(() => container.querySelector<HTMLButtonElement>('[data-terminal-tab="unlinked"] .project-terminal-row')!.click());
   expect(focus).toHaveBeenCalledWith("unlinked"); expect(open).not.toHaveBeenCalled(); expect(background).not.toHaveBeenCalled();
   search("offline"); expect(container.querySelectorAll("[data-terminal-tab]")).toHaveLength(1);
   expect(container.querySelector("[data-terminal-tab]")?.getAttribute("data-terminal-tab")).toBe("shell");
@@ -89,70 +89,54 @@ it("does not suggest starting a chat when an open row exists but history is empt
   render({ projectTerminals: [], projectSessions: [] });
   expect(container.textContent).toContain("Start a new chat to begin.");
 });
-it("Agent access: Control and Links icons, and the asks label in the needs-you slot (needs you wins)", () => {
+it("Agent access: Control and Links icons and the asks label beside the row, also while a Permission Prompt shows", () => {
   render({ projectTerminals: [{ ...row("a"), agentStatus: "working", access: { control: true, links: 2, asks: 1 } }, { ...row("b"), agentStatus: "needs-you", access: { control: false, links: 0, asks: 1 } }] });
   const a = container.querySelector('[data-terminal-tab="a"]')!, b = container.querySelector('[data-terminal-tab="b"]')!;
   expect(a.querySelector("[data-testid=access-mark-control]")).not.toBeNull();
   expect(a.querySelector("[data-testid=access-mark-links]")?.getAttribute("aria-label")).toBe("Links: 2");
-  expect(a.querySelector("[data-testid=project-terminal-asks]")?.textContent).toBe("Asks for access");
-  expect(b.querySelector("[data-testid=project-terminal-asks]")).toBeNull();
+  expect(a.querySelector("[data-testid=access-marks-asks]")?.textContent).toBe("Asks for access");
+  expect(a.querySelector(".project-terminal-state")?.textContent).toMatch(/^Working/);
+  expect(b.querySelector("[data-testid=access-marks-asks]")?.textContent).toBe("Asks for access");
   expect(b.querySelector(".project-terminal-state")?.textContent).toMatch(/^Needs you/);
   expect(b.querySelector("[data-testid=access-mark-control], [data-testid=access-mark-links]")).toBeNull();
 });
-it("a Terminal row opens the Agent access menu without the naming items, by right click and by the ContextMenu key", () => {
-  const openAccess = vi.fn();
-  render({ projectTerminals: [row("a")], onAgentAccess: openAccess, accessUnavailableOf: () => null });
-  const el = container.querySelector<HTMLButtonElement>('[data-terminal-tab="a"]')!;
-  expect(el.getAttribute("aria-haspopup")).toBe("menu");
-  act(() => { el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })); });
-  expect(container.querySelector("[role=menu]")?.textContent).toBe("Agent access…");
-  act(() => container.querySelector<HTMLButtonElement>("[data-testid=access-menu-item]")!.click());
-  expect(openAccess).toHaveBeenCalledWith("a"); expect(focus).not.toHaveBeenCalled();
-  expect(container.querySelector("[role=menu]")).toBeNull();
-  render({ projectTerminals: [row("a")], onAgentAccess: openAccess, accessUnavailableOf: () => "This Terminal is no longer available." });
-  act(() => { container.querySelector('[data-terminal-tab="a"]')!.dispatchEvent(new KeyboardEvent("keydown", { key: "ContextMenu", bubbles: true })); });
-  expect(container.querySelector<HTMLButtonElement>("[data-testid=access-menu-item]")!.disabled).toBe(true);
-  expect(container.querySelector("[data-testid=access-menu-unavailable]")?.textContent).toBe("This Terminal is no longer available.");
-});
-it("an agent row shows a visible menu button that opens the same menu by mouse and by keyboard; a Shell row has none", () => {
+it("Agent access is not behind a menu: no right-click menu, no ContextMenu-key menu, no More actions button", () => {
   const openAccess = vi.fn();
   const shell = { ...row("sh"), kind: "shell" as const, title: "My Shell" };
-  render({ projectTerminals: [row("a"), shell], onAgentAccess: openAccess, accessUnavailableOf: () => null });
-  const buttons = container.querySelectorAll<HTMLButtonElement>("[data-testid=project-terminal-more]");
-  expect(buttons).toHaveLength(1);
-  const more = buttons[0];
-  expect(more.closest(".project-terminal-item")?.querySelector('[data-terminal-tab="a"]')).not.toBeNull();
-  expect(more.closest("[data-terminal-tab]")).toBeNull(); // never a button inside the row button
-  expect(more.getAttribute("aria-label")).toBe("More actions for Open a");
-  expect(more.getAttribute("aria-haspopup")).toBe("menu");
-  expect(more.getAttribute("aria-expanded")).toBe("false");
-  // Mouse.
-  act(() => more.click());
-  expect(container.querySelector("[role=menu]")?.textContent).toBe("Agent access…");
-  expect(more.getAttribute("aria-expanded")).toBe("true");
-  expect(document.activeElement).toBe(container.querySelector("[data-testid=access-menu-item]"));
-  expect(focus).not.toHaveBeenCalled();
-  // Escape closes it and gives focus back to the button.
-  act(() => { document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
-  expect(container.querySelector("[role=menu]")).toBeNull();
-  expect(document.activeElement).toBe(more);
-  // Keyboard: the focused button activated with Enter (a button's click), then the item.
-  act(() => { more.focus(); more.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); more.click(); });
-  expect(container.querySelector("[role=menu]")).not.toBeNull();
-  act(() => container.querySelector<HTMLButtonElement>("[data-testid=access-menu-item]")!.click());
-  expect(openAccess).toHaveBeenCalledWith("a");
-  expect(container.querySelector("[role=menu]")).toBeNull();
-});
-it("pressing the menu button while its menu is open closes it and does not reopen it", () => {
-  render({ projectTerminals: [row("a")], onAgentAccess: vi.fn(), accessUnavailableOf: () => null });
-  const more = container.querySelector<HTMLButtonElement>("[data-testid=project-terminal-more]")!;
-  act(() => more.click());
-  expect(container.querySelector("[role=menu]")).not.toBeNull();
-  act(() => { more.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })); });
-  act(() => more.click());
-  expect(container.querySelector("[role=menu]")).toBeNull();
-});
-it("no menu button without Agent access wiring", () => {
-  render({ projectTerminals: [row("a")] });
+  render({ projectTerminals: [row("a"), shell], onOpenAccess: openAccess });
+  const el = container.querySelector<HTMLButtonElement>('[data-terminal-tab="a"] .project-terminal-row')!;
+  expect(el.hasAttribute("aria-haspopup")).toBe(false);
+  act(() => { el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })); });
+  act(() => { el.dispatchEvent(new KeyboardEvent("keydown", { key: "ContextMenu", bubbles: true })); });
+  expect(document.querySelector("[role=menu]")).toBeNull();
+  expect(container.querySelector("[data-testid=access-menu-item]")).toBeNull();
   expect(container.querySelector("[data-testid=project-terminal-more]")).toBeNull();
+  expect(container.textContent).not.toContain("Agent access…");
+  expect(openAccess).not.toHaveBeenCalled();
+});
+it("a row's marks and its request state are one button beside the row that opens that Terminal's Agent access panel; the row focuses the Terminal", () => {
+  const openAccess = vi.fn();
+  render({ projectTerminals: [{ ...row("a"), access: { control: true, links: 1, asks: 1 } }], onOpenAccess: openAccess });
+  const access = container.querySelector<HTMLButtonElement>("[data-testid=access-marks-button]")!;
+  const rowButton = container.querySelector<HTMLButtonElement>(".project-terminal-row")!;
+  expect(access.tagName).toBe("BUTTON");
+  expect(access.getAttribute("aria-label")).toBe("Agent access · Holds Control · Links: 1 · Pending requests: 1");
+  expect(rowButton.contains(access)).toBe(false); expect(access.parentElement).toBe(rowButton.parentElement);
+  expect(rowButton.querySelector("button, [role=button]")).toBeNull();
+  access.focus(); expect(document.activeElement).toBe(access);
+  act(() => access.click());
+  expect(openAccess).toHaveBeenCalledWith("a"); expect(focus).not.toHaveBeenCalled();
+  act(() => container.querySelector<HTMLElement>("[data-testid=access-marks-asks]")!.click());
+  expect(openAccess).toHaveBeenCalledTimes(2); expect(focus).not.toHaveBeenCalled();
+  act(() => container.querySelector<HTMLElement>(".project-terminal-title")!.click());
+  expect(focus).toHaveBeenCalledWith("a"); expect(openAccess).toHaveBeenCalledTimes(2);
+});
+it("while a Permission Prompt shows, the row's request shortcut still opens the Agent access panel", () => {
+  const openAccess = vi.fn();
+  render({ projectTerminals: [{ ...row("a"), agentStatus: "needs-you", access: { control: false, links: 0, asks: 2 } }], onOpenAccess: openAccess });
+  const access = container.querySelector<HTMLButtonElement>("[data-testid=access-marks-button]")!;
+  expect(container.querySelector(".project-terminal-state")?.textContent).toMatch(/^Needs you/);
+  expect(access.getAttribute("aria-label")).toBe("Agent access · Pending requests: 2");
+  act(() => access.click());
+  expect(openAccess).toHaveBeenCalledWith("a"); expect(focus).not.toHaveBeenCalled();
 });
