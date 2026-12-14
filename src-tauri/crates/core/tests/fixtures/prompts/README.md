@@ -354,3 +354,10 @@ submits the form at once, wherever the focus is (recorded: `1` ran the tool, `2`
 without asking again, `4` cancelled the call). The recogniser reads this layout only
 (`codex_mcp_approval`): the labels are the option names, the keys their digits; a form of
 more fields, another question, other options or another footer gives no buttons.
+
+A tool without arguments (`-noargs-100x30`, synthetic: rebuilt row by row from a screenshot
+of the sprint 14 end-to-end run of 2026-12-14, where Codex called the real `xshell_whoami`;
+scrubbed) has no argument rows and no blank row: the options follow the question at once.
+The recogniser reads that form too; a row between the question and the options without a
+blank row stays unanswerable. A PTY recording of it needs one Codex turn (`fake_mcp.py` with
+a tool without `properties`).

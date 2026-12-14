@@ -1,0 +1,23 @@
+{
+  "agent": "codex",
+  "version": "0.175.0",
+  "cols": 100,
+  "rows": 30,
+  "synthetic": true,
+  "source": "rebuilt row by row from a screenshot of the sprint 14 end-to-end run (2026-12-14, run 11: codex-cli 0.175.0 in an xshell Terminal, the real xshell MCP server, the turn asked for xshell_send and Codex called xshell_whoami first), scrubbed (Terminal id, token, project path; a usage notice left out); not a PTY recording: Codex's approval of an MCP tool call WITHOUT arguments, where the options follow the question at once (no argument rows, no blank row)",
+  "expect": {
+    "textContains": [
+      "Field 1/1",
+      "Allow the xshell MCP server to run tool \"xshell_whoami\"?"
+    ],
+    "options": [
+      "Allow",
+      "Allow for this session",
+      "Always allow",
+      "Cancel"
+    ]
+  },
+  "composer": false,
+  "images": null,
+  "input": ""
+}

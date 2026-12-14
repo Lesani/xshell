@@ -284,6 +284,58 @@ fn codex_mcp_approval_only_as_recorded() {
     assert_eq!(extract(HookAgent::Claude, &screen), None);
 }
 
+/// A tool without arguments: the options follow the question at once. Only that form: a row
+/// between the question and the options without a blank row is not the recorded layout.
+#[test]
+fn codex_mcp_approval_without_arguments() {
+    let fx = Fixture::load("codex-0.175.0-mcp-approval-noargs-100x30");
+    let screen = fx.screen();
+    let found = extract(HookAgent::Codex, &screen).expect("the no-argument approval");
+    let labels: Vec<&str> = found.options.iter().map(|o| o.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        ["Allow", "Allow for this session", "Always allow", "Cancel"]
+    );
+    assert_eq!(found.options[0].keys, b"1");
+    let q = screen
+        .iter()
+        .position(|r| r.contains("to run tool \"xshell_whoami\"?"))
+        .unwrap();
+    assert!(screen[q + 1].contains("1. Allow"));
+    // A shifted copy: the rows above the question move up one, the freed row is set.
+    let with_row_below_question = |text: &str| -> Vec<String> {
+        let mut rows = screen.clone();
+        rows.remove(0);
+        rows.insert(q, text.to_string());
+        rows
+    };
+    for (what, rows) in [
+        (
+            "an argument row and no blank row",
+            with_row_below_question("  target: 9d044a85"),
+        ),
+        (
+            "the question cut off",
+            with_row_below_question("  continued"),
+        ),
+    ] {
+        assert_ne!(rows, screen, "{what}");
+        assert_eq!(
+            extract(HookAgent::Codex, &rows),
+            None,
+            "{what}:\n{}",
+            rows.join("\n")
+        );
+    }
+    // No question at all: the field row right above the options.
+    let mut rows = screen.clone();
+    rows[q] = String::new();
+    rows.remove(q);
+    rows.insert(0, String::new());
+    assert_eq!(extract(HookAgent::Codex, &rows), None);
+    assert_eq!(extract(HookAgent::Claude, &screen), None);
+}
+
 #[test]
 fn elicitation_gives_a_text_only_tail() {
     let fx = Fixture::load("unknown-elicitation");

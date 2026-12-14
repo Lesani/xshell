@@ -742,10 +742,14 @@ const CODEX_MCP_OPTIONS: &[(&str, &str)] = &[
 ///   enter to submit | esc to cancel
 /// ```
 ///
+/// A tool without arguments (`xshell_whoami`; `codex-0.175.0-mcp-approval-noargs-100x30`) has
+/// no argument rows and no blank row: the options follow the question at once.
+///
 /// The form's only field (a form of several fields is not answered by one key), the
-/// question right below it, a blank row right above the options, the four options with
-/// their names and descriptions as recorded, in order, and the footer row alone. Anything
-/// else stays unanswerable.
+/// question right below it, then either a blank row right above the options or (no
+/// arguments) the options right below the question, the four options with their names and
+/// descriptions as recorded, in order, and the footer row alone. Anything else stays
+/// unanswerable.
 fn codex_mcp_approval(
     text: &[(usize, String)],
     top: usize,
@@ -763,7 +767,10 @@ fn codex_mcp_approval(
             l.split_once("  ")
                 .is_some_and(|(name, desc)| name == *n && clean(desc) == *d)
         });
-    if !options || text.last().is_none_or(|(row, _)| row + 1 >= top) {
+    let Some(&(last, _)) = text.last() else {
+        return false;
+    };
+    if !options || last >= top {
         return false;
     }
     let Some(k) = text
@@ -784,6 +791,12 @@ fn codex_mcp_approval(
         }
         question.push_str(l);
         row = *r;
+    }
+    // A blank row above the options, or the question itself right above them.
+    let blank_above = last + 1 < top;
+    let no_arguments = row == last && last + 1 == top;
+    if !blank_above && !no_arguments {
+        return false;
     }
     let tail = question
         .strip_prefix("Allow the ")
