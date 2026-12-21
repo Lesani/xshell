@@ -4,6 +4,9 @@
 //! it already holds the size), and typing without one (its Chat View) takes nothing. When a
 //! Mobile that holds the size leaves, the size goes back to the Desktop that held it most
 //! recently and is still attached.
+//!
+//! Interactions update ownership and wanted sizes, but only a successful resize
+//! updates the applied size. A later interaction can retry a failed proposal.
 
 use super::ConnId;
 use std::collections::{HashMap, HashSet};
@@ -32,18 +35,18 @@ impl SizeArbiter {
         }
     }
 
-    /// `(cols, rows)` currently applied to the PTY.
+    /// `(cols, rows)` last committed for this PTY (ignoring temporary nudges).
     pub fn current(&self) -> (u16, u16) {
         self.current
     }
 
-    fn apply(&mut self, size: (u16, u16)) -> Option<(u16, u16)> {
-        if size == self.current {
-            None
-        } else {
-            self.current = size;
-            Some(size)
-        }
+    /// Record a known applied grid, not a pending request.
+    pub fn set_applied(&mut self, size: (u16, u16)) {
+        self.current = size;
+    }
+
+    fn proposed(&self, size: (u16, u16)) -> Option<(u16, u16)> {
+        (size != self.current).then_some(size)
     }
 
     fn note_role(&mut self, c: ConnId, mobile: bool) {
@@ -61,7 +64,7 @@ impl SizeArbiter {
     }
 
     /// `c` resized its view. A Desktop becomes the owner; a Mobile only records the size,
-    /// applied now if it already owns the size. Returns the size to apply, if it changed.
+    /// proposed now if it already owns the size. Returns a target if it differs from the applied grid.
     pub fn on_resize(
         &mut self,
         c: ConnId,
@@ -75,7 +78,7 @@ impl SizeArbiter {
             return None;
         }
         self.take(c);
-        self.apply((cols, rows))
+        self.proposed((cols, rows))
     }
 
     /// `c` typed: it becomes the owner, and its last known size applies if it differs. A
@@ -88,7 +91,7 @@ impl SizeArbiter {
         }
         self.note_role(c, mobile);
         self.take(c);
-        self.apply(w?)
+        self.proposed(w?)
     }
 
     /// How many connections have a size recorded here.
@@ -96,9 +99,9 @@ impl SizeArbiter {
         self.wanted.len() + usize::from(self.owner.is_some_and(|o| !self.wanted.contains_key(&o)))
     }
 
-    /// `c` detached or disconnected. The current size stays, unless `c` is a Mobile that owns
-    /// it: then the Desktop still known here that owned it most recently, with a recorded
-    /// size, owns it again. Returns the size to apply, if it changed.
+    /// `c` detached or disconnected. If the owner was Mobile, the most recent
+    /// remaining Desktop owner with a recorded size takes over. Returns its
+    /// target if it differs from the applied grid.
     pub fn forget(&mut self, c: ConnId) -> Option<(u16, u16)> {
         let mobile_owner = self.owner == Some(c) && self.mobiles.contains(&c);
         self.wanted.remove(&c);
@@ -119,7 +122,7 @@ impl SizeArbiter {
             .map(|(d, _)| *d)?;
         self.take(back);
         let w = self.wanted[&back];
-        self.apply(w)
+        self.proposed(w)
     }
 }
 
@@ -131,12 +134,36 @@ mod tests {
     const MOB: bool = true;
 
     #[test]
+    fn failed_resize_leaves_current_size_and_can_be_retried() {
+        let mut s = SizeArbiter::new(80, 24);
+        assert_eq!(s.on_resize(1, 100, 30, DESK), Some((100, 30)));
+        // The PTY rejected the resize, so attach must still see the old size.
+        assert_eq!(s.current(), (80, 24));
+        assert_eq!(s.on_resize(1, 100, 30, DESK), Some((100, 30)));
+        s.set_applied((100, 30));
+        assert_eq!(s.on_resize(1, 100, 30, DESK), None);
+
+        assert_eq!(s.on_resize(9, 40, 20, MOB), None);
+        assert_eq!(s.on_input(9, MOB), Some((40, 20)));
+        assert_eq!(s.current(), (100, 30));
+        assert_eq!(s.on_input(9, MOB), Some((40, 20)));
+        s.set_applied((40, 20));
+
+        assert_eq!(s.forget(9), Some((100, 30)));
+        assert_eq!(s.current(), (40, 20));
+        assert_eq!(s.on_input(1, DESK), Some((100, 30)));
+    }
+
+    #[test]
     fn last_interactor_wins() {
         let mut s = SizeArbiter::new(80, 24);
         assert_eq!(s.on_resize(1, 100, 30, DESK), Some((100, 30)));
+        s.set_applied((100, 30));
         assert_eq!(s.on_resize(2, 80, 20, DESK), Some((80, 20)));
+        s.set_applied((80, 20));
         assert_eq!(s.on_input(2, DESK), None);
         assert_eq!(s.on_input(1, DESK), Some((100, 30)));
+        s.set_applied((100, 30));
         assert_eq!(s.on_input(1, DESK), None);
         assert_eq!(s.forget(1), None);
         assert_eq!(s.current(), (100, 30));
@@ -149,6 +176,7 @@ mod tests {
     fn desk_and_mobile() -> SizeArbiter {
         let mut s = SizeArbiter::new(80, 24);
         assert_eq!(s.on_resize(1, 100, 30, DESK), Some((100, 30)));
+        s.set_applied((100, 30));
         s
     }
 
@@ -165,6 +193,7 @@ mod tests {
         let mut s = desk_and_mobile();
         s.on_resize(9, 40, 20, MOB);
         assert_eq!(s.on_input(9, MOB), Some((40, 20)));
+        s.set_applied((40, 20));
         assert_eq!(s.current(), (40, 20));
     }
 
@@ -173,6 +202,7 @@ mod tests {
         let mut s = desk_and_mobile();
         s.on_resize(9, 40, 20, MOB);
         s.on_input(9, MOB);
+        s.set_applied((40, 20));
         // The keyboard opened.
         assert_eq!(s.on_resize(9, 40, 12, MOB), Some((40, 12)));
     }
@@ -182,7 +212,9 @@ mod tests {
         let mut s = desk_and_mobile();
         s.on_resize(9, 40, 20, MOB);
         s.on_input(9, MOB);
+        s.set_applied((40, 20));
         assert_eq!(s.on_input(1, DESK), Some((100, 30)));
+        s.set_applied((100, 30));
         // The Mobile resizing again is recorded only.
         assert_eq!(s.on_resize(9, 41, 20, MOB), None);
         assert_eq!(s.current(), (100, 30));
@@ -193,7 +225,9 @@ mod tests {
         let mut s = desk_and_mobile();
         s.on_resize(9, 40, 20, MOB);
         s.on_input(9, MOB);
+        s.set_applied((40, 20));
         assert_eq!(s.forget(9), Some((100, 30)));
+        s.set_applied((100, 30));
         assert_eq!(s.current(), (100, 30));
         // The Desktop owns it again: its own resize applies, a later Mobile's does not.
         assert_eq!(s.on_resize(8, 30, 10, MOB), None);
@@ -209,7 +243,9 @@ mod tests {
         // A Mobile that typed and then lost the size to the Desktop.
         s.on_resize(9, 40, 20, MOB);
         s.on_input(9, MOB);
+        s.set_applied((40, 20));
         s.on_input(1, DESK);
+        s.set_applied((100, 30));
         assert_eq!(s.forget(9), None);
         assert_eq!(s.current(), (100, 30));
         assert_eq!(s.tracked(), 1);
@@ -220,6 +256,7 @@ mod tests {
         let mut s = desk_and_mobile();
         s.on_resize(9, 40, 20, MOB);
         s.on_input(9, MOB);
+        s.set_applied((40, 20));
         assert_eq!(s.forget(1), None);
         assert_eq!(s.forget(9), None);
         assert_eq!(s.current(), (40, 20));
@@ -232,15 +269,22 @@ mod tests {
     fn restores_most_recent_desktop_owner() {
         let mut s = SizeArbiter::new(80, 24);
         s.on_resize(1, 100, 30, DESK);
+        s.set_applied((100, 30));
         s.on_resize(2, 120, 40, DESK);
+        s.set_applied((120, 40));
         s.on_resize(8, 30, 15, MOB);
         s.on_resize(9, 40, 20, MOB);
         assert_eq!(s.on_input(1, DESK), Some((100, 30)));
+        s.set_applied((100, 30));
         assert_eq!(s.on_input(9, MOB), Some((40, 20)));
+        s.set_applied((40, 20));
         assert_eq!(s.forget(9), Some((100, 30)));
+        s.set_applied((100, 30));
         // Then the newest Desktop owner disconnects: the other one is next.
         s.on_input(2, DESK);
+        s.set_applied((120, 40));
         s.on_input(8, MOB);
+        s.set_applied((30, 15));
         assert_eq!(s.current(), (30, 15));
         assert_eq!(s.forget(2), None);
         assert_eq!(s.forget(8), Some((100, 30)));
@@ -266,14 +310,21 @@ mod tests {
     fn unchanged_desktop_resize_claims() {
         let mut s = SizeArbiter::new(80, 24);
         s.on_resize(1, 100, 30, DESK);
+        s.set_applied((100, 30));
         assert_eq!(s.on_resize(2, 80, 20, DESK), Some((80, 20)));
+        s.set_applied((80, 20));
         assert_eq!(s.on_resize(1, 100, 30, DESK), Some((100, 30)));
+        s.set_applied((100, 30));
         assert_eq!(s.on_resize(1, 100, 30, DESK), None);
         assert_eq!(s.on_resize(2, 80, 20, DESK), Some((80, 20)));
+        s.set_applied((80, 20));
         s.on_resize(9, 40, 20, MOB);
         assert_eq!(s.on_input(9, MOB), Some((40, 20)));
+        s.set_applied((40, 20));
         assert_eq!(s.on_resize(1, 100, 30, DESK), Some((100, 30)));
+        s.set_applied((100, 30));
         s.on_input(9, MOB);
+        s.set_applied((40, 20));
         assert_eq!(s.forget(9), Some((100, 30)));
     }
 
@@ -282,9 +333,11 @@ mod tests {
     fn desktop_without_recorded_size_is_skipped() {
         let mut s = SizeArbiter::new(80, 24);
         s.on_resize(1, 100, 30, DESK);
+        s.set_applied((100, 30));
         s.on_input(2, DESK);
         s.on_resize(9, 40, 20, MOB);
         s.on_input(9, MOB);
+        s.set_applied((40, 20));
         assert_eq!(s.forget(9), Some((100, 30)));
     }
 }

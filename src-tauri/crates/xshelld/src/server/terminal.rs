@@ -1,4 +1,4 @@
-//! One Terminal: a PTY process plus its reader, waiter and input threads, its replay buffer
+//! One Terminal: a PTY process plus its reader, waiter and input threads, its screen state
 //! and the connections attached to it.
 
 use super::outbox::Outbox;
@@ -8,6 +8,7 @@ use super::replies::{Evidence, Expect};
 use super::reply_gate::Readiness;
 use super::rights_fence::WriteCheck;
 use super::size::SizeArbiter;
+use super::terminal_state::TerminalState;
 use super::{ConnId, TestPoint};
 use portable_pty::{native_pty_system, MasterPty, PtySize};
 use serde_json::{json, Map, Value};
@@ -26,7 +27,6 @@ use xshell_core::prompt::{
     composer_empty_on, composer_images_on, composer_on, composer_text_on, extract, screen_tail,
     ScreenModel,
 };
-use xshell_core::terminal::replay::ReplayBuffer;
 use xshell_core::terminal::state::{Leader, PersistedTerminal, ProcIdentity};
 use xshell_protocol::agent_control::TerminalRights;
 use xshell_protocol::msg::{
@@ -95,7 +95,7 @@ struct TermIo {
 }
 
 struct TermOutput {
-    replay: ReplayBuffer,
+    replay: TerminalState,
     subs: HashMap<ConnId, Arc<Outbox>>,
     /// The connections attached to this Terminal after its process ended (its subscribers
     /// at the exit, and attaches since): a Relaunch of the ended Terminal hands them the new
@@ -1689,6 +1689,7 @@ pub(crate) fn spawn_with(
     let screen_agent = tracker
         .agent()
         .filter(|a| *a != HookAgent::Pi && spec.is_direct_agent());
+    let replay = TerminalState::new(cols, rows, d.cfg.replay_capacity)?;
     let pair = native_pty_system()
         .openpty(PtySize {
             rows,
@@ -1836,7 +1837,7 @@ pub(crate) fn spawn_with(
             arb: SizeArbiter::new(cols, rows),
         }),
         out: Mutex::new(TermOutput {
-            replay: ReplayBuffer::new(d.cfg.replay_capacity),
+            replay,
             subs: HashMap::new(),
             watchers: HashMap::new(),
             exit_code: None,
@@ -2053,17 +2054,38 @@ impl Terminal {
 
     fn on_output(&self, d: &Arc<Daemon>, bytes: &[u8]) {
         let chunk: Arc<[u8]> = Arc::from(bytes);
+        #[cfg(not(feature = "ghostty-vt"))]
         let mut dropped = Vec::new();
         {
             let mut o = self.out.lock().unwrap();
             o.replay.push(bytes);
             for ob in o.subs.values() {
+                #[cfg(feature = "ghostty-vt")]
+                if !ob.try_live(self.id, chunk.clone(), o.replay.bracketed_paste()) {
+                    // Still under out: the next read cannot get ahead of this cut.
+                    ob.drop_output(self.id);
+                    let limit = if ob.is_mobile() {
+                        self.mobile_replay_cap
+                    } else {
+                        usize::MAX
+                    };
+                    let snap = o.replay.snapshot_tail(limit);
+                    ob.push_snapshot(
+                        self.id,
+                        &snap,
+                        REPLAY_CHUNK,
+                        o.replay.bracketed_paste(),
+                        false,
+                    );
+                }
+                #[cfg(not(feature = "ghostty-vt"))]
                 dropped.extend(overflowed(
                     ob,
                     ob.push_output(self.id, chunk.clone(), o.replay.bracketed_paste()),
                 ));
             }
         }
+        #[cfg(not(feature = "ghostty-vt"))]
         d.nudge_overflowed(dropped);
         self.feed_screen(d, bytes);
         let changed = {
@@ -3621,27 +3643,45 @@ impl Terminal {
         let mut dropped = Vec::new();
         let mut io = next.io.lock().unwrap();
         let spawned = io.arb.current();
+        let inherited = arb.current();
         io.arb = arb;
-        let size = io.arb.current();
+        io.arb.set_applied(spawned);
         let mut o = next.out.lock().unwrap();
-        let (full, tail) = (
-            o.replay.snapshot(),
-            o.replay.snapshot_tail(next.mobile_replay_cap),
-        );
+        if inherited != spawned {
+            let _ = next.apply_size(&mut io, &mut o, inherited);
+        }
+        // If inheriting the grid failed, viewers need the spawned grid for replay.
+        let (cols, rows) = io.arb.current();
+        let mut full = None;
+        let mut tail = None;
         for (conn, ob) in subs {
-            let snap = if ob.is_mobile() { &tail } else { &full };
-            for piece in snap.chunks(REPLAY_CHUNK) {
-                dropped.extend(overflowed(
-                    &ob,
-                    ob.push_replay(self.id, Arc::from(piece), o.replay.bracketed_paste()),
-                ));
+            if inherited != spawned && ob.wants_sizes() {
+                if let Some(f) = frame(&ServerMsg::TermSize {
+                    terminal: self.id,
+                    cols,
+                    rows,
+                }) {
+                    ob.push_size(self.id, f);
+                }
             }
+            let snap = if ob.is_mobile() {
+                tail.get_or_insert_with(|| o.replay.snapshot_tail(next.mobile_replay_cap))
+            } else {
+                full.get_or_insert_with(|| o.replay.snapshot())
+            };
+            dropped.extend(overflowed(
+                &ob,
+                ob.push_snapshot(
+                    self.id,
+                    snap,
+                    REPLAY_CHUNK,
+                    o.replay.bracketed_paste(),
+                    true,
+                ),
+            ));
             o.subs.insert(conn, ob);
         }
-        // A size taken while `next` was starting (it started at the size read then).
-        if size != spawned && next.apply_size(&io, size).is_ok() {
-            next.notify_size(&o, size);
-        }
+
         dropped
     }
 
@@ -3680,12 +3720,16 @@ impl Terminal {
         } else {
             o.replay.snapshot()
         };
-        for piece in snap.chunks(REPLAY_CHUNK) {
-            dropped.extend(overflowed(
-                ob,
-                ob.push_replay(self.id, Arc::from(piece), o.replay.bracketed_paste()),
-            ));
-        }
+        dropped.extend(overflowed(
+            ob,
+            ob.push_snapshot(
+                self.id,
+                &snap,
+                REPLAY_CHUNK,
+                o.replay.bracketed_paste(),
+                true,
+            ),
+        ));
         let alone = o.subs.keys().all(|c| *c == conn);
         match o.exit_code {
             Some(code) => {
@@ -3716,7 +3760,7 @@ impl Terminal {
         }
         o.watchers.remove(&conn);
         match io.arb.forget(conn) {
-            Some(sz) if self.apply_size(&io, sz).is_ok() => {
+            Some(sz) if self.apply_size(&mut io, &mut o, sz).is_ok() => {
                 self.notify_size(&o, sz);
                 true
             }
@@ -3751,6 +3795,22 @@ impl Terminal {
             if !o.subs.values().any(|s| Arc::ptr_eq(s, ob)) {
                 return;
             }
+            if cfg!(feature = "ghostty-vt") {
+                ob.drop_output(self.id);
+                let snap = if ob.is_mobile() {
+                    o.replay.snapshot_tail(self.mobile_replay_cap)
+                } else {
+                    o.replay.snapshot()
+                };
+                ob.push_snapshot(
+                    self.id,
+                    &snap,
+                    REPLAY_CHUNK,
+                    o.replay.bracketed_paste(),
+                    false,
+                );
+                return;
+            }
             if o.subs.len() > 1 {
                 ob.drop_output(self.id);
                 let tail = o.replay.snapshot_tail(self.mobile_replay_cap);
@@ -3776,8 +3836,25 @@ impl Terminal {
         }
     }
 
+    /// Commit an arbitrated size only once the grid change succeeds.
+    fn apply_size(
+        &self,
+        io: &mut TermIo,
+        out: &mut TermOutput,
+        size: (u16, u16),
+    ) -> Result<(), String> {
+        self.resize_grid(io, out, size)?;
+        io.arb.set_applied(size);
+        Ok(())
+    }
+
     /// Resize the PTY (`io` locked), and the screen model with it.
-    fn apply_size(&self, io: &TermIo, (cols, rows): (u16, u16)) -> Result<(), String> {
+    fn resize_grid(
+        &self,
+        io: &TermIo,
+        out: &mut TermOutput,
+        (cols, rows): (u16, u16),
+    ) -> Result<(), String> {
         if let Some(master) = &io.master {
             master
                 .resize(PtySize {
@@ -3787,6 +3864,12 @@ impl Terminal {
                     pixel_height: 0,
                 })
                 .map_err(|e| format!("resize failed: {e}"))?;
+            // Once the PTY changed, live clients and recognition must follow it
+            // even if the observer cannot allocate the new grid. In that case
+            // TerminalState refuses future snapshots rather than serving stale cells.
+            if let Err(e) = out.replay.resize(cols, rows) {
+                crate::log!("ERROR", "terminal {}: {e}; snapshots unavailable", self.id);
+            }
         }
         if let Some(s) = self.screen.lock().unwrap().as_mut() {
             s.model.resize(cols, rows);
@@ -3801,8 +3884,9 @@ impl Terminal {
         let mut io = self.io.lock().unwrap();
         match io.arb.on_resize(conn, cols, rows, mobile) {
             Some(sz) => {
-                self.apply_size(&io, sz)?;
-                self.notify_size(&self.out.lock().unwrap(), sz);
+                let mut out = self.out.lock().unwrap();
+                self.apply_size(&mut io, &mut out, sz)?;
+                self.notify_size(&out, sz);
                 Ok(true)
             }
             None => Ok(false),
@@ -3851,9 +3935,10 @@ impl Terminal {
             None => false,
             Some((conn, mobile)) => {
                 let mut io = self.io.lock().unwrap();
+                let mut out = self.out.lock().unwrap();
                 match io.arb.on_input(conn, mobile) {
-                    Some(sz) if self.apply_size(&io, sz).is_ok() => {
-                        self.notify_size(&self.out.lock().unwrap(), sz);
+                    Some(sz) if self.apply_size(&mut io, &mut out, sz).is_ok() => {
+                        self.notify_size(&out, sz);
                         true
                     }
                     _ => false,
@@ -3902,14 +3987,14 @@ impl Terminal {
                     let io = t.io.lock().unwrap();
                     let (cols, rows) = io.arb.current();
                     if rows > 1 {
-                        let _ = t.apply_size(&io, (cols, rows - 1));
+                        let _ = t.resize_grid(&io, &mut t.out.lock().unwrap(), (cols, rows - 1));
                     }
                 }
                 std::thread::sleep(delay);
                 {
                     // The current size, so a real resize during the gap wins.
                     let io = t.io.lock().unwrap();
-                    let _ = t.apply_size(&io, io.arb.current());
+                    let _ = t.resize_grid(&io, &mut t.out.lock().unwrap(), io.arb.current());
                 }
                 t.nudge_pending.store(false, Ordering::SeqCst);
             });
@@ -4431,7 +4516,7 @@ fn without_process(d: &Arc<Daemon>, p: PersistedTerminal) -> Arc<Terminal> {
             arb: SizeArbiter::new(p.cols, p.rows),
         }),
         out: Mutex::new(TermOutput {
-            replay: ReplayBuffer::new(d.cfg.replay_capacity),
+            replay: TerminalState::default(),
             subs: HashMap::new(),
             watchers: HashMap::new(),
             exit_code: Some(UNRESOLVED_EXIT),
@@ -5824,8 +5909,13 @@ mod status_tests {
             o.subs.insert(2, mob.clone());
         }
         // The Mobile typed after the replacement started at 80×24.
-        prev.io.lock().unwrap().arb.on_resize(2, 40, 20, true);
-        prev.io.lock().unwrap().arb.on_input(2, true);
+        {
+            let mut io = prev.io.lock().unwrap();
+            io.arb.on_resize(2, 40, 20, true);
+            let size = io.arb.on_input(2, true).unwrap();
+            prev.apply_size(&mut io, &mut prev.out.lock().unwrap(), size)
+                .unwrap();
+        }
         prev.hand_over(&next);
         assert_eq!(next.io.lock().unwrap().arb.current(), (40, 20));
         assert_eq!(
@@ -5848,8 +5938,8 @@ mod status_tests {
         assert_eq!(
             kinds(&mob),
             vec![
-                "output urgent=true".to_string(),
-                format!(r#"{{"t":"term.size","terminal":"{id}","cols":40,"rows":20}}"#)
+                format!(r#"{{"t":"term.size","terminal":"{id}","cols":40,"rows":20}}"#),
+                "output urgent=true".to_string()
             ]
         );
         // Unchanged size: no notice.

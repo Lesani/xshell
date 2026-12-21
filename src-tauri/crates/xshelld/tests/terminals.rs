@@ -61,6 +61,61 @@ fn open_attach_replay() {
     );
 }
 
+#[cfg(feature = "ghostty-vt")]
+#[test]
+fn reattach_fullscreen_after_long_redraw_preserves_sgr_wheel() {
+    let h = TestHome::new();
+    let srv = start(&h, |_| {});
+    let mut a = client(&srv);
+    let t = Uuid::new_v4();
+    let prog = h.script(
+        "wheel",
+        r#"stty raw -echo
+printf '\033[?1049h\033[?1000h\033[?1002h\033[?1003h\033[?1006h'
+yes "$(printf '\033[H%070d' 0)" | head -n 32000
+printf '\033[HWHEEL_READY'
+wheel=$(dd bs=1 count=10 2>/dev/null)
+if [ "$wheel" = "$(printf '\033[<64;5;3M')" ]; then printf '\033[HEARLIER_MESSAGE'; fi
+exec sleep 1000"#,
+    );
+    a.open(t, raw_spec(&h.project("p"), &prog));
+    a.attach(t);
+    // Drain in increments: searching the entire accumulated stream for each
+    // frame would make the test quadratic in the size of the transcript.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        a.drain_for(Duration::from_millis(100));
+        if a.out
+            .get(&t)
+            .is_some_and(|buf| buf.ends_with(b"WHEEL_READY"))
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "PTY did not finish drawing"
+        );
+    }
+    a.request(&ClientMsg::TermDetach { terminal: t }).unwrap();
+    let mut b = client(&srv);
+    b.attach(t);
+    let snap = b.output_until(t, "WHEEL_READY");
+    assert!(snap.len() < 16384);
+    let mut parser = vt100::Parser::new(24, 80, 0);
+    parser.process(&snap);
+    assert!(parser.screen().alternate_screen());
+    assert_eq!(
+        parser.screen().mouse_protocol_mode(),
+        vt100::MouseProtocolMode::AnyMotion
+    );
+    assert_eq!(
+        parser.screen().mouse_protocol_encoding(),
+        vt100::MouseProtocolEncoding::Sgr
+    );
+    b.input(t, "\x1b[<64;5;3M");
+    b.output_until(t, "EARLIER_MESSAGE");
+}
+
 #[test]
 fn output_before_attach_is_replayed() {
     let h = TestHome::new();
@@ -99,6 +154,8 @@ fn reattach_after_enable_eviction_preserves_paste_mode_and_input_bytes() {
         assert!(!String::from_utf8_lossy(&replay).contains("discarded line 0\n"));
         // Same process, including raw carriage returns and UTF-8 through the real input queue.
         assert!(pid > 1);
+        // A state projection can include cursor and mode restoration after the marker.
+        b.skip_output(t);
         b.input(t, input);
         let out = b.output_until(t, "INPUT_DONE");
         let hex = String::from_utf8_lossy(&out);
@@ -156,7 +213,7 @@ fn resize_follows_last_input() {
 }
 
 #[test]
-fn attach_nudges_redraw() {
+fn attach_redraw_behavior() {
     let h = TestHome::new();
     let srv = start(&h, |_| {});
     let mut a = client(&srv);
@@ -171,9 +228,15 @@ fn attach_nudges_redraw() {
     // Let A's own attach nudge (if the trap was set in time) pass, then forget it.
     a.drain_for(Duration::from_millis(400));
     a.skip_output(t);
-    // B's attach nudges again; A, still attached, sees the live repaint trigger.
     let mut b = client(&srv);
     b.attach(t);
+    if cfg!(feature = "ghostty-vt") {
+        b.output_until(t, "ready");
+        assert!(a
+            .try_output_until(t, b"WINCH", Duration::from_millis(500))
+            .is_none());
+        return;
+    }
     assert!(
         a.try_output_until(t, b"WINCH", Duration::from_secs(2))
             .is_some(),
@@ -680,7 +743,9 @@ fn stalled_connection_does_not_block_others() {
     let c0 = Instant::now();
     get_home(&mut b);
     assert!(c0.elapsed() < Duration::from_secs(1));
-    // A resumes: it must see the overflow notice, or a confirmed EOF if it was dropped.
+    // After the initial attach, A must receive a fresh state cut (legacy:
+    // overflow notice) or a confirmed EOF if it was dropped.
+    let mut attached = false;
     let deadline = Instant::now() + T;
     let (mut seen, mut disconnected) = (false, false);
     let mut tail: Vec<u8> = Vec::new();
@@ -690,7 +755,14 @@ fn stalled_connection_does_not_block_others() {
         match a.read(left) {
             Got::Frame(Frame::Output { data, .. }) => {
                 tail.extend_from_slice(&data);
-                seen = find(&tail, OVERFLOW_NOTICE).is_some();
+                if cfg!(feature = "ghostty-vt") {
+                    if data.starts_with(b"\x1bc") {
+                        seen = attached && find(&data, b"xshell").is_some();
+                        attached = true;
+                    }
+                } else {
+                    seen = find(&tail, OVERFLOW_NOTICE).is_some();
+                }
                 let keep = tail.len().saturating_sub(OVERFLOW_NOTICE.len());
                 tail.drain(..keep);
             }

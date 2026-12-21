@@ -199,8 +199,8 @@ pub(crate) type Overflow = (Uuid, Option<Arc<Outbox>>);
 
 /// The Terminals `ob` dropped output of, as [`Overflow`]s.
 pub(crate) fn overflowed(ob: &Arc<Outbox>, ids: Vec<Uuid>) -> impl Iterator<Item = Overflow> {
-    let mobile = ob.is_mobile().then(|| ob.clone());
-    ids.into_iter().map(move |id| (id, mobile.clone()))
+    let recovery = (cfg!(feature = "ghostty-vt") || ob.is_mobile()).then(|| ob.clone());
+    ids.into_iter().map(move |id| (id, recovery.clone()))
 }
 
 /// Encode a server message. Never panics: a message that does not fit in a frame is logged

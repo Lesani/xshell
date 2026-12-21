@@ -431,7 +431,7 @@ fn mobile_attach_does_not_nudge_when_watched() {
 }
 
 #[test]
-fn mobile_attach_nudges_when_alone() {
+fn mobile_attach_redraw_when_alone() {
     let mut e = env(TICKER);
     e.desk_watching(100, 30);
     e.desk
@@ -440,6 +440,11 @@ fn mobile_attach_nudges_when_alone() {
     let mut m = e.mobile();
     attach_at(&mut m, e.t);
     m.skip_output(e.t);
+    if cfg!(feature = "ghostty-vt") {
+        // The snapshot includes earlier size reports. Look for an actual shrink.
+        assert!(m.try_output_until(e.t, b"size 29 100", ms(1000)).is_none());
+        return;
+    }
     assert!(
         m.try_output_until(e.t, b"size 29 100", ms(10_000))
             .is_some(),
@@ -461,12 +466,25 @@ fn mobile_replay_is_capped() {
     let got = m.out[&e.t].clone();
     assert!(got.starts_with(b"\x1bc"));
     assert!(got.len() <= 2 + 256 * 1024, "{}", got.len());
-    assert!(got.len() > 200 * 1024, "{}", got.len());
+    if cfg!(feature = "ghostty-vt") {
+        // Bounded page history, not a byte tail. Require complete rows and
+        // the final marker, not a minimum number of historical PTY bytes.
+        let mut parser = vt100::Parser::new(24, 80, 0);
+        parser.process(&got);
+        assert!(parser.screen().contents().contains("END"));
+        assert!(parser.screen().contents().contains(&"0".repeat(60)));
+    } else {
+        assert!(got.len() > 200 * 1024, "{}", got.len());
+    }
     // A Desktop gets the whole buffer.
     let mut d2 = Client::in_process(&e.srv, Role::Desktop);
     attach_at(&mut d2, e.t);
     d2.output_until(e.t, "END");
-    assert!(d2.out[&e.t].len() > 600_000, "{}", d2.out[&e.t].len());
+    if cfg!(feature = "ghostty-vt") {
+        assert!(d2.out[&e.t].len() >= got.len());
+    } else {
+        assert!(d2.out[&e.t].len() > 600_000, "{}", d2.out[&e.t].len());
+    }
 }
 
 #[test]

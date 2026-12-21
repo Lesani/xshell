@@ -853,7 +853,7 @@ impl Conn {
                         d.nudge_overflowed(dropped);
                         // A Mobile's attach would reflow every other attached screen; it
                         // relies on the replay unless nobody else is watching.
-                        if self.role == Role::Desktop || alone {
+                        if !cfg!(feature = "ghostty-vt") && (self.role == Role::Desktop || alone) {
                             t.nudge(d.cfg.nudge_delay);
                         }
                     }

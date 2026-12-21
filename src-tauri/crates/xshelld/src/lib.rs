@@ -111,6 +111,32 @@ pub fn main_entry() -> i32 {
                 }
             };
         }
+        Command::TerminalLicenses => {
+            print!(
+                "{}",
+                concat!(
+                    "libghostty-vt 1.1.0\n",
+                    include_str!("../notices/Ghostty.txt"),
+                    "\nZig\n",
+                    include_str!("../notices/Zig.txt"),
+                    "\nHighway\n",
+                    include_str!("../notices/Highway.txt"),
+                    "\nsimdutf\n",
+                    include_str!("../notices/simdutf.txt"),
+                    "\ntranslate-c\n",
+                    include_str!("../notices/translate-c.txt"),
+                    "\nWuffs\n",
+                    include_str!("../notices/Wuffs.txt"),
+                    "\nuucode\n",
+                    include_str!("../notices/uucode.txt"),
+                    "\n",
+                    include_str!("../notices/LICENSE_Bjoern_Hoehrmann.txt"),
+                    "\n",
+                    include_str!("../notices/LICENSE_unicode.txt"),
+                )
+            );
+            return 0;
+        }
         Command::Version => {
             println!("{}", cli::version_json());
             return 0;

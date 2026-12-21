@@ -62,6 +62,7 @@ pub enum Command {
         opts: ServiceOpts,
     },
     Version,
+    TerminalLicenses,
     Help,
 }
 
@@ -179,6 +180,7 @@ commands:
               open, rights; --json for scripts); see `xshelld ctl --help`
   mcp         the same as an MCP server on stdin/stdout, for agents without a shell
   --version   print name, version and protocol range as one line of JSON
+  --terminal-licenses  show licenses for the Terminal engine
 
 options:
   --home DIR      home directory to serve (env XSHELLD_HOME)
@@ -258,6 +260,7 @@ pub fn parse(
     let cmd = cmd.to_str().unwrap_or("");
     match cmd {
         "--version" | "-V" | "version" => return Ok(Command::Version),
+        "--terminal-licenses" => return Ok(Command::TerminalLicenses),
         "--help" | "-h" | "help" => return Ok(Command::Help),
         "stage-build" => {
             let values: Vec<_> = args.collect();

@@ -33,6 +33,7 @@ Contributions are accepted under the [MIT License](./LICENSE).
 
 - [Node.js](https://nodejs.org/) ≥ 18
 - [Rust](https://rustup.rs/) stable
+- For the Daemon, install Zig 0.17.0 and run `scripts/terminal-state/prepare.sh` from the checkout root once per build target. For a cross-build, pass the Rust target triple, for example `scripts/terminal-state/prepare.sh x86_64-unknown-linux-musl`. See [Terminal state](scripts/terminal-state/README.md) for offline builds.
 - Tauri 2 system dependencies — see the [Tauri prerequisites guide](https://v2.tauri.app/start/prerequisites/)
 - The `claude` CLI on `PATH` to exercise Claude-mode terminal tabs end-to-end
 

@@ -86,6 +86,7 @@ mod staging;
 #[doc(hidden)]
 pub use staging::FAIL_WRITES as STAGE_FAIL_WRITES;
 mod terminal;
+mod terminal_state;
 pub use terminal::OPTIONAL_FIELDS_BYTES;
 pub mod transport;
 

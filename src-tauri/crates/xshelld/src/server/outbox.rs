@@ -372,7 +372,7 @@ impl Outbox {
                 .skip(i + 1)
                 .any(|o| matches!(o, Out::Output { terminal: t, .. } if *t == terminal))
         };
-        let old = if self.mobile {
+        let old = if self.mobile && !cfg!(feature = "ghostty-vt") {
             g.q.iter()
                 .position(|o| matches!(o, Out::Size { terminal: t, .. } if *t == terminal))
         } else {
@@ -415,8 +415,79 @@ impl Outbox {
 
     /// [`Outbox::push_output`] for a piece of an attach's replay: a paced connection writes
     /// it at once.
+    #[cfg(any(test, not(feature = "ghostty-vt")))]
     pub fn push_replay(&self, terminal: Uuid, data: Arc<[u8]>, bracketed_paste: bool) -> Vec<Uuid> {
         self.push_output_inner(terminal, data, true, bracketed_paste)
+    }
+
+    /// Admit a state cut as a unit. A suffix is never a usable screen. If the
+    /// peer cannot accept even this cut, reconnect rather than stream corruption.
+    pub fn push_snapshot(
+        &self,
+        terminal: Uuid,
+        data: &[u8],
+        chunk: usize,
+        bracketed_paste: bool,
+        urgent: bool,
+    ) -> Vec<Uuid> {
+        #[cfg(not(feature = "ghostty-vt"))]
+        debug_assert!(urgent);
+        #[cfg(not(feature = "ghostty-vt"))]
+        return data
+            .chunks(chunk)
+            .flat_map(|piece| self.push_replay(terminal, Arc::from(piece), bracketed_paste))
+            .collect();
+        #[cfg(feature = "ghostty-vt")]
+        {
+            let mut g = self.inner.lock().unwrap();
+            if data.is_empty()
+                || data.len() > self.output_cap.saturating_sub(g.output_bytes)
+                || data.len() > self.total_cap.saturating_sub(g.total_bytes)
+            {
+                crate::log!(
+                    "WARN",
+                    "cannot queue complete Terminal state; disconnecting"
+                );
+                self.abort_locked(&mut g);
+            } else {
+                for piece in data.chunks(chunk) {
+                    self.push_locked(
+                        &mut g,
+                        Out::Output {
+                            terminal,
+                            data: Arc::from(piece),
+                            urgent,
+                            bracketed_paste,
+                        },
+                    );
+                }
+            }
+            Vec::new()
+        }
+    }
+
+    /// With an authoritative screen we can recover only the slow Terminal,
+    /// without evicting any other Terminal's output. Never expose the triggering
+    /// chunk: the recovery snapshot already includes it.
+    #[cfg(feature = "ghostty-vt")]
+    pub fn try_live(&self, terminal: Uuid, data: Arc<[u8]>, bracketed_paste: bool) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        if g.state != State::Open {
+            return true;
+        }
+        if data.len() > self.output_cap.saturating_sub(g.output_bytes) {
+            return false;
+        }
+        self.push_locked(
+            &mut g,
+            Out::Output {
+                terminal,
+                data,
+                urgent: false,
+                bracketed_paste,
+            },
+        );
+        true
     }
 
     fn push_output_inner(
@@ -1044,6 +1115,21 @@ mod tests {
         ob.push_replay(tid(1), bytes(b"replay2"), false);
         assert_eq!(flush(&ob, t0 + ms(10)), vec![c("res"), out(1, "replay2")]);
         assert_eq!(flush(&ob, t0 + ms(1000)), vec![out(2, "held")]);
+    }
+
+    #[cfg(feature = "ghostty-vt")]
+    #[test]
+    fn snapshot_keeps_size_and_overflow_never_enqueues_a_suffix() {
+        let ob = paced();
+        let t = tid(1);
+        ob.push_size(t, ctl("grid1"));
+        ob.push_snapshot(t, b"screen", 3, false, true);
+        ob.push_size(t, ctl("grid2"));
+        assert!(!ob.try_live(t, vec![b'x'; ob.output_cap].into(), false));
+        assert_eq!(
+            queued(&ob).iter().map(|(k, _)| *k).collect::<String>(),
+            "soos"
+        );
     }
 
     #[test]

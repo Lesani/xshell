@@ -1,6 +1,6 @@
 [package]
 name = "xshelld"
-version = "1.6.0-rjw.15"
+version = "1.6.1"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -16,6 +16,7 @@ name = "xshelld"
 path = "src/main.rs"
 
 [build-dependencies]
+cc = "1"
 xshell-buildinfo = { path = "../buildinfo" }
 
 [dependencies]
@@ -95,4 +96,6 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [features]
+default = ["ghostty-vt"]
+ghostty-vt = []
 legacy-pair-test-control = ["xshell-protocol/test-relay"]

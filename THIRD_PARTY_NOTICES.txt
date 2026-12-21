@@ -1,3 +1,8 @@
+Terminal engine — libghostty-vt 1.1.0 (MIT)
+
+The Daemon includes Ghostty and its dependencies. Run xshelld --terminal-licenses
+for the full notices embedded in the binary. Source: https://github.com/ghostty-org/ghostty/tree/vt-1.1.0
+
 DeviceCode version 1 word list — attribution and license
 
 The word-list asset is adapted from EFF's Long Wordlist, by Joseph Bonneau,
