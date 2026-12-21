@@ -25,6 +25,14 @@ git clone --quiet --depth 1 --branch vt-1.1.0 https://github.com/ghostty-org/gho
 cd "$work/source"
 [[ $(git rev-parse HEAD) == "$rev" ]] || { echo 'Unexpected Ghostty revision' >&2; exit 1; }
 zig build -Demit-lib-vt -Doptimize=ReleaseFast -Dtarget="$zig_target" -Dlib-version-string=1.1.0 -p "$root" -j4
+# Apple ld can select the dylib when linking the Rust test harness even
+# though the Daemon requests a static archive. Keep the search path static.
+if [[ $target == *-apple-darwin ]]; then
+  mkdir -p "$root/dynamic"
+  for dylib in "$root"/lib/libghostty-vt*.dylib; do
+    if [[ -f $dylib || -L $dylib ]]; then mv "$dylib" "$root/dynamic/"; fi
+  done
+fi
 cp LICENSE deps/libghostty-vt-third-party.json "$root/"
 printf '%s\n' "$rev $target" >"$root/xshell-target"
 printf 'Prepared %s\n' "$root"

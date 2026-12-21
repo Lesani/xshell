@@ -747,6 +747,20 @@ fn ver(v: &str) -> semver::Version {
     semver::Version::parse(v).unwrap()
 }
 
+/// Match publish-dev: a stable release cannot have a suffix appended to
+/// its patch number. Start the next patch's prerelease train instead.
+fn dev_after(base: &str) -> String {
+    let v = ver(base);
+    let prefix = if v.pre.is_empty() {
+        format!("{}.{}.{}-0", v.major, v.minor, v.patch + 1)
+    } else {
+        base.to_owned()
+    };
+    let dev = format!("{prefix}.dev.2612051045");
+    assert!(ver(&dev) > v);
+    dev
+}
+
 /// What the Host offers: the action, the version it leads to and who supplies it.
 fn offer(
     s: &HostStatus,
@@ -1207,7 +1221,8 @@ fn dev_desktop_offers_the_dev_build_and_stable_stays_quiet() {
     let relay = Relay::start();
     let stub = GetStub::start();
     let next = next_version();
-    let dev = format!("{VERSION}.dev.2612051045");
+    let dev = dev_after(VERSION);
+    assert!(ver(&dev) < ver(&next));
     // The dev build's version must replace this version in the binary: same length is not
     // possible, so the dev build is a script reporting it.
     let dev_build = BuildId {
@@ -1283,7 +1298,7 @@ fn dev_build_without_this_machine_type_offers_stable() {
     stub.set("/latest", common::get_stub::Route::Status(503));
     stub.set("/dev/latest", common::get_stub::Route::Status(503));
     let (rel, rel_build, next) = released("0123456789ab");
-    let dev = format!("{next}.dev.2612051045");
+    let dev = dev_after(&next);
     let desktop = Desktop::new(&relay);
     desktop.releases.add(&next, triple(), &rel, None);
     desktop.releases.has(&dev, triple(), false);
@@ -1329,7 +1344,7 @@ fn release_through_the_desktop_falls_back_to_stable() {
     stub.set("/latest", common::get_stub::Route::Status(503));
     stub.set("/dev/latest", common::get_stub::Route::Status(503));
     let (rel, rel_build, next) = released("0123456789ab");
-    let dev = format!("{next}.dev.2612051045");
+    let dev = dev_after(&next);
     let desktop = Desktop::new(&relay);
     desktop.releases.add(&next, triple(), &rel, None);
     // Asked, the dev build seems to have one; downloading finds none.

@@ -2,6 +2,8 @@
 
 Run `scripts/terminal-state/prepare.sh [rust-target] [absolute-output-directory]` with Zig 0.17.0. It builds pinned Ghostty source, not a downloaded executable. The default destination is `~/.cache/xshell/libghostty-vt/58deb5fb92503433c9da25047f9e7932b0ef1a2c/<rust-target>`. Cargo uses the static library there without network access. For offline hosts transfer the prepared target directory, including `xshell-target`, and set `XSHELL_GHOSTTY_PREFIX` to its absolute path. On Windows the default cache is under the build user's profile. Use `x86_64-pc-windows-gnu` for the xshell Windows build VM. The header and library must match the target. Keep the upstream license and dependency notices with distribution artifacts.
 
+On macOS, rerun `prepare.sh` if an existing cache has any `lib/libghostty-vt*.dylib` files, even when `xshell-target` is current. The script moves these to `dynamic/` so Apple ld finds only the static archive when linking the test harness.
+
 ## Compatibility probe
 
 For [ADR-0024](../../docs/adr/0024-daemon-terminal-state.md). No runtime dependency. From the xshell checkout with npm dependencies installed, Zig 0.17.0, a C compiler and Node 22 on Linux:
