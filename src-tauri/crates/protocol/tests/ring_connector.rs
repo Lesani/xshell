@@ -311,6 +311,21 @@ fn removed_close_and_not_member_fire_removed_once() {
 
 #[test]
 fn removed_or_not_member_stops_without_retry() {
+    // Stopped and Removed are separate callbacks. Clearing the log between
+    // them mistook the expected Removed for a retry on a busy machine.
+    let assert_stopped = |rec: &Rec| {
+        assert!(rec.wait(WAIT, |e| matches!(e, Ev::Removed)).is_some());
+        std::thread::sleep(Duration::from_millis(400));
+        let events = rec.all();
+        let stopped = events
+            .iter()
+            .position(|e| matches!(e, Ev::State(LinkState::Stopped { .. })))
+            .unwrap();
+        assert!(
+            matches!(&events[stopped + 1..], [Ev::Removed]),
+            "no retry: {events:?}"
+        );
+    };
     let r = relay();
     let mut ring = TestRing::new(&r.url());
     let mobile = ring.mobile.sign_key();
@@ -328,9 +343,7 @@ fn removed_or_not_member_stops_without_retry() {
             Ev::State(LinkState::Stopped { error: Some(_) })
         ))
         .is_some());
-    rec.clear();
-    std::thread::sleep(Duration::from_millis(400));
-    assert!(rec.all().is_empty(), "no retry: {:?}", rec.all());
+    assert_stopped(&rec);
     c.stop(ByeReason::quit());
 
     // Removed while away: the Relay's head no longer lists it.
@@ -342,9 +355,7 @@ fn removed_or_not_member_stops_without_retry() {
         matches!(&e, Ev::State(LinkState::Stopped { error: Some(m) }) if m.contains("not_member")),
         "{e:?}"
     );
-    rec.clear();
-    std::thread::sleep(Duration::from_millis(400));
-    assert!(rec.all().is_empty(), "no retry: {:?}", rec.all());
+    assert_stopped(&rec);
     c.stop(ByeReason::quit());
 }
 
